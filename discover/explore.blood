@@ -1,0 +1,1654 @@
+namespace discover
+
+// Per-function recursive-descent explorer mirroring crates/fd-discover/src/explore.rs.
+// Pure function of (entry, readonly Ctx, Image); reusable per worker with zero steady-state alloc.
+
+const EXP_WINDOW: u32 = 192u32
+const EXP_MAX_CHAIN_BLOCKS: u64 = 16u64
+const EXP_MAX_CHAIN_BYTES: u32 = 2048u32
+const EXP_MAX_SPLIT_PREDS: u64 = 4u64
+const EXP_MAX_FACT_BLOCKS: u64 = 200_000u64
+const EXP_MAX_TRUNCATED_FACT_BLOCKS: u64 = 4_000u64
+const EXP_MAX_RESTARTS: u64 = 4u64
+const EXP_MAX_FUNC_INSNS: u32 = 16u32 << 20u32
+
+const STOP_NONE: u8 = 0u8
+const STOP_EXISTING: u8 = 1u8
+const STOP_ENTRY: u8 = 2u8
+const STOP_PART: u8 = 3u8
+const STOP_OWN_PART: u8 = 4u8
+const STOP_FROZEN: u8 = 5u8
+const STOP_DATA: u8 = 6u8
+const STOP_END: u8 = 7u8
+
+@derive(Copy, Eq)
+struct Run {
+    start: u32,
+    end: u32,
+    kind: u8,
+    payload: u32,
+    calls_start: u32,
+    calls_end: u32,
+    last: u32,
+}
+
+struct FactCacheEntry {
+    reg: u8,
+    has_val: Vec<bool>,
+    vals: Vec<RegFact>,
+}
+
+struct ForcedEntry {
+    va: u32,
+    proof: JumpProof,
+}
+
+pub struct Explorer {
+    pub cursors: Vec<Cursor>,
+    pub starts: PagedBits,
+    pub covered: PagedBits,
+    pub overlay: PagedBits,
+    pub entry: u32,
+    pub candidate: bool,
+    pub candidate_behind_fill: bool,
+    pub probing: bool,
+    pub failed: bool,
+    pub budget: u32,
+    pub tables_off: bool,
+    pub stack: Vec<u32>,
+    runs: Vec<Run>,
+    calls: Vec<Call>,
+    splits: Vec<u32>,
+    pending: Vec<u64>,
+    forced: Vec<ForcedEntry>,
+    constants: Vec<(u32, u64)>,
+    tables: Vec<TableRec>,
+    table_targets: Vec<u32>,
+    refs: Vec<u32>,
+    blocked: Vec<u32>,
+    import_jumps: Vec<(u32, u32)>,
+    argument_cuts: Vec<(u32, u32, bool)>,
+    stack_ops: Vec<(u32, StackOp)>,
+    depths: Depths,
+    diags: Vec<Diag>,
+    pub insns: u32,
+    pub flags: u16,
+    // Scratch for block view
+    order: Vec<u32>,
+    blocks: Vec<Block>,
+    block_calls: Vec<Call>,
+    pred_count: Vec<u32>,
+    pred_one: Vec<u32>,
+    pred_start: Vec<u32>,
+    pred_list: Vec<u32>,
+    fact_cache: Vec<FactCacheEntry>,
+    effect_keys: Vec<u64>,
+    effect_vals: Vec<RegEffect>,
+    effect_map: core.U64Map,
+    weak_hits: Vec<u32>,
+    sweep_starts: PagedBits,
+    chk: TableCheckState,
+    tmp_insn: core.Insn,
+    pub last_first_run_end: u32,
+}
+
+pub fn Explorer.new(ctx: Ctx) -> Explorer {
+    let cursors = Vec.with_capacity<Cursor>(ctx.space.ranges.len())
+    for r in ctx.space.ranges {
+        cursors.push(Cursor.new(ctx.space.va(r.rva)))
+    }
+    Explorer {
+        cursors: move cursors,
+        starts: PagedBits.for_space(ctx.space),
+        covered: PagedBits.for_space(ctx.space),
+        overlay: PagedBits.for_space(ctx.space),
+        entry: 0u32,
+        candidate: false,
+        candidate_behind_fill: false,
+        probing: false,
+        failed: false,
+        budget: NONE,
+        tables_off: false,
+        stack: Vec.new<u32>(),
+        runs: Vec.new<Run>(),
+        calls: Vec.new<Call>(),
+        splits: Vec.new<u32>(),
+        pending: Vec.new<u64>(),
+        forced: Vec.new<ForcedEntry>(),
+        constants: Vec.new<(u32, u64)>(),
+        tables: Vec.new<TableRec>(),
+        table_targets: Vec.new<u32>(),
+        refs: Vec.new<u32>(),
+        blocked: Vec.new<u32>(),
+        import_jumps: Vec.new<(u32, u32)>(),
+        argument_cuts: Vec.new<(u32, u32, bool)>(),
+        stack_ops: Vec.new<(u32, StackOp)>(),
+        depths: Depths.new(),
+        diags: Vec.new<Diag>(),
+        insns: 0u32,
+        flags: 0u16,
+        order: Vec.new<u32>(),
+        blocks: Vec.new<Block>(),
+        block_calls: Vec.new<Call>(),
+        pred_count: Vec.new<u32>(),
+        pred_one: Vec.new<u32>(),
+        pred_start: Vec.new<u32>(),
+        pred_list: Vec.new<u32>(),
+        fact_cache: Vec.new<FactCacheEntry>(),
+        effect_keys: Vec.new<u64>(),
+        effect_vals: Vec.new<RegEffect>(),
+        effect_map: core.U64Map.new(),
+        weak_hits: Vec.new<u32>(),
+        sweep_starts: PagedBits.for_space(ctx.space),
+        chk: TableCheckState.new(0u32, false),
+        tmp_insn: core.Insn.invalid(0u64),
+        last_first_run_end: 0u32,
+    }
+}
+
+pub fn Explorer.overlay_reset(mut e: Explorer) {
+    e.overlay.reset()
+}
+
+pub fn Explorer.overlay_claim(mut e: Explorer, data: FuncData) {
+    for b in data.blocks {
+        e.overlay.set_range(b.start, b.end())
+    }
+}
+
+fn Explorer.reset(mut e: Explorer) {
+    e.starts.reset()
+    e.covered.reset()
+    e.stack.clear()
+    e.runs.clear()
+    e.calls.clear()
+    e.splits.clear()
+    e.pending.clear()
+    e.constants.clear()
+    e.tables.clear()
+    e.table_targets.clear()
+    e.refs.clear()
+    e.blocked.clear()
+    e.import_jumps.clear()
+    e.argument_cuts.clear()
+    e.stack_ops.clear()
+    e.diags.clear()
+    e.insns = 0u32
+    e.flags = 0u16
+    e.failed = false
+}
+
+fn Explorer.owned(e: Explorer, ctx: Ctx, rva: u32) -> bool {
+    e.candidate && (ctx.frozen.get(rva) || e.overlay.get(rva))
+}
+
+fn Explorer.diag(mut e: Explorer, code: core.DiagCode, at: u32, msg_id: u16) {
+    e.diags.push(Diag { code, at, msg_id })
+}
+
+fn Explorer.block_at(e: Explorer, start: u32) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = e.blocks.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let s = e.blocks[mid].start
+        if s == start { return .Some(mid) }
+        else if s < start { lo = mid + 1u64 }
+        else { hi = mid }
+    }
+    .None
+}
+
+fn ends_by_argument(mut cursor: Cursor, ctx: Ctx, import_id: u32) -> Option<u32> {
+    let ba = ctx.imports.get_by_argument(import_id)
+    if ba == BY_ARG_GET_CURRENT_PROCESS {
+        cursor.set_result(0xffff_ffff_ffff_ffffu64)
+        return .None
+    } else if ba == BY_ARG_RAISE_EXCEPTION {
+        let .Some(ac) = cursor.argument_constant(1u64) else { return .None }
+        if (ac.0 & 1u64) == 0u64 { return .None }
+        return ctx.space.rva(ac.1)
+    } else if ba == BY_ARG_TERMINATE_PROCESS {
+        let .Some(ac) = cursor.argument_constant(0u64) else { return .None }
+        if ac.0 != 0xffff_ffff_ffff_ffffu64 { return .None }
+        return ctx.space.rva(ac.1)
+    }
+    .None
+}
+
+fn Explorer.stop_at(e: Explorer, ctx: Ctx, ip: u32, range_end: u32) -> u8 {
+    if e.starts.get(ip) { STOP_EXISTING }
+    else if ip >= range_end { STOP_END }
+    else if ctx.entries.get(ip) { STOP_ENTRY }
+    else if ctx.parts.get(ip) {
+        if ctx.foreign_part(ip, e.entry) { STOP_PART } else { STOP_OWN_PART }
+    }
+    else if e.owned(ctx, ip) { STOP_FROZEN }
+    else if ctx.data_boundary(ip, ip + 1u32) != NONE { STOP_DATA }
+    else { STOP_NONE }
+}
+
+fn consider_min(mut has_best: bool, mut best: u32, found: u32) {
+    if found != NONE {
+        if !has_best || found < best {
+            has_best = true
+            best = found
+        }
+    }
+}
+
+fn Explorer.next_boundary(e: Explorer, ctx: Ctx, from: u32, range_end: u32) -> (u32, bool) {
+    let raw_to = if from <= 0xffff_ffffu32 - (EXP_WINDOW + 16u32) { from + EXP_WINDOW + 16u32 } else { 0xffff_ffffu32 }
+    let to = if raw_to < range_end { raw_to } else { range_end }
+    let has_best = range_end == to
+    let best = range_end
+
+    consider_min(mut has_best, mut best, e.starts.next_set(from, to))
+    consider_min(mut has_best, mut best, ctx.entries.next_set(from, to))
+    consider_min(mut has_best, mut best, ctx.parts.next_set(from, to))
+    if e.candidate {
+        consider_min(mut has_best, mut best, ctx.frozen.next_set(from, to))
+        consider_min(mut has_best, mut best, e.overlay.next_set(from, to))
+    }
+    if ctx.data.len() > 0u64 {
+        consider_min(mut has_best, mut best, ctx.data_boundary(from, to))
+    }
+    if has_best {
+        (best, true)
+    } else {
+        (from + EXP_WINDOW, false)
+    }
+}
+
+fn Explorer.direct_jump(mut e: Explorer, ctx: Ctx, at: u32, target: u64) -> (u8, u32) {
+    let .Some(rva) = ctx.space.code_rva(target) else {
+        e.diag(.UnknownBlockEnd, at, DMSG_JUMP_OUTSIDE)
+        return (KIND_UNKNOWN, NONE)
+    }
+    if rva != e.entry && ctx.entries.get(rva) {
+        return (KIND_TAIL_CALL, rva)
+    }
+    if e.owned(ctx, rva) || ctx.foreign_part(rva, e.entry) {
+        e.flags = e.flags | DFLAG_DANGLING
+        return (KIND_TAIL_CALL, rva)
+    }
+    e.stack.push(rva)
+    (KIND_JUMP, rva)
+}
+
+fn Explorer.run(mut e: Explorer, img: ImgSnap, img_bytes: [u8], ctx: Ctx, start: u32) {
+    let .Some(range_idx) = ctx.space.range_index(start) else { return }
+    let r = ctx.space.ranges[range_idx]
+    let range_end = r.end()
+    let foreign = (start != e.entry && ctx.entries.get(start)) || ctx.foreign_part(start, e.entry)
+    if foreign || e.owned(ctx, start) || ctx.data_boundary(start, start + 1u32) != NONE {
+        return
+    }
+    let range_bytes = img_bytes[r.file_off..(r.file_off + r.len.to_u64())]
+    e.cursors[range_idx].seek((start - r.rva).to_u64())
+    let calls_start = e.calls.len().to_u32()
+    let ip = start
+    let last = start
+    let lim = e.next_boundary(ctx, start + 1u32, range_end)
+    let limit_va = lim.0
+    let limit_real = lim.1
+    let kind = KIND_UNKNOWN
+    let payload = NONE
+
+    loop {
+        if ip >= limit_va {
+            if !limit_real {
+                let lim2 = e.next_boundary(ctx, ip + 1u32, range_end)
+                limit_va = lim2.0
+                limit_real = lim2.1
+                continue
+            }
+            let st = e.stop_at(ctx, ip, range_end)
+            if st == STOP_EXISTING {
+                e.splits.push(ip)
+                kind = KIND_FALLTHROUGH
+                payload = NONE
+            } else if st == STOP_ENTRY {
+                kind = KIND_FALL_INTO
+                payload = ip
+            } else if st == STOP_OWN_PART {
+                e.stack.push(ip)
+                kind = KIND_FALLTHROUGH
+                payload = NONE
+            } else if st == STOP_PART || st == STOP_FROZEN {
+                e.flags = e.flags | DFLAG_DANGLING
+                kind = KIND_FALL_INTO
+                payload = ip
+            } else if st == STOP_DATA {
+                e.diag(.UnknownBlockEnd, ip, DMSG_RUN_INTO_DATA)
+                kind = KIND_UNKNOWN
+                payload = NONE
+            } else {
+                e.diag(.UnknownBlockEnd, ip, DMSG_RUN_OFF_END)
+                kind = KIND_UNKNOWN
+                payload = NONE
+            }
+            break
+        }
+        if e.insns >= e.budget {
+            e.stack.clear()
+            kind = KIND_FALLTHROUGH
+            payload = NONE
+            break
+        }
+        if (ip - start) >= MAX_BLOCK_LEN / 2u32 || e.insns >= EXP_MAX_FUNC_INSNS {
+            if e.insns >= EXP_MAX_FUNC_INSNS {
+                e.diag(.SizeCutoff, ip, DMSG_SIZE_CUTOFF)
+                e.stack.clear()
+                kind = KIND_UNKNOWN
+                payload = NONE
+                break
+            }
+            e.stack.push(ip)
+            kind = KIND_FALLTHROUGH
+            payload = NONE
+            break
+        }
+
+        let step = e.cursors[range_idx].step(range_bytes)
+        if step.flow == DFLOW_INVALID {
+            e.diag(.InvalidInstruction, ip, DMSG_NONE)
+            kind = KIND_INVALID
+            payload = NONE
+            break
+        }
+        let next = ip + step.len
+        if next > limit_va && limit_real {
+            e.diag(.UnknownBlockEnd, ip, DMSG_OVERLAP_BOUNDARY)
+            kind = KIND_UNKNOWN
+            payload = NONE
+            break
+        }
+        e.starts.set(ip)
+        e.insns = e.insns + 1u32
+        last = ip
+
+        if e.cursors[range_idx].address_operand(ctx.absolute) is .Some(ava) {
+            if ctx.space.code_rva(ava) is .Some(arva) {
+                e.refs.push(arva)
+            }
+        }
+        if e.candidate && e.cursors[range_idx].suspicious(e.candidate_behind_fill) {
+            e.flags = e.flags | DFLAG_SUSPICIOUS
+        }
+        if e.cursors[range_idx].stack_op() is .Some(sop) {
+            e.stack_ops.push((ip, sop))
+        }
+
+        let fl = step.flow
+        if fl == DFLOW_NEXT {
+            ip = next
+            continue
+        } else if fl == DFLOW_CALL {
+            let callee = NONE
+            if ctx.space.rva(step.target) is .Some(trva) {
+                if trva != next { callee = trva }
+            }
+            e.calls.push(Call { va: ip, target: callee })
+            if callee != NONE && ctx.noreturn.get(callee) {
+                ip = next
+                kind = KIND_NORETURN_CALL
+                payload = NONE
+                break
+            }
+            ip = next
+            continue
+        } else if fl == DFLOW_CALL_INDIRECT {
+            let slot_opt = e.cursors[range_idx].constant_slot()
+            if slot_opt is .None {
+                if e.cursors[range_idx].register_slot() is .Some(rs) {
+                    if ctx.is_guard_slot(rs) { slot_opt = .Some(rs) }
+                }
+            }
+            let imp_opt: Option<u32> = match slot_opt {
+                .Some(s) => ctx.imports.by_slot(s)
+                .None => .None
+            }
+            let callee = match imp_opt {
+                .Some(imp) => IMPORT_TAG | imp
+                .None => {
+                    match slot_opt {
+                        .Some(s) => {
+                            match ctx.slot_target_snap(img, img_bytes, s) {
+                                .Some(pt) => ctx.space.code_rva(pt) ?? NONE
+                                .None => NONE
+                            }
+                        }
+                        .None => NONE
+                    }
+                }
+            }
+            e.calls.push(Call { va: ip, target: callee })
+            let nr = false
+            match imp_opt {
+                .Some(imp) => {
+                    if ends_by_argument(mut e.cursors[range_idx], ctx, imp) is .Some(set_rva) {
+                        e.argument_cuts.push((set_rva, ip, false))
+                        nr = true
+                    } else if ctx.imports.is_noreturn(imp) {
+                        nr = true
+                    }
+                }
+                .None => {
+                    if callee != NONE && ctx.noreturn.get(callee) { nr = true }
+                }
+            }
+            if nr {
+                ip = next
+                kind = KIND_NORETURN_CALL
+                payload = NONE
+                break
+            }
+            ip = next
+            continue
+        } else if fl == DFLOW_JUMP {
+            ip = next
+            let dj = e.direct_jump(ctx, last, step.target)
+            kind = dj.0
+            payload = dj.1
+            break
+        } else if fl == DFLOW_JUMP_INDIRECT {
+            let slot_opt = e.cursors[range_idx].constant_slot()
+            if slot_opt is .None {
+                if e.cursors[range_idx].register_slot() is .Some(rs) {
+                    if ctx.is_guard_slot(rs) { slot_opt = .Some(rs) }
+                }
+            }
+            ip = next
+            if slot_opt is .Some(s) {
+                if ctx.imports.by_slot(s) is .Some(imp) {
+                    if ends_by_argument(mut e.cursors[range_idx], ctx, imp) is .Some(set_rva) {
+                        e.argument_cuts.push((set_rva, last, true))
+                    }
+                    e.import_jumps.push((last, imp))
+                    kind = KIND_TAIL_CALL
+                    payload = IMPORT_TAG | imp
+                    break
+                }
+                if ctx.slot_target_snap(img, img_bytes, s) is .Some(ptr) {
+                    let dj = e.direct_jump(ctx, last, ptr)
+                    kind = dj.0
+                    payload = dj.1
+                    break
+                }
+            }
+            kind = KIND_INDIRECT_JUMP
+            payload = 0u32
+            break
+        } else if fl == DFLOW_COND_JUMP {
+            ip = next
+            let dj = e.direct_jump(ctx, last, step.target)
+            if dj.0 == KIND_JUMP {
+                kind = KIND_COND_JUMP
+                payload = dj.1
+            } else if dj.0 == KIND_TAIL_CALL {
+                kind = KIND_COND_TAIL
+                payload = dj.1
+            } else {
+                kind = dj.0
+                payload = dj.1
+            }
+            if kind != KIND_UNKNOWN {
+                e.stack.push(next)
+            }
+            break
+        } else if fl == DFLOW_RETURN {
+            ip = next
+            kind = KIND_RETURN
+            payload = NONE
+            break
+        } else if fl == DFLOW_TRAP_UNDEF {
+            ip = next
+            kind = KIND_TRAP_UNDEF
+            payload = NONE
+            break
+        } else if fl == DFLOW_TRAP_BREAK {
+            ip = next
+            kind = KIND_TRAP_BREAK
+            payload = NONE
+            break
+        } else {
+            ip = next
+            e.diag(.UnknownBlockEnd, last, DMSG_UNFOLLOWED_TRANSFER)
+            kind = KIND_UNKNOWN
+            payload = NONE
+            break
+        }
+    }
+
+    if e.probing && (kind == KIND_INVALID || kind == KIND_UNKNOWN || (e.flags & DFLAG_SUSPICIOUS) != 0u16) {
+        e.failed = true
+        e.stack.clear()
+    }
+    if ip == start { return }
+    e.covered.set_range(start, ip)
+    if kind == KIND_INDIRECT_JUMP {
+        e.pending.push(e.runs.len())
+    }
+    e.runs.push(Run {
+        start,
+        end: ip,
+        kind,
+        payload,
+        calls_start,
+        calls_end: e.calls.len().to_u32(),
+        last,
+    })
+}
+
+fn Explorer.drain(mut e: Explorer, img: ImgSnap, img_bytes: [u8], ctx: Ctx) {
+    while e.stack.len() > 0u64 {
+        let top = e.stack.len() - 1u64
+        let target = e.stack[top]
+        e.stack.truncate(top)
+        if e.starts.get(target) {
+            e.splits.push(target)
+        } else if !e.covered.get(target) {
+            e.run(img, img_bytes, ctx, target)
+        }
+    }
+}
+
+fn Explorer.build_blocks(mut e: Explorer) {
+    let nr = e.runs.len()
+    e.order.clear()
+    for i in 0u64..nr {
+        e.order.push(i.to_u32())
+    }
+    if nr > 1u64 {
+        // Pack (start << 32) | index for fast std.slice.sort_u64.
+        let packed = Vec.with_capacity<u64>(nr)
+        for i in 0u64..nr {
+            packed.push((e.runs[i].start.to_u64() << 32u64) | i)
+        }
+        std.slice.sort_u64(mut packed.slice_mut(0u64, packed.len()))
+        for i in 0u64..nr {
+            e.order[i] = (packed[i] & 0xffff_ffffu64).to_u32()
+        }
+    }
+    sort_dedup_u32(mut e.splits)
+    e.blocks.clear()
+    e.block_calls.clear()
+    let split: u64 = 0u64
+    let ns = e.splits.len()
+    for oi in 0u64..nr {
+        let r = e.runs[e.order[oi].to_u64()]
+        while split < ns && e.splits[split] <= r.start {
+            split = split + 1u64
+        }
+        let cur_start = r.start
+        let call_i = r.calls_start.to_u64()
+        let call_end = r.calls_end.to_u64()
+        while split < ns && e.splits[split] < r.end {
+            let cut = e.splits[split]
+            while call_i < call_end && e.calls[call_i].va < cut {
+                e.block_calls.push(e.calls[call_i])
+                call_i = call_i + 1u64
+            }
+            e.blocks.push(Block.new(cur_start, cut, KIND_FALLTHROUGH, NONE, e.block_calls.len().to_u32()))
+            cur_start = cut
+            split = split + 1u64
+        }
+        while call_i < call_end && e.calls[call_i].va < r.end {
+            e.block_calls.push(e.calls[call_i])
+            call_i = call_i + 1u64
+        }
+        e.blocks.push(Block.new(cur_start, r.end, r.kind, r.payload, e.block_calls.len().to_u32()))
+    }
+}
+
+fn Explorer.fix_edges(mut e: Explorer, ctx: Ctx, report: bool) {
+    let nb = e.blocks.len()
+    for i in 0u64..nb {
+        let blk = e.blocks[i]
+        let k = blk.kind()
+        let bend = blk.end()
+        let has_end = e.block_at(bend) is .Some(_)
+        let has_pay = e.block_at(blk.payload) is .Some(_)
+        let other = (bend != e.entry && ctx.entries.get(bend)) || e.owned(ctx, bend) || ctx.foreign_part(bend, e.entry)
+        let new_k = k
+        let msg = DMSG_NONE
+
+        if k == KIND_JUMP && !has_pay {
+            new_k = KIND_TAIL_CALL; msg = DMSG_NO_BLOCK
+        } else if k == KIND_COND_JUMP && !has_end && other && has_pay {
+            new_k = KIND_COND_FALL_OUT
+        } else if k == KIND_COND_TAIL && !has_end && other {
+            new_k = KIND_COND_OUT; msg = DMSG_COND_OUT
+        } else if (k == KIND_COND_JUMP || k == KIND_COND_TAIL || k == KIND_FALLTHROUGH) && !has_end {
+            new_k = KIND_UNKNOWN; msg = DMSG_MISSING_FALLTHROUGH
+        } else if k == KIND_COND_JUMP && !has_pay {
+            new_k = KIND_COND_TAIL; msg = DMSG_NO_BLOCK
+        } else {
+            continue
+        }
+        e.blocks[i].set_kind(new_k)
+        if new_k == KIND_TAIL_CALL || new_k == KIND_COND_TAIL
+            || (new_k == KIND_COND_FALL_OUT && !ctx.entries.get(bend))
+        {
+            e.flags = e.flags | DFLAG_DANGLING
+        }
+        if report && msg != DMSG_NONE {
+            e.diag(.UnknownBlockEnd, bend, msg)
+        }
+    }
+}
+
+fn Explorer.compute_preds(mut e: Explorer) {
+    let nb = e.blocks.len()
+    e.pred_count.clear()
+    e.pred_one.clear()
+    for _i in 0u64..nb {
+        e.pred_count.push(0u32)
+        e.pred_one.push(0u32)
+    }
+    for i in 0u64..nb {
+        let blk = e.blocks[i]
+        let k = blk.kind()
+        let has_next = i + 1u64 < nb && e.blocks[i + 1u64].start == blk.end()
+        if k == KIND_FALLTHROUGH || k == KIND_COND_TAIL {
+            if has_next { e.pred_count[i + 1u64] = e.pred_count[i + 1u64] + 1u32 }
+        } else if k == KIND_JUMP || k == KIND_COND_FALL_OUT {
+            if e.block_at(blk.payload) is .Some(t) { e.pred_count[t] = e.pred_count[t] + 1u32 }
+        } else if k == KIND_COND_JUMP {
+            if e.block_at(blk.payload) is .Some(t) { e.pred_count[t] = e.pred_count[t] + 1u32 }
+            if has_next { e.pred_count[i + 1u64] = e.pred_count[i + 1u64] + 1u32 }
+        } else if k == KIND_SWITCH {
+            let ti = blk.payload.to_u64()
+            if ti < e.tables.len() {
+                let tr = e.tables[ti]
+                let ts = tr.targets_start.to_u64()
+                for j in ts..(ts + tr.targets_len.to_u64()) {
+                    if e.block_at(e.table_targets[j]) is .Some(t) { e.pred_count[t] = e.pred_count[t] + 1u32 }
+                }
+            }
+        }
+    }
+    e.pred_start.clear()
+    let total: u32 = 0u32
+    for i in 0u64..nb {
+        e.pred_start.push(total)
+        total = total + e.pred_count[i]
+    }
+    e.pred_start.push(total)
+    e.pred_list.clear()
+    for _i in 0u32..total {
+        e.pred_list.push(0u32)
+    }
+    let fill = Vec.with_capacity<u32>(nb)
+    for i in 0u64..nb {
+        fill.push(e.pred_start[i])
+    }
+    for i in 0u64..nb {
+        let blk = e.blocks[i]
+        let k = blk.kind()
+        let has_next = i + 1u64 < nb && e.blocks[i + 1u64].start == blk.end()
+        if k == KIND_FALLTHROUGH || k == KIND_COND_TAIL {
+            if has_next {
+                let succ = i + 1u64
+                let pos = fill[succ].to_u64()
+                e.pred_list[pos] = i.to_u32()
+                fill[succ] = fill[succ] + 1u32
+                e.pred_one[succ] = i.to_u32()
+            }
+        } else if k == KIND_JUMP || k == KIND_COND_FALL_OUT {
+            if e.block_at(blk.payload) is .Some(succ) {
+                let pos = fill[succ].to_u64()
+                e.pred_list[pos] = i.to_u32()
+                fill[succ] = fill[succ] + 1u32
+                e.pred_one[succ] = i.to_u32()
+            }
+        } else if k == KIND_COND_JUMP {
+            if e.block_at(blk.payload) is .Some(succ) {
+                let pos = fill[succ].to_u64()
+                e.pred_list[pos] = i.to_u32()
+                fill[succ] = fill[succ] + 1u32
+                e.pred_one[succ] = i.to_u32()
+            }
+            if has_next {
+                let succ = i + 1u64
+                let pos = fill[succ].to_u64()
+                e.pred_list[pos] = i.to_u32()
+                fill[succ] = fill[succ] + 1u32
+                e.pred_one[succ] = i.to_u32()
+            }
+        } else if k == KIND_SWITCH {
+            let ti = blk.payload.to_u64()
+            if ti < e.tables.len() {
+                let tr = e.tables[ti]
+                let ts = tr.targets_start.to_u64()
+                for j in ts..(ts + tr.targets_len.to_u64()) {
+                    if e.block_at(e.table_targets[j]) is .Some(succ) {
+                        let pos = fill[succ].to_u64()
+                        e.pred_list[pos] = i.to_u32()
+                        fill[succ] = fill[succ] + 1u32
+                        e.pred_one[succ] = i.to_u32()
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn exit_into(blk: Block, to: u32) -> u8 {
+    let k = blk.kind()
+    if k == KIND_COND_JUMP && blk.payload == to && blk.end() == to {
+        CHAIN_PLAIN
+    } else if (k == KIND_COND_JUMP || k == KIND_COND_FALL_OUT) && blk.payload == to {
+        CHAIN_TAKEN
+    } else if k == KIND_COND_JUMP || k == KIND_COND_TAIL {
+        CHAIN_NOT_TAKEN
+    } else {
+        CHAIN_PLAIN
+    }
+}
+
+fn Explorer.build_chain(e: Explorer, va: u32) -> Vec<ChainBlock> {
+    let nb = e.blocks.len()
+    let after = loop (lo: u64 = 0u64, hi: u64 = nb) {
+        if lo >= hi { break lo }
+        let mid = lo + ((hi - lo) >> 1u64)
+        if e.blocks[mid].start <= va { continue(mid + 1u64, hi) }
+        else { continue(lo, mid) }
+    }
+    if after == 0u64 { return Vec.new<ChainBlock>() }
+    let cur = after - 1u64
+    let rev = Vec.new<ChainBlock>()
+    let blk = e.blocks[cur]
+    rev.push(ChainBlock { start: blk.start, end: blk.end(), exit: CHAIN_PLAIN })
+    let bytes = blk.end() - blk.start
+    while rev.len() < EXP_MAX_CHAIN_BLOCKS {
+        let to = e.blocks[cur].start
+        if to == e.entry || e.pred_count[cur] != 1u32 { break }
+        let p = e.pred_one[cur].to_u64()
+        let pblk = e.blocks[p]
+        bytes = bytes + (pblk.end() - pblk.start)
+        if bytes > EXP_MAX_CHAIN_BYTES { break }
+        let dup = false
+        for cb in rev {
+            if cb.start == pblk.start { dup = true; break }
+        }
+        if dup { break }
+        rev.push(ChainBlock { start: pblk.start, end: pblk.end(), exit: exit_into(pblk, to) })
+        cur = p
+    }
+    let out = Vec.with_capacity<ChainBlock>(rev.len())
+    let i = rev.len()
+    while i > 0u64 {
+        i = i - 1u64
+        out.push(rev[i])
+    }
+    out
+}
+
+@overflow(wrap)
+fn effect_key(start: u32, end: u32, reg: u8) -> u64 {
+    let h = core.fx_hash_u32(0u64, start)
+    h = core.fx_hash_u32(h, end)
+    core.fx_hash_u32(h, reg.to_u32())
+}
+
+fn Explorer.reg_states(mut e: Explorer, img_bytes: [u8], ctx: Ctx, reg: u8) -> u64 {
+    for ci in 0u64..e.fact_cache.len() {
+        if e.fact_cache[ci].reg == reg { return ci }
+    }
+    let nb = e.blocks.len()
+    let effects = Vec.with_capacity<RegEffect>(nb)
+    for bi in 0u64..nb {
+        let b = e.blocks[bi]
+        let bend = b.end()
+        let ek = effect_key(b.start, bend, reg)
+        let idx = e.effect_map.get_or_none(ek)
+        if idx != core.NONE {
+            effects.push(e.effect_vals[idx.to_u64()])
+        } else {
+            let blen = (bend - b.start).to_u64()
+            let bs = ctx.space.slice_from(img_bytes, b.start)
+            let eff = if bs.len() >= blen {
+                block_effect(bs[0u64..blen], ctx.space.va(b.start), reg, ctx.win64)
+            } else {
+                RegEffect.Set { fact: .Unknown }
+            }
+            let ni = e.effect_vals.len().to_u32()
+            e.effect_vals.push(eff)
+            e.effect_map.insert(ek, ni)
+            effects.push(eff)
+        }
+    }
+    let has_val = Vec.with_capacity<bool>(nb)
+    let vals = Vec.with_capacity<RegFact>(nb)
+    for _i in 0u64..nb {
+        has_val.push(false)
+        vals.push(.Unknown)
+    }
+    let work = Vec.new<u64>()
+    if e.block_at(e.entry) is .Some(ent) {
+        has_val[ent] = true
+        vals[ent] = .Unknown
+        work.push(ent)
+    }
+    while work.len() > 0u64 {
+        let top = work.len() - 1u64
+        let idx = work[top]
+        work.truncate(top)
+        if !has_val[idx] { continue }
+        let out_f = match effects[idx] {
+            .Keep => vals[idx]
+            .Set { fact } => fact
+        }
+        let blk = e.blocks[idx]
+        let k = blk.kind()
+        let has_next = idx + 1u64 < nb && e.blocks[idx + 1u64].start == blk.end()
+        if k == KIND_FALLTHROUGH || k == KIND_COND_TAIL {
+            if has_next { push_reg_fact_succ(mut has_val, mut vals, mut work, idx + 1u64, out_f) }
+        } else if k == KIND_JUMP || k == KIND_COND_FALL_OUT {
+            if e.block_at(blk.payload) is .Some(t) { push_reg_fact_succ(mut has_val, mut vals, mut work, t, out_f) }
+        } else if k == KIND_COND_JUMP {
+            if e.block_at(blk.payload) is .Some(t) { push_reg_fact_succ(mut has_val, mut vals, mut work, t, out_f) }
+            if has_next { push_reg_fact_succ(mut has_val, mut vals, mut work, idx + 1u64, out_f) }
+        } else if k == KIND_SWITCH {
+            let ti = blk.payload.to_u64()
+            if ti < e.tables.len() {
+                let tr = e.tables[ti]
+                let ts = tr.targets_start.to_u64()
+                for j in ts..(ts + tr.targets_len.to_u64()) {
+                    if e.block_at(e.table_targets[j]) is .Some(t) { push_reg_fact_succ(mut has_val, mut vals, mut work, t, out_f) }
+                }
+            }
+        }
+    }
+    let ci = e.fact_cache.len()
+    e.fact_cache.push(FactCacheEntry { reg, has_val: move has_val, vals: move vals })
+    ci
+}
+
+fn push_reg_fact_succ(mut has_val: Vec<bool>, mut vals: Vec<RegFact>, mut work: Vec<u64>, succ: u64, out_f: RegFact) {
+    if !has_val[succ] {
+        has_val[succ] = true
+        vals[succ] = out_f
+        work.push(succ)
+    } else {
+        let merged = meet_reg_fact(vals[succ], out_f)
+        if merged != vals[succ] {
+            vals[succ] = merged
+            work.push(succ)
+        }
+    }
+}
+
+fn clone_jump_proof(p: JumpProof) -> JumpProof {
+    match p {
+        .Table { proof } => {
+            let tg = Vec.with_capacity<u64>(proof.targets.len())
+            for x in proof.targets { tg.push(x) }
+            .Table {
+                proof: TableProof {
+                    table_va: proof.table_va,
+                    entry: proof.entry,
+                    load_va: proof.load_va,
+                    targets: move tg,
+                    truncated: proof.truncated,
+                    extent0_va: proof.extent0_va,
+                    extent0_len: proof.extent0_len,
+                    extent1_va: proof.extent1_va,
+                    extent1_len: proof.extent1_len,
+                    needs: proof.needs,
+                }
+            }
+        }
+        .Constant { target } => .Constant { target }
+        .Unresolved { table_like, needs, settled, pointer } => .Unresolved { table_like, needs, settled, pointer }
+    }
+}
+
+fn Explorer.prove_with(mut e: Explorer, img: ImgSnap, img_bytes: [u8], ctx: Ctx, chain: [ChainBlock], facts: [RegFact; 16]) -> JumpProof {
+    e.weak_hits.clear()
+    resolve_jump(
+        img,
+        img_bytes,
+        ctx,
+        chain,
+        facts,
+        e.tables.view_of(),
+        e.starts,
+        e.covered,
+        e.overlay,
+        mut e.chk,
+        mut e.sweep_starts,
+        mut e.weak_hits,
+    )
+}
+
+fn Explorer.prove_with_image_base(
+    mut e: Explorer,
+    img: ImgSnap,
+    img_bytes: [u8],
+    ctx: Ctx,
+    chain: [ChainBlock],
+    facts: [RegFact; 16],
+    needs: u32,
+) -> Option<JumpProof> {
+    if !img.is_pe { return .None }
+    let base = img.image_base
+    for reg in 0u8..16u8 {
+        if ((needs >> reg.to_u32()) & 1u32) == 0u32 || reg == 4u8 { continue }
+        if !(facts[reg.to_u64()] is .Unknown) { continue }
+        let assumed = facts
+        assumed[reg.to_u64()] = .Const { value: base }
+        let saved_hits = Vec.with_capacity<u32>(e.weak_hits.len())
+        for h in e.weak_hits { saved_hits.push(h) }
+        let p = e.prove_with(img, img_bytes, ctx, chain, assumed)
+        match p {
+            .Table { proof } => {
+                if !proof.truncated && proof.entry.size == 4u8 && proof.entry.base == base {
+                    proof.truncated = true
+                    return .Some(.Table { proof: move proof })
+                }
+                e.weak_hits = move saved_hits
+            }
+            _ => { e.weak_hits = move saved_hits }
+        }
+    }
+    .None
+}
+
+fn Explorer.prove_chain(
+    mut e: Explorer,
+    img: ImgSnap,
+    img_bytes: [u8],
+    ctx: Ctx,
+    chain: [ChainBlock],
+    has_known: bool,
+    known: JumpProof,
+) -> JumpProof {
+    if chain.len() == 0u64 {
+        return .Unresolved { table_like: false, needs: 0u32, settled: false, pointer: false }
+    }
+    let .Some(first) = e.block_at(chain[0u64].start) else {
+        return .Unresolved { table_like: false, needs: 0u32, settled: false, pointer: false }
+    }
+    let proof = if has_known {
+        known
+    } else {
+        e.prove_with(img, img_bytes, ctx, chain, [RegFact.Unknown; 16])
+    }
+    let needs: u32 = match proof {
+        .Unresolved { table_like: _, needs: n, settled: _, pointer: _ } => n
+        .Table { proof: tp } => {
+            if tp.truncated && e.blocks.len() <= EXP_MAX_TRUNCATED_FACT_BLOCKS { tp.needs } else { 0u32 }
+        }
+        _ => 0u32
+    }
+    if needs != 0u32 && e.blocks.len() <= EXP_MAX_FACT_BLOCKS {
+        let facts: [RegFact; 16] = [RegFact.Unknown; 16]
+        let any_known = false
+        for reg in 0u8..16u8 {
+            if ((needs >> reg.to_u32()) & 1u32) != 0u32 {
+                let ci = e.reg_states(img_bytes, ctx, reg)
+                if e.fact_cache[ci].has_val[first] {
+                    let f = e.fact_cache[ci].vals[first]
+                    facts[reg.to_u64()] = f
+                    if !(f is .Unknown) { any_known = true }
+                }
+            }
+        }
+        if any_known {
+            let saved_hits = Vec.with_capacity<u32>(e.weak_hits.len())
+            for h in e.weak_hits { saved_hits.push(h) }
+            let wf = e.prove_with(img, img_bytes, ctx, chain, facts)
+            let is_unres = proof is .Unresolved { table_like: _, needs: _, settled: _, pointer: _ }
+            let wf_proven = match wf {
+                .Table { proof: tp } => !tp.truncated
+                _ => false
+            }
+            if is_unres || wf_proven {
+                proof = wf
+            } else {
+                e.weak_hits = move saved_hits
+            }
+        }
+        if proof is .Unresolved { table_like: _, needs: un, settled: _, pointer: _ } {
+            if e.prove_with_image_base(img, img_bytes, ctx, chain, facts, un) is .Some(tp) {
+                proof = tp
+            }
+        }
+    }
+    proof
+}
+
+fn Explorer.prove_by_predecessors(
+    mut e: Explorer,
+    img: ImgSnap,
+    img_bytes: [u8],
+    ctx: Ctx,
+    chain: [ChainBlock],
+) -> Option<JumpProof> {
+    if chain.len() == 0u64 { return .None }
+    let top_start = chain[0u64].start
+    let .Some(top) = e.block_at(top_start) else { return .None }
+    let count = e.pred_count[top].to_u64()
+    if top_start == e.entry || count < 2u64 || count > EXP_MAX_SPLIT_PREDS {
+        return .None
+    }
+    let ps = e.pred_start[top].to_u64()
+    let pe = e.pred_start[top + 1u64].to_u64()
+    let preds = Vec.new<u32>()
+    for i in ps..pe {
+        preds.push(e.pred_list[i])
+    }
+    sort_dedup_u32(mut preds)
+
+    let has_best = false
+    let best = TableProof {
+        table_va: 0u64,
+        entry: core.EntryEncoding.absolute(8u8),
+        load_va: 0u64,
+        targets: Vec.new<u64>(),
+        truncated: false,
+        extent0_va: 0u64, extent0_len: 0u64, extent1_va: 0u64, extent1_len: 0u64, needs: 0u32,
+    }
+    let all_hits = Vec.new<u32>()
+    for pid in preds {
+        let pblk = e.blocks[pid.to_u64()]
+        let path = e.build_chain(pblk.start)
+        for p in path {
+            for c in chain {
+                if p.start == c.start { return .None }
+            }
+        }
+        if path.len() > 0u64 {
+            let li = path.len() - 1u64
+            path[li].exit = exit_into(pblk, top_start)
+        }
+        for c in chain {
+            path.push(c)
+        }
+        let dummy = JumpProof.Unresolved { table_like: false, needs: 0u32, settled: false, pointer: false }
+        let pr = e.prove_chain(img, img_bytes, ctx, path.view_of(), false, dummy)
+        let .Table { proof: tp } = pr else { return .None }
+        if tp.truncated { return .None }
+        for h in e.weak_hits { all_hits.push(h) }
+        if !has_best {
+            has_best = true
+            best = move tp
+        } else {
+            let same_hdr = tp.table_va == best.table_va && tp.entry == best.entry && tp.load_va == best.load_va
+            if !same_hdr { return .None }
+            let min_len = if tp.targets.len() < best.targets.len() { tp.targets.len() } else { best.targets.len() }
+            for i in 0u64..min_len {
+                if tp.targets[i] != best.targets[i] { return .None }
+            }
+            if tp.targets.len() > best.targets.len() {
+                best = move tp
+            }
+        }
+    }
+    e.weak_hits = move all_hits
+    if has_best { .Some(.Table { proof: move best }) } else { .None }
+}
+
+fn Explorer.prove(mut e: Explorer, img: ImgSnap, img_bytes: [u8], ctx: Ctx, va: u32) -> JumpProof {
+    let chain = e.build_chain(va)
+    if chain.len() == 0u64 {
+        return .Unresolved { table_like: false, needs: 0u32, settled: false, pointer: false }
+    }
+    let own = chain[(chain.len() - 1u64)..chain.len()]
+    let quick = e.prove_with(img, img_bytes, ctx, own, [RegFact.Unknown; 16])
+    match quick {
+        .Constant { target: _ } => { return quick }
+        .Unresolved { table_like: _, needs: _, settled, pointer: _ } => {
+            if settled { return quick }
+        }
+        _ => {}
+    }
+    let proof = e.prove_chain(img, img_bytes, ctx, chain.view_of(), chain.len() == 1u64, quick)
+    let is_exact_table = match proof {
+        .Table { proof: tp } => !tp.truncated
+        _ => false
+    }
+    if is_exact_table {
+        return proof
+    }
+    let saved_hits = Vec.with_capacity<u32>(e.weak_hits.len())
+    for h in e.weak_hits { saved_hits.push(h) }
+    match e.prove_by_predecessors(img, img_bytes, ctx, chain.view_of()) {
+        .Some(sp) => sp
+        .None => {
+            e.weak_hits = move saved_hits
+            proof
+        }
+    }
+}
+
+fn Explorer.settled_proof(mut e: Explorer, img: ImgSnap, img_bytes: [u8], ctx: Ctx, va: u32) -> JumpProof {
+    let p = e.prove(img, img_bytes, ctx, va)
+    let is_table = match p {
+        .Table { proof: _ } => true
+        _ => false
+    }
+    if is_table && e.weak_hits.len() > 0u64 {
+        for h in e.weak_hits { e.blocked.push(h) }
+        return .Unresolved { table_like: true, needs: 0u32, settled: false, pointer: false }
+    }
+    p
+}
+
+fn Explorer.resolve_pending(mut e: Explorer, img: ImgSnap, img_bytes: [u8], ctx: Ctx) -> bool {
+    e.build_blocks()
+    e.fix_edges(ctx, false)
+    e.compute_preds()
+    e.fact_cache.clear()
+    let cur_pending = Vec.with_capacity<u64>(e.pending.len())
+    for idx in e.pending { cur_pending.push(idx) }
+    e.pending.clear()
+    let progress = false
+    for idx in cur_pending {
+        let r = e.runs[idx]
+        let has_forced = false
+        let proof = JumpProof.Unresolved { table_like: false, needs: 0u32, settled: false, pointer: false }
+        for fe in e.forced {
+            if fe.va == r.last {
+                proof = clone_jump_proof(fe.proof)
+                has_forced = true
+                break
+            }
+        }
+        if !has_forced {
+            proof = e.settled_proof(img, img_bytes, ctx, r.last)
+        }
+        match proof {
+            .Table { proof: tp } => {
+                let ts = e.table_targets.len().to_u32()
+                for va in tp.targets {
+                    let rva = ctx.space.code_rva(va) ?? NONE
+                    e.table_targets.push(rva)
+                    e.stack.push(rva)
+                }
+                e.runs[idx].kind = KIND_SWITCH
+                e.runs[idx].payload = e.tables.len().to_u32()
+                if tp.truncated {
+                    e.flags = e.flags | DFLAG_TRUNCATED_TABLE
+                }
+                e.tables.push(TableRec {
+                    table_va: tp.table_va,
+                    entry: tp.entry,
+                    load_va: ctx.space.rva(tp.load_va) ?? r.last,
+                    targets_start: ts,
+                    targets_len: tp.targets.len().to_u32(),
+                    jump: r.last,
+                    truncated: tp.truncated,
+                    extent0_va: tp.extent0_va,
+                    extent0_len: tp.extent0_len,
+                    extent1_va: tp.extent1_va,
+                    extent1_len: tp.extent1_len,
+                })
+                progress = true
+            }
+            .Constant { target } => {
+                let dj = e.direct_jump(ctx, r.last, target)
+                e.runs[idx].kind = dj.0
+                e.runs[idx].payload = dj.1
+                e.constants.push((r.last, target))
+                progress = true
+            }
+            .Unresolved { table_like, needs: _, settled: _, pointer } => {
+                e.runs[idx].payload = encode_unresolved(table_like, pointer)
+                e.pending.push(idx)
+            }
+        }
+    }
+    progress
+}
+
+fn Explorer.tables_hold(mut e: Explorer, img: ImgSnap, img_bytes: [u8], ctx: Ctx) -> bool {
+    if e.tables.len() == 0u64 && e.constants.len() == 0u64 {
+        return true
+    }
+    e.build_blocks()
+    e.fix_edges(ctx, false)
+    e.compute_preds()
+    e.fact_cache.clear()
+    let changed = Vec.new<ForcedEntry>()
+
+    for ti in 0u64..e.tables.len() {
+        let tr = e.tables[ti]
+        let ts = tr.targets_start.to_u64()
+        let tl = tr.targets_len.to_u64()
+        let all_blocks = true
+        for j in ts..(ts + tl) {
+            if e.block_at(e.table_targets[j]) is .None {
+                all_blocks = false
+                break
+            }
+        }
+        let proof = e.settled_proof(img, img_bytes, ctx, tr.jump)
+        let same = false
+        if all_blocks {
+            match proof {
+                .Table { proof: now } => {
+                    if now.table_va == tr.table_va && now.truncated == tr.truncated && now.targets.len() == tl {
+                        let ok = true
+                        for j in 0u64..tl {
+                            let got = ctx.space.code_rva(now.targets[j]) ?? NONE
+                            if got != e.table_targets[ts + j] { ok = false; break }
+                        }
+                        same = ok
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !same {
+            let np = if all_blocks {
+                proof
+            } else {
+                JumpProof.Unresolved { table_like: true, needs: 0u32, settled: false, pointer: false }
+            }
+            changed.push(ForcedEntry { va: tr.jump, proof: move np })
+        }
+    }
+    for ci in 0u64..e.constants.len() {
+        let pair = e.constants[ci]
+        let proof = e.settled_proof(img, img_bytes, ctx, pair.0)
+        let eq = match proof {
+            .Constant { target } => target == pair.1
+            _ => false
+        }
+        if !eq {
+            changed.push(ForcedEntry { va: pair.0, proof: move proof })
+        }
+    }
+    let hold = changed.len() == 0u64
+    for ch in move changed {
+        let kept = Vec.new<ForcedEntry>()
+        for i in 0u64..e.forced.len() {
+            if e.forced[i].va != ch.va {
+                kept.push(ForcedEntry { va: e.forced[i].va, proof: clone_jump_proof(e.forced[i].proof) })
+            }
+        }
+        kept.push(move ch)
+        e.forced = move kept
+    }
+    hold
+}
+
+fn Explorer.fill_is_code(e: Explorer, img_bytes: [u8], ctx: Ctx, target: u32) -> bool {
+    if target < FUNCTION_ALIGN.to_u32() { return true }
+    let from = target - FUNCTION_ALIGN.to_u32()
+    let bs = ctx.space.slice_from(img_bytes, from)
+    if bs.len() < FUNCTION_ALIGN { return true }
+    let run: u32 = 0u32
+    let i = FUNCTION_ALIGN
+    while i > 0u64 {
+        i = i - 1u64
+        if is_function_fill(bs[i]) {
+            run = run + 1u32
+        } else {
+            break
+        }
+    }
+    for rva in (target - run)..target {
+        if e.covered.get(rva) { return true }
+    }
+    false
+}
+
+fn Explorer.tail_candidate(e: Explorer, img_bytes: [u8], ctx: Ctx, blk: Block) -> u32 {
+    let k = blk.kind()
+    let target = NONE
+    if k == KIND_JUMP || k == KIND_COND_JUMP {
+        target = blk.payload
+    } else if k == KIND_TAIL_CALL || k == KIND_COND_TAIL {
+        let t0 = blk.exit_target_0()
+        if t0 == NONE || ctx.strong.get(t0) { return NONE }
+        target = t0
+    } else {
+        return NONE
+    }
+    if target == e.entry { return NONE }
+    if !ctx.follows_function_fill(img_bytes, target) { return NONE }
+    if e.fill_is_code(img_bytes, ctx, target) { return NONE }
+    for tt in e.table_targets {
+        if tt == target { return NONE }
+    }
+    target
+}
+
+fn Explorer.add_anchors(mut e: Explorer, ctx: Ctx) {
+    if ctx.get_prologue_depth(e.entry) is .Some(pd) {
+        if e.entry <= 0xffff_ffffu32 - pd.0 {
+            let va = e.entry + pd.0
+            if e.starts.get(va) {
+                e.stack_ops.push((va, StackOp.anchor(pd.1)))
+            }
+        }
+    }
+    if ctx.part_owner.len() == 0u64 { return }
+    for b in e.blocks {
+        if ctx.parts.get(b.start) && !ctx.foreign_part(b.start, e.entry) {
+            if ctx.active_entry_depth(b.start) is .Some(at) {
+                if at != DEPTH_UNKNOWN {
+                    e.stack_ops.push((b.start, StackOp.anchor(at)))
+                }
+            }
+        }
+    }
+}
+
+fn sort_stack_ops(mut ops: Vec<(u32, StackOp)>) {
+    let n = ops.len()
+    if n <= 1u64 { return }
+    // Sort by (va, !is_anchor) via insertion sort? Use packed key for O(n log n)!
+    // key = (va << 1) | (0 if anchor else 1); idx stored in separate pass.
+    // Simple shell/comb or check if already sorted (usually 99% sorted except 1-2 anchors!).
+    let sorted = true
+    for i in 1u64..n {
+        let p = ops[i - 1u64]
+        let c = ops[i]
+        let p_na: u8 = if p.1.kind == SOP_ANCHOR { 0u8 } else { 1u8 }
+        let c_na: u8 = if c.1.kind == SOP_ANCHOR { 0u8 } else { 1u8 }
+        if p.0 > c.0 || (p.0 == c.0 && p_na > c_na) {
+            sorted = false
+            break
+        }
+    }
+    if sorted { return }
+    // Insertion sort (anchors are at most a handful).
+    for i in 1u64..n {
+        let cur = ops[i]
+        let c_na: u8 = if cur.1.kind == SOP_ANCHOR { 0u8 } else { 1u8 }
+        let j = i
+        while j > 0u64 {
+            let p = ops[j - 1u64]
+            let p_na: u8 = if p.1.kind == SOP_ANCHOR { 0u8 } else { 1u8 }
+            if p.0 < cur.0 || (p.0 == cur.0 && p_na <= c_na) { break }
+            ops[j] = p
+            j = j - 1u64
+        }
+        ops[j] = cur
+    }
+}
+
+fn Explorer.compute_depths(mut e: Explorer, img_bytes: [u8], ctx: Ctx) {
+    let needed = !ctx.strong.get(e.entry)
+    if !needed {
+        for b in e.blocks {
+            let k = b.kind()
+            if k == KIND_INDIRECT_JUMP || k == KIND_FALL_INTO {
+                needed = true; break
+            }
+            if (k == KIND_JUMP || k == KIND_COND_JUMP) && e.tail_candidate(img_bytes, ctx, b) != NONE {
+                needed = true; break
+            }
+            let t0 = b.exit_target_0()
+            if t0 != NONE && !ctx.strong.get(t0) { needed = true; break }
+            let t1 = b.exit_target_1()
+            if t1 != NONE && !ctx.strong.get(t1) { needed = true; break }
+        }
+    }
+    let has_ent = false
+    let ent_idx: u64 = 0u64
+    if needed {
+        if e.block_at(e.entry) is .Some(ei) {
+            has_ent = true
+            ent_idx = ei
+            e.add_anchors(ctx)
+            sort_stack_ops(mut e.stack_ops)
+        }
+    }
+    let ent_depth = ctx.get_entry_depth(e.entry)
+    e.depths.analyze(
+        e.blocks.view_of(),
+        e.tables.view_of(),
+        e.table_targets.view_of(),
+        has_ent,
+        ent_idx,
+        ent_depth,
+        e.stack_ops.view_of(),
+    )
+}
+
+fn Explorer.classify_indirect_tail_calls(mut e: Explorer) -> u32 {
+    let count: u32 = 0u32
+    for i in 0u64..e.blocks.len() {
+        let blk = e.blocks[i]
+        if blk.kind() == KIND_INDIRECT_JUMP
+            && (blk.payload & UNRES_POINTER) != 0u32
+            && e.depths.at_end[i] == 0i32
+        {
+            e.blocks[i].set_kind(KIND_TAIL_CALL)
+            e.blocks[i].payload = NONE
+            count = count + 1u32
+        }
+    }
+    count
+}
+
+fn Explorer.cut_impossible_fall_ins(mut e: Explorer, img_bytes: [u8], ctx: Ctx) {
+    for i in 0u64..e.blocks.len() {
+        let blk = e.blocks[i]
+        let depth = e.depths.at_end[i]
+        if blk.kind() != KIND_FALL_INTO || depth == DEPTH_UNKNOWN || depth == 0i32 {
+            continue
+        }
+        let expected = ctx.get_entry_depth(blk.payload)
+        if expected == DEPTH_UNKNOWN { continue }
+        let fc = if i == 0u64 { 0u64 } else { e.blocks[i - 1u64].calls_end.to_u64() }
+        let lc = blk.calls_end.to_u64()
+        if fc >= lc { continue }
+        let call = e.block_calls[lc - 1u64]
+        let bs = ctx.space.slice_from(img_bytes, call.va)
+        if bs.len() == 0u64 { continue }
+        let clen = decode_one(bs, 0u64, ctx.space.va(call.va), mut e.tmp_insn)
+        if clen == 0u32 { continue }
+        let call_end = call.va + clen
+        let after_start = clen.to_u64()
+        let after_end = (blk.end() - call.va).to_u64()
+        if after_end < after_start || after_end > bs.len() { continue }
+        let after = bs[after_start..after_end]
+        if !only_padding(after, mut e.tmp_insn) { continue }
+        if expected == depth && after.len() == 0u64 { continue }
+        e.blocks[i] = Block.new(blk.start, call_end, KIND_NORETURN_CALL, NONE, blk.calls_end)
+        e.diag(.Other, call.va, DMSG_CALL_CUT)
+    }
+}
+
+fn Explorer.finish(mut e: Explorer, img_bytes: [u8], ctx: Ctx) -> FuncData {
+    e.build_blocks()
+    e.fix_edges(ctx, true)
+    e.compute_depths(img_bytes, ctx)
+    let ind_tails = e.classify_indirect_tail_calls()
+    e.cut_impossible_fall_ins(img_bytes, ctx)
+
+    let tail_targets = Vec.new<u32>()
+    for i in 0u64..e.blocks.len() {
+        if e.depths.at_end[i] == 0i32 {
+            let tt = e.tail_candidate(img_bytes, ctx, e.blocks[i])
+            if tt != NONE { tail_targets.push(tt) }
+        }
+    }
+    sort_dedup_u32(mut tail_targets)
+
+    if e.depths.underflow {
+        e.flags = e.flags | DFLAG_UNDERFLOW
+    }
+
+    let exits = Vec.new<(u32, i32)>()
+    let unknown_cnt: u32 = 0u32
+    let on_frame_cnt: u32 = 0u32
+    for i in 0u64..e.blocks.len() {
+        let blk = e.blocks[i]
+        let depth = e.depths.at_end[i]
+        let t0 = blk.exit_target_0()
+        let t1 = blk.exit_target_1()
+        if t0 != NONE { exits.push((t0, depth)) }
+        if t1 != NONE { exits.push((t1, depth)) }
+        let leaves = t0 != NONE || ((blk.kind() == KIND_INDIRECT_JUMP || blk.kind() == KIND_TAIL_CALL) && !blk.is_import_jump())
+        if e.depths.computed && leaves {
+            if depth == DEPTH_UNKNOWN { unknown_cnt = unknown_cnt + 1u32 }
+            else if depth != 0i32 { on_frame_cnt = on_frame_cnt + 1u32 }
+        }
+    }
+
+    let data = FuncData.empty()
+    for b in e.blocks { data.blocks.push(b) }
+    for c in e.block_calls { data.calls.push(c) }
+    for t in e.tables { data.tables.push(t) }
+    for tt in e.table_targets { data.table_targets.push(tt) }
+    for rf in e.refs { data.refs.push(rf) }
+    for bl in e.blocked { data.blocked.push(bl) }
+    for ij in e.import_jumps { data.import_jumps.push(ij) }
+    data.insns = e.insns
+    data.indirect_tail_calls = ind_tails
+    data.exits = move exits
+    data.tail_targets = move tail_targets
+    data.exits_depth_unknown = unknown_cnt
+    data.exits_on_frame = on_frame_cnt
+    data.flags = e.flags
+
+    sort_dedup_u32(mut data.refs)
+    sort_dedup_u32(mut data.blocked)
+    if data.import_jumps.len() > 1u64 {
+        std.slice.sort_unstable_by(mut data.import_jumps.slice_mut(0u64, data.import_jumps.len())) { a, b =>
+            if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
+        }
+    }
+
+    for ac in e.argument_cuts {
+        let set_va = ac.0
+        let site = ac.1
+        let is_jump = ac.2
+        let found_ok = false
+        for b in data.blocks {
+            if b.start <= site && site < b.end() {
+                found_ok = b.start <= set_va
+                break
+            }
+        }
+        if found_ok {
+            if is_jump { data.noreturn_tails.push(site) }
+        } else if !is_jump {
+            e.diag(.Other, site, DMSG_CALL_CUT)
+        }
+    }
+    sort_dedup_u32(mut data.noreturn_tails)
+
+    if e.tables_off {
+        data.flags = data.flags | DFLAG_TABLES_OFF
+        e.diag(.SizeCutoff, e.entry, DMSG_TABLES_OFF)
+    }
+    for t in data.tables {
+        if t.truncated {
+            e.diags.push(Diag { code: .UnprovenJumpTable, at: t.jump, msg_id: DMSG_TRUNCATED_TABLE })
+        }
+    }
+    for r in e.runs {
+        if r.kind != KIND_INDIRECT_JUMP { continue }
+        // Binary search by block end.
+        let lo: u64 = 0u64
+        let hi: u64 = data.blocks.len()
+        let found = false
+        let fkind = KIND_FALLTHROUGH
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1u64)
+            let bend = data.blocks[mid].end()
+            if bend == r.end {
+                found = true
+                fkind = data.blocks[mid].kind()
+                break
+            } else if bend < r.end {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        if !found || fkind != KIND_INDIRECT_JUMP { continue }
+        data.flags = data.flags | DFLAG_UNRESOLVED
+        if (r.payload & UNRES_TABLE_LIKE) != 0u32 {
+            data.unresolved_table_like = data.unresolved_table_like + 1u32
+            e.diags.push(Diag { code: .UnresolvedIndirectJump, at: r.last, msg_id: DMSG_UNRESOLVED_TABLE_LIKE })
+        } else {
+            data.unresolved_other = data.unresolved_other + 1u32
+        }
+    }
+    for b in data.blocks {
+        let k = b.kind()
+        if k == KIND_INVALID { data.flags = data.flags | DFLAG_INVALID }
+        else if k == KIND_UNKNOWN || k == KIND_COND_OUT { data.flags = data.flags | DFLAG_UNKNOWN }
+    }
+    for d in e.diags {
+        data.diags.push(d)
+    }
+    if data.diags.len() > 1u64 {
+        std.slice.sort_unstable_by(mut data.diags.slice_mut(0u64, data.diags.len())) { a, b =>
+            if a.at != b.at { a.at.cmp(b.at) } else { a.msg_id.cmp(b.msg_id) }
+        }
+    }
+    data
+}
+
+fn Explorer.walk(mut e: Explorer, img: ImgSnap, img_bytes: [u8], ctx: Ctx, entry: u32, candidate: bool) {
+    e.entry = entry
+    e.candidate = candidate
+    e.candidate_behind_fill = candidate && ctx.follows_function_fill(img_bytes, entry)
+    e.chk = TableCheckState.new(entry, candidate)
+    e.sweep_starts.reset()
+    e.effect_vals.clear()
+    e.effect_map.clear()
+    e.forced.clear()
+    for attempt in 0u64..=EXP_MAX_RESTARTS {
+        e.reset()
+        e.tables_off = attempt == EXP_MAX_RESTARTS
+        e.stack.push(entry)
+        e.drain(img, img_bytes, ctx)
+        while !e.failed && e.insns < e.budget && !e.tables_off && e.pending.len() > 0u64 {
+            if !e.resolve_pending(img, img_bytes, ctx) { break }
+            e.drain(img, img_bytes, ctx)
+        }
+        if e.failed || e.insns >= e.budget || e.tables_hold(img, img_bytes, ctx) {
+            break
+        }
+    }
+}
+
+pub fn Explorer.explore(mut e: Explorer, img: ImgSnap, img_bytes: [u8], ctx: Ctx, entry: u32, candidate: bool) -> FuncData {
+    e.probing = false
+    e.budget = NONE
+    e.overlay.reset()
+    e.walk(img, img_bytes, ctx, entry, candidate)
+    e.finish(img_bytes, ctx)
+}
+
+pub fn Explorer.probe(mut e: Explorer, img: ImgSnap, img_bytes: [u8], ctx: Ctx, entry: u32) -> Option<FuncData> {
+    e.probing = true
+    e.budget = NONE
+    e.walk(img, img_bytes, ctx, entry, true)
+    e.probing = false
+    let first_end = entry + 1u32
+    for r in e.runs {
+        if r.start == entry {
+            first_end = r.end
+            break
+        }
+    }
+    e.last_first_run_end = first_end
+    if e.failed { return .None }
+    let data = e.finish(img_bytes, ctx)
+    if data.is_clean() { .Some(move data) } else { .None }
+}
+
+pub fn Explorer.looks_like_code(mut e: Explorer, img: ImgSnap, img_bytes: [u8], ctx: Ctx, entry: u32, budget: u32) -> bool {
+    e.probing = true
+    e.budget = budget
+    e.walk(img, img_bytes, ctx, entry, true)
+    e.probing = false
+    e.budget = NONE
+    if e.failed { return false }
+    if e.insns >= budget { return true }
+    e.finish(img_bytes, ctx).is_clean()
+}

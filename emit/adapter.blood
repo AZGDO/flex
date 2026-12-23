@@ -1,0 +1,870 @@
+namespace emit
+
+// Zero-steady-state-allocation adapter bridging frozen `core`, `ir`, and `structure`
+// contracts directly into `emit`'s contiguous streaming pipeline.
+
+pub struct PipelineScratch {
+    pub graph: structure.Graph,
+    pub struct_scratch: structure.StructureScratch,
+    pub regions: structure.Regions,
+    pub verify_scratch: structure.VerifyScratch,
+    pub emit_func: EmitFunc,
+    pub emit_regions: EmitRegions,
+    pub emit_scratch: EmitScratch,
+    pub inst_remap: Vec<u32>,
+    pub escaped: core.BitSet,
+    pub reg_init: bool,
+    pub last_abi: u8,
+}
+
+pub fn PipelineScratch.new() -> PipelineScratch {
+    PipelineScratch {
+        graph: structure.Graph.new(),
+        struct_scratch: structure.StructureScratch.new(),
+        regions: structure.Regions.new(),
+        verify_scratch: structure.VerifyScratch.new(),
+        emit_func: EmitFunc.new(0u64, 64u16),
+        emit_regions: EmitRegions.new(),
+        emit_scratch: EmitScratch.new(),
+        inst_remap: Vec.new<u32>(),
+        escaped: core.BitSet.new(),
+        reg_init: false,
+        last_abi: 255u8,
+    }
+}
+
+fn init_reg_names(mut f: EmitFunc) {
+    let names: [str; 70] = [
+        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+        "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+        "cf", "pf", "af", "zf", "sf", "of", "df",
+        "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+        "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+        "ymm0h", "ymm1h", "ymm2h", "ymm3h", "ymm4h", "ymm5h", "ymm6h", "ymm7h",
+        "ymm8h", "ymm9h", "ymm10h", "ymm11h", "ymm12h", "ymm13h", "ymm14h", "ymm15h",
+        "mxcsr", "fs_base", "gs_base",
+        "fpr0", "fpr1", "fpr2", "fpr3", "fpr4", "fpr5", "fpr6", "fpr7",
+        "fpcw", "fpsw", "fptw", "avx512",
+    ]
+    f.reg_names.clear()
+    f.reg_bits.clear()
+    for i in 0u64..70u64 {
+        f.reg_names.push(names[i].clone())
+        f.reg_bits.push(ir.reg_bits(i.to_u32()))
+    }
+}
+
+fn init_abi(mut f: EmitFunc, abi_id: u8) {
+    f.int_args.clear()
+    f.vec_args.clear()
+    f.int_results.clear()
+    f.vec_results.clear()
+    f.callee_saved.clear()
+    f.sp_reg = core.RREG_RSP.to_u16()
+    f.ret_addr_bytes = 8u16
+    f.shadow_space = ir.abi_shadow_space(abi_id).to_u16()
+    if abi_id == ir.ABI_WIN64 {
+        for r in ir.WIN64_INT_ARGS { f.int_args.push(r.to_u16()) }
+        for r in ir.WIN64_VEC_ARGS { f.vec_args.push(r.to_u16()) }
+        for r in ir.WIN64_INT_RESULTS { f.int_results.push(r.to_u16()) }
+        for r in ir.WIN64_VEC_RESULTS { f.vec_results.push(r.to_u16()) }
+        for r in ir.WIN64_CALLEE_SAVED { f.callee_saved.push(r.to_u16()) }
+    } else {
+        for r in ir.SYSV_INT_ARGS { f.int_args.push(r.to_u16()) }
+        for r in ir.SYSV_VEC_ARGS { f.vec_args.push(r.to_u16()) }
+        for r in ir.SYSV_INT_RESULTS { f.int_results.push(r.to_u16()) }
+        for r in ir.SYSV_VEC_RESULTS { f.vec_results.push(r.to_u16()) }
+        for r in ir.SYSV_CALLEE_SAVED { f.callee_saved.push(r.to_u16()) }
+    }
+}
+
+fn map_ir_op(op: u8) -> u8 {
+    match op {
+        ir.OP_NOP => OP_NOP,
+        ir.OP_CONST => OP_CONST,
+        ir.OP_CONST_WIDE => OP_CONST_WIDE,
+        ir.OP_UNDEF => OP_UNDEF,
+        ir.OP_PARAM => OP_PARAM,
+        ir.OP_ENTRY_REG => OP_ENTRY_REG,
+        ir.OP_ADD => OP_ADD,
+        ir.OP_SUB => OP_SUB,
+        ir.OP_MUL => OP_MUL,
+        ir.OP_MULHIU => OP_MULHIU,
+        ir.OP_MULHIS => OP_MULHIS,
+        ir.OP_UDIV => OP_UDIV,
+        ir.OP_UREM => OP_UREM,
+        ir.OP_SDIV => OP_SDIV,
+        ir.OP_SREM => OP_SREM,
+        ir.OP_AND => OP_AND,
+        ir.OP_OR => OP_OR,
+        ir.OP_XOR => OP_XOR,
+        ir.OP_SHL => OP_SHL,
+        ir.OP_LSHR => OP_LSHR,
+        ir.OP_ASHR => OP_ASHR,
+        ir.OP_ROL => OP_ROL,
+        ir.OP_ROR => OP_ROR,
+        ir.OP_UMIN => OP_UMIN,
+        ir.OP_UMAX => OP_UMAX,
+        ir.OP_SMIN => OP_SMIN,
+        ir.OP_SMAX => OP_SMAX,
+        ir.OP_ADDSATU => OP_ADDSATU,
+        ir.OP_SUBSATU => OP_SUBSATU,
+        ir.OP_ADDSATS => OP_ADDSATS,
+        ir.OP_SUBSATS => OP_SUBSATS,
+        ir.OP_TRUNCSATU => OP_TRUNCSATU,
+        ir.OP_TRUNCSATS => OP_TRUNCSATS,
+        ir.OP_TRUNCSATSU => OP_TRUNCSATSU,
+        ir.OP_SHUFFLE => OP_SHUFFLE,
+        ir.OP_NOT => OP_NOT,
+        ir.OP_NEG => OP_NEG,
+        ir.OP_CLZ => OP_CLZ,
+        ir.OP_CTZ => OP_CTZ,
+        ir.OP_POPCNT => OP_POPCNT,
+        ir.OP_BSWAP => OP_BSWAP,
+        ir.OP_PARITY => OP_PARITY,
+        ir.OP_ADD_CARRY => OP_ADDCARRY,
+        ir.OP_ADD_OVERFLOW => OP_ADDOVERFLOW,
+        ir.OP_SUB_BORROW => OP_SUBBORROW,
+        ir.OP_SUB_OVERFLOW => OP_SUBOVERFLOW,
+        ir.OP_ICMP => OP_ICMP,
+        ir.OP_FCMP => OP_FCMP,
+        ir.OP_ZEXT => OP_ZEXT,
+        ir.OP_SEXT => OP_SEXT,
+        ir.OP_TRUNC => OP_TRUNC,
+        ir.OP_EXTRACT => OP_EXTRACT,
+        ir.OP_INSERT => OP_INSERT,
+        ir.OP_CONCAT => OP_CONCAT,
+        ir.OP_SELECT => OP_SELECT,
+        ir.OP_FADD => OP_FADD,
+        ir.OP_FSUB => OP_FSUB,
+        ir.OP_FMUL => OP_FMUL,
+        ir.OP_FDIV => OP_FDIV,
+        ir.OP_FSQRT => OP_FSQRT,
+        ir.OP_FMULADD => OP_FMULADD,
+        ir.OP_FNEG => OP_FNEG,
+        ir.OP_FABS => OP_FABS,
+        ir.OP_FMIN => OP_FMIN,
+        ir.OP_FMAX => OP_FMAX,
+        ir.OP_FROUND => OP_FROUND,
+        ir.OP_FCONVERT => OP_FCONVERT,
+        ir.OP_SITOF => OP_SITOF,
+        ir.OP_UITOF => OP_UITOF,
+        ir.OP_FTOSI => OP_FTOSI,
+        ir.OP_FTOUI => OP_FTOUI,
+        ir.OP_LOAD => OP_LOAD,
+        ir.OP_STORE => OP_STORE,
+        ir.OP_CALL => OP_CALL,
+        ir.OP_CALL_DEF => OP_CALLDEF,
+        ir.OP_UNKNOWN => OP_UNKNOWN,
+        ir.OP_EFFECT_DEF => OP_EFFECTDEF,
+        ir.OP_INTRINSIC => OP_INTRINSIC,
+        ir.OP_RESULT => OP_RESULT,
+        ir.OP_TRAP_IF => OP_TRAPIF,
+        ir.OP_JUMP => OP_JUMP,
+        ir.OP_BRANCH => OP_BRANCH,
+        ir.OP_SWITCH => OP_SWITCH,
+        ir.OP_RETURN => OP_RETURN,
+        ir.OP_TAIL_CALL => OP_TAILCALL,
+        ir.OP_INDIRECT_JUMP => OP_IJUMP,
+        ir.OP_TRAP => OP_TRAP,
+        ir.OP_UNREACHABLE => OP_UNREACHABLE,
+        _ => OP_NOP,
+    }
+}
+
+// Preserves both 5-bit sub-kind and 3-bit lane width (LANE_X8..X256).
+fn map_ir_sub(_op: u8, sub: u8) -> u8 {
+    sub
+}
+
+fn map_ir_term(op: u8) -> u8 {
+    match op {
+        ir.OP_JUMP => structure.TERM_JUMP,
+        ir.OP_BRANCH => structure.TERM_BRANCH,
+        ir.OP_SWITCH => structure.TERM_SWITCH,
+        ir.OP_RETURN => structure.TERM_RETURN,
+        ir.OP_TAIL_CALL => structure.TERM_TAIL_CALL,
+        ir.OP_INDIRECT_JUMP => structure.TERM_INDIRECT_JUMP,
+        ir.OP_TRAP => structure.TERM_TRAP,
+        ir.OP_UNREACHABLE => structure.TERM_UNREACHABLE,
+        _ => structure.TERM_NONE,
+    }
+}
+
+// Compute fixed operand count for non-variadic IR ops.
+fn ir_fixed_arity(op: u8) -> u32 {
+    if op == ir.OP_LOAD || op == ir.OP_NOT || op == ir.OP_NEG || op == ir.OP_CLZ
+        || op == ir.OP_CTZ || op == ir.OP_POPCNT || op == ir.OP_BSWAP || op == ir.OP_PARITY
+        || op == ir.OP_ZEXT || op == ir.OP_SEXT || op == ir.OP_TRUNC
+        || op == ir.OP_TRUNCSATU || op == ir.OP_TRUNCSATS || op == ir.OP_TRUNCSATSU
+        || op == ir.OP_EXTRACT || op == ir.OP_FSQRT || op == ir.OP_FNEG || op == ir.OP_FABS
+        || op == ir.OP_FROUND || op == ir.OP_FCONVERT || op == ir.OP_SITOF || op == ir.OP_UITOF
+        || op == ir.OP_FTOSI || op == ir.OP_FTOUI || op == ir.OP_CALL_DEF || op == ir.OP_EFFECT_DEF
+        || op == ir.OP_RESULT || op == ir.OP_TRAP_IF || op == ir.OP_BRANCH || op == ir.OP_SWITCH {
+        return 1u32
+    }
+    if (op >= ir.OP_ADD && op <= ir.OP_SUBSATS) || op == ir.OP_ICMP || op == ir.OP_FCMP
+        || op == ir.OP_INSERT || op == ir.OP_CONCAT || op == ir.OP_SHUFFLE
+        || op == ir.OP_FADD || op == ir.OP_FSUB || op == ir.OP_FMUL || op == ir.OP_FDIV
+        || op == ir.OP_FMIN || op == ir.OP_FMAX || op == ir.OP_STORE {
+        return 2u32
+    }
+    if op == ir.OP_ADD_CARRY || op == ir.OP_ADD_OVERFLOW || op == ir.OP_SUB_BORROW
+        || op == ir.OP_SUB_OVERFLOW || op == ir.OP_SELECT || op == ir.OP_FMULADD {
+        return 3u32
+    }
+    0u32
+}
+
+// Convert ir.Function -> structure.Graph (computes condition_blocks purity in one pass).
+pub fn build_structure_graph(func: ir.Function, mut g: structure.Graph, mut escaped: core.BitSet) {
+    g.clear()
+    let nb = func.num_blocks()
+    g.entry = if func.entry == core.NONE { 0u32 } else { func.entry }
+    // Copy edges first so block first_edge/num_edges index directly.
+    let ne = func.num_edges()
+    for ei in 0u64..ne {
+        let a_s = g.args.len().to_u32()
+        let e_args = func.edge_args_view(ei.to_u32())
+        for av in e_args {
+            g.args.push(av)
+        }
+        g.push_edge(func.edge_target[ei], a_s, e_args.len().to_u32(), func.edge_case[ei])
+    }
+    // Temporary purity check: a block is pure if every body inst is removable/load and defs don't escape.
+    escaped.reset(nb)
+    for bi in 0u64..nb {
+        let blk_id = bi.to_u32()
+        let live = func.blk_live[bi]
+        let term_id = func.blk_last[bi]
+        let term_op = if term_id != core.NONE { func.inst_op[term_id.to_u64()] } else { ir.OP_NOP }
+        let er = func.term_edge_range(blk_id)
+        let body_insts: u32 = 0u32
+        let effects: u32 = 0u32
+        let pure = true
+        let prev_pure = true
+        loop (cur: u32 = func.blk_first[bi]) {
+            if cur == core.NONE { break }
+            let ci = cur.to_u64()
+            let op = func.inst_op[ci]
+            prev_pure = pure
+            if op != ir.OP_PARAM && !ir.is_terminator(op) {
+                body_insts = body_insts + 1u32
+                if op == ir.OP_STORE {
+                    effects = effects + 1u32
+                } else if op != ir.OP_LOAD && !ir.is_removable_when_unused(op) {
+                    effects = effects + 1u32
+                }
+            }
+            if op != ir.OP_PARAM && op != ir.OP_LOAD && !ir.is_removable_when_unused(op) {
+                pure = false
+            }
+            // Mark cross-block operand uses as escaped.
+            if ir.is_variadic(op) {
+                let va_args = func.variadic_args_view(cur)
+                for av in va_args {
+                    let ai = av.to_u64()
+                    if ai < func.inst_block.len() {
+                        let home = func.inst_block[ai]
+                        if home != core.NONE && home != blk_id && func.inst_op[ai] != ir.OP_PARAM {
+                            escaped.set(home.to_u64())
+                        }
+                    }
+                }
+            } else {
+                let ar = ir_fixed_arity(op)
+                for k in 0u32..ar {
+                    let av = if k == 0u32 { func.inst_a[ci] } else if k == 1u32 { func.inst_b[ci] } else { func.inst_c[ci] }
+                    let ai = av.to_u64()
+                    if ai < func.inst_block.len() {
+                        let home = func.inst_block[ai]
+                        if home != core.NONE && home != blk_id && func.inst_op[ai] != ir.OP_PARAM {
+                            escaped.set(home.to_u64())
+                        }
+                    }
+                }
+            }
+            continue(func.inst_next[ci])
+        }
+        // Mark edge arg uses as escaped.
+        for ei in er.start..er.end().to_u32() {
+            let e_args = func.edge_args_view(ei)
+            for av in e_args {
+                let ai = av.to_u64()
+                if ai < func.inst_block.len() {
+                    let home = func.inst_block[ai]
+                    if home != core.NONE && func.inst_op[ai] != ir.OP_PARAM {
+                        escaped.set(home.to_u64())
+                    }
+                }
+            }
+        }
+        let is_cond = live && prev_pure && term_op == ir.OP_BRANCH
+        let va = if func.blk_va[bi] != core.SYNTHETIC_VA { func.blk_va[bi] } else { 0u64 }
+        g.push_block(
+            live,
+            map_ir_term(term_op),
+            er.start,
+            er.len,
+            func.blk_params[bi],
+            body_insts,
+            effects,
+            is_cond,
+            va,
+        )
+    }
+    for bi in 0u64..nb {
+        if escaped.has(bi) {
+            g.cond[bi] = false
+        }
+    }
+}
+
+// Convert ir.Function -> EmitFunc (contiguous instructions per block + remapped operand ids).
+pub fn build_emit_func(
+    func: ir.Function,
+    size: u64,
+    cfg: structure.Cfg,
+    mut out: EmitFunc,
+    mut remap: Vec<u32>,
+) {
+    out.clear()
+    out.va = func.va
+    out.size = size
+    out.ptr_bits = 64u16
+    out.entry = if func.entry == core.NONE { 0u32 } else { func.entry }
+    init_abi(mut out, func.abi_id)
+
+    let nb = func.num_blocks()
+    let ni = func.num_insts()
+    remap.clear()
+    for _ in 0u64..ni {
+        remap.push(NONE_U32)
+    }
+
+    // Pass 1: assign dense instruction ids in block order (params first, body, terminator).
+    let next_id: u32 = 0u32
+    for bi in 0u64..nb {
+        loop (cur: u32 = func.blk_first[bi]) {
+            if cur == core.NONE { break }
+            remap[cur.to_u64()] = next_id
+            next_id = next_id + 1u32
+            continue(func.inst_next[cur.to_u64()])
+        }
+    }
+
+    // Copy sites
+    let ns = func.num_sites()
+    for si in 0u64..ns {
+        let rstart = out.site_reads.len().to_u32()
+        let reads = func.site_reads_view(si.to_u32())
+        for rr in reads {
+            out.site_reads.push(rr)
+        }
+        let tgt = if func.site_has_target[si] { func.site_target[si] } else { NONE_U64 }
+        out.sites.push(SiteRec {
+            target: tgt,
+            noreturn: func.site_noreturn[si],
+            mem: func.site_mem[si],
+            reason: func.site_reason[si],
+            read_start: rstart,
+            read_len: reads.len().to_u32(),
+        })
+    }
+
+    // Copy wide constants
+    for wc in func.wide_consts {
+        out.wide.push(wc)
+    }
+
+    // Copy edges with remapped edge arguments
+    let ne = func.num_edges()
+    for ei in 0u64..ne {
+        let a_s = out.edge_args.len().to_u32()
+        let e_args = func.edge_args_view(ei.to_u32())
+        for av in e_args {
+            let mv = if av.to_u64() < ni { remap[av.to_u64()] } else { NONE_U32 }
+            out.edge_args.push(mv)
+        }
+        out.edges.push(EdgeRec {
+            target: func.edge_target[ei],
+            arg_start: a_s,
+            arg_len: e_args.len().to_u32(),
+            case_value: func.edge_case[ei],
+        })
+    }
+
+    // Pass 2: emit contiguous BlockRec + InstRec arrays.
+    for bi in 0u64..nb {
+        let blk_id = bi.to_u32()
+        let first_dense = out.insts.len().to_u32()
+        let cnt: u32 = 0u32
+        let term_dense = NONE_U32
+        let er = func.term_edge_range(blk_id)
+        loop (cur: u32 = func.blk_first[bi]) {
+            if cur == core.NONE { break }
+            let ci = cur.to_u64()
+            let op = func.inst_op[ci]
+            let sub = func.inst_sub[ci]
+            let ty = func.inst_ty[ci]
+            let a_start = out.args.len().to_u32()
+            let a_len: u32 = 0u32
+            let aux: u32 = 0u32
+            let imm: u64 = 0u64
+            if op == ir.OP_CONST {
+                imm = func.const_u64(cur)
+            } else if op == ir.OP_CONST_WIDE || op == ir.OP_UNDEF || op == ir.OP_ENTRY_REG {
+                aux = func.inst_c[ci]
+            } else if ir.is_variadic(op) {
+                let vargs = func.variadic_args_view(cur)
+                for av in vargs {
+                    let mv = if av.to_u64() < ni { remap[av.to_u64()] } else { NONE_U32 }
+                    out.args.push(mv)
+                }
+                a_len = vargs.len().to_u32()
+                aux = func.inst_c[ci]
+            } else {
+                let ar = ir_fixed_arity(op)
+                for k in 0u32..ar {
+                    let raw = if k == 0u32 { func.inst_a[ci] } else if k == 1u32 { func.inst_b[ci] } else { func.inst_c[ci] }
+                    let mv = if raw.to_u64() < ni { remap[raw.to_u64()] } else { NONE_U32 }
+                    out.args.push(mv)
+                }
+                a_len = ar
+                if op == ir.OP_EXTRACT || op == ir.OP_INSERT || op == ir.OP_CALL_DEF
+                    || op == ir.OP_EFFECT_DEF || op == ir.OP_RESULT {
+                    aux = func.inst_c[ci]
+                }
+            }
+            let did = out.insts.len().to_u32()
+            if ir.is_terminator(op) {
+                term_dense = did
+            }
+            out.insts.push(InstRec {
+                op: map_ir_op(op),
+                sub: map_ir_sub(op, sub),
+                bits: ty,
+                block: blk_id,
+                arg_start: a_start,
+                arg_len: a_len,
+                aux,
+                imm,
+                va: func.inst_va[ci],
+            })
+            cnt = cnt + 1u32
+            continue(func.inst_next[ci])
+        }
+        out.blocks.push(BlockRec {
+            live: func.blk_live[bi],
+            first_inst: first_dense,
+            num_insts: cnt,
+            num_params: func.blk_params[bi],
+            term: term_dense,
+            first_edge: er.start,
+            num_edges: er.len,
+            va: func.blk_va[bi],
+        })
+    }
+
+    // Copy RPO order
+    for b in cfg.rpo {
+        out.rpo.push(b)
+    }
+}
+
+// Convert structure.Regions -> EmitRegions.
+pub fn build_emit_regions(r: structure.Regions, mut out: EmitRegions) {
+    out.clear()
+    out.root = r.root
+    out.unreachable_root = r.unreachable_root
+    out.flat = r.is_flat
+    let nn = r.nodes.len()
+    for i in 0u64..nn {
+        let node = r.nodes[i]
+        let nxt = r.next[i]
+        let cp = r.copy[i]
+        match node {
+            .Block { block } => {
+                out.nodes.push(RegNode { kind: NODE_BLOCK, block, cond: NONE_U32, a: NONE_U32, b: NONE_U32, next: nxt, is_copy: cp })
+            },
+            .If { head, cond, then_body, else_body } => {
+                out.nodes.push(RegNode { kind: NODE_IF, block: head, cond, a: then_body, b: else_body, next: nxt, is_copy: cp })
+            },
+            .Switch { head, first_case, num_cases } => {
+                out.nodes.push(RegNode { kind: NODE_SWITCH, block: head, cond: NONE_U32, a: first_case, b: num_cases, next: nxt, is_copy: cp })
+            },
+            .Loop { index, body } => {
+                out.nodes.push(RegNode { kind: NODE_LOOP, block: index, cond: NONE_U32, a: body, b: NONE_U32, next: nxt, is_copy: cp })
+            },
+        }
+    }
+    for c in r.conds {
+        match c {
+            .Leaf { block, negated } => {
+                out.conds.push(CondNode { kind: COND_LEAF, negated, a: block, b: NONE_U32 })
+            },
+            .Not { inner } => {
+                out.conds.push(CondNode { kind: COND_NOT, negated: false, a: inner, b: NONE_U32 })
+            },
+            .And { first, second } => {
+                out.conds.push(CondNode { kind: COND_AND, negated: false, a: first, b: second })
+            },
+            .Or { first, second } => {
+                out.conds.push(CondNode { kind: COND_OR, negated: false, a: first, b: second })
+            },
+        }
+    }
+    for cs in r.cases {
+        out.cases.push(CaseRec {
+            first_edge: cs.first_edge,
+            num_edges: cs.num_edges,
+            body: cs.body,
+            falls_through: cs.falls_through,
+        })
+    }
+    for ce in r.case_edges {
+        out.case_edges.push(ce)
+    }
+    for l in r.loops {
+        let fm = match l.form {
+            .Endless => LOOP_ENDLESS,
+            .While => LOOP_WHILE,
+            .DoWhile => LOOP_DO_WHILE,
+        }
+        out.loops.push(LoopRec {
+            node: l.node,
+            header: l.header,
+            form: fm,
+            continue_target: l.continue_target,
+            step: l.step,
+        })
+    }
+    for tr in r.transfers {
+        match tr {
+            .Unset => out.transfers.push(TransferRec { kind: TR_UNSET, node: NONE_U32 }),
+            .Next => out.transfers.push(TransferRec { kind: TR_NEXT, node: NONE_U32 }),
+            .Break { node } => out.transfers.push(TransferRec { kind: TR_BREAK, node }),
+            .Continue { node } => out.transfers.push(TransferRec { kind: TR_CONTINUE, node }),
+            .Goto => out.transfers.push(TransferRec { kind: TR_GOTO, node: NONE_U32 }),
+            .Operand => out.transfers.push(TransferRec { kind: TR_OPERAND, node: NONE_U32 }),
+        }
+    }
+    let nb = r.block_node.len()
+    for bi in 0u64..nb {
+        out.labels.push(r.has_label(bi.to_u32()))
+    }
+}
+
+// Fused single-pass converter: ir.Function -> (structure.Graph, EmitFunc).
+// Eliminates the redundant second walk of every block & instruction in the adapter.
+@overflow(wrap)
+pub fn build_graph_and_emit_func(
+    func: ir.Function,
+    size: u64,
+    mut g: structure.Graph,
+    mut out: EmitFunc,
+    mut remap: Vec<u32>,
+    mut escaped: core.BitSet,
+    last_abi: u8,
+) -> u8 {
+    g.clear()
+    out.clear()
+    let nb = func.num_blocks()
+    let ni = func.num_insts()
+    let ne = func.num_edges()
+    let entry = if func.entry == core.NONE { 0u32 } else { func.entry }
+    g.entry = entry
+    out.va = func.va
+    out.size = size
+    out.ptr_bits = 64u16
+    out.entry = entry
+    if last_abi != func.abi_id {
+        init_abi(mut out, func.abi_id)
+    }
+
+    // Overwrite remap in place via slice_mut (hoists cap guard out of loop).
+    let cur_rm = remap.len()
+    let keep_rm = if cur_rm < ni { cur_rm } else { ni }
+    if keep_rm > 0u64 {
+        let rm_sl = remap.slice_mut(0u64, keep_rm)
+        for i in 0u64..keep_rm {
+            rm_sl[i] = NONE_U32
+        }
+    }
+    if cur_rm > ni {
+        remap.truncate(ni)
+    } else {
+        for _ in cur_rm..ni {
+            remap.push(NONE_U32)
+        }
+    }
+
+    let blk_first_v = func.blk_first.view_of()
+    let blk_last_v = func.blk_last.view_of()
+    let blk_live_v = func.blk_live.view_of()
+    let blk_params_v = func.blk_params.view_of()
+    let blk_va_v = func.blk_va.view_of()
+    let inst_op_v = func.inst_op.view_of()
+    let inst_sub_v = func.inst_sub.view_of()
+    let inst_ty_v = func.inst_ty.view_of()
+    let inst_a_v = func.inst_a.view_of()
+    let inst_b_v = func.inst_b.view_of()
+    let inst_c_v = func.inst_c.view_of()
+    let inst_va_v = func.inst_va.view_of()
+    let inst_next_v = func.inst_next.view_of()
+    let inst_block_v = func.inst_block.view_of()
+    let pool_v = func.pool.view_of()
+    let edge_tgt_v = func.edge_target.view_of()
+    let edge_as_v = func.edge_arg_start.view_of()
+    let edge_al_v = func.edge_arg_len.view_of()
+    let edge_case_v = func.edge_case.view_of()
+
+    // Single pass over blocks to build dense inst_remap, structure.Graph blocks, and purity bits.
+    escaped.reset(nb)
+    let next_id: u32 = 0u32
+    for bi in 0u64..nb {
+        let blk_id = bi.to_u32()
+        let live = blk_live_v[bi]
+        let term_id = blk_last_v[bi]
+        let term_op = if term_id != core.NONE { inst_op_v[term_id.to_u64()] } else { ir.OP_NOP }
+        let er = func.term_edge_range(blk_id)
+        let body_insts: u32 = 0u32
+        let effects: u32 = 0u32
+        let pure = true
+        let prev_pure = true
+        loop (cur: u32 = blk_first_v[bi]) {
+            if cur == core.NONE { break }
+            let ci = cur.to_u64()
+            remap[ci] = next_id
+            next_id = next_id + 1u32
+            let op = inst_op_v[ci]
+            prev_pure = pure
+            if op != ir.OP_PARAM && !ir.is_terminator(op) {
+                body_insts = body_insts + 1u32
+                if op == ir.OP_STORE {
+                    effects = effects + 1u32
+                } else if op != ir.OP_LOAD && !ir.is_removable_when_unused(op) {
+                    effects = effects + 1u32
+                }
+            }
+            if pure && op != ir.OP_PARAM && op != ir.OP_LOAD && !ir.is_removable_when_unused(op) {
+                pure = false
+            }
+            // Mark cross-block operand uses as escaped.
+            if ir.is_variadic(op) {
+                let s0 = inst_a_v[ci].to_u64()
+                let n0 = inst_b_v[ci].to_u64()
+                for k in 0u64..n0 {
+                    let av = pool_v[s0 + k].to_u64()
+                    if av < ni {
+                        let home = inst_block_v[av]
+                        if home != core.NONE && home != blk_id && inst_op_v[av] != ir.OP_PARAM {
+                            escaped.set(home.to_u64())
+                        }
+                    }
+                }
+            } else {
+                let ar = ir_fixed_arity(op)
+                for k in 0u32..ar {
+                    let av = (if k == 0u32 { inst_a_v[ci] } else if k == 1u32 { inst_b_v[ci] } else { inst_c_v[ci] }).to_u64()
+                    if av < ni {
+                        let home = inst_block_v[av]
+                        if home != core.NONE && home != blk_id && inst_op_v[av] != ir.OP_PARAM {
+                            escaped.set(home.to_u64())
+                        }
+                    }
+                }
+            }
+            continue(inst_next_v[ci])
+        }
+        // Only scan edge args when edge has any.
+        let er_end = er.end().to_u32()
+        for ei in er.start..er_end {
+            let eiu = ei.to_u64()
+            let elen = edge_al_v[eiu]
+            if elen > 0u32 {
+                let es = edge_as_v[eiu].to_u64()
+                for k in 0u32..elen {
+                    let av = pool_v[es + k.to_u64()].to_u64()
+                    if av < ni {
+                        let home = inst_block_v[av]
+                        if home != core.NONE && inst_op_v[av] != ir.OP_PARAM {
+                            escaped.set(home.to_u64())
+                        }
+                    }
+                }
+            }
+        }
+        let is_cond = live && prev_pure && term_op == ir.OP_BRANCH
+        let va = if blk_va_v[bi] != core.SYNTHETIC_VA { blk_va_v[bi] } else { 0u64 }
+        g.push_block(
+            live,
+            map_ir_term(term_op),
+            er.start,
+            er.len,
+            blk_params_v[bi],
+            body_insts,
+            effects,
+            is_cond,
+            va,
+        )
+    }
+    for bi in 0u64..nb {
+        if escaped.has(bi) {
+            g.cond[bi] = false
+        }
+    }
+
+    // Copy edges once into both structure.Graph and EmitFunc (with remapped args).
+    for ei in 0u64..ne {
+        let tgt = edge_tgt_v[ei]
+        let cv = edge_case_v[ei]
+        let elen = edge_al_v[ei]
+        let g_as = g.args.len().to_u32()
+        let o_as = out.edge_args.len().to_u32()
+        if elen > 0u32 {
+            let es = edge_as_v[ei].to_u64()
+            for k in 0u32..elen {
+                let av = pool_v[es + k.to_u64()]
+                g.args.push(av)
+                let mv = if av.to_u64() < ni { remap[av.to_u64()] } else { NONE_U32 }
+                out.edge_args.push(mv)
+            }
+        }
+        g.push_edge(tgt, g_as, elen, cv)
+        out.edges.push(EdgeRec { target: tgt, arg_start: o_as, arg_len: elen, case_value: cv })
+    }
+
+    // Copy sites
+    let ns = func.num_sites()
+    for si in 0u64..ns {
+        let rstart = out.site_reads.len().to_u32()
+        let reads = func.site_reads_view(si.to_u32())
+        for rr in reads {
+            out.site_reads.push(rr)
+        }
+        let tgt = if func.site_has_target[si] { func.site_target[si] } else { NONE_U64 }
+        out.sites.push(SiteRec {
+            target: tgt,
+            noreturn: func.site_noreturn[si],
+            mem: func.site_mem[si],
+            reason: func.site_reason[si],
+            read_start: rstart,
+            read_len: reads.len().to_u32(),
+        })
+    }
+
+    // Copy wide constants
+    for wc in func.wide_consts {
+        out.wide.push(wc)
+    }
+
+    // Emit contiguous BlockRec + InstRec arrays.
+    for bi in 0u64..nb {
+        let blk_id = bi.to_u32()
+        let first_dense = out.insts.len().to_u32()
+        let cnt: u32 = 0u32
+        let term_dense = NONE_U32
+        let er = func.term_edge_range(blk_id)
+        loop (cur: u32 = blk_first_v[bi]) {
+            if cur == core.NONE { break }
+            let ci = cur.to_u64()
+            let op = inst_op_v[ci]
+            let sub = inst_sub_v[ci]
+            let ty = inst_ty_v[ci]
+            let a_start = out.args.len().to_u32()
+            let a_len: u32 = 0u32
+            let aux: u32 = 0u32
+            let imm: u64 = 0u64
+            if op == ir.OP_CONST {
+                imm = inst_a_v[ci].to_u64() | (inst_b_v[ci].to_u64() << 32u64)
+            } else if op == ir.OP_CONST_WIDE || op == ir.OP_UNDEF || op == ir.OP_ENTRY_REG {
+                aux = inst_c_v[ci]
+            } else if ir.is_variadic(op) {
+                let s0 = inst_a_v[ci].to_u64()
+                let n0 = inst_b_v[ci].to_u64()
+                for k in 0u64..n0 {
+                    let av = pool_v[s0 + k]
+                    out.args.push(if av.to_u64() < ni { remap[av.to_u64()] } else { NONE_U32 })
+                }
+                a_len = n0.to_u32()
+                aux = inst_c_v[ci]
+            } else {
+                let ar = ir_fixed_arity(op)
+                for k in 0u32..ar {
+                    let raw = if k == 0u32 { inst_a_v[ci] } else if k == 1u32 { inst_b_v[ci] } else { inst_c_v[ci] }
+                    out.args.push(if raw.to_u64() < ni { remap[raw.to_u64()] } else { NONE_U32 })
+                }
+                a_len = ar
+                if op == ir.OP_EXTRACT || op == ir.OP_INSERT || op == ir.OP_CALL_DEF
+                    || op == ir.OP_EFFECT_DEF || op == ir.OP_RESULT {
+                    aux = inst_c_v[ci]
+                }
+            }
+            let did = out.insts.len().to_u32()
+            if ir.is_terminator(op) {
+                term_dense = did
+            }
+            out.insts.push(InstRec {
+                op: map_ir_op(op),
+                sub: map_ir_sub(op, sub),
+                bits: ty,
+                block: blk_id,
+                arg_start: a_start,
+                arg_len: a_len,
+                aux,
+                imm,
+                va: inst_va_v[ci],
+            })
+            cnt = cnt + 1u32
+            continue(inst_next_v[ci])
+        }
+        out.blocks.push(BlockRec {
+            live: blk_live_v[bi],
+            first_inst: first_dense,
+            num_insts: cnt,
+            num_params: blk_params_v[bi],
+            term: term_dense,
+            first_edge: er.start,
+            num_edges: er.len,
+            va: blk_va_v[bi],
+        })
+    }
+    func.abi_id
+}
+
+// One-shot pipeline entry point for `cli/pipeline.blood`:
+// structures `func` (with per-function tree check + flat fallback) and streams C text into `out`.
+pub fn structure_and_emit(
+    func: ir.Function,
+    size: u64,
+    names: NameTable,
+    opts: EmitOptions,
+    mut out: std.bytes.Bytes,
+    mut ws: PipelineScratch,
+) -> EmitStats {
+    if !ws.reg_init {
+        init_reg_names(mut ws.emit_func)
+        ws.reg_init = true
+    }
+    ws.last_abi = build_graph_and_emit_func(
+        func, size, mut ws.graph, mut ws.emit_func, mut ws.inst_remap, mut ws.escaped, ws.last_abi,
+    )
+    let sopts = structure.Options.default()
+    structure.structure_with(ws.graph, sopts, mut ws.regions, mut ws.struct_scratch)
+    let err = structure.verify_regions_with(ws.graph, ws.struct_scratch.cfg, ws.regions, mut ws.verify_scratch)
+    if err.kind != .Ok {
+        let flat_opts = structure.Options {
+            max_depth: sopts.max_depth,
+            max_blocks: 0u64,
+            short_circuit: false,
+            tail_copies: false,
+        }
+        structure.structure_with(ws.graph, flat_opts, mut ws.regions, mut ws.struct_scratch)
+    }
+    for b in ws.struct_scratch.cfg.rpo {
+        ws.emit_func.rpo.push(b)
+    }
+    build_emit_regions(ws.regions, mut ws.emit_regions)
+    emit(ws.emit_func, ws.emit_regions, names, opts, mut out, mut ws.emit_scratch)
+}

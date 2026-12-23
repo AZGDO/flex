@@ -1,0 +1,265 @@
+namespace image
+
+const DW_EH_PE_OMIT: u8 = 0xffu8
+const DW_EH_PE_PCREL: u8 = 0x10u8
+const DW_EH_PE_DATAREL: u8 = 0x30u8
+const DW_EH_PE_ALIGNED: u8 = 0x50u8
+const DW_EH_PE_INDIRECT: u8 = 0x80u8
+
+@derive(Copy)
+pub struct Cie {
+    pub fde_encoding: u8
+    pub lsda_encoding: u8
+    pub sized_augmentation: bool
+}
+
+@derive(Copy)
+pub struct EncodedPtr {
+    pub raw: u64
+    pub value: u64
+}
+
+pub fn read_encoded(b: Builder, data: [u8], mut c: Cursor, encoding: u8, field_va: u64, datarel: u64) -> Option<EncodedPtr> {
+    if encoding == DW_EH_PE_OMIT {
+        return .None
+    }
+    let base: u64 = match encoding & 0x70u8 {
+        0u8 => 0u64
+        DW_EH_PE_PCREL => field_va
+        DW_EH_PE_DATAREL => datarel
+        DW_EH_PE_ALIGNED => {
+            c.skip(0u64.wrapping_sub(field_va) & 7u64)?
+            0u64
+        }
+        _ => return .None
+    }
+    let raw: u64 = match encoding & 0x0fu8 {
+        0x00u8 | 0x04u8 | 0x0cu8 => c.u64()?
+        0x01u8 => c.uleb()?
+        0x02u8 => c.u16()?.to_u64()
+        0x03u8 => c.u32()?.to_u64()
+        0x09u8 => c.sleb()?.cast_unsigned()
+        0x0au8 => c.u16()?.to_i16().to_i64().cast_unsigned()
+        0x0bu8 => c.u32()?.to_i32().to_i64().cast_unsigned()
+        _ => return .None
+    }
+    let value: u64 = base.wrapping_add(raw)
+    if (encoding & DW_EH_PE_INDIRECT) != 0u8 && raw != 0u64 {
+        value = b.va_pointer(data, value)?
+    }
+    .Some(EncodedPtr { raw, value })
+}
+
+pub fn eh_start_from_hdr(b: Builder, data: [u8], hdr_va: u64) -> Option<u64> {
+    let hdr = b.va_slice(data, hdr_va, 4u64)?
+    let version = hdr[0u64]
+    let ptr_encoding = hdr[1u64]
+    if version != 1u8 {
+        return .None
+    }
+    let field_va = checked_add(hdr_va, 4u64)?
+    let tail = b.t.map.tail(data, field_va)?
+    let c = Cursor.new(tail)
+    let p = read_encoded(b, data, mut c, ptr_encoding, field_va, hdr_va)?
+    .Some(p.value)
+}
+
+@derive(Copy)
+struct RecordBounds {
+    body: u64
+    end: u64
+}
+
+fn eh_record_body(table: [u8], pos: u64) -> Option<RecordBounds> {
+    let len32 = rd_u32(table, pos)?
+    let body: u64 = 0u64
+    let len: u64 = 0u64
+    if len32 == 0u32 {
+        return .None
+    } else if len32 == 0xffffffffu32 {
+        body = checked_add(pos, 12u64)?
+        len = rd_u64(table, pos + 4u64)?
+    } else {
+        body = checked_add(pos, 4u64)?
+        len = len32.to_u64()
+    }
+    let end = checked_add(body, len)?
+    if end <= table.len() && len >= 4u64 {
+        .Some(RecordBounds { body, end })
+    } else {
+        .None
+    }
+}
+
+fn parse_cie(b: Builder, data: [u8], table: [u8], table_va: u64, pos: u64, datarel: u64) -> Option<Cie> {
+    let rb = eh_record_body(table, pos)?
+    let c = Cursor.at(table[0u64..rb.end], rb.body)
+    if c.u32()? != 0u32 {
+        return .None
+    }
+    let version = c.u8()?
+    let aug_start = c.pos
+    let aug_bytes = c.cstr()?
+    let aug_len = aug_bytes.len()
+    if version == 4u8 {
+        c.skip(2u64)?
+    }
+    let chars_start: u64 = 0u64
+    if aug_len >= 2u64 && table[aug_start] == 'e' && table[aug_start + 1u64] == 'h' {
+        c.skip(8u64)?
+        chars_start = 2u64
+    }
+    c.uleb()?
+    c.sleb()?
+    if version == 1u8 {
+        c.u8()?
+    } else {
+        c.uleb()?
+    }
+    let cie = Cie {
+        fde_encoding: 0u8,
+        lsda_encoding: DW_EH_PE_OMIT,
+        sized_augmentation: false,
+    }
+    if chars_start >= aug_len || table[aug_start + chars_start] != 'z' {
+        return .Some(cie)
+    }
+    cie.sized_augmentation = true
+    c.uleb()?
+    for i in (chars_start + 1u64)..aug_len {
+        let ch = table[aug_start + i]
+        if ch == 'R' {
+            cie.fde_encoding = c.u8()?
+        } else if ch == 'L' {
+            cie.lsda_encoding = c.u8()?
+        } else if ch == 'P' {
+            let enc = c.u8()?
+            let field_va = table_va.wrapping_add(c.pos)
+            read_encoded(b, data, mut c, enc & (255u8 ^ DW_EH_PE_INDIRECT), field_va, datarel)?
+        } else if ch == 'S' || ch == 'B' || ch == 'G' {
+            // Flag letters with no data.
+        } else {
+            break
+        }
+    }
+    .Some(cie)
+}
+
+fn parse_fde(
+    mut b: Builder,
+    data: [u8],
+    table: [u8],
+    table_va: u64,
+    record: u64,
+    body: u64,
+    end: u64,
+    cie: Cie,
+    datarel: u64,
+) -> Option<()> {
+    let c = Cursor.at(table[0u64..end], body + 4u64)
+    let field_va = table_va.wrapping_add(c.pos)
+    let start = read_encoded(b, data, mut c, cie.fde_encoding, field_va, datarel)?.value
+    let size = read_encoded(b, data, mut c, cie.fde_encoding & 0x0fu8, 0u64, datarel)?.raw
+    let lsda: u64 = 0u64
+    let instructions = c.pos
+    if cie.sized_augmentation {
+        let aug_len = c.uleb()?
+        instructions = checked_add(c.pos, aug_len)?
+        if cie.lsda_encoding != DW_EH_PE_OMIT {
+            let lsda_va = table_va.wrapping_add(c.pos)
+            if read_encoded(b, data, mut c, cie.lsda_encoding, lsda_va, datarel) is .Some(p) && p.raw != 0u64 {
+                lsda = p.value
+            }
+        }
+    }
+    if size == 0u64 || !b.t.map.is_executable(start) {
+        return .Some(())
+    }
+    let frame_at_start = if instructions < end && instructions < table.len() {
+        let op = table[instructions]
+        op == 0x0cu8 || op == 0x0du8 || op == 0x0eu8 || op == 0x0fu8 || op == 0x12u8 || op == 0x13u8
+    } else {
+        false
+    }
+    let flags = if frame_at_start { HINT_FRAME_AT_START } else { HINT_NONE }
+    let hint = FuncHint {
+        start,
+        end: sat_add(start, size),
+        source: .EhFrame,
+        flags,
+        unwind: NO_INDEX,
+    }
+    if lsda == 0u64 {
+        b.t.hints.push(hint)
+    } else {
+        let info = UnwindInfo {
+            record: table_va.wrapping_add(record),
+            handler: 0u64,
+            lsda,
+            chain_root: 0u64,
+            prolog_size: 0u8,
+            frame_reg: .None,
+            frame_offset: 0u8,
+            version: 0u8,
+        }
+        let h2 = FuncHint {
+            start: hint.start,
+            end: hint.end,
+            source: hint.source,
+            flags: hint.flags.union(HINT_LSDA),
+            unwind: NO_INDEX,
+        }
+        b.hint_with_unwind(h2, info)
+    }
+    .Some(())
+}
+
+/// Walks CIE/FDE records of `.eh_frame` table mapped at `table_va`.
+pub fn parse_eh_frame(mut b: Builder, data: [u8], table: [u8], table_va: u64, datarel: u64, bounded: bool) {
+    let has_cached: bool = false
+    let cached_pos: u64 = 0u64
+    let cached_cie: Cie = Cie { fde_encoding: 0u8, lsda_encoding: DW_EH_PE_OMIT, sized_augmentation: false }
+    let pos: u64 = 0u64
+    let skipped: u32 = 0u32
+    while pos + 4u64 <= table.len() {
+        let .Some(rb) = eh_record_body(table, pos) else {
+            if rd_u32(table, pos) is .Some(z) && z == 0u32 {
+                if bounded {
+                    pos += 4u64
+                    continue
+                }
+            } else {
+                b.warn(.Unwind, ".eh_frame record leaves the table", table_va.wrapping_add(pos))
+            }
+            break
+        }
+        let record = pos
+        pos = rb.end
+        let .Some(id) = rd_u32(table, rb.body) else { break }
+        if id == 0u32 {
+            continue
+        }
+        let .Some(cie_pos) = checked_sub(rb.body, id.to_u64()) else {
+            skipped += 1u32
+            continue
+        }
+        let cie_opt: Option<Cie> = if has_cached && cached_pos == cie_pos {
+            .Some(cached_cie)
+        } else {
+            parse_cie(b, data, table, table_va, cie_pos, datarel)
+        }
+        let .Some(cie) = cie_opt else {
+            skipped += 1u32
+            continue
+        }
+        has_cached = true
+        cached_pos = cie_pos
+        cached_cie = cie
+        if parse_fde(mut b, data, table, table_va, record, rb.body, rb.end, cie, datarel).is_none() {
+            skipped += 1u32
+        }
+    }
+    if skipped > 0u32 {
+        b.warn(.Unwind, "unreadable .eh_frame FDEs skipped", table_va)
+    }
+}

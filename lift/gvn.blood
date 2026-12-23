@@ -1,0 +1,329 @@
+namespace lift
+
+// Inline GVN (hash-consed value numbering) + constant-folding + peephole builder.
+// Emits directly into ir.Function with zero per-instruction heap allocation after warmup.
+// Eliminates redundant instructions during lifting instead of relying solely on simplifier passes.
+
+@overflow(wrap)
+fn gvn_width_mask(bits: u16) -> u64 {
+    if bits == 0u16 { 0u64 }
+    else if bits >= 64u16 { 0xffff_ffff_ffff_ffffu64 }
+    else { (1u64 << bits.to_u64()) - 1u64 }
+}
+
+@overflow(wrap)
+fn gvn_sext_val(v: u64, bits: u16) -> u64 {
+    if bits == 0u16 { 0u64 }
+    else if bits >= 64u16 { v }
+    else {
+        let sh = (64u16 - bits).to_u64()
+        std.i64.cast_unsigned(std.u64.cast_signed(v << sh) >> sh.to_i64())
+    }
+}
+
+@overflow(wrap)
+fn gvn_hash(op: u8, sub: u8, ty: u16, a: u32, b: u32, c: u32) -> u64 {
+    let h = op.to_u64() | (sub.to_u64() << 8u64) | (ty.to_u64() << 16u64)
+    let h1 = core.fx_hash_u64(h, a.to_u64())
+    let h2 = core.fx_hash_u32(h1, b)
+    core.fx_hash_u32(h2, c)
+}
+
+pub struct GvnTable {
+    pub keys: Vec<u64>,
+    pub vals: Vec<u32>,
+    pub mask: u64,
+    pub count: u64,
+    pub epoch: Vec<u32>,     // per-slot generation matching cur_epoch (O(1) clear!)
+    pub cur_epoch: u32,
+}
+
+pub fn GvnTable.new() -> GvnTable {
+    let cap: u64 = 512u64
+    let keys = Vec.with_capacity<u64>(cap)
+    let vals = Vec.with_capacity<u32>(cap)
+    let epoch = Vec.with_capacity<u32>(cap)
+    for _i in 0u64..cap {
+        keys.push(0u64)
+        vals.push(core.NONE)
+        epoch.push(0u32)
+    }
+    GvnTable { keys, vals, mask: cap - 1u64, count: 0u64, epoch, cur_epoch: 1u32 }
+}
+
+@overflow(wrap)
+pub fn GvnTable.clear(mut t: GvnTable) {
+    t.cur_epoch = t.cur_epoch + 1u32
+    if t.cur_epoch == 0u32 {
+        t.cur_epoch = 1u32
+        for i in 0u64..t.epoch.len() { t.epoch[i] = 0u32 }
+    }
+    t.count = 0u64
+}
+
+@overflow(wrap)
+fn GvnTable.grow(mut t: GvnTable) {
+    let old_cap = t.vals.len()
+    let new_cap = old_cap << 1u64
+    let new_mask = new_cap - 1u64
+    let nk = Vec.with_capacity<u64>(new_cap)
+    let nv = Vec.with_capacity<u32>(new_cap)
+    let ne = Vec.with_capacity<u32>(new_cap)
+    for _i in 0u64..new_cap {
+        nk.push(0u64); nv.push(core.NONE); ne.push(0u32)
+    }
+    let ep = t.cur_epoch
+    for i in 0u64..old_cap {
+        if t.epoch[i] == ep {
+            let k = t.keys[i]
+            let v = t.vals[i]
+            let idx = (k >> 16u64) & new_mask
+            loop (p: u64 = idx) {
+                if ne[p] != ep {
+                    nk[p] = k; nv[p] = v; ne[p] = ep
+                    break ()
+                }
+                continue((p + 1u64) & new_mask)
+            }
+        }
+    }
+    t.keys = move nk
+    t.vals = move nv
+    t.epoch = move ne
+    t.mask = new_mask
+}
+
+@overflow(wrap)
+pub fn GvnTable.find(t: GvnTable, f: ir.Function, blk: u32, op: u8, sub: u8, ty: u16, a: u32, b: u32, c: u32) -> u32 {
+    let k = gvn_hash(op, sub, ty, a, b, c)
+    let mask = t.mask
+    let ep = t.cur_epoch
+    let idx = (k >> 16u64) & mask
+    loop (p: u64 = idx) {
+        if t.epoch[p] != ep { break core.NONE }
+        if t.keys[p] == k {
+            let id = t.vals[p]
+            let ii = id.to_u64()
+            if f.inst_block[ii] == blk && f.inst_op[ii] == op && f.inst_sub[ii] == sub
+                && f.inst_ty[ii] == ty && f.inst_a[ii] == a && f.inst_b[ii] == b && f.inst_c[ii] == c {
+                break id
+            }
+        }
+        continue((p + 1u64) & mask)
+    }
+}
+
+@overflow(wrap)
+pub fn GvnTable.insert(mut t: GvnTable, op: u8, sub: u8, ty: u16, a: u32, b: u32, c: u32, id: u32) {
+    if (t.count + 1u64) * 4u64 >= t.vals.len() * 3u64 {
+        t.grow()
+    }
+    let k = gvn_hash(op, sub, ty, a, b, c)
+    let mask = t.mask
+    let ep = t.cur_epoch
+    let idx = (k >> 16u64) & mask
+    loop (p: u64 = idx) {
+        if t.epoch[p] != ep {
+            t.keys[p] = k
+            t.vals[p] = id
+            t.epoch[p] = ep
+            t.count = t.count + 1u64
+            break ()
+        }
+        continue((p + 1u64) & mask)
+    }
+}
+
+// Inline builders with immediate const-fold + peephole + per-block GVN.
+pub fn emit_const(mut f: ir.Function, mut gvn: GvnTable, blk: u32, ty: u16, val_raw: u64, va: u64) -> u32 {
+    let val = val_raw & gvn_width_mask(ty)
+    let lo = (val & 0xffff_ffffu64).to_u32()
+    let hi = (val >> 32u64).to_u32()
+    let existing = gvn.find(f, blk, ir.OP_CONST, 0u8, ty, lo, hi, 0u32)
+    if existing != core.NONE { return existing }
+    let id = f.push_inst(blk, ir.OP_CONST, 0u8, ty, lo, hi, 0u32, va)
+    gvn.insert(ir.OP_CONST, 0u8, ty, lo, hi, 0u32, id)
+    id
+}
+
+pub fn emit_pure(mut f: ir.Function, mut gvn: GvnTable, blk: u32, op: u8, sub: u8, ty: u16, a: u32, b: u32, c: u32, va: u64) -> u32 {
+    let existing = gvn.find(f, blk, op, sub, ty, a, b, c)
+    if existing != core.NONE { return existing }
+    let id = f.push_inst(blk, op, sub, ty, a, b, c, va)
+    gvn.insert(op, sub, ty, a, b, c, id)
+    id
+}
+
+@overflow(wrap)
+pub fn emit_binary(mut f: ir.Function, mut gvn: GvnTable, blk: u32, op: u8, ty: u16, a0: u32, b0: u32, va: u64) -> u32 {
+    let a = a0
+    let b = b0
+    let m = gvn_width_mask(ty)
+    let ca = f.inst_op[a.to_u64()] == ir.OP_CONST
+    let cb = f.inst_op[b.to_u64()] == ir.OP_CONST
+    if ca && cb {
+        let av = f.const_u64(a) & m
+        let bv = f.const_u64(b) & m
+        if op == ir.OP_ADD { return emit_const(mut f, mut gvn, blk, ty, av + bv, va) }
+        if op == ir.OP_SUB { return emit_const(mut f, mut gvn, blk, ty, av - bv, va) }
+        if op == ir.OP_MUL { return emit_const(mut f, mut gvn, blk, ty, av * bv, va) }
+        if op == ir.OP_AND { return emit_const(mut f, mut gvn, blk, ty, av & bv, va) }
+        if op == ir.OP_OR  { return emit_const(mut f, mut gvn, blk, ty, av | bv, va) }
+        if op == ir.OP_XOR { return emit_const(mut f, mut gvn, blk, ty, av ^ bv, va) }
+        if op == ir.OP_SHL {
+            let sh = bv & 63u64
+            let r = if sh >= ty.to_u64() { 0u64 } else { (av << sh) & m }
+            return emit_const(mut f, mut gvn, blk, ty, r, va)
+        }
+        if op == ir.OP_LSHR {
+            let r = if bv >= ty.to_u64() { 0u64 } else { av >> bv }
+            return emit_const(mut f, mut gvn, blk, ty, r, va)
+        }
+        if op == ir.OP_ASHR {
+            let sa = std.u64.cast_signed(gvn_sext_val(av, ty))
+            let sh = if bv >= ty.to_u64() { (ty - 1u16).to_u64() } else { bv }
+            return emit_const(mut f, mut gvn, blk, ty, std.i64.cast_unsigned(sa >> sh.to_i64()) & m, va)
+        }
+    }
+    // Canonicalize const RHS for commutative ops.
+    if ca && !cb && (op == ir.OP_ADD || op == ir.OP_MUL || op == ir.OP_AND || op == ir.OP_OR || op == ir.OP_XOR) {
+        let t = a; a = b; b = t; ca = false; cb = true
+    }
+    if op == ir.OP_ADD {
+        if cb && (f.const_u64(b) & m) == 0u64 { return a }
+    } else if op == ir.OP_SUB {
+        if cb && (f.const_u64(b) & m) == 0u64 { return a }
+        if a == b { return emit_const(mut f, mut gvn, blk, ty, 0u64, va) }
+    } else if op == ir.OP_MUL {
+        if cb {
+            let bv = f.const_u64(b) & m
+            if bv == 0u64 { return emit_const(mut f, mut gvn, blk, ty, 0u64, va) }
+            if bv == 1u64 { return a }
+        }
+    } else if op == ir.OP_AND {
+        if cb {
+            let bv = f.const_u64(b) & m
+            if bv == 0u64 { return emit_const(mut f, mut gvn, blk, ty, 0u64, va) }
+            if bv == m { return a }
+        }
+        if a == b { return a }
+    } else if op == ir.OP_OR {
+        if cb {
+            let bv = f.const_u64(b) & m
+            if bv == 0u64 { return a }
+            if bv == m { return emit_const(mut f, mut gvn, blk, ty, m, va) }
+        }
+        if a == b { return a }
+    } else if op == ir.OP_XOR {
+        if cb && (f.const_u64(b) & m) == 0u64 { return a }
+        if a == b { return emit_const(mut f, mut gvn, blk, ty, 0u64, va) }
+    } else if op == ir.OP_SHL || op == ir.OP_LSHR || op == ir.OP_ASHR || op == ir.OP_ROL || op == ir.OP_ROR {
+        if cb && (f.const_u64(b) & 63u64) == 0u64 { return a }
+    }
+    emit_pure(mut f, mut gvn, blk, op, 0u8, ty, a, b, 0u32, va)
+}
+
+@overflow(wrap)
+pub fn emit_unary(mut f: ir.Function, mut gvn: GvnTable, blk: u32, op: u8, ty: u16, a: u32, va: u64) -> u32 {
+    let ai = a.to_u64()
+    if f.inst_op[ai] == ir.OP_CONST && ty <= 64u16 {
+        let m = gvn_width_mask(ty)
+        let av = f.const_u64(a) & m
+        if op == ir.OP_NOT { return emit_const(mut f, mut gvn, blk, ty, av ^ m, va) }
+        if op == ir.OP_NEG { return emit_const(mut f, mut gvn, blk, ty, 0u64 - av, va) }
+    }
+    if op == ir.OP_NOT && f.inst_op[ai] == ir.OP_NOT { return f.inst_a[ai] }
+    if op == ir.OP_NOT && f.inst_op[ai] == ir.OP_ICMP && ir.sub_lane(f.inst_sub[ai]) == ir.LANE_SCALAR {
+        let sub = ir.pack_sub(ir.icc_inverse(ir.sub_kind(f.inst_sub[ai])), ir.LANE_SCALAR)
+        return emit_pure(mut f, mut gvn, blk, ir.OP_ICMP, sub, ir.TY_I1, f.inst_a[ai], f.inst_b[ai], 0u32, va)
+    }
+    if op == ir.OP_NEG && f.inst_op[ai] == ir.OP_NEG { return f.inst_a[ai] }
+    emit_pure(mut f, mut gvn, blk, op, 0u8, ty, a, 0u32, 0u32, va)
+}
+
+@overflow(wrap)
+pub fn emit_zext(mut f: ir.Function, mut gvn: GvnTable, blk: u32, ty: u16, a: u32, va: u64) -> u32 {
+    let ai = a.to_u64()
+    let sty = f.inst_ty[ai]
+    if sty == ty { return a }
+    if f.inst_op[ai] == ir.OP_CONST && sty <= 64u16 && ty <= 64u16 {
+        return emit_const(mut f, mut gvn, blk, ty, f.const_u64(a) & gvn_width_mask(sty), va)
+    }
+    if f.inst_op[ai] == ir.OP_ZEXT {
+        return emit_pure(mut f, mut gvn, blk, ir.OP_ZEXT, 0u8, ty, f.inst_a[ai], 0u32, 0u32, va)
+    }
+    emit_pure(mut f, mut gvn, blk, ir.OP_ZEXT, 0u8, ty, a, 0u32, 0u32, va)
+}
+
+@overflow(wrap)
+pub fn emit_sext(mut f: ir.Function, mut gvn: GvnTable, blk: u32, ty: u16, a: u32, va: u64) -> u32 {
+    let ai = a.to_u64()
+    let sty = f.inst_ty[ai]
+    if sty == ty { return a }
+    if f.inst_op[ai] == ir.OP_CONST && sty <= 64u16 && ty <= 64u16 {
+        return emit_const(mut f, mut gvn, blk, ty, gvn_sext_val(f.const_u64(a), sty) & gvn_width_mask(ty), va)
+    }
+    if f.inst_op[ai] == ir.OP_SEXT {
+        return emit_pure(mut f, mut gvn, blk, ir.OP_SEXT, 0u8, ty, f.inst_a[ai], 0u32, 0u32, va)
+    }
+    emit_pure(mut f, mut gvn, blk, ir.OP_SEXT, 0u8, ty, a, 0u32, 0u32, va)
+}
+
+@overflow(wrap)
+pub fn emit_trunc(mut f: ir.Function, mut gvn: GvnTable, blk: u32, ty: u16, a: u32, va: u64) -> u32 {
+    let ai = a.to_u64()
+    let sty = f.inst_ty[ai]
+    if sty == ty { return a }
+    if f.inst_op[ai] == ir.OP_CONST && ty <= 64u16 {
+        return emit_const(mut f, mut gvn, blk, ty, f.const_u64(a) & gvn_width_mask(ty), va)
+    }
+    if f.inst_op[ai] == ir.OP_ZEXT || f.inst_op[ai] == ir.OP_SEXT || f.inst_op[ai] == ir.OP_TRUNC {
+        let inner = f.inst_a[ai]
+        let ity = f.inst_ty[inner.to_u64()]
+        if ity == ty { return inner }
+        if ity > ty { return emit_trunc(mut f, mut gvn, blk, ty, inner, va) }
+    }
+    emit_pure(mut f, mut gvn, blk, ir.OP_TRUNC, 0u8, ty, a, 0u32, 0u32, va)
+}
+
+pub fn emit_zext_or_trunc(mut f: ir.Function, mut gvn: GvnTable, blk: u32, ty: u16, a: u32, va: u64) -> u32 {
+    let sty = f.inst_ty[a.to_u64()]
+    if sty == ty { a }
+    else if sty < ty { emit_zext(mut f, mut gvn, blk, ty, a, va) }
+    else { emit_trunc(mut f, mut gvn, blk, ty, a, va) }
+}
+
+@overflow(wrap)
+pub fn emit_extract(mut f: ir.Function, mut gvn: GvnTable, blk: u32, ty: u16, a: u32, bit_off: u32, va: u64) -> u32 {
+    let ai = a.to_u64()
+    if bit_off == 0u32 && f.inst_ty[ai] == ty { return a }
+    if bit_off == 0u32 { return emit_trunc(mut f, mut gvn, blk, ty, a, va) }
+    if f.inst_op[ai] == ir.OP_CONST && bit_off < 64u32 && ty <= 64u16 {
+        return emit_const(mut f, mut gvn, blk, ty, (f.const_u64(a) >> bit_off.to_u64()) & gvn_width_mask(ty), va)
+    }
+    emit_pure(mut f, mut gvn, blk, ir.OP_EXTRACT, 0u8, ty, a, 0u32, bit_off, va)
+}
+
+pub fn emit_insert(mut f: ir.Function, mut gvn: GvnTable, blk: u32, base: u32, val: u32, bit_off: u32, va: u64) -> u32 {
+    let bty = f.inst_ty[base.to_u64()]
+    let vty = f.inst_ty[val.to_u64()]
+    if bit_off == 0u32 && vty == bty { return val }
+    emit_pure(mut f, mut gvn, blk, ir.OP_INSERT, 0u8, bty, base, val, bit_off, va)
+}
+
+pub fn emit_icmp(mut f: ir.Function, mut gvn: GvnTable, blk: u32, cc: u8, a: u32, b: u32, va: u64) -> u32 {
+    if a == b {
+        let eq_t = cc == ir.ICC_EQ || cc == ir.ICC_ULE || cc == ir.ICC_UGE || cc == ir.ICC_SLE || cc == ir.ICC_SGE
+        return emit_const(mut f, mut gvn, blk, ir.TY_I1, if eq_t { 1u64 } else { 0u64 }, va)
+    }
+    let sub = ir.pack_sub(cc, ir.LANE_SCALAR)
+    emit_pure(mut f, mut gvn, blk, ir.OP_ICMP, sub, ir.TY_I1, a, b, 0u32, va)
+}
+
+pub fn emit_select(mut f: ir.Function, mut gvn: GvnTable, blk: u32, ty: u16, cond: u32, tval: u32, fval: u32, va: u64) -> u32 {
+    if f.inst_op[cond.to_u64()] == ir.OP_CONST {
+        return if (f.const_u64(cond) & 1u64) != 0u64 { tval } else { fval }
+    }
+    if tval == fval { return tval }
+    emit_pure(mut f, mut gvn, blk, ir.OP_SELECT, 0u8, ty, cond, tval, fval, va)
+}

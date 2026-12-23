@@ -1,0 +1,412 @@
+namespace image
+
+const FIXTURE_DIR: str = "/Users/azgd0/.t3/scratch/2026-12-23-swarm-rewrite-fast-decomp-in-310b476e/bench/fixtures"
+
+fn make_map(va: u64, mem: u64, off: u64, file: u64, perm: Perm) -> Mapping {
+    Mapping { va, mem_size: mem, file_off: off, file_size: file, perm }
+}
+
+fn seq_bytes() -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(256u64)
+    for i in 0u64..256u64 {
+        v.push(i.to_u8())
+    }
+    v
+}
+
+// ---- read.blood tests ----
+
+test "fixed width reads are bounds checked" {
+    let d: [u8; 9] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8]
+    assert rd_u16(d, 0u64) == .Some(0x0201u16)
+    assert rd_u32(d, 5u64) == .Some(0x09080706u32)
+    assert rd_u32(d, 6u64).is_none()
+    assert rd_u64(d, 1u64) == .Some(0x0908070605040302u64)
+    assert rd_u64(d, 2u64).is_none()
+    assert rd_u64(d, std.u64.MAX).is_none()
+    assert rd_slice(d, 8u64, 1u64).is_some()
+    assert rd_slice(d, 8u64, 2u64).is_none()
+    assert rd_slice(d, std.u64.MAX, std.u64.MAX).is_none()
+    assert rd_tail(d, 9u64).is_some()
+    assert rd_tail(d, 10u64).is_none()
+}
+
+test "records clamp to the file" {
+    let d: [u8; 10] = [0u8; 10]
+    let ts1 = rd_table(d, 2u64, 2u64, 4u64)
+    assert ts1.count == 2u64 && !ts1.clamped
+    let ts2 = rd_table(d, 2u64, std.u64.MAX, 4u64)
+    assert ts2.count == 2u64 && ts2.clamped
+    let ts3 = rd_table(d, 11u64, 1u64, 4u64)
+    assert ts3.count == 0u64 && ts3.clamped
+}
+
+test "leb128 decodes and handles overlong shifts" {
+    let d: [u8; 7] = [0xe5u8, 0x8eu8, 0x26u8, 0x7fu8, 0x80u8, 0x7fu8, 0x80u8]
+    let c = Cursor.new(d)
+    assert c.uleb() == .Some(624485u64)
+    assert c.sleb() == .Some(-1i64)
+    assert c.sleb() == .Some(-128i64)
+    assert c.uleb().is_none()
+
+    let long: [u8; 13] = [
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x01u8,
+    ]
+    let c2 = Cursor.new(long)
+    assert c2.uleb() == .Some(std.u64.MAX)
+    let c3 = Cursor.new(long)
+    assert c3.sleb() == .Some(-1i64)
+}
+
+test "cstr stops at nul" {
+    let c = Cursor.new(b"ab\0cd")
+    let s = c.cstr()
+    assert s is .Some(bs) && bytes_eq(bs, b"ab")
+    assert c.pos == 3u64
+    assert c.cstr().is_none()
+}
+
+// ---- map.blood tests ----
+
+test "addr map distinguishes mapped zero fill unmapped truncated" {
+    let raw: Vec<Mapping> = [
+        make_map(0x1000u64, 0x20u64, 0x10u64, 0x10u64, PERM_R),
+        make_map(0x3000u64, 0x100u64, 0xf0u64, 0x100u64, PERM_R),
+    ]
+    let built = AddrMap.build(move raw)
+    assert built.repairs.invalid == 0u32 && built.repairs.overlapping == 0u32
+    let dv = seq_bytes()
+    let d = dv.view_of()
+    let m = built.map
+
+    assert m.bytes(d, 0x1000u64, 4u64) is .Mapped(b1) && b1.len() == 4u64 && b1[0u64] == 0x10u8
+    assert m.bytes(d, 0x100eu64, 4u64) is .MappedThenZero(b2) && b2.len() == 2u64 && b2[0u64] == 0x1eu8
+    assert m.bytes(d, 0x1010u64, 0x10u64) is .ZeroFill
+    assert m.bytes(d, 0x1010u64, 0x11u64) is .Unmapped
+    assert m.bytes(d, 0x101fu64, 2u64) is .Unmapped
+    assert m.bytes(d, 0x0fffu64, 1u64) is .Unmapped
+    assert m.bytes(d, 0x2000u64, 1u64) is .Unmapped
+    assert m.bytes(d, 0x3000u64, 0x10u64) is .Mapped(b3) && b3.len() == 0x10u64
+    assert m.bytes(d, 0x3000u64, 0x11u64) is .Truncated
+    assert m.bytes(d, 0x3010u64, 1u64) is .Truncated
+    assert m.tail(d, 0x3008u64) is .Some(t) && t.len() == 8u64
+    assert m.tail(d, 0x3010u64).is_none()
+    assert m.tail(d, 0x1010u64).is_none()
+}
+
+test "addr map integer reads and overlaps" {
+    let raw: Vec<Mapping> = [make_map(0x1000u64, 0x20u64, 0x10u64, 0x10u64, PERM_R)]
+    let m = AddrMap.build(move raw).map
+    let dv = seq_bytes()
+    let d = dv.view_of()
+    assert m.read_u32(d, 0x1000u64) == .Some(0x13121110u32)
+    assert m.read_u32(d, 0x100eu64) == .Some(0x00001f1eu32)
+    assert m.read_u64(d, 0x1010u64) == .Some(0u64)
+    assert m.read_u64(d, 0x101cu64).is_none()
+    assert m.file_offset(0x100fu64) == .Some(0x1fu64)
+    assert m.file_offset(0x1010u64).is_none()
+
+    let ov: Vec<Mapping> = [
+        make_map(0x2000u64, 0x100u64, 0x40u64, 0x100u64, PERM_R),
+        make_map(0x1000u64, 0x1080u64, 0u64, 0x80u64, PERM_R),
+        make_map(0x1800u64, 0x10u64, 0u64, 0x10u64, PERM_R),
+        make_map(0u64, 0u64, 0u64, 0u64, PERM_R),
+        make_map(std.u64.MAX - 1u64, 4u64, 0u64, 0u64, PERM_R),
+    ]
+    let built = AddrMap.build(move ov)
+    assert built.repairs.invalid == 2u32
+    assert built.repairs.overlapping == 2u32
+    assert built.repairs.first_overlap == 0x1800u64
+    assert built.map.maps.len() == 2u64
+    assert built.map.maps[1u64].va == 0x2080u64 && built.map.maps[1u64].mem_size == 0x80u64
+}
+
+test "addr map reads across contiguous split mappings" {
+    let raw: Vec<Mapping> = [
+        make_map(0x1000u64, 8u64, 0x10u64, 8u64, PERM_R),
+        make_map(0x1008u64, 8u64, 0x18u64, 8u64, PERM_R),
+        make_map(0x1010u64, 8u64, 0x80u64, 8u64, PERM_R),
+    ]
+    let m = AddrMap.build(move raw).map
+    let dv = seq_bytes()
+    let d = dv.view_of()
+    assert m.bytes(d, 0x1004u64, 8u64) is .Mapped(b) && b.len() == 8u64 && b[0u64] == 0x14u8 && b[7u64] == 0x1bu8
+    assert m.bytes(d, 0x100cu64, 8u64) is .Unmapped
+}
+
+// ---- build.blood tests ----
+
+test "names warnings and finish sorting rules" {
+    let d = b"\0main\0caf\xc3\xa9\0bad\xff\xfename\0unterminated"
+    let b = Builder.new(d.len(), .Elf, .X86_64, .SysV)
+    let n_main = b.cstr_in(d, 1u64, std.u64.MAX) ?? NAME_EMPTY
+    let n_bad = b.cstr_in(d, 12u64, std.u64.MAX) ?? NAME_EMPTY
+    let n_built = b.arena_name("assembled")
+    assert b.cstr_in(d, 22u64, std.u64.MAX).is_none()
+    assert b.cstr_in(d, 1u64, 4u64).is_none()
+    assert b.fixed_name(d, 1u64, 8u64) == n_main
+
+    for i in 0u64..10u64 {
+        b.warn(.Symbols, "bad symbol", i)
+    }
+    b.warn(.Imports, "bad symbol", 7u64)
+
+    let raw: Vec<Mapping> = [make_map(0x1000u64, 0x1000u64, 0u64, d.len(), PERM_R.union(PERM_X))]
+    b.set_mappings(move raw)
+    b.t.symbols.push(SymbolRow { va: 0x1010u64, size: 4u64, name: n_main, kind: .Object, binding: .Global, source: .ElfSymtab })
+    b.t.symbols.push(SymbolRow { va: 0x1010u64, size: 4u64, name: n_bad, kind: .Function, binding: .Local, source: .ElfSymtab })
+    b.t.symbols.push(SymbolRow { va: 0x1010u64, size: 4u64, name: n_built, kind: .Function, binding: .Global, source: .ElfDynsym })
+    b.t.pointer_slots.push(PointerSlot { slot: 0x30u64, target: 3u64 })
+    b.t.pointer_slots.push(PointerSlot { slot: 0x10u64, target: 1u64 })
+    b.t.pointer_slots.push(PointerSlot { slot: 0x10u64, target: 9u64 })
+    b.entry(0x1010u64, .InitArray)
+    b.entry(0x1000u64, .Main)
+    b.entry(0x1010u64, .InitArray)
+    b.data_in_code(0x1020u64, 8u64, .Data)
+    b.data_in_code(0x1020u64, 8u64, .Data)
+    b.data_in_code(0x9000u64, 8u64, .Data)
+
+    let t = b.finish()
+    assert t.name(d, n_main) == "main"
+    assert t.name(d, n_bad) == "bad"
+    assert t.name(d, n_built) == "assembled"
+    assert t.warnings.len() == 2u64
+    assert t.warnings[0u64].count == 10u32
+    assert t.symbols[0u64].binding is .Global
+    assert t.symbols[1u64].binding is .Local
+    assert t.symbols[2u64].kind is .Object
+    assert t.pointer_slots.len() == 2u64 && t.pointer_slot(0x10u64) == .Some(1u64)
+    assert t.entries.len() == 2u64 && t.entries[0u64].va == 0x1010u64 && t.entries[1u64].va == 0x1000u64
+    assert t.data_ranges.len() == 1u64
+}
+
+// ---- elf.blood tests ----
+
+test "relro splits writable mappings only" {
+    let rw = PERM_R.union(PERM_W)
+    let raw: Vec<Mapping> = [
+        make_map(0x1000u64, 0x1000u64, 0x1000u64, 0x1000u64, PERM_R),
+        make_map(0x3d00u64, 0x1400u64, 0x2d00u64, 0x400u64, rw),
+    ]
+    let split = split_relro(move raw, 0x3d00u64, 0x4000u64)
+    assert split.len() == 3u64
+    assert split[1u64].va == 0x3d00u64 && split[1u64].mem_size == 0x300u64
+    assert split[1u64].perm.relro() && !split[1u64].perm.writable()
+    assert split[2u64].va == 0x4000u64 && split[2u64].perm.writable()
+}
+
+// ---- toolchain.blood tests ----
+
+test "toolchain substring and rich header" {
+    assert find_bytes(b"xxGGCC: (GNU) 14", b"GCC: (")
+    assert !find_bytes(b"xxGCC: ", b"GCC: (")
+    assert !find_bytes(b"", b"GCC: (")
+    assert find_bytes(b"MMingw-w64 runtime failure:", b"Mingw-w64 runtime failure")
+
+    let key: u32 = 0x12345678u32
+    let f = std.bytes.Bytes.with_capacity(128u64)
+    for _ in 0u64..0x40u64 { f.push_byte(0u8) }
+    f.push_u32_le(le32(b"DanS", 0u64) ^ key)
+    for _ in 0u64..12u64 { f.push_byte(0u8) }
+    f.push_u32_le(3u32 ^ key)
+    f.push_bytes(b"Rich")
+    f.push_u32_le(key)
+    let pe_off = f.len().to_u32()
+    let v = std.bytes.Bytes.into_vec(move f)
+    v[0x3cu64] = pe_off.to_u8()
+    v[0x3du64] = (pe_off >> 8u32).to_u8()
+    v[0x3eu64] = (pe_off >> 16u32).to_u8()
+    v[0x3fu64] = (pe_off >> 24u32).to_u8()
+    assert pe_has_rich_header(v.view_of())
+}
+
+// ---- error handling tests ----
+
+test "rejects empty unknown and truncated inputs" {
+    let empty: Vec<u8> = []
+    let r1 = try { let i = Image.parse(move empty)?; i.close_quiet(); false } catch { LoadError.Unsupported { found: _ } => true, _ => false }
+    assert r1
+
+    let wasm: Vec<u8> = b"\0asm\x01\0\0\0"
+    let r2 = try { let i = Image.parse(move wasm)?; i.close_quiet(); false } catch { LoadError.Unsupported { found: _ } => true, _ => false }
+    assert r2
+
+    let bad_elf: Vec<u8> = b"\x7fELF"
+    let r3 = try { let i = Image.parse(move bad_elf)?; i.close_quiet(); false } catch { LoadError.Malformed { what: _, at: _ } => true, _ => false }
+    assert r3
+}
+
+// ---- real fixture integration tests ----
+
+test "loads sqlite elf fixture and queries all accessors" {
+    provide { std.sys.Host } {
+        let img = Image.open("$FIXTURE_DIR/sqlite-musl-O2")?
+        defer img.close_quiet()
+        assert img.format() is .Elf
+        assert img.arch() is .X86_64
+        assert img.abi() is .SysV
+        assert img.toolchain().compiler is .Gnu
+        assert img.image_base() == 0x400000u64
+        assert img.entry() == .Some(0x400477u64)
+        assert img.mappings().len() == 3u64
+        assert img.section_count() == 10u64
+        assert img.section_by_name(".text").is_some()
+        assert img.section_at(0x400477u64).is_some()
+        assert img.symbol_count() == 2190u64
+        assert img.symbol_at(0x400477u64).is_some()
+        assert img.symbols_in(Range { start: 0x400400u64, end: 0x400500u64 }).len() > 0u64
+        assert img.function_hints().len() == 3457u64
+        assert img.function_hints_in(Range { start: 0x400400u64, end: 0x400500u64 }).len() > 0u64
+        assert img.executable_ranges().len() == 1u64
+        assert img.va_to_file_offset(0x400477u64).is_some()
+        assert img.file_offset_to_va(0x477u64) == .Some(0x400477u64)
+        assert img.read_u8(0x400000u64) == .Some(0x7fu8)
+        assert img.bytes_from(0x400477u64).is_some()
+        assert img.read_pointer(0x400000u64).is_some()
+    }
+}
+
+test "loads sqlite pe fixture and queries tls imports pointers pdata" {
+    provide { std.sys.Host } {
+        let img = Image.open("$FIXTURE_DIR/sqlite-pe-O2.exe")?
+        defer img.close_quiet()
+        assert img.format() is .Pe
+        assert img.arch() is .X86_64
+        assert img.abi() is .Win64
+        assert img.toolchain().compiler is .Gnu
+        assert img.image_base() == 0x140000000u64
+        assert img.entry() == .Some(0x140001440u64)
+        assert img.mappings().len() == 19u64
+        assert img.section_count() == 18u64
+        assert img.symbol_count() == 3534u64
+        assert img.import_count() == 107u64
+        assert img.library_count() == 10u64
+        assert img.pointer_slots().len() == 1532u64
+        assert img.pointer_slots_in(Range { start: 0x140000000u64, end: 0x140200000u64 }).len() == 1532u64
+        assert img.function_hints().len() == 3442u64
+        assert img.tls().is_some()
+        assert img.debug_info().has_dwarf
+        let h0 = img.function_hints()[0u64]
+        assert img.unwind_info(h0).is_some()
+    }
+}
+
+// ---- benchmark ----
+
+fn make_synthetic_elf(num_syms: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(2048u64 + num_syms * 40u64)
+    // ELF64 x86-64 header (64 bytes)
+    let phoff: u64 = 64u64
+    let sym_off: u64 = 128u64
+    let sym_bytes: u64 = (num_syms + 1u64) * 24u64
+    let str_off: u64 = sym_off + sym_bytes
+    let str_buf = std.bytes.Bytes.with_capacity(num_syms * 12u64 + 32u64)
+    str_buf.push_byte(0u8)
+    let shstr_names = str_buf.len()
+    str_buf.push_bytes(b".text\0.symtab\0.strtab\0.shstrtab\0")
+    let name_offs: Vec<u32> = Vec.with_capacity(num_syms)
+    for i in 0u64..num_syms {
+        name_offs.push(str_buf.len().to_u32())
+        str_buf.push_str("fn_")
+        str_buf.push_u64(i)
+        str_buf.push_byte(0u8)
+    }
+    let str_bytes = str_buf.len()
+    let shoff: u64 = (str_off + str_bytes + 7u64) & (std.u64.MAX ^ 7u64)
+    let file_size: u64 = shoff + 4u64 * 64u64
+
+    // e_ident
+    out.push_bytes(b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    out.push_u16_le(2u16)          // ET_EXEC
+    out.push_u16_le(62u16)         // EM_X86_64
+    out.push_u32_le(1u32)          // EV_CURRENT
+    out.push_u64_le(0x400000u64)   // e_entry
+    out.push_u64_le(phoff)         // e_phoff
+    out.push_u64_le(shoff)         // e_shoff
+    out.push_u32_le(0u32)          // e_flags
+    out.push_u16_le(64u16)         // e_ehsize
+    out.push_u16_le(56u16)         // e_phentsize
+    out.push_u16_le(1u16)          // e_phnum
+    out.push_u16_le(64u16)         // e_shentsize
+    out.push_u16_le(4u16)          // e_shnum
+    out.push_u16_le(3u16)          // e_shstrndx
+
+    // PT_LOAD (56 bytes at offset 64)
+    out.push_u32_le(1u32)          // p_type = PT_LOAD
+    out.push_u32_le(5u32)          // p_flags = PF_R | PF_X
+    out.push_u64_le(0u64)          // p_offset
+    out.push_u64_le(0x400000u64)   // p_vaddr
+    out.push_u64_le(0x400000u64)   // p_paddr
+    out.push_u64_le(file_size)     // p_filesz
+    out.push_u64_le(file_size)     // p_memsz
+    out.push_u64_le(0x1000u64)     // p_align
+
+    while out.len() < sym_off { out.push_byte(0u8) }
+    // Null symbol
+    for _ in 0u64..24u64 { out.push_byte(0u8) }
+    for i in 0u64..num_syms {
+        out.push_u32_le(name_offs[i])            // st_name
+        out.push_byte(0x12u8)                    // STB_GLOBAL | STT_FUNC
+        out.push_byte(0u8)                       // st_other
+        out.push_u16_le(1u16)                    // st_shndx
+        out.push_u64_le(0x400000u64 + i * 16u64) // st_value
+        out.push_u64_le(16u64)                   // st_size
+    }
+    out.push_bytes(str_buf.view_of())
+    while out.len() < shoff { out.push_byte(0u8) }
+
+    // Section 0: NULL
+    for _ in 0u64..64u64 { out.push_byte(0u8) }
+    // Section 1: .text (SHF_ALLOC | SHF_EXECINSTR)
+    out.push_u32_le(shstr_names.to_u32())
+    out.push_u32_le(1u32)
+    out.push_u64_le(6u64)
+    out.push_u64_le(0x400000u64)
+    out.push_u64_le(0u64)
+    out.push_u64_le(file_size)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u64_le(16u64)
+    out.push_u64_le(0u64)
+    // Section 2: .symtab (SHT_SYMTAB)
+    out.push_u32_le((shstr_names + 6u64).to_u32())
+    out.push_u32_le(2u32)
+    out.push_u64_le(0u64)
+    out.push_u64_le(0u64)
+    out.push_u64_le(sym_off)
+    out.push_u64_le(sym_bytes)
+    out.push_u32_le(3u32)
+    out.push_u32_le(1u32)
+    out.push_u64_le(8u64)
+    out.push_u64_le(24u64)
+    // Section 3: .strtab (SHT_STRTAB)
+    out.push_u32_le((shstr_names + 14u64).to_u32())
+    out.push_u32_le(3u32)
+    out.push_u64_le(0u64)
+    out.push_u64_le(0u64)
+    out.push_u64_le(str_off)
+    out.push_u64_le(str_bytes)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u64_le(1u64)
+    out.push_u64_le(0u64)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn bench_load(mut b: std.perf.Bencher) -> u64 {
+    let raw = make_synthetic_elf(2000u64)
+    let bytes = raw.view_of()
+    b.set_bytes_per_iter(bytes.len())
+    let total: u64 = 0u64
+    while b.step() {
+        let t = try {
+            let bl = load_tables(bytes)?
+            bl.symbols.len() + bl.hints.len()
+        } catch {
+            _ => 0u64
+        }
+        total += t
+    }
+    total
+}

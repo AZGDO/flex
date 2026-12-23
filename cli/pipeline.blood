@@ -1,0 +1,955 @@
+namespace cli
+
+// End-to-end flex pipeline driver:
+//   image.Image.open -> discover.discover -> NameTable -> bottom-up SCC wave schedule
+//     -> per-worker (lift.lift_graph -> opt.optimize -> emit.structure_and_emit)
+//     -> deterministic address-ordered output (functions / disasm / decompile / export / bench)
+
+pub fn format_name(img: image.Image) -> str {
+    match img.format() {
+        .Pe => "Pe",
+        .Elf => "Elf",
+        .MachO => "MachO",
+    }
+}
+
+pub fn arch_name(img: image.Image) -> str {
+    match img.arch() {
+        .X86_64 => "X86_64",
+        .Aarch64 => "Aarch64",
+    }
+}
+
+pub fn abi_id_of(img: image.Image) -> u8 {
+    match img.abi() {
+        .Win64 => ir.ABI_WIN64,
+        .SysV => ir.ABI_SYSV,
+        .Darwin => ir.ABI_SYSV,
+    }
+}
+
+pub fn abi_name(img: image.Image) -> str {
+    match img.abi() {
+        .Win64 => "Win64",
+        .SysV => "SysV",
+        .Darwin => "Darwin",
+    }
+}
+
+// Writes the display name of function `id` into `out` (falls back to `sub_<hex>`).
+pub fn push_func_name(prog: discover.Program, id: u64, mut out: std.bytes.Bytes) {
+    let nb = prog.func_name_bytes(id)
+    if nb.len() > 0u64 {
+        out.push_bytes(nb)
+    } else {
+        let va = prog.image_base + prog.funcs[id].entry.to_u64()
+        out.push_str("sub_")
+        core.push_hex_u64(mut out, va)
+    }
+}
+
+// Writes the name source column matching fast-decomp `functions` TSV.
+pub fn func_source_col(prog: discover.Program, id: u64) -> str {
+    let f = prog.funcs[id]
+    if f.name_len == 0u32 { return "-" }
+    match f.source {
+        0u8 => "symbol",
+        2u8 => "pdb",
+        3u8 => "export",
+        4u8 => "symbol",
+        6u8 => "import",
+        _ => "symbol",
+    }
+}
+
+// Writes sanitized C identifier ('.' -> '_', etc.) or '-' for unnamed funcs.
+pub fn push_c_name(prog: discover.Program, id: u64, mut out: std.bytes.Bytes) {
+    let nb = prog.func_name_bytes(id)
+    if nb.len() == 0u64 {
+        out.push_byte(45u8) // '-'
+        return
+    }
+    for b in nb {
+        if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+}
+
+// Writes comma-joined flags column matching fast-decomp `functions` TSV.
+pub fn push_func_flags(prog: discover.Program, id: u64, mut out: std.bytes.Bytes) {
+    let f = prog.funcs[id]
+    let fl = f.flags
+    let first = true
+    if (fl & discover.FFLAG_NORETURN) != 0u16 {
+        out.push_str("noreturn")
+        first = false
+    }
+    if f.thunk != core.NONE {
+        if !first { out.push_byte(44u8) }
+        out.push_str("import-thunk")
+        first = false
+    }
+    if (fl & discover.FFLAG_INVALID) != 0u16 {
+        if !first { out.push_byte(44u8) }
+        out.push_str("invalid-code")
+        first = false
+    }
+    if (fl & discover.FFLAG_UNKNOWN) != 0u16 {
+        if !first { out.push_byte(44u8) }
+        out.push_str("unknown-flow")
+        first = false
+    }
+    if (fl & discover.FFLAG_UNRESOLVED) != 0u16 {
+        if !first { out.push_byte(44u8) }
+        out.push_str("unresolved-jump")
+        first = false
+    }
+    if (fl & discover.FFLAG_DANGLING) != 0u16 {
+        if !first { out.push_byte(44u8) }
+        out.push_str("dangling-exit")
+        first = false
+    }
+    if (fl & discover.FFLAG_TRUNCATED_TABLE) != 0u16 {
+        if !first { out.push_byte(44u8) }
+        out.push_str("unproven-table")
+        first = false
+    }
+    if (fl & discover.FFLAG_OVERLAP) != 0u16 {
+        if !first { out.push_byte(44u8) }
+        out.push_str("overlaps-other")
+        first = false
+    }
+}
+
+fn contains_ci(hay: [u8], needle: [u8]) -> bool {
+    let hn = hay.len()
+    let nn = needle.len()
+    if nn == 0u64 { return true }
+    if hn < nn { return false }
+    let lim = hn - nn + 1u64
+    for i in 0u64..lim {
+        let ok = true
+        for j in 0u64..nn {
+            let a = hay[i + j]
+            let b = needle[j]
+            let al = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+            let bl = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            if al != bl {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+// Writes `flex functions FILE` TSV into `out`.
+pub fn emit_functions_tsv(prog: discover.Program, filter: view str, has_filter: bool, mut out: std.bytes.Bytes) {
+    out.push_str(FUNCTIONS_HEADER)
+    let fnb: [u8] = filter
+    let name_buf = std.bytes.Bytes.with_capacity(128u64)
+    let cname_buf = std.bytes.Bytes.with_capacity(128u64)
+    let flag_buf = std.bytes.Bytes.with_capacity(64u64)
+    let nf = prog.num_functions()
+    for id in 0u64..nf {
+        name_buf.clear()
+        push_func_name(prog, id, mut name_buf)
+        let nv = name_buf.view_of()
+        if has_filter && !contains_ci(nv, fnb) {
+            continue
+        }
+        let f = prog.funcs[id]
+        let va = prog.image_base + f.entry.to_u64()
+        let sz = prog.func_code_size(id)
+        let src = func_source_col(prog, id)
+        flag_buf.clear()
+        push_func_flags(prog, id, mut flag_buf)
+        cname_buf.clear()
+        push_c_name(prog, id, mut cname_buf)
+        let fv = flag_buf.view_of()
+        let cv = cname_buf.view_of()
+        let dv: [u8] = if f.name_len == 0u32 { b"-" } else { prog.func_name_bytes(id) }
+        push_function_tsv_row_bytes(mut out, va, sz, f.insns.to_u64(), nv, fv, cv, dv, src, "-")
+    }
+}
+
+// Selects a function id by exact name or address (entry or interior block).
+pub fn select_function(prog: discover.Program, args: CliArgs) -> Option<u64> {
+    let nf = prog.num_functions()
+    if args.has_address {
+        let va = args.address
+        // Fast lookup by exact entry first.
+        match prog.function_at(va) {
+            .Some(fid) => { return .Some(fid.to_u64()) },
+            .None => {},
+        }
+        // Fallback: linear scan for block containing va.
+        if va >= prog.image_base {
+            let rva = (va - prog.image_base).to_u32()
+            for id in 0u64..nf {
+                let (bs, be) = prog.func_blocks_range(id)
+                for bi in bs..be {
+                    let b = prog.blocks[bi]
+                    if rva >= b.start && rva < b.end() {
+                        return .Some(id)
+                    }
+                }
+            }
+        }
+        return .None
+    }
+    let want: [u8] = args.func_name
+    let buf = std.bytes.Bytes.with_capacity(128u64)
+    for id in 0u64..nf {
+        buf.clear()
+        push_func_name(prog, id, mut buf)
+        if eq_bytes(buf.view_of(), want) {
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+// Formats exact `disasm` text matching fast-decomp (`verify/golden/disasm/*.txt`).
+pub fn emit_disasm(img: image.Image, prog: discover.Program, id: u64, mut out: std.bytes.Bytes) {
+    let g = core.FuncGraph.new()
+    prog.build_func_graph(id, mut g)
+    let name_buf = std.bytes.Bytes.with_capacity(128u64)
+    push_func_name(prog, id, mut name_buf)
+    let intel_buf = std.bytes.Bytes.with_capacity(128u64)
+    let cmt_buf = std.bytes.Bytes.with_capacity(128u64)
+
+    out.push_str("; ")
+    out.push_bytes(name_buf.view_of())
+    out.push_str(" @ ")
+    core.push_hex_0x(mut out, g.entry)
+    out.push_byte(10u8)
+
+    let nb = g.blocks.len()
+    for bi in 0u64..nb {
+        let blk = g.blocks[bi]
+        out.push_str("\nblock ")
+        core.push_hex_0x(mut out, blk.start)
+        out.push_str(" .. ")
+        core.push_hex_0x(mut out, blk.end)
+        out.push_str(":\n")
+
+        let blen = if blk.end > blk.start { blk.end - blk.start } else { 0u64 }
+        match img.bytes_at(blk.start, blen) {
+            .Mapped(bytes) => {
+                let pos: u64 = 0u64
+                while pos < bytes.len() {
+                    let va = blk.start + pos
+                    intel_buf.clear()
+                    let ins = x86.format_bytes(bytes, pos, va, mut intel_buf)
+                    let ilen = ins.len.to_u64()
+                    let end_p = if pos + ilen <= bytes.len() { pos + ilen } else { bytes.len() }
+                    let raw = bytes[pos..end_p]
+
+                    cmt_buf.clear()
+                    // Comment import name or direct call target name if known.
+                    match prog.import_at(va) {
+                        .Some(imp_idx) => {
+                            match img.import_by_index(imp_idx) {
+                                .Some(imp) => {
+                                    let inb: [u8] = imp.name
+                                    if inb.len() > 0u64 {
+                                        cmt_buf.push_bytes(inb)
+                                    }
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {
+                            let cs = blk.calls.start.to_u64()
+                            let ce = blk.calls.end()
+                            for ci in cs..ce {
+                                let call = g.calls[ci]
+                                if call.va == va && call.has_target {
+                                    match prog.function_at(call.target) {
+                                        .Some(tfid) => {
+                                            push_func_name(prog, tfid.to_u64(), mut cmt_buf)
+                                        },
+                                        .None => {},
+                                    }
+                                    break
+                                }
+                            }
+                        },
+                    }
+
+                    push_disasm_insn_line_bytes(mut out, va, raw, intel_buf.view_of(), cmt_buf.view_of())
+                    if ilen == 0u64 { break }
+                    pos = pos + ilen
+                }
+            },
+            _ => {
+                out.push_str("    (bytes not in the file)\n")
+            },
+        }
+
+        out.push_str("  end: ")
+        out.push_str(end_name(blk.end_kind, blk.has_end_target))
+        if blk.has_end_target && (
+            blk.end_kind == core.END_TAIL_CALL
+            || blk.end_kind == core.END_COND_TAIL_CALL
+            || blk.end_kind == core.END_FALL_OUT
+            || blk.end_kind == core.END_COND_FALL_OUT
+        ) {
+            out.push_byte(32u8)
+            core.push_hex_0x(mut out, blk.end_target)
+            match prog.function_at(blk.end_target) {
+                .Some(tfid) => {
+                    out.push_byte(32u8)
+                    push_func_name(prog, tfid.to_u64(), mut out)
+                },
+                .None => {},
+            }
+        }
+        out.push_byte(10u8)
+
+        if blk.edges.len > 0u32 {
+            out.push_str("  ->")
+            let es = blk.edges.start.to_u64()
+            let ee = blk.edges.end()
+            for ei in es..ee {
+                let edge = g.edges[ei]
+                let tva = g.blocks[edge.target.to_u64()].start
+                out.push_byte(32u8)
+                core.push_hex_0x(mut out, tva)
+                out.push_str(" (")
+                if edge.kind == core.EDGE_SWITCH_CASE {
+                    out.push_str("case ")
+                    out.push_u64(edge.case_index.to_u64())
+                } else {
+                    out.push_str(edge_kind_name(edge.kind))
+                }
+                out.push_byte(41u8)
+            }
+            out.push_byte(10u8)
+        }
+    }
+}
+
+// Lightweight immutable code/data mapping for lock-free parallel VA -> byte slice lookup.
+@derive(Copy, Eq)
+pub struct FlatMap {
+    pub va: u64,
+    pub end_va: u64,
+    pub file_off: u64,
+    pub file_size: u64,
+}
+
+pub fn build_flat_maps(img: image.Image) -> Vec<FlatMap> {
+    let ms = img.mappings()
+    let out = Vec.with_capacity<FlatMap>(ms.len())
+    for m in ms {
+        if m.file_size > 0u64 {
+            out.push(FlatMap {
+                va: m.va,
+                end_va: m.va + m.file_size,
+                file_off: m.file_off,
+                file_size: m.file_size,
+            })
+        }
+    }
+    out
+}
+
+pub fn flat_bytes_at(maps: [FlatMap], data: [u8], va: u64, len: u64) -> [u8] {
+    let end = va + len
+    for m in maps {
+        if va >= m.va && end <= m.end_va {
+            let off = m.file_off + (va - m.va)
+            if off + len <= data.len() {
+                return data[off..(off + len)]
+            }
+        }
+    }
+    data[0u64..0u64]
+}
+
+// Per-stage accumulated timing (nanoseconds, used by `bench`).
+@derive(Copy, Eq)
+pub struct BenchTimers {
+    pub graph_ns: u64,
+    pub decode_ns: u64,
+    pub lift_ns: u64,
+    pub opt_ns: u64,
+    pub emit_ns: u64,
+}
+
+pub fn BenchTimers.zero() -> BenchTimers {
+    BenchTimers { graph_ns: 0u64, decode_ns: 0u64, lift_ns: 0u64, opt_ns: 0u64, emit_ns: 0u64 }
+}
+
+// Builds emit.NameTable once from discovered functions, imports, data symbols, and .rodata strings.
+// Strictly deduplicates by VA and never lets a data symbol shadow a function entry.
+pub fn build_name_table(img: image.Image, prog: discover.Program) -> emit.NameTable {
+    let nt = emit.NameTable.new()
+    let base = prog.image_base
+    let nf = prog.num_functions()
+    let seen = core.U64Map.with_capacity(nf * 2u64 + 256u64)
+    let buf = std.bytes.Bytes.with_capacity(128u64)
+
+    for id in 0u64..nf {
+        let va = base + prog.funcs[id].entry.to_u64()
+        let _ = seen.insert(va, 1u32)
+        buf.clear()
+        push_func_name(prog, id, mut buf)
+        nt.add_bytes(va, emit.ADDR_CODE, buf.view_of())
+    }
+
+    let stubs = img.import_stubs_raw()
+    let nimp = img.import_count()
+    for st in stubs {
+        if st.import_idx.to_u64() < nimp {
+            if seen.insert(st.stub, 2u32) {
+                match img.import_by_index(st.import_idx) {
+                    .Some(imp) => {
+                        let nb: [u8] = imp.name
+                        if nb.len() > 0u64 {
+                            nt.add_bytes(st.stub, emit.ADDR_IMPORT, nb)
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+    }
+
+    let syms = img.symbol_rows()
+    for row in syms {
+        let nb = img.symbol_name_bytes(row)
+        if nb.len() > 0u64 && !seen.contains(row.va) {
+            let _ = seen.insert(row.va, 3u32)
+            nt.add_bytes(row.va, emit.ADDR_DATA, nb)
+        }
+    }
+
+    // Scan read-only data sections for null-terminated printable ASCII strings (len 2..4096).
+    let secs = img.sections()
+    for sec in secs {
+        if sec.kind is .ReadOnlyData && sec.file_size > 2u64 {
+            match img.bytes_at(sec.va, sec.file_size) {
+                .Mapped(bytes) => {
+                    let n = bytes.len()
+                    let i: u64 = 0u64
+                    while i < n {
+                        let b = bytes[i]
+                        if b >= 32u8 && b < 127u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                            let start = i
+                            let ok = true
+                            while i < n && bytes[i] != 0u8 {
+                                let c = bytes[i]
+                                if !((c >= 32u8 && c < 127u8) || c == 9u8 || c == 10u8 || c == 13u8) {
+                                    ok = false
+                                    break
+                                }
+                                if i - start > 4096u64 {
+                                    ok = false
+                                    break
+                                }
+                                i = i + 1u64
+                            }
+                            let slen = i - start
+                            if ok && i < n && bytes[i] == 0u8 && slen >= 2u64 {
+                                let sva = sec.va + start
+                                if seen.insert(sva, 4u32) {
+                                    nt.add_bytes(sva, emit.ADDR_STRING, bytes[start..i])
+                                }
+                            }
+                            while i < n && bytes[i] != 0u8 { i = i + 1u64 }
+                        }
+                        i = i + 1u64
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    nt.finalize()
+    nt
+}
+
+// Builds the bottom-up topological wave Schedule from Program's direct call graph.
+pub fn build_schedule(prog: discover.Program) -> Schedule {
+    let nf = prog.num_functions()
+    let c_len = Vec.with_capacity<u32>(nf)
+    let c_ids = Vec.with_capacity<u32>(prog.callees.len())
+    let c_start = Vec.with_capacity<u32>(nf)
+    for id in 0u64..nf {
+        let s = prog.callee_start[id].to_u64()
+        let e = prog.callee_start[id + 1u64].to_u64()
+        c_start.push(c_ids.len().to_u32())
+        let cnt: u32 = 0u32
+        for k in s..e {
+            let cid = prog.callees[k].function_id()
+            c_ids.push(cid)
+            cnt = cnt + 1u32
+        }
+        c_len.push(cnt)
+    }
+    Schedule.build(nf, c_start.view_of(), c_len.view_of(), c_ids.view_of())
+}
+
+// Per-worker reusable scratch for decompiling a function.
+pub struct Worker {
+    pub graph: core.FuncGraph,
+    pub func: ir.Function,
+    pub lift_s: lift.LiftScratch,
+    pub opt_s: opt.OptScratch,
+    pub emit_s: emit.PipelineScratch,
+    pub callees: lift.CalleeMap,
+    pub name_buf: std.bytes.Bytes,
+}
+
+pub fn Worker.new() -> Worker {
+    Worker {
+        graph: core.FuncGraph.new(),
+        func: ir.Function.new(),
+        lift_s: lift.LiftScratch.new(),
+        opt_s: opt.OptScratch.new(),
+        emit_s: emit.PipelineScratch.new(),
+        callees: lift.CalleeMap.new(),
+        name_buf: std.bytes.Bytes.with_capacity(128u64),
+    }
+}
+
+// Decodes each block's byte range into `g.insns` using decode_into (avoids 120B return-by-value copy).
+pub fn fill_graph_insns_raw(maps: [FlatMap], data: [u8], mut g: core.FuncGraph) {
+    g.insns.clear()
+    let nb = g.blocks.len()
+    let ins = core.Insn.invalid(0u64)
+    for bi in 0u64..nb {
+        let blk = g.blocks[bi]
+        if blk.insns.len > 0u32 {
+            continue
+        }
+        let start_idx = g.insns.len().to_u32()
+        let blen = if blk.end > blk.start { blk.end - blk.start } else { 0u64 }
+        if blen > 0u64 {
+            let bytes = flat_bytes_at(maps, data, blk.start, blen)
+            let b_len = bytes.len()
+            let pos: u64 = 0u64
+            while pos < b_len {
+                x86.decode_into(bytes, pos, blk.start + pos, mut ins)
+                let ilen = ins.len.to_u64()
+                g.insns.push(ins)
+                if ilen == 0u64 { break }
+                pos = pos + ilen
+            }
+        }
+        let count = g.insns.len().to_u32() - start_idx
+        g.blocks[bi].insns = core.ListRef.new(start_idx, count)
+    }
+}
+
+// Helper: emits a declaration stub for an import thunk (matches fast-decomp import-thunk output).
+fn emit_import_thunk(prog: discover.Program, abi_id: u8, id: u64, va: u64, sz: u64, insns: u64, mut name_buf: std.bytes.Bytes, mut out: std.bytes.Bytes) -> ir.Summary {
+    name_buf.clear()
+    push_func_name(prog, id, mut name_buf)
+    let nv = name_buf.view_of()
+    out.push_str("/* ")
+    out.push_bytes(nv)
+    out.push_str(" @ ")
+    core.push_hex_0x(mut out, va)
+    out.push_str("\n * ")
+    out.push_u64(sz)
+    out.push_str(" bytes, 1 blocks, ")
+    out.push_u64(insns)
+    out.push_str(" instructions; state ok\n * flags: import-thunk\n */\nvoid ")
+    out.push_bytes(nv)
+    out.push_str("(void);\n\n")
+    ir.Summary.unknown(abi_id)
+}
+
+// Decompiles one function into `out`, returning its computed `ir.Summary`.
+pub fn decompile_func_raw(
+    maps: [FlatMap],
+    data: [u8],
+    prog: discover.Program,
+    names: emit.NameTable,
+    abi_id: u8,
+    id: u64,
+    summaries: [ir.Summary],
+    opts: emit.EmitOptions,
+    mut out: std.bytes.Bytes,
+    mut w: Worker,
+) -> ir.Summary {
+    let f = prog.funcs[id]
+    let va = prog.image_base + f.entry.to_u64()
+    let sz = prog.func_code_size(id)
+    if f.thunk != core.NONE && f.source == discover.SRC_IMPORT_STUB {
+        return emit_import_thunk(prog, abi_id, id, va, sz, f.insns.to_u64(), mut w.name_buf, mut out)
+    }
+    if f.thunk != core.NONE && f.insns == 1u32 && (f.flags & discover.FFLAG_NORETURN) == 0u16 {
+        return emit_import_thunk(prog, abi_id, id, va, sz, f.insns.to_u64(), mut w.name_buf, mut out)
+    }
+
+    prog.build_func_graph(id, mut w.graph)
+    fill_graph_insns_raw(maps, data, mut w.graph)
+    // Populate direct callee summaries for this function (O(degree)).
+    w.callees.clear()
+    let cs = prog.callee_start[id].to_u64()
+    let ce = prog.callee_start[id + 1u64].to_u64()
+    for k in cs..ce {
+        let cid = prog.callees[k].function_id().to_u64()
+        if cid < summaries.len() && summaries[cid].known {
+            let cva = prog.image_base + prog.funcs[cid].entry.to_u64()
+            w.callees.insert(cva, summaries[cid])
+        }
+    }
+
+    let _ls = lift.lift_graph(w.graph, abi_id, w.callees, mut w.func, mut w.lift_s)
+    let summary = opt.optimize(mut w.func, mut w.opt_s)
+
+    w.name_buf.clear()
+    push_func_name(prog, id, mut w.name_buf)
+    push_func_header_bytes(mut out, w.name_buf.view_of(), va, sz, w.graph.blocks.len(), f.insns.to_u64())
+    let _es = emit.structure_and_emit(w.func, sz, names, opts, mut out, mut w.emit_s)
+    out.push_byte(10u8)
+    summary
+}
+
+// Timed variant for `bench` — breaks out graph/decode/lift/opt/emit nanoseconds.
+pub fn decompile_func_timed(
+    maps: [FlatMap],
+    data: [u8],
+    prog: discover.Program,
+    names: emit.NameTable,
+    abi_id: u8,
+    id: u64,
+    summaries: [ir.Summary],
+    opts: emit.EmitOptions,
+    mut out: std.bytes.Bytes,
+    mut w: Worker,
+    mut timers: BenchTimers,
+) -> ir.Summary needs { std.sys.Clock } {
+    let f = prog.funcs[id]
+    let va = prog.image_base + f.entry.to_u64()
+    let sz = prog.func_code_size(id)
+
+    let t0 = std.sys.Clock.now()
+    prog.build_func_graph(id, mut w.graph)
+    let t1 = std.sys.Clock.now()
+    fill_graph_insns_raw(maps, data, mut w.graph)
+    let t2 = std.sys.Clock.now()
+
+    w.callees.clear()
+    let cs = prog.callee_start[id].to_u64()
+    let ce = prog.callee_start[id + 1u64].to_u64()
+    for k in cs..ce {
+        let cid = prog.callees[k].function_id().to_u64()
+        if cid < summaries.len() && summaries[cid].known {
+            let cva = prog.image_base + prog.funcs[cid].entry.to_u64()
+            w.callees.insert(cva, summaries[cid])
+        }
+    }
+
+    let _ls = lift.lift_graph(w.graph, abi_id, w.callees, mut w.func, mut w.lift_s)
+    let t3 = std.sys.Clock.now()
+    let summary = opt.optimize(mut w.func, mut w.opt_s)
+    let t4 = std.sys.Clock.now()
+
+    w.name_buf.clear()
+    push_func_name(prog, id, mut w.name_buf)
+    push_func_header_bytes(mut out, w.name_buf.view_of(), va, sz, w.graph.blocks.len(), f.insns.to_u64())
+    let _es = emit.structure_and_emit(w.func, sz, names, opts, mut out, mut w.emit_s)
+    out.push_byte(10u8)
+    let t5 = std.sys.Clock.now()
+
+    timers.graph_ns = timers.graph_ns + (t1 - t0)
+    timers.decode_ns = timers.decode_ns + (t2 - t1)
+    timers.lift_ns = timers.lift_ns + (t3 - t2)
+    timers.opt_ns = timers.opt_ns + (t4 - t3)
+    timers.emit_ns = timers.emit_ns + (t5 - t4)
+    summary
+}
+
+// Per-chunk parallel result: one Worker reused across all functions in the chunk.
+pub struct ChunkResult {
+    pub ids: Vec<u64>,
+    pub summaries: Vec<ir.Summary>,
+    pub offsets: Vec<u64>,
+    pub lens: Vec<u64>,
+    pub blob: Vec<u8>,
+    pub total_len: u64,
+}
+
+@derive(Copy, Eq)
+pub struct ChunkSpan {
+    pub start: u64,
+    pub end: u64,
+}
+
+// Single-copy deterministic assembly of parallel chunk outputs:
+// eliminates 34k+ per-function Vec<u8> allocations and halves total memcpy on big-elf-musl.
+@derive(Copy, Eq)
+pub struct TextLoc {
+    pub chunk_idx: u32,
+    pub off: u32,
+    pub len: u32,
+}
+
+pub fn run_all_functions(
+    maps: [FlatMap],
+    data: [u8],
+    prog: discover.Program,
+    names: emit.NameTable,
+    abi_id: u8,
+    sched: Schedule,
+    opts: emit.EmitOptions,
+    write_text: bool,
+    jobs: u64,
+    mut out: std.bytes.Bytes,
+) -> u64 needs { std.tasks.Tasks } {
+    let nf = prog.num_functions()
+    let summaries = Vec.with_capacity<ir.Summary>(nf)
+    let unk = ir.Summary.unknown(abi_id)
+    for _i in 0u64..nf {
+        summaries.push(unk)
+    }
+    let locs = Vec.with_capacity<TextLoc>(if write_text { nf } else { 0u64 })
+    let blobs = Vec.new<Vec<u8>>()
+    if write_text {
+        let z = TextLoc { chunk_idx: 0u32, off: 0u32, len: 0u32 }
+        for _i in 0u64..nf { locs.push(z) }
+    }
+
+    let use_par = jobs != 1u64
+    let total_bytes: u64 = 0u64
+    let w = Worker.new()
+    let tmp = std.bytes.Bytes.with_capacity(4096u64)
+    let seq_blob = std.bytes.Bytes.with_capacity(if write_text { 65536u64 } else { 0u64 })
+    let nthreads: u64 = if jobs > 0u64 { jobs } else { std.tasks.Tasks.width() }
+    let n_buckets: u64 = if nthreads > 0u64 { nthreads } else { 1u64 }
+    let bucket_ids = Vec.with_capacity<u32>(nf)
+    let bucket_start = Vec.with_capacity<u64>(n_buckets)
+    let bucket_end = Vec.with_capacity<u64>(n_buckets)
+    let spans = Vec.with_capacity<ChunkSpan>(n_buckets)
+    let big_ids = Vec.new<u32>()
+    let small_ids = Vec.new<u32>()
+    let nw = sched.wave_start.len()
+    for wi in 0u64..nw {
+        let ws = sched.wave_start[wi].to_u64()
+        let wl = sched.wave_len[wi].to_u64()
+        let we = ws + wl
+        if use_par && wl >= n_buckets * 4u64 && n_buckets > 1u64 {
+            // Exactly `n_buckets` (= core count) persistent-Worker chunks per wave, with large
+            // functions (>=256 insns) interleaved round-robin across buckets for balanced load
+            // and ZERO singleton Worker.new() thrashing (fixes #84 10T regression).
+            big_ids.clear()
+            small_ids.clear()
+            let order_all = sched.order.view_of()
+            for pos in ws..we {
+                let fid = order_all[pos]
+                if prog.funcs[fid.to_u64()].insns >= 256u32 {
+                    big_ids.push(fid)
+                } else {
+                    small_ids.push(fid)
+                }
+            }
+            let nb = big_ids.len()
+            let ns = small_ids.len()
+            // Build contiguous slices per bucket using counting layout.
+            bucket_start.clear()
+            bucket_end.clear()
+            let cur: u64 = 0u64
+            for bi in 0u64..n_buckets {
+                let b_big = if nb > bi { (nb - 1u64 - bi) / n_buckets + 1u64 } else { 0u64 }
+                let b_sml = if ns > bi { (ns - 1u64 - bi) / n_buckets + 1u64 } else { 0u64 }
+                bucket_start.push(cur)
+                bucket_end.push(cur)
+                cur = cur + b_big + b_sml
+            }
+            bucket_ids.clear()
+            for _z in 0u64..wl { bucket_ids.push(0u32) }
+            let bids = bucket_ids.slice_mut(0u64, wl)
+            for i in 0u64..nb {
+                let bi = i % n_buckets
+                let p = bucket_end[bi]
+                bids[p] = big_ids[i]
+                bucket_end[bi] = p + 1u64
+            }
+            for i in 0u64..ns {
+                let bi = i % n_buckets
+                let p = bucket_end[bi]
+                bids[p] = small_ids[i]
+                bucket_end[bi] = p + 1u64
+            }
+            spans.clear()
+            for bi in 0u64..n_buckets {
+                if bucket_end[bi] > bucket_start[bi] {
+                    spans.push(ChunkSpan { start: bucket_start[bi], end: bucket_end[bi] })
+                }
+            }
+            let order_view = bucket_ids.view_of()
+            let sview = summaries.view_of()
+            let results = std.tasks.par_map_dynamic(spans.view_of(), 1u64) { sp =>
+                let lw = Worker.new()
+                let lbuf = std.bytes.Bytes.with_capacity(4096u64)
+                let cnt = sp.end - sp.start
+                let c_ids = Vec.with_capacity<u64>(cnt)
+                let c_sums = Vec.with_capacity<ir.Summary>(cnt)
+                let c_offs = Vec.with_capacity<u64>(if write_text { cnt } else { 0u64 })
+                let c_lens = Vec.with_capacity<u64>(if write_text { cnt } else { 0u64 })
+                let c_blob = std.bytes.Bytes.with_capacity(if write_text { cnt * 1024u64 } else { 0u64 })
+                let c_tot: u64 = 0u64
+                for pos in sp.start..sp.end {
+                    let id = order_view[pos].to_u64()
+                    lbuf.clear()
+                    let sum = decompile_func_raw(maps, data, prog, names, abi_id, id, sview, opts, mut lbuf, mut lw)
+                    c_ids.push(id)
+                    c_sums.push(sum)
+                    let flen = lbuf.len()
+                    c_tot = c_tot + flen
+                    if write_text {
+                        c_offs.push(c_blob.len())
+                        c_lens.push(flen)
+                        c_blob.push_bytes(lbuf.view_of())
+                    }
+                }
+                let bv = if write_text { std.bytes.Bytes.into_vec(move c_blob) } else { Vec.new<u8>() }
+                ChunkResult {
+                    ids: move c_ids,
+                    summaries: move c_sums,
+                    offsets: move c_offs,
+                    lens: move c_lens,
+                    blob: move bv,
+                    total_len: c_tot,
+                }
+            }
+            for r in move results {
+                total_bytes = total_bytes + r.total_len
+                let bidx = blobs.len().to_u32()
+                for k in 0u64..r.ids.len() {
+                    let id = r.ids[k]
+                    summaries[id] = r.summaries[k]
+                    if write_text {
+                        locs[id] = TextLoc { chunk_idx: bidx, off: r.offsets[k].to_u32(), len: r.lens[k].to_u32() }
+                    }
+                }
+                if write_text {
+                    blobs.push(move r.blob)
+                }
+            }
+        } else {
+            // Defer summary writes until the wave ends so 1T and 10T see identical wave snapshots
+            // (fixes #57 determinism diff on mutually recursive SCCs within a wave).
+            let bidx = blobs.len().to_u32()
+            seq_blob.clear()
+            let wave_ids = Vec.with_capacity<u64>(wl)
+            let wave_sums = Vec.with_capacity<ir.Summary>(wl)
+            for pos in ws..we {
+                let id = sched.order[pos].to_u64()
+                tmp.clear()
+                let sum = decompile_func_raw(maps, data, prog, names, abi_id, id, summaries.view_of(), opts, mut tmp, mut w)
+                wave_ids.push(id)
+                wave_sums.push(sum)
+                let flen = tmp.len()
+                total_bytes = total_bytes + flen
+                if write_text {
+                    locs[id] = TextLoc { chunk_idx: bidx, off: seq_blob.len().to_u32(), len: flen.to_u32() }
+                    seq_blob.push_bytes(tmp.view_of())
+                }
+            }
+            for k in 0u64..wave_ids.len() {
+                summaries[wave_ids[k]] = wave_sums[k]
+            }
+            if write_text && seq_blob.len() > 0u64 {
+                blobs.push(seq_blob.view_of().to_vec())
+            }
+        }
+    }
+
+    if write_text {
+        for id in 0u64..nf {
+            let loc = locs[id]
+            if loc.len > 0u32 {
+                let bv = blobs[loc.chunk_idx.to_u64()].view_of()
+                let s = loc.off.to_u64()
+                let e = s + loc.len.to_u64()
+                out.push_bytes(bv[s..e])
+            }
+        }
+    }
+    total_bytes
+}
+
+// Single-threaded timed variant for `bench` to measure exact per-stage CPU ns/insn.
+pub fn run_all_timed(
+    maps: [FlatMap],
+    data: [u8],
+    prog: discover.Program,
+    names: emit.NameTable,
+    abi_id: u8,
+    sched: Schedule,
+    opts: emit.EmitOptions,
+    mut timers: BenchTimers,
+) -> u64 needs { std.sys.Clock } {
+    let nf = prog.num_functions()
+    let summaries = Vec.with_capacity<ir.Summary>(nf)
+    let unk = ir.Summary.unknown(abi_id)
+    for _i in 0u64..nf { summaries.push(unk) }
+    let w = Worker.new()
+    let tmp = std.bytes.Bytes.with_capacity(4096u64)
+    let total_bytes: u64 = 0u64
+    let nw = sched.wave_start.len()
+    for wi in 0u64..nw {
+        let ws = sched.wave_start[wi].to_u64()
+        let wl = sched.wave_len[wi].to_u64()
+        for pos in ws..(ws + wl) {
+            let id = sched.order[pos].to_u64()
+            tmp.clear()
+            let sum = decompile_func_timed(maps, data, prog, names, abi_id, id, summaries.view_of(), opts, mut tmp, mut w, mut timers)
+            summaries[id] = sum
+            total_bytes = total_bytes + tmp.len()
+        }
+    }
+    total_bytes
+}
+
+// Writes `info` summary into `out`.
+pub fn emit_info(img: image.Image, prog: discover.Program, mut out: std.bytes.Bytes) {
+    out.push_str("format       ")
+    out.push_str(format_name(img))
+    out.push_str(", ")
+    out.push_str(arch_name(img))
+    out.push_str(", ABI ")
+    out.push_str(abi_name(img))
+    out.push_str("\nimage base   ")
+    core.push_hex_0x(mut out, img.image_base())
+    out.push_str("\nfile size    ")
+    out.push_u64(img.data().len())
+    out.push_str(" bytes\nsections     ")
+    out.push_u64(img.section_count())
+    out.push_str("\nimports      ")
+    out.push_u64(img.import_count())
+    out.push_str("\nexports      ")
+    out.push_u64(img.export_count())
+    out.push_str("\nsymbols      ")
+    out.push_u64(img.symbol_count())
+    out.push_str("\nfunctions    ")
+    out.push_u64(prog.num_functions())
+    out.push_str(", ")
+    out.push_u64(prog.blocks.len())
+    out.push_str(" blocks, ")
+    out.push_u64(prog.stats.instructions)
+    out.push_str(" instructions\njump tables  ")
+    out.push_u64(prog.tables.len())
+    out.push_str("\n")
+}

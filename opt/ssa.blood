@@ -1,0 +1,219 @@
+namespace opt
+
+// Braun et al. (2013) SSA construction: converts FORM_REG IR into FORM_SSA IR in place.
+// Used when a caller produces FORM_REG IR (flex/lift emits FORM_SSA directly).
+// Reuses SsaScratch across functions with zero per-insn heap allocation after warmup.
+
+pub const SSA_NONE: u32 = 0xffff_ffffu32
+pub const SSA_CLOBBERED: u32 = 0xffff_fffdu32
+pub const SSA_IN_PROGRESS: u32 = 0xffff_fffeu32
+
+pub struct SsaScratch {
+    pub cfg: ir.Cfg,
+    pub defs: Vec<u32>,          // [block * stride + reg] -> inst id
+    pub stride: u64,
+    pub fwd: Vec<u32>,
+    pub entry_vals: Vec<u32>,
+    pub clobber_vals: Vec<u32>,
+    pub written: core.RegSet,
+}
+
+pub fn SsaScratch.new() -> SsaScratch {
+    SsaScratch {
+        cfg: ir.Cfg.new(),
+        defs: Vec.new<u32>(),
+        stride: core.RREG_COUNT.to_u64(),
+        fwd: Vec.new<u32>(),
+        entry_vals: Vec.new<u32>(),
+        clobber_vals: Vec.new<u32>(),
+        written: core.RegSet.empty(),
+    }
+}
+
+fn ssa_get_entry(mut f: ir.Function, mut s: SsaScratch, reg: u32) -> u32 {
+    let ri = reg.to_u64()
+    let existing = s.entry_vals[ri]
+    if existing != core.NONE { return existing }
+    let ty = ir.reg_bits(reg)
+    let id = f.create_inst(ir.OP_ENTRY_REG, 0u8, ty, 0u32, 0u32, reg, core.SYNTHETIC_VA)
+    // Prepend to entry block (after params if any, or at head).
+    let entry = f.entry
+    let ei = entry.to_u64()
+    let head = f.blk_first[ei]
+    f.inst_block[id.to_u64()] = entry
+    if head == core.NONE {
+        f.blk_first[ei] = id
+        f.blk_last[ei] = id
+    } else {
+        f.inst_next[id.to_u64()] = head
+        f.inst_prev[head.to_u64()] = id
+        f.blk_first[ei] = id
+    }
+    s.entry_vals[ri] = id
+    id
+}
+
+fn ssa_get_clobber(mut f: ir.Function, mut s: SsaScratch, reg: u32) -> u32 {
+    let ri = reg.to_u64()
+    let existing = s.clobber_vals[ri]
+    if existing != core.NONE { return existing }
+    let ty = ir.reg_bits(reg)
+    let sub = ir.pack_sub(ir.UNDEF_CLOBBER, ir.LANE_SCALAR)
+    let id = f.create_inst(ir.OP_UNDEF, sub, ty, 0u32, 0u32, reg, core.SYNTHETIC_VA)
+    let entry = f.entry
+    let ei = entry.to_u64()
+    let head = f.blk_first[ei]
+    f.inst_block[id.to_u64()] = entry
+    if head == core.NONE {
+        f.blk_first[ei] = id
+        f.blk_last[ei] = id
+    } else {
+        f.inst_next[id.to_u64()] = head
+        f.inst_prev[head.to_u64()] = id
+        f.blk_first[ei] = id
+    }
+    s.clobber_vals[ri] = id
+    id
+}
+
+fn ssa_read_local(mut f: ir.Function, mut s: SsaScratch, blk: u32, reg: u32) -> u32 {
+    if !s.written.has(reg) {
+        return ssa_get_entry(mut f, mut s, reg)
+    }
+    let idx = blk.to_u64() * s.stride + reg.to_u64()
+    let v = s.defs[idx]
+    if v == SSA_CLOBBERED {
+        return ssa_get_clobber(mut f, mut s, reg)
+    }
+    if v != SSA_NONE && v != SSA_IN_PROGRESS {
+        return v
+    }
+    // Walk up single-pred chains, or synthesize EntryReg/Clobber on back-edge.
+    let ps = s.cfg.preds_view(blk)
+    if ps.len() == 0u64 {
+        let e = ssa_get_entry(mut f, mut s, reg)
+        s.defs[idx] = e
+        return e
+    }
+    if ps.len() == 1u64 {
+        s.defs[idx] = SSA_IN_PROGRESS
+        let val = ssa_read_local(mut f, mut s, ps[0], reg)
+        s.defs[idx] = val
+        return val
+    }
+    // Multiple predecessors: check if all already-filled preds agree.
+    s.defs[idx] = SSA_IN_PROGRESS
+    let ty = ir.reg_bits(reg)
+    let param = f.add_param(blk, ty, core.SYNTHETIC_VA)
+    s.defs[idx] = param
+    // Attach incoming values to pred edges.
+    let pe = s.cfg.pred_edges_view(blk)
+    for j in 0u64..ps.len() {
+        let pv = ssa_read_local(mut f, mut s, ps[j], reg)
+        let e = pe[j].to_u64()
+        let es = f.edge_arg_start[e].to_u64()
+        let en = f.edge_arg_len[e].to_u64()
+        let new_s = f.pool.len().to_u32()
+        for k in 0u64..en {
+            f.pool.push(f.pool[es + k])
+        }
+        f.pool.push(pv)
+        f.edge_arg_start[e] = new_s
+        f.edge_arg_len[e] = (en + 1u64).to_u32()
+    }
+    param
+}
+
+pub fn build_ssa(mut f: ir.Function, mut s: SsaScratch) {
+    if f.form == ir.FORM_SSA { return }
+    f.form = ir.FORM_SSA
+    if f.entry == core.NONE || f.num_blocks() == 0u64 { return }
+
+    s.cfg.compute(f)
+    let nb = f.num_blocks()
+    s.stride = core.RREG_COUNT.to_u64()
+    let cells = nb * s.stride
+    s.defs.clear()
+    for _i in 0u64..cells { s.defs.push(SSA_NONE) }
+    s.entry_vals.clear()
+    s.clobber_vals.clear()
+    for _r in 0u64..s.stride {
+        s.entry_vals.push(core.NONE)
+        s.clobber_vals.push(core.NONE)
+    }
+    s.written = core.RegSet.empty()
+
+    // Collect written registers.
+    for blk in s.cfg.rpo {
+        let cur = f.blk_first[blk.to_u64()]
+        loop (id: u32 = cur) {
+            if id == core.NONE { break () }
+            let ii = id.to_u64()
+            let op = f.inst_op[ii]
+            if op == ir.OP_SET_REG {
+                s.written.add(f.inst_c[ii])
+            } else if op == ir.OP_CALL || op == ir.OP_UNKNOWN {
+                let sid = f.inst_c[ii].to_u64()
+                if sid < f.site_writes.len() {
+                    s.written = core.RegSet.union(s.written, f.site_writes[sid])
+                    s.written = core.RegSet.union(s.written, f.site_clobbers[sid])
+                }
+            }
+            continue(f.inst_next[ii])
+        }
+    }
+
+    s.fwd.clear()
+    for _i in 0u64..f.num_insts() { s.fwd.push(core.NONE) }
+
+    // Fill blocks in RPO.
+    for blk in s.cfg.rpo {
+        let cur = f.blk_first[blk.to_u64()]
+        loop (id: u32 = cur) {
+            if id == core.NONE { break () }
+            let ii = id.to_u64()
+            let next = f.inst_next[ii]
+            let op = f.inst_op[ii]
+            if op == ir.OP_GET_REG {
+                let reg = f.inst_c[ii]
+                let val = ssa_read_local(mut f, mut s, blk, reg)
+                s.fwd[ii] = val
+                f.unlink_inst(id)
+            } else if op == ir.OP_SET_REG {
+                let reg = f.inst_c[ii]
+                let val = resolve(s.fwd.view_of(), f.inst_a[ii])
+                s.defs[blk.to_u64() * s.stride + reg.to_u64()] = val
+                f.unlink_inst(id)
+            } else if op == ir.OP_CALL || op == ir.OP_UNKNOWN {
+                let sid = f.inst_c[ii].to_u64()
+                if sid < f.site_writes.len() {
+                    let wr = f.site_writes[sid]
+                    let cl = f.site_clobbers[sid]
+                    for r in 0u32..core.RREG_COUNT {
+                        if wr.has(r) {
+                            let proj_op = if op == ir.OP_CALL { ir.OP_CALL_DEF } else { ir.OP_EFFECT_DEF }
+                            let p = f.create_inst(proj_op, 0u8, ir.reg_bits(r), id, 0u32, r, f.inst_va[ii])
+                            // Insert right after id.
+                            let nxt = f.inst_next[ii]
+                            f.inst_prev[p.to_u64()] = id
+                            f.inst_next[p.to_u64()] = nxt
+                            f.inst_block[p.to_u64()] = blk
+                            f.inst_next[ii] = p
+                            if nxt != core.NONE {
+                                f.inst_prev[nxt.to_u64()] = p
+                            } else {
+                                f.blk_last[blk.to_u64()] = p
+                            }
+                            s.defs[blk.to_u64() * s.stride + r.to_u64()] = p
+                        } else if cl.has(r) {
+                            s.defs[blk.to_u64() * s.stride + r.to_u64()] = SSA_CLOBBERED
+                        }
+                    }
+                }
+            }
+            continue(next)
+        }
+    }
+
+    apply_forwarding(mut f, s.fwd.view_of())
+}

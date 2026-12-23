@@ -1,0 +1,556 @@
+namespace lift
+
+// Direct-SSA register state inside the lifter: NO OP_GET_REG / OP_SET_REG emitted!
+// Maintains per-block reaching definitions in flat SoA Vec<u32> indexed by [blk * 70 + reg],
+// lazy EntryReg / undef.clobber creation, lazy CallDef/EffectDef projections, a per-block
+// low-bits GPR cache, and full multi-predecessor / loop back-edge block-param fixup!
+
+pub const DEF_NONE: u32 = 0xffff_ffffu32
+pub const DEF_CLOBBERED: u32 = 0xffff_fffdu32
+pub const DEF_PENDING_BIT: u32 = 0x8000_0000u32
+
+@derive(Copy, Eq)
+pub struct PendingParam {
+    pub blk: u32,
+    pub reg: u32,
+    pub param: u32,
+    pub param_idx: u32,
+}
+
+pub struct SsaState {
+    pub defs: Vec<u32>,          // [block * 70 + reg] -> SSA inst id (or DEF_NONE/DEF_CLOBBERED/DEF_PENDING_BIT|call)
+    pub stride: u64,
+    pub entry_vals: Vec<u32>,    // per root reg: EntryReg inst id in entry block (or NONE)
+    pub clobber_vals: Vec<u32>,  // per root reg: undef.clobber inst id in entry block (or NONE)
+    pub low_bits: [u8; 16],      // per GPR 0..15: cached low width (0 if none)
+    pub low_vals: [u32; 16],     // per GPR 0..15: cached low SSA value
+    pub pred_start: Vec<u32>,
+    pub pred_len: Vec<u32>,
+    pub preds: Vec<u32>,
+    pub pred_edges: Vec<u32>,
+    pub pending_params: Vec<PendingParam>,
+    pub blk_param_count: Vec<u32>,
+    pub ir_pred_start: Vec<u32>,
+    pub ir_pred_len: Vec<u32>,
+    pub ir_preds: Vec<u32>,
+    pub ir_pred_edges: Vec<u32>,
+    pub modified_lo: u64,        // bitmask of root regs 0..63 written in current function
+    pub written_lo: u64,         // pre-scanned bitmask of root regs 0..63 possibly written anywhere in function
+    pub cur_blk: u32,
+    pub flag_src_kind: u8,       // FC_NONE..FC_FCMP
+    pub flag_src_a: u32,
+    pub flag_src_b: u32,
+    pub flag_src_r: u32,
+    pub entry_blk: u32,
+}
+
+pub fn SsaState.new() -> SsaState {
+    let ev = Vec.with_capacity<u32>(70u64)
+    let cv = Vec.with_capacity<u32>(70u64)
+    for _i in 0u64..70u64 {
+        ev.push(core.NONE)
+        cv.push(core.NONE)
+    }
+    SsaState {
+        defs: Vec.new<u32>(),
+        stride: core.RREG_COUNT.to_u64(),
+        entry_vals: ev,
+        clobber_vals: cv,
+        low_bits: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        low_vals: [
+            core.NONE, core.NONE, core.NONE, core.NONE, core.NONE, core.NONE, core.NONE, core.NONE,
+            core.NONE, core.NONE, core.NONE, core.NONE, core.NONE, core.NONE, core.NONE, core.NONE,
+        ],
+        pred_start: Vec.new<u32>(),
+        pred_len: Vec.new<u32>(),
+        preds: Vec.new<u32>(),
+        pred_edges: Vec.new<u32>(),
+        pending_params: Vec.new<PendingParam>(),
+        blk_param_count: Vec.new<u32>(),
+        ir_pred_start: Vec.new<u32>(),
+        ir_pred_len: Vec.new<u32>(),
+        ir_preds: Vec.new<u32>(),
+        ir_pred_edges: Vec.new<u32>(),
+        modified_lo: 0u64,
+        written_lo: 0xffff_ffff_ffff_ffffu64,
+        cur_blk: 0u32,
+        flag_src_kind: FC_NONE,
+        flag_src_a: core.NONE,
+        flag_src_b: core.NONE,
+        flag_src_r: core.NONE,
+        entry_blk: 0u32,
+    }
+}
+
+@overflow(wrap)
+pub fn SsaState.ensure_block(mut s: SsaState, blk: u32) {
+    let bi = blk.to_u64()
+    let start = bi * s.stride
+    let end = start + s.stride
+    let cur = s.defs.len()
+    if cur < end {
+        for _i in cur..end {
+            s.defs.push(DEF_NONE)
+        }
+    }
+    let row = s.defs.slice_mut(start, end)
+    for x in mut row { x = DEF_NONE }
+    while s.blk_param_count.len() <= bi {
+        s.blk_param_count.push(0u32)
+    }
+    s.blk_param_count[bi] = 0u32
+}
+
+@overflow(wrap)
+pub fn SsaState.reset(mut s: SsaState, nb: u64, entry_blk: u32) {
+    s.stride = core.RREG_COUNT.to_u64()
+    let cells = nb * s.stride
+    let cur = s.defs.len()
+    let keep = if cells < cur { cells } else { cur }
+    if keep > 0u64 {
+        let dslice = s.defs.slice_mut(0u64, keep)
+        for d in mut dslice { d = DEF_NONE }
+    }
+    if cells > cur {
+        for _i in cur..cells {
+            s.defs.push(DEF_NONE)
+        }
+    }
+    let pc_len = s.blk_param_count.len()
+    let pc_keep = if nb < pc_len { nb } else { pc_len }
+    if pc_keep > 0u64 {
+        let pslice = s.blk_param_count.slice_mut(0u64, pc_keep)
+        for p in mut pslice { p = 0u32 }
+    }
+    if nb > pc_len {
+        for _bi in pc_len..nb {
+            s.blk_param_count.push(0u32)
+        }
+    }
+    s.pending_params.clear()
+    for i in 0u64..70u64 {
+        s.entry_vals[i] = core.NONE
+        s.clobber_vals[i] = core.NONE
+    }
+    s.clear_low()
+    s.modified_lo = 0u64
+    s.written_lo = 0xffff_ffff_ffff_ffffu64
+    s.cur_blk = entry_blk
+    s.entry_blk = entry_blk
+    s.flag_src_kind = FC_NONE
+    s.flag_src_a = core.NONE
+    s.flag_src_b = core.NONE
+    s.flag_src_r = core.NONE
+}
+
+@overflow(wrap)
+pub fn SsaState.clear_low(mut s: SsaState) {
+    for i in 0u64..16u64 {
+        s.low_bits[i] = 0u8
+        s.low_vals[i] = core.NONE
+    }
+}
+
+@overflow(wrap)
+pub fn SsaState.build_preds(mut s: SsaState, g: core.FuncGraph) {
+    let nb = g.blocks.len()
+    if nb == 1u64 && g.edges.len() == 0u64 {
+        s.pred_start.clear()
+        s.pred_len.clear()
+        s.preds.clear()
+        s.pred_edges.clear()
+        s.pred_start.push(0u32)
+        s.pred_len.push(0u32)
+        return
+    }
+    s.pred_start.clear()
+    s.pred_len.clear()
+    s.preds.clear()
+    s.pred_edges.clear()
+    for _i in 0u64..nb {
+        s.pred_start.push(0u32)
+        s.pred_len.push(0u32)
+    }
+    for bi in 0u64..nb {
+        let er = g.blocks[bi].edges
+        for k in 0u32..er.len {
+            let tgt = g.edges[(er.start + k).to_u64()].target.to_u64()
+            if tgt < nb {
+                s.pred_len[tgt] = s.pred_len[tgt] + 1u32
+            }
+        }
+    }
+    let total: u32 = 0u32
+    for bi in 0u64..nb {
+        s.pred_start[bi] = total
+        total = total + s.pred_len[bi]
+        s.pred_len[bi] = 0u32
+    }
+    for _j in 0u32..total {
+        s.preds.push(0u32)
+        s.pred_edges.push(0u32)
+    }
+    for bi in 0u64..nb {
+        let er = g.blocks[bi].edges
+        for k in 0u32..er.len {
+            let e = er.start + k
+            let tgt = g.edges[e.to_u64()].target.to_u64()
+            if tgt < nb {
+                let off = (s.pred_start[tgt] + s.pred_len[tgt]).to_u64()
+                s.preds[off] = bi.to_u32()
+                s.pred_edges[off] = e
+                s.pred_len[tgt] = s.pred_len[tgt] + 1u32
+            }
+        }
+    }
+}
+
+pub fn SsaState.prepend_entry(mut f: ir.Function, entry: u32, id: u32) {
+    let ei = entry.to_u64()
+    let head = f.blk_first[ei]
+    f.inst_block[id.to_u64()] = entry
+    f.inst_prev[id.to_u64()] = core.NONE
+    f.inst_next[id.to_u64()] = head
+    if head == core.NONE {
+        f.blk_first[ei] = id
+        f.blk_last[ei] = id
+    } else {
+        f.inst_prev[head.to_u64()] = id
+        f.blk_first[ei] = id
+    }
+}
+
+@overflow(wrap)
+pub fn SsaState.get_entry_reg(mut s: SsaState, mut f: ir.Function, reg: u32) -> u32 {
+    let ri = reg.to_u64()
+    let existing = s.entry_vals[ri]
+    if existing != core.NONE { return existing }
+    let ty = ir.reg_bits(reg)
+    let id = f.create_inst(ir.OP_ENTRY_REG, 0u8, ty, 0u32, 0u32, reg, core.SYNTHETIC_VA)
+    SsaState.prepend_entry(mut f, s.entry_blk, id)
+    s.entry_vals[ri] = id
+    id
+}
+
+@overflow(wrap)
+pub fn SsaState.get_clobber(mut s: SsaState, mut f: ir.Function, reg: u32) -> u32 {
+    let ri = reg.to_u64()
+    let existing = s.clobber_vals[ri]
+    if existing != core.NONE { return existing }
+    let ty = ir.reg_bits(reg)
+    let sub = ir.pack_sub(ir.UNDEF_CLOBBER, ir.LANE_SCALAR)
+    let id = f.create_inst(ir.OP_UNDEF, sub, ty, 0u32, 0u32, reg, core.SYNTHETIC_VA)
+    SsaState.prepend_entry(mut f, s.entry_blk, id)
+    s.clobber_vals[ri] = id
+    id
+}
+
+fn materialize_pending(mut f: ir.Function, call_inst: u32, reg: u32) -> u32 {
+    let ci = call_inst.to_u64()
+    let proj_op = if f.inst_op[ci] == ir.OP_CALL { ir.OP_CALL_DEF } else { ir.OP_EFFECT_DEF }
+    let ty = ir.reg_bits(reg)
+    let p = f.create_inst(proj_op, 0u8, ty, call_inst, 0u32, reg, f.inst_va[ci])
+    let blk = f.inst_block[ci]
+    let nxt = f.inst_next[ci]
+    f.inst_prev[p.to_u64()] = call_inst
+    f.inst_next[p.to_u64()] = nxt
+    f.inst_block[p.to_u64()] = blk
+    f.inst_next[ci] = p
+    if nxt != core.NONE {
+        f.inst_prev[nxt.to_u64()] = p
+    } else if blk != core.NONE {
+        f.blk_last[blk.to_u64()] = p
+    }
+    p
+}
+
+@overflow(wrap)
+pub fn SsaState.read_reg_in(mut s: SsaState, mut f: ir.Function, blk: u32, reg: u32, depth: u32) -> u32 {
+    let bi = blk.to_u64()
+    let idx = bi * s.stride + reg.to_u64()
+    if idx >= s.defs.len() {
+        return s.get_entry_reg(mut f, reg)
+    }
+    // Pre-scan fast-path: any register never written anywhere in the function holds its
+    // EntryReg (or DF=0 per P3) everywhere — zero OP_PARAMs created, zero graph walks!
+    if reg < 64u32 && ((s.written_lo >> reg.to_u64()) & 1u64) == 0u64 {
+        if reg == core.RREG_DF {
+            let z = f.create_inst(ir.OP_CONST, 0u8, ir.TY_I1, 0u32, 0u32, 0u32, core.SYNTHETIC_VA)
+            SsaState.prepend_entry(mut f, s.entry_blk, z)
+            s.entry_vals[reg.to_u64()] = z
+            return z
+        }
+        return s.get_entry_reg(mut f, reg)
+    }
+    let v = s.defs[idx]
+    if v == DEF_CLOBBERED {
+        return s.get_clobber(mut f, reg)
+    }
+    if v != DEF_NONE {
+        if (v & DEF_PENDING_BIT) != 0u32 {
+            let call_id = v & (DEF_PENDING_BIT - 1u32)
+            let p = materialize_pending(mut f, call_id, reg)
+            s.defs[idx] = p
+            return p
+        }
+        return v
+    }
+    // DF is 0 at entry (premise P3).
+    if reg == core.RREG_DF && blk == s.entry_blk {
+        let z = f.create_inst(ir.OP_CONST, 0u8, ir.TY_I1, 0u32, 0u32, 0u32, core.SYNTHETIC_VA)
+        SsaState.prepend_entry(mut f, s.entry_blk, z)
+        s.defs[idx] = z
+        return z
+    }
+    if bi >= s.pred_len.len() || depth > 64u32 {
+        return s.get_entry_reg(mut f, reg)
+    }
+    let np = s.pred_len[bi]
+    if np == 0u32 {
+        let e = s.get_entry_reg(mut f, reg)
+        s.defs[idx] = e
+        return e
+    }
+    if np == 1u32 {
+        let pred = s.preds[s.pred_start[bi].to_u64()]
+        if pred >= blk {
+            // Back-edge or not-yet-lifted predecessor: create param and wire in finalize_params!
+            let ty = ir.reg_bits(reg)
+            let pidx = s.blk_param_count[bi]
+            s.blk_param_count[bi] = pidx + 1u32
+            let param = f.add_param(blk, ty, core.SYNTHETIC_VA)
+            s.defs[idx] = param
+            s.pending_params.push(PendingParam { blk, reg, param, param_idx: pidx })
+            return param
+        }
+        let pv = s.read_reg_in(mut f, pred, reg, depth + 1u32)
+        s.defs[idx] = pv
+        return pv
+    }
+    // Multiple predecessors: check if all predecessors are already filled and agree.
+    let ps = s.pred_start[bi].to_u64()
+    let all_filled = true
+    let unique = DEF_NONE
+    let same = true
+    for k in 0u64..np.to_u64() {
+        let p = s.preds[ps + k]
+        let pv = s.defs[p.to_u64() * s.stride + reg.to_u64()]
+        if pv == DEF_NONE || (pv & DEF_PENDING_BIT) != 0u32 {
+            all_filled = false
+        } else if pv == DEF_CLOBBERED {
+            let c = s.get_clobber(mut f, reg)
+            if unique == DEF_NONE { unique = c } else if unique != c { same = false }
+        } else {
+            if unique == DEF_NONE { unique = pv } else if unique != pv { same = false }
+        }
+    }
+    if all_filled && same && unique != DEF_NONE {
+        s.defs[idx] = unique
+        return unique
+    }
+    // Create block parameter and record for edge-arg fixup in finalize_params!
+    let ty = ir.reg_bits(reg)
+    let pidx = s.blk_param_count[bi]
+    s.blk_param_count[bi] = pidx + 1u32
+    let param = f.add_param(blk, ty, core.SYNTHETIC_VA)
+    s.defs[idx] = param
+    s.pending_params.push(PendingParam { blk, reg, param, param_idx: pidx })
+    param
+}
+
+// Fast inline same-block hit path for get_reg.
+@overflow(wrap)
+pub fn SsaState.get_reg(mut s: SsaState, mut f: ir.Function, reg: u32) -> u32 {
+    let idx = s.cur_blk.to_u64() * s.stride + reg.to_u64()
+    if idx < s.defs.len() {
+        let v = s.defs[idx]
+        if v < DEF_CLOBBERED && (v & DEF_PENDING_BIT) == 0u32 {
+            return v
+        }
+    }
+    s.read_reg_in(mut f, s.cur_blk, reg, 0u32)
+}
+
+@overflow(wrap)
+pub fn SsaState.set_reg(mut s: SsaState, reg: u32, val: u32) {
+    let idx = s.cur_blk.to_u64() * s.stride + reg.to_u64()
+    if idx < s.defs.len() {
+        s.defs[idx] = val
+    }
+    if reg < 64u32 {
+        s.modified_lo = s.modified_lo | (1u64 << reg.to_u64())
+    }
+    if reg < 16u32 {
+        s.low_bits[reg.to_u64()] = 0u8
+        s.low_vals[reg.to_u64()] = core.NONE
+    }
+}
+
+@overflow(wrap)
+pub fn SsaState.apply_call_effects(mut s: SsaState, call_inst: u32, writes: core.RegSet, clobbers: core.RegSet) {
+    let base = s.cur_blk.to_u64() * s.stride
+    let pending = DEF_PENDING_BIT | call_inst
+    let combined = core.RegSet.union(writes, clobbers)
+    s.modified_lo = s.modified_lo | combined.low64()
+    for r in 0u32..core.RREG_COUNT {
+        if writes.has(r) {
+            if base + r.to_u64() < s.defs.len() {
+                s.defs[base + r.to_u64()] = pending
+            }
+            if r < 16u32 {
+                s.low_bits[r.to_u64()] = 0u8
+                s.low_vals[r.to_u64()] = core.NONE
+            }
+        } else if clobbers.has(r) {
+            if base + r.to_u64() < s.defs.len() {
+                s.defs[base + r.to_u64()] = DEF_CLOBBERED
+            }
+            if r < 16u32 {
+                s.low_bits[r.to_u64()] = 0u8
+                s.low_vals[r.to_u64()] = core.NONE
+            }
+        }
+    }
+}
+
+// Populate incoming edge arguments for EVERY block parameter created during lifting,
+// including loop back-edges and multi-predecessor merges!
+@overflow(wrap)
+pub fn SsaState.finalize_params(mut s: SsaState, mut f: ir.Function) {
+    let np_all = s.pending_params.len()
+    if np_all == 0u64 { return }
+
+    // Build IR-level predecessor lists (blocks may include synthetic switch defaults).
+    let nb = f.num_blocks()
+    s.ir_pred_start.clear()
+    s.ir_pred_len.clear()
+    s.ir_preds.clear()
+    s.ir_pred_edges.clear()
+    for _i in 0u64..nb {
+        s.ir_pred_start.push(0u32)
+        s.ir_pred_len.push(0u32)
+    }
+    for bi in 0u64..nb {
+        let er = f.term_edge_range(bi.to_u32())
+        for k in 0u32..er.len {
+            let e = er.start + k
+            let tgt = f.edge_target[e.to_u64()].to_u64()
+            if tgt < nb {
+                s.ir_pred_len[tgt] = s.ir_pred_len[tgt] + 1u32
+            }
+        }
+    }
+    let total: u32 = 0u32
+    for bi in 0u64..nb {
+        s.ir_pred_start[bi] = total
+        total = total + s.ir_pred_len[bi]
+        s.ir_pred_len[bi] = 0u32
+    }
+    for _j in 0u32..total {
+        s.ir_preds.push(0u32)
+        s.ir_pred_edges.push(0u32)
+    }
+    for bi in 0u64..nb {
+        let er = f.term_edge_range(bi.to_u32())
+        for k in 0u32..er.len {
+            let e = er.start + k
+            let tgt = f.edge_target[e.to_u64()].to_u64()
+            if tgt < nb {
+                let off = (s.ir_pred_start[tgt] + s.ir_pred_len[tgt]).to_u64()
+                s.ir_preds[off] = bi.to_u32()
+                s.ir_pred_edges[off] = e
+                s.ir_pred_len[tgt] = s.ir_pred_len[tgt] + 1u32
+            }
+        }
+    }
+
+    // Pre-allocate exact edge-arg slices ONCE per incoming edge of blocks with params!
+    // Eliminates O(P^2) quadratic f.pool copying on blocks with many live registers.
+    for bi in 0u64..nb {
+        let np = f.blk_params[bi]
+        if np == 0u32 { continue }
+        let pstart = s.ir_pred_start[bi].to_u64()
+        let plen = s.ir_pred_len[bi].to_u64()
+        for k in 0u64..plen {
+            let edge = s.ir_pred_edges[pstart + k].to_u64()
+            let cur_len = f.edge_arg_len[edge]
+            if cur_len < np {
+                let new_s = f.pool.len().to_u32()
+                let cur_s = f.edge_arg_start[edge].to_u64()
+                for j in 0u64..cur_len.to_u64() {
+                    f.pool.push(f.pool[cur_s + j])
+                }
+                for _j in cur_len..np {
+                    f.pool.push(0u32)
+                }
+                f.edge_arg_start[edge] = new_s
+                f.edge_arg_len[edge] = np
+            }
+        }
+    }
+
+    // Fill edge args directly IN PLACE in O(1) per arg!
+    // Note: ir.Function.add_param PREPENDS params, so param creation index `pp.param_idx`
+    // sits at reversed block-order position `(blk_params[bi] - 1 - pp.param_idx)`.
+    let pi: u64 = 0u64
+    while pi < s.pending_params.len() {
+        let pp = s.pending_params[pi]
+        pi = pi + 1u64
+        let bi = pp.blk.to_u64()
+        let np = f.blk_params[bi]
+        if pp.param_idx >= np { continue }
+        let slot_idx = (np - 1u32 - pp.param_idx).to_u64()
+        let pstart = s.ir_pred_start[bi].to_u64()
+        let plen = s.ir_pred_len[bi].to_u64()
+        for k in 0u64..plen {
+            let pred = s.ir_preds[pstart + k]
+            let edge = s.ir_pred_edges[pstart + k].to_u64()
+            let val = s.read_reg_in(mut f, pred, pp.reg, 0u32)
+            let es = f.edge_arg_start[edge].to_u64()
+            // Handle rare cascading param added to `bi` during read_reg_in:
+            if slot_idx < f.edge_arg_len[edge].to_u64() {
+                f.pool[es + slot_idx] = val
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn SsaState.read_loc(mut s: SsaState, mut f: ir.Function, mut gvn: GvnTable, loc: RegLoc, va: u64) -> u32 {
+    if loc.lo == 0u8 && loc.bits < 64u16 && loc.root < 16u32 {
+        let ri = loc.root.to_u64()
+        if s.low_bits[ri] == loc.bits.to_u8() && s.low_vals[ri] != core.NONE {
+            return s.low_vals[ri]
+        }
+    }
+    let root_val = s.get_reg(mut f, loc.root)
+    if loc.bits == 64u16 || loc.bits == 128u16 || loc.bits == 80u16 {
+        return root_val
+    }
+    if loc.lo == 0u8 {
+        let v = emit_trunc(mut f, mut gvn, s.cur_blk, loc.bits, root_val, va)
+        if loc.root < 16u32 {
+            s.low_bits[loc.root.to_u64()] = loc.bits.to_u8()
+            s.low_vals[loc.root.to_u64()] = v
+        }
+        return v
+    }
+    emit_extract(mut f, mut gvn, s.cur_blk, loc.bits, root_val, loc.lo.to_u32(), va)
+}
+
+@overflow(wrap)
+pub fn SsaState.write_loc(mut s: SsaState, mut f: ir.Function, mut gvn: GvnTable, loc: RegLoc, val: u32, va: u64) {
+    let new_root = if loc.bits == 64u16 || loc.bits == 128u16 {
+        val
+    } else if loc.bits == 32u16 {
+        emit_zext(mut f, mut gvn, s.cur_blk, ir.TY_I64, val, va)
+    } else {
+        let cur = s.get_reg(mut f, loc.root)
+        emit_insert(mut f, mut gvn, s.cur_blk, cur, val, loc.lo.to_u32(), va)
+    }
+    s.set_reg(loc.root, new_root)
+    if loc.lo == 0u8 && loc.bits < 64u16 && loc.root < 16u32 {
+        s.low_bits[loc.root.to_u64()] = loc.bits.to_u8()
+        s.low_vals[loc.root.to_u64()] = val
+    }
+}

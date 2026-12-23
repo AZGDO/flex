@@ -1,0 +1,567 @@
+namespace discover
+
+// "No address" in tables of RVAs.
+pub const NONE: u32 = core.NONE
+
+// Executable bytes must lie below image base + RVA_LIMIT: the top bit tags imports.
+pub const RVA_LIMIT: u64 = 1u64 << 31u64
+
+// Marks a weak entry that more than one function jumps to.
+pub const MANY: u32 = 0xffff_fffeu32
+
+// One file-backed executable range, stored as RVA offset + offset into backing bytes.
+@derive(Copy, Eq)
+pub struct ExecRange {
+    pub rva: u32,
+    pub len: u32,
+    pub file_off: u64,
+}
+
+pub fn ExecRange.end(r: ExecRange) -> u32 {
+    r.rva + r.len
+}
+
+// The executable address space of an image, addressed by u32 RVA.
+pub struct CodeSpace {
+    pub base: u64,
+    pub ranges: Vec<ExecRange>,
+    pub lo: u32,
+    pub hi: u32,
+    pub dropped: u64,
+}
+
+pub fn CodeSpace.empty(base: u64) -> CodeSpace {
+    CodeSpace {
+        base,
+        ranges: Vec.new<ExecRange>(),
+        lo: 0u32,
+        hi: 0u32,
+        dropped: 0u64,
+    }
+}
+
+pub fn CodeSpace.from_ranges(base: u64, move ranges: Vec<ExecRange>, dropped: u64) -> CodeSpace {
+    let n = ranges.len()
+    for i in 1u64..n {
+        let cur = ranges[i]
+        loop (j: u64 = i) {
+            if j == 0u64 || ranges[j - 1u64].rva <= cur.rva {
+                ranges[j] = cur
+                break ()
+            }
+            ranges[j] = ranges[j - 1u64]
+            continue(j - 1u64)
+        }
+    }
+    let lo = if n == 0u64 { 0u32 } else { ranges[0u64].rva }
+    let hi = if n == 0u64 { 0u32 } else { ranges[n - 1u64].end() }
+    CodeSpace { base, ranges: move ranges, lo, hi, dropped }
+}
+
+pub fn CodeSpace.va(s: CodeSpace, rva: u32) -> u64 {
+    s.base + rva.to_u64()
+}
+
+pub fn CodeSpace.rva(s: CodeSpace, va: u64) -> Option<u32> {
+    if va < s.base { return .None }
+    let off = va - s.base
+    if off < RVA_LIMIT { .Some(off.to_u32()) } else { .None }
+}
+
+pub fn CodeSpace.range_index(s: CodeSpace, rva: u32) -> Option<u64> {
+    let n = s.ranges.len()
+    if n == 0u64 { return .None }
+    let after = loop (lo: u64 = 0u64, hi: u64 = n) {
+        if lo >= hi { break lo }
+        let mid = lo + ((hi - lo) >> 1u64)
+        if s.ranges[mid].rva <= rva {
+            continue(mid + 1u64, hi)
+        } else {
+            continue(lo, mid)
+        }
+    }
+    if after == 0u64 { return .None }
+    let idx = after - 1u64
+    if rva < s.ranges[idx].end() { .Some(idx) } else { .None }
+}
+
+pub fn CodeSpace.is_code(s: CodeSpace, rva: u32) -> bool {
+    if rva < s.lo || rva >= s.hi { return false }
+    s.range_index(rva) is .Some(_)
+}
+
+pub fn CodeSpace.code_rva(s: CodeSpace, va: u64) -> Option<u32> {
+    let .Some(r) = s.rva(va) else { return .None }
+    if s.is_code(r) { .Some(r) } else { .None }
+}
+
+pub fn CodeSpace.total_bytes(s: CodeSpace) -> u64 {
+    let acc: u64 = 0u64
+    for r in s.ranges {
+        acc = acc + r.len.to_u64()
+    }
+    acc
+}
+
+pub fn CodeSpace.slice_from(s: CodeSpace, image_bytes: [u8], rva: u32) -> [u8] {
+    let .Some(idx) = s.range_index(rva) else { return image_bytes[0u64..0u64] }
+    let r = s.ranges[idx]
+    let off = (rva - r.rva).to_u64()
+    let start = r.file_off + off
+    let end = r.file_off + r.len.to_u64()
+    if start >= end || end > image_bytes.len() {
+        return image_bytes[0u64..0u64]
+    }
+    image_bytes[start..end]
+}
+
+fn low_mask(bits: u32) -> u64 {
+    if bits >= 64u32 {
+        0xffff_ffff_ffff_ffffu64
+    } else {
+        (1u64 << bits.to_u64()) - 1u64
+    }
+}
+
+// Dense bitmap over the RVA span [lo, lo + len). Out-of-range reads are false.
+pub struct Bits {
+    pub lo: u32,
+    pub len: u32,
+    pub words: Vec<u64>,
+}
+
+pub fn Bits.new(lo: u32, hi: u32) -> Bits {
+    let len = if hi > lo { hi - lo } else { 0u32 }
+    let nwords = (len.to_u64() + 63u64) >> 6u64
+    let words = Vec.with_capacity<u64>(nwords)
+    for _i in 0u64..nwords {
+        words.push(0u64)
+    }
+    Bits { lo, len, words: move words }
+}
+
+pub fn Bits.for_space(space: CodeSpace) -> Bits {
+    Bits.new(space.lo, space.hi)
+}
+
+pub fn Bits.clone_bits(b: Bits) -> Bits {
+    let words = Vec.with_capacity<u64>(b.words.len())
+    for w in b.words {
+        words.push(w)
+    }
+    Bits { lo: b.lo, len: b.len, words: move words }
+}
+
+@overflow(wrap)
+pub fn Bits.clear_all(mut b: Bits) {
+    let n = b.words.len()
+    let s = b.words.slice_mut(0u64, n)
+    for i in 0u64..n {
+        s[i] = 0u64
+    }
+}
+
+@overflow(wrap)
+fn Bits.clamp_off(b: Bits, v: u32) -> u64 {
+    if v <= b.lo {
+        0u64
+    } else if v - b.lo >= b.len {
+        b.len.to_u64()
+    } else {
+        (v - b.lo).to_u64()
+    }
+}
+
+@overflow(wrap)
+pub fn Bits.get(b: Bits, rva: u32) -> bool {
+    if rva < b.lo { return false }
+    let off = rva - b.lo
+    if off >= b.len { return false }
+    let i = off.to_u64()
+    ((b.words[i >> 6u64] >> (i & 63u64)) & 1u64) != 0u64
+}
+
+@overflow(wrap)
+pub fn Bits.set(mut b: Bits, rva: u32) {
+    if rva < b.lo { return }
+    let off = rva - b.lo
+    if off >= b.len { return }
+    let i = off.to_u64()
+    let w = i >> 6u64
+    b.words[w] = b.words[w] | (1u64 << (i & 63u64))
+}
+
+@overflow(wrap)
+pub fn Bits.clear(mut b: Bits, rva: u32) {
+    if rva < b.lo { return }
+    let off = rva - b.lo
+    if off >= b.len { return }
+    let i = off.to_u64()
+    let w = i >> 6u64
+    b.words[w] = b.words[w] & (0xffff_ffff_ffff_ffffu64 ^ (1u64 << (i & 63u64)))
+}
+
+@overflow(wrap)
+pub fn Bits.set_range(mut b: Bits, from: u32, to: u32) {
+    let a = b.clamp_off(from)
+    let c = b.clamp_off(to)
+    if a >= c { return }
+    let first = a >> 6u64
+    let last = (c - 1u64) >> 6u64
+    let s = b.words.slice_mut(0u64, b.words.len())
+    for w in first..=last {
+        let lo_b = if w == first { (a & 63u64).to_u32() } else { 0u32 }
+        let hi_b = if w == last { ((c - 1u64) & 63u64).to_u32() + 1u32 } else { 64u32 }
+        let mask = low_mask(hi_b) & (0xffff_ffff_ffff_ffffu64 ^ low_mask(lo_b))
+        s[w] = s[w] | mask
+    }
+}
+
+@overflow(wrap)
+pub fn Bits.clear_range(mut b: Bits, from: u32, to: u32) {
+    let a = b.clamp_off(from)
+    let c = b.clamp_off(to)
+    if a >= c { return }
+    let first = a >> 6u64
+    let last = (c - 1u64) >> 6u64
+    let s = b.words.slice_mut(0u64, b.words.len())
+    for w in first..=last {
+        let lo_b = if w == first { (a & 63u64).to_u32() } else { 0u32 }
+        let hi_b = if w == last { ((c - 1u64) & 63u64).to_u32() + 1u32 } else { 64u32 }
+        let mask = low_mask(hi_b) & (0xffff_ffff_ffff_ffffu64 ^ low_mask(lo_b))
+        s[w] = s[w] & (0xffff_ffff_ffff_ffffu64 ^ mask)
+    }
+}
+
+@overflow(wrap)
+pub fn Bits.next_set(b: Bits, from: u32, to: u32) -> u32 {
+    let a = b.clamp_off(from)
+    let c = b.clamp_off(to)
+    if a >= c { return NONE }
+    let first = a >> 6u64
+    let last = (c - 1u64) >> 6u64
+    let ws = b.words.view_of()
+    for w in first..=last {
+        let lo_b = if w == first { (a & 63u64).to_u32() } else { 0u32 }
+        let hi_b = if w == last { ((c - 1u64) & 63u64).to_u32() + 1u32 } else { 64u32 }
+        let mask = low_mask(hi_b) & (0xffff_ffff_ffff_ffffu64 ^ low_mask(lo_b))
+        let hit = ws[w] & mask
+        if hit != 0u64 {
+            return b.lo + (w << 6u64).to_u32() + hit.trailing_zeros().to_u32()
+        }
+    }
+    NONE
+}
+
+@overflow(wrap)
+pub fn Bits.next_clear(b: Bits, from: u32, to: u32) -> u32 {
+    let a = b.clamp_off(from)
+    let c = b.clamp_off(to)
+    if a >= c { return NONE }
+    let first = a >> 6u64
+    let last = (c - 1u64) >> 6u64
+    let ws = b.words.view_of()
+    for w in first..=last {
+        let lo_b = if w == first { (a & 63u64).to_u32() } else { 0u32 }
+        let hi_b = if w == last { ((c - 1u64) & 63u64).to_u32() + 1u32 } else { 64u32 }
+        let mask = low_mask(hi_b) & (0xffff_ffff_ffff_ffffu64 ^ low_mask(lo_b))
+        let hit = (0xffff_ffff_ffff_ffffu64 ^ ws[w]) & mask
+        if hit != 0u64 {
+            return b.lo + (w << 6u64).to_u32() + hit.trailing_zeros().to_u32()
+        }
+    }
+    NONE
+}
+
+pub fn Bits.any(b: Bits, from: u32, to: u32) -> bool {
+    b.next_set(from, to) != NONE
+}
+
+pub fn Bits.count(b: Bits) -> u64 {
+    let acc: u64 = 0u64
+    for w in b.words {
+        acc = acc + w.popcount()
+    }
+    acc
+}
+
+pub fn Bits.claim(mut b: Bits, from: u32, to: u32, mut twice: Bits) -> bool {
+    let a = b.clamp_off(from)
+    let c = b.clamp_off(to)
+    if a >= c { return false }
+    let ov = false
+    let first = a >> 6u64
+    let last = (c - 1u64) >> 6u64
+    for w in first..=last {
+        let lo_b = if w == first { (a & 63u64).to_u32() } else { 0u32 }
+        let hi_b = if w == last { ((c - 1u64) & 63u64).to_u32() + 1u32 } else { 64u32 }
+        let mask = low_mask(hi_b) & (0xffff_ffff_ffff_ffffu64 ^ low_mask(lo_b))
+        let before = b.words[w]
+        b.words[w] = before | mask
+        let hit = before & mask
+        if hit != 0u64 {
+            twice.words[w] = twice.words[w] | hit
+            ov = true
+        }
+    }
+    ov
+}
+
+const PAGE_SHIFT: u32 = 12u32
+const PAGE_WORDS: u64 = 64u64
+const PAGE_MASK: u32 = 0xfffu32
+
+// Sparse paged bitmap for one worker's current function.
+pub struct PagedBits {
+    pub lo: u32,
+    pub len: u32,
+    table: Vec<u32>,
+    pages: Vec<u64>,
+    used: Vec<u32>,
+}
+
+pub fn PagedBits.new(lo: u32, hi: u32) -> PagedBits {
+    let len = if hi > lo { hi - lo } else { 0u32 }
+    let npages = (len >> PAGE_SHIFT).to_u64() + 1u64
+    let table = Vec.with_capacity<u32>(npages)
+    for _i in 0u64..npages {
+        table.push(NONE)
+    }
+    PagedBits { lo, len, table: move table, pages: Vec.new<u64>(), used: Vec.new<u32>() }
+}
+
+pub fn PagedBits.for_space(space: CodeSpace) -> PagedBits {
+    PagedBits.new(space.lo, space.hi)
+}
+
+@overflow(wrap)
+pub fn PagedBits.reset(mut p: PagedBits) {
+    let nu = p.used.len()
+    if nu == 0u64 { return }
+    let uv = p.used.view_of()
+    let ts = p.table.slice_mut(0u64, p.table.len())
+    let ps = p.pages.slice_mut(0u64, p.pages.len())
+    for i in 0u64..nu {
+        let pi = uv[i].to_u64()
+        let slot = ts[pi]
+        ts[pi] = NONE
+        let base = slot.to_u64() * PAGE_WORDS
+        for k in 0u64..PAGE_WORDS {
+            ps[base + k] = 0u64
+        }
+    }
+    p.used.clear()
+}
+
+pub fn PagedBits.used_pages(p: PagedBits) -> u64 {
+    p.used.len()
+}
+
+pub fn PagedBits.allocated_pages(p: PagedBits) -> u64 {
+    p.pages.len() / PAGE_WORDS
+}
+
+fn PagedBits.ensure_page(mut p: PagedBits, bit: u32) -> u64 {
+    let page_num = bit >> PAGE_SHIFT
+    let pi = page_num.to_u64()
+    let slot = p.table[pi]
+    if slot == NONE {
+        let new_slot = p.used.len().to_u32()
+        p.table[pi] = new_slot
+        let need = (new_slot.to_u64() + 1u64) * PAGE_WORDS
+        while p.pages.len() < need {
+            p.pages.push(0u64)
+        }
+        p.used.push(page_num)
+        new_slot.to_u64() * PAGE_WORDS
+    } else {
+        slot.to_u64() * PAGE_WORDS
+    }
+}
+
+pub fn PagedBits.get(p: PagedBits, rva: u32) -> bool {
+    if rva < p.lo { return false }
+    let bit = rva - p.lo
+    if bit >= p.len { return false }
+    let slot = p.table[(bit >> PAGE_SHIFT).to_u64()]
+    if slot == NONE { return false }
+    let in_page = (bit & PAGE_MASK).to_u64()
+    let base = slot.to_u64() * PAGE_WORDS
+    ((p.pages[base + (in_page >> 6u64)] >> (in_page & 63u64)) & 1u64) != 0u64
+}
+
+pub fn PagedBits.set(mut p: PagedBits, rva: u32) {
+    if rva < p.lo { return }
+    let bit = rva - p.lo
+    if bit >= p.len { return }
+    let base = p.ensure_page(bit)
+    let in_page = (bit & PAGE_MASK).to_u64()
+    let idx = base + (in_page >> 6u64)
+    p.pages[idx] = p.pages[idx] | (1u64 << (in_page & 63u64))
+}
+
+pub fn PagedBits.set_range(mut p: PagedBits, from: u32, to: u32) {
+    if from >= to { return }
+    let lo_bit = if from <= p.lo { 0u32 } else { from - p.lo }
+    let hi_bit = if to <= p.lo { 0u32 } else if to - p.lo >= p.len { p.len } else { to - p.lo }
+    loop (bit: u32 = lo_bit) {
+        if bit >= hi_bit { break () }
+        let page_end = ((bit >> PAGE_SHIFT) + 1u32) << PAGE_SHIFT
+        let stop = if hi_bit < page_end { hi_bit } else { page_end }
+        let pbase = bit & (0xffff_ffffu32 ^ PAGE_MASK)
+        let base = p.ensure_page(bit)
+        let a = (bit - pbase).to_u64()
+        let c = (stop - pbase).to_u64()
+        let first = a >> 6u64
+        let last = (c - 1u64) >> 6u64
+        for w in first..=last {
+            let lo_b = if w == first { (a & 63u64).to_u32() } else { 0u32 }
+            let hi_b = if w == last { ((c - 1u64) & 63u64).to_u32() + 1u32 } else { 64u32 }
+            let mask = low_mask(hi_b) & (0xffff_ffff_ffff_ffffu64 ^ low_mask(lo_b))
+            let idx = base + w
+            p.pages[idx] = p.pages[idx] | mask
+        }
+        continue(stop)
+    }
+}
+
+pub fn PagedBits.next_set(p: PagedBits, from: u32, to: u32) -> u32 {
+    if from >= to { return NONE }
+    let lo_bit = if from <= p.lo { 0u32 } else { from - p.lo }
+    let hi_bit = if to <= p.lo { 0u32 } else if to - p.lo >= p.len { p.len } else { to - p.lo }
+    loop (bit: u32 = lo_bit) {
+        if bit >= hi_bit { break NONE }
+        let page_end = ((bit >> PAGE_SHIFT) + 1u32) << PAGE_SHIFT
+        let stop = if hi_bit < page_end { hi_bit } else { page_end }
+        let slot = p.table[(bit >> PAGE_SHIFT).to_u64()]
+        if slot != NONE {
+            let pbase = bit & (0xffff_ffffu32 ^ PAGE_MASK)
+            let base = slot.to_u64() * PAGE_WORDS
+            let a = (bit - pbase).to_u64()
+            let c = (stop - pbase).to_u64()
+            let first = a >> 6u64
+            let last = (c - 1u64) >> 6u64
+            for w in first..=last {
+                let lo_b = if w == first { (a & 63u64).to_u32() } else { 0u32 }
+                let hi_b = if w == last { ((c - 1u64) & 63u64).to_u32() + 1u32 } else { 64u32 }
+                let mask = low_mask(hi_b) & (0xffff_ffff_ffff_ffffu64 ^ low_mask(lo_b))
+                let hit = p.pages[base + w] & mask
+                if hit != 0u64 {
+                    return p.lo + pbase + (w << 6u64).to_u32() + hit.trailing_zeros().to_u32()
+                }
+            }
+        }
+        continue(stop)
+    }
+}
+
+@overflow(wrap)
+pub fn PagedBits.next_clear(p: PagedBits, from: u32, to: u32) -> u32 {
+    if from >= to { return NONE }
+    let lo_bit = if from <= p.lo { 0u32 } else { from - p.lo }
+    let hi_bit = if to <= p.lo { 0u32 } else if to - p.lo >= p.len { p.len } else { to - p.lo }
+    loop (bit: u32 = lo_bit) {
+        if bit >= hi_bit { break NONE }
+        let page_end = ((bit >> PAGE_SHIFT) + 1u32) << PAGE_SHIFT
+        let stop = if hi_bit < page_end { hi_bit } else { page_end }
+        let slot = p.table[(bit >> PAGE_SHIFT).to_u64()]
+        if slot == NONE {
+            return p.lo + bit
+        }
+        let pbase = bit & (0xffff_ffffu32 ^ PAGE_MASK)
+        let base = slot.to_u64() * PAGE_WORDS
+        let a = (bit - pbase).to_u64()
+        let c = (stop - pbase).to_u64()
+        let first = a >> 6u64
+        let last = (c - 1u64) >> 6u64
+        for w in first..=last {
+            let lo_b = if w == first { (a & 63u64).to_u32() } else { 0u32 }
+            let hi_b = if w == last { ((c - 1u64) & 63u64).to_u32() + 1u32 } else { 64u32 }
+            let mask = low_mask(hi_b) & (0xffff_ffff_ffff_ffffu64 ^ low_mask(lo_b))
+            let hit = (0xffff_ffff_ffff_ffffu64 ^ p.pages[base + w]) & mask
+            if hit != 0u64 {
+                return p.lo + pbase + (w << 6u64).to_u32() + hit.trailing_zeros().to_u32()
+            }
+        }
+        continue(stop)
+    }
+}
+
+// Sort and merge overlapping/touching (start, end) ranges in place.
+// Packed u64 = (start << 32) | end for fast std.slice.sort_u64.
+pub fn normalize_ranges(mut ranges: Vec<(u32, u32)>) {
+    let n = ranges.len()
+    if n <= 1u64 { return }
+    let packed = Vec.with_capacity<u64>(n)
+    for r in ranges {
+        packed.push((r.0.to_u64() << 32u64) | r.1.to_u64())
+    }
+    std.slice.sort_u64(mut packed.slice_mut(0u64, n))
+    ranges.clear()
+    let cur_s = (packed[0u64] >> 32u64).to_u32()
+    let cur_e = (packed[0u64] & 0xffff_ffffu64).to_u32()
+    for i in 1u64..n {
+        let s = (packed[i] >> 32u64).to_u32()
+        let e = (packed[i] & 0xffff_ffffu64).to_u32()
+        if s <= cur_e {
+            if e > cur_e {
+                cur_e = e
+            }
+        } else {
+            ranges.push((cur_s, cur_e))
+            cur_s = s
+            cur_e = e
+        }
+    }
+    ranges.push((cur_s, cur_e))
+}
+
+pub fn range_containing(ranges: [(u32, u32)], rva: u32) -> Option<(u32, u32)> {
+    let n = ranges.len()
+    if n == 0u64 { return .None }
+    let idx = loop (lo: u64 = 0u64, hi: u64 = n) {
+        if lo >= hi { break lo }
+        let mid = lo + ((hi - lo) >> 1u64)
+        if ranges[mid].1 <= rva {
+            continue(mid + 1u64, hi)
+        } else {
+            continue(lo, mid)
+        }
+    }
+    if idx < n && ranges[idx].0 <= rva {
+        .Some(ranges[idx])
+    } else {
+        .None
+    }
+}
+
+pub fn sort_dedup_u32(mut v: Vec<u32>) {
+    let n = v.len()
+    if n <= 1u64 { return }
+    std.slice.sort_u32(mut v.slice_mut(0u64, n))
+    let w: u64 = 1u64
+    for i in 1u64..n {
+        if v[i] != v[w - 1u64] {
+            v[w] = v[i]
+            w = w + 1u64
+        }
+    }
+    v.truncate(w)
+}
+
+pub fn contains_u32_sorted(v: [u32], key: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = v.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let x = v[mid]
+        if x == key {
+            return true
+        } else if x < key {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}

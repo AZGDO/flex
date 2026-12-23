@@ -1,0 +1,155 @@
+namespace structure
+
+// Exact port of fast-decomp's crates/fd-structure/src/prune.rs
+// Removes copies of exit tails laid out after a node that cannot complete.
+
+fn prune_run(g: Graph, mut out: Regions, mut s: StructureScratch) -> u32 {
+    s.broken.reset(out.num_nodes())
+    let nb = g.num_blocks()
+    for bi in 0u64..nb {
+        if !g.live[bi] { continue }
+        let fe = g.first_edge[bi]
+        let ne = g.num_edges[bi]
+        for k in 0u32..ne {
+            let e = (fe + k).to_u64()
+            match out.transfers[e] {
+                .Break { node } => s.broken.insert(node),
+                .Unset => {}
+                .Next => {}
+                .Continue { .. } => {}
+                .Goto => {}
+                .Operand => {}
+            }
+        }
+    }
+    prune_body(g, out.root, mut out, mut s)
+}
+
+fn prune_body(g: Graph, first: u32, mut out: Regions, mut s: StructureScratch) -> u32 {
+    loop (at: u32 = first, prev: u32 = NONE, removed: u32 = 0u32) {
+        if at == NONE { break removed }
+        let node = at
+        let next = out.next[node.to_u64()]
+        let r_inner = prune_inner(g, node, mut out, mut s)
+        if prev != NONE && !prune_completes(g, prev, out, mut s) && prune_all_copies(node, out) {
+            out.next[prev.to_u64()] = next
+            continue(next, prev, removed + r_inner + 1u32)
+        }
+        continue(next, node, removed + r_inner)
+    }
+}
+
+fn prune_inner(g: Graph, node: u32, mut out: Regions, mut s: StructureScratch) -> u32 {
+    match out.nodes[node.to_u64()] {
+        .Block { .. } => 0u32,
+        .If { then_body, else_body, .. } => {
+            let r0 = prune_body(g, then_body, mut out, mut s)
+            let r1 = prune_body(g, else_body, mut out, mut s)
+            r0 + r1
+        }
+        .Loop { body, .. } => prune_body(g, body, mut out, mut s),
+        .Switch { first_case, num_cases, .. } => {
+            let fc = first_case.to_u64()
+            let nc = num_cases.to_u64()
+            loop (k: u64 = 0u64, sum: u32 = 0u32) {
+                if k >= nc { break sum }
+                let b = out.cases[fc + k].body
+                let r = prune_body(g, b, mut out, mut s)
+                continue(k + 1u64, sum + r)
+            }
+        }
+    }
+}
+
+fn prune_all_copies(node: u32, out: Regions) -> bool {
+    if !out.is_copy(node) { return false }
+    match out.nodes[node.to_u64()] {
+        .Block { .. } => true,
+        .If { then_body, else_body, .. } => {
+            prune_body_all_copies(then_body, out) && prune_body_all_copies(else_body, out)
+        }
+        .Loop { .. } => false,
+        .Switch { .. } => false,
+    }
+}
+
+fn prune_body_all_copies(first: u32, out: Regions) -> bool {
+    loop (at: u32 = first) {
+        if at == NONE { break true }
+        if !prune_all_copies(at, out) { break false }
+        continue(out.next[at.to_u64()])
+    }
+}
+
+fn prune_body_completes(g: Graph, first: u32, out: Regions, mut s: StructureScratch) -> bool {
+    if first == NONE { return true }
+    let last = loop (cur: u32 = first) {
+        let nxt = out.next[cur.to_u64()]
+        if nxt == NONE { break cur }
+        continue(nxt)
+    }
+    prune_completes(g, last, out, mut s)
+}
+
+fn prune_completes(g: Graph, node: u32, out: Regions, mut s: StructureScratch) -> bool {
+    match out.nodes[node.to_u64()] {
+        .Block { block } => {
+            let bi = block.to_u64()
+            let tk = g.term[bi]
+            if tk == TERM_JUMP {
+                if g.num_edges[bi] == 1u32 {
+                    out.transfers[g.first_edge[bi].to_u64()] == Transfer.Next
+                } else {
+                    true
+                }
+            } else if is_exit_term(tk) {
+                false
+            } else {
+                true
+            }
+        }
+        .If { cond, then_body, else_body, .. } => {
+            let arm0 = false
+            let arm1 = false
+            let base = s.exits.len()
+            out.fill_cond_exits(g, cond, mut s.exits)
+            let elen = s.exits.len()
+            for i in base..elen {
+                let entry = s.exits[i]
+                let is_nxt = out.transfers[entry.edge.to_u64()] == Transfer.Next
+                match entry.exit {
+                    .Then => { if then_body != NONE || is_nxt { arm0 = true } }
+                    .Else => { if else_body != NONE || is_nxt { arm1 = true } }
+                    .Operand { .. } => {}
+                }
+            }
+            s.exits.truncate(base)
+            let ok0 = arm0 && (then_body == NONE || prune_body_completes(g, then_body, out, mut s))
+            let ok1 = arm1 && (else_body == NONE || prune_body_completes(g, else_body, out, mut s))
+            ok0 || ok1
+        }
+        .Loop { .. } => s.broken.contains(node),
+        .Switch { first_case, num_cases, .. } => {
+            if s.broken.contains(node) { return true }
+            let fc = first_case.to_u64()
+            let nc = num_cases.to_u64()
+            loop (k: u64 = 0u64) {
+                if k >= nc { break false }
+                let c = out.cases[fc + k]
+                let leaves = if c.body != NONE {
+                    !c.falls_through && prune_body_completes(g, c.body, out, mut s)
+                } else {
+                    let ce = c.num_edges.to_u64()
+                    loop (j: u64 = 0u64) {
+                        if j >= ce { break false }
+                        let e = out.case_edges[c.first_edge.to_u64() + j]
+                        if out.transfers[e.to_u64()] == Transfer.Next { break true }
+                        continue(j + 1u64)
+                    }
+                }
+                if leaves { break true }
+                continue(k + 1u64)
+            }
+        }
+    }
+}

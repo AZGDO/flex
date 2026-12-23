@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/flex-blades.png" alt="FLEX spelled out in brushed-steel snap-off stationery-knife blades" width="840">
+  <img src="docs/assets/flex-blades.png" alt="FLEX spelled out in brushed-steel snap-off stationery-knife blades" width="840">
 </p>
 
 <h1 align="center">flex</h1>
@@ -25,7 +25,6 @@
 
 Rather than wrapping external disassembler or parsing libraries, `flex` ships a self-contained **10-package acyclic Blood workspace** compiling down to a single **1.61 MiB** native executable (`1,690,049 B`, `blood build cli.main --release --opt 3 --lto full`). It started as a Blood rewrite of [fast-decomp](https://github.com/DimitriFourny/fast-decomp), which is also used as the accuracy golden reference.
 
-> **Repository scope note:** This repository hosts the published GitHub Pages site (`index.html`, `styles.css`, `app.js`, assets) and technical documentation/benchmark record.
 
 ---
 

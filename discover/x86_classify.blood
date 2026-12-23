@@ -1,0 +1,361 @@
+namespace discover
+
+// x86-64 helper predicates over core.Insn and raw bytes.
+// Mirrors the non-iced-x86 parts of crates/fd-discover/src/x86.rs.
+
+pub fn is_function_fill(before: u8) -> bool {
+    before == 0xccu8
+}
+
+pub fn is_hotpatch_nop(bytes: [u8]) -> bool {
+    bytes.len() >= 2u64 && bytes[0u64] == 0x66u8 && bytes[1u64] == 0x90u8
+}
+
+// Whether a call preserves GPR `number` (0=rax..15=r15) under the ABI (premise P1).
+pub fn call_preserves(number: u8, win64: bool) -> bool {
+    if number == 3u8 || number == 4u8 || number == 5u8 || (number >= 12u8 && number <= 15u8) {
+        return true
+    }
+    win64 && (number == 6u8 || number == 7u8)
+}
+
+// Scans bytes[from..to] for `FF 25 disp32` (`jmp qword ptr [rip+disp32]`),
+// plus optional preceding `endbr64` (`F3 0F 1E FA`).
+// Appends (offset, slot_va) pairs to `out`.
+@overflow(wrap)
+pub fn scan_slot_jumps(bytes: [u8], va: u64, from: u64, to: u64, mut out: Vec<(u64, u64)>) {
+    let n = bytes.len()
+    if n < 6u64 { return }
+    let limit = n - 5u64
+    let end = if to < limit { to } else { limit }
+    let at = from
+    while at < end {
+        if bytes[at] == 0xffu8 && bytes[at + 1u64] == 0x25u8 {
+            let disp = std.bytes.load_i32_le(bytes, at + 2u64)
+            let slot = va + at + 6u64 + std.i64.cast_unsigned(disp.to_i64())
+            out.push((at, slot))
+            if at >= 4u64
+                && bytes[at - 4u64] == 0xf3u8
+                && bytes[at - 3u64] == 0x0fu8
+                && bytes[at - 2u64] == 0x1eu8
+                && bytes[at - 1u64] == 0xfau8
+            {
+                out.push((at - 4u64, slot))
+            }
+        }
+        at = at + 1u64
+    }
+}
+
+// Fast raw-byte padding length (trap fill 0xCC, zero runs 0x00, 0x90 nop,
+// common multi-byte nop forms, 0x0F 0x0B ud2).
+// Returns 0 when not padding.
+pub fn padding_len_raw(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    if n == 0u64 { return 0u64 }
+    let b0 = bytes[0u64]
+    if b0 == 0xccu8 || b0 == 0x00u8 {
+        let i: u64 = 1u64
+        while i < n && bytes[i] == b0 {
+            i = i + 1u64
+        }
+        return i
+    }
+    if b0 == 0x90u8 { return 1u64 }
+    // Common 66-prefixed nop runs: 66 90, 66 66 90, ...
+    if b0 == 0x66u8 {
+        let p: u64 = 1u64
+        while p < n && p < 14u64 && bytes[p] == 0x66u8 {
+            p = p + 1u64
+        }
+        if p < n && bytes[p] == 0x90u8 {
+            return p + 1u64
+        }
+        if p + 1u64 < n && bytes[p] == 0x0fu8 && bytes[p + 1u64] == 0x1fu8 {
+            // Skip past ModRM/SIB/disp of multi-byte nop using standard x86 encoding length.
+            let m = nop_0f1f_len(bytes, p + 2u64)
+            if m > 0u64 { return m }
+        }
+        return 0u64
+    }
+    // 0F 1F ... (multi-byte nop)
+    if b0 == 0x0fu8 && n >= 2u64 {
+        let b1 = bytes[1u64]
+        if b1 == 0x1fu8 {
+            return nop_0f1f_len(bytes, 2u64)
+        }
+        // 0F 0B (ud2)
+        if b1 == 0x0bu8 {
+            return 2u64
+        }
+    }
+    // 48/49/4C/4D 8D ModRM [disp] — handled by decoder-backed padding_len when needed.
+    0u64
+}
+
+fn nop_0f1f_len(bytes: [u8], modrm_off: u64) -> u64 {
+    if modrm_off >= bytes.len() { return 0u64 }
+    let modrm = bytes[modrm_off]
+    let md = modrm >> 6u8
+    let rm = modrm & 7u8
+    let pos = modrm_off + 1u64
+    if md == 3u8 {
+        return pos
+    }
+    if rm == 4u8 {
+        if pos >= bytes.len() { return 0u64 }
+        let sib = bytes[pos]
+        pos = pos + 1u64
+        if md == 0u8 && (sib & 7u8) == 5u8 {
+            pos = pos + 4u64
+        }
+    } else if md == 0u8 && rm == 5u8 {
+        pos = pos + 4u64
+    }
+    if md == 1u8 {
+        pos = pos + 1u64
+    } else if md == 2u8 {
+        pos = pos + 4u64
+    }
+    if pos <= bytes.len() && pos <= 15u64 { pos } else { 0u64 }
+}
+
+// Distinguishes TrapUndefined (ud2/ud0/ud1/int 0x29 -> noreturn) from TrapBreak (int3/int1/hlt).
+// Skips legacy prefixes (REX, 66, 67, F0, F2, F3, seg).
+pub fn is_trap_undef_bytes(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i < n && i < 15u64 {
+        let b = bytes[i]
+        if b == 0x66u8 || b == 0x67u8 || b == 0xf0u8 || b == 0xf2u8 || b == 0xf3u8
+            || b == 0x26u8 || b == 0x2eu8 || b == 0x36u8 || b == 0x3eu8 || b == 0x64u8 || b == 0x65u8
+            || (b >= 0x40u8 && b <= 0x4fu8)
+        {
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    if i >= n { return false }
+    let op = bytes[i]
+    // int 0x29 (Windows __fastfail)
+    if op == 0xcdu8 && i + 1u64 < n && bytes[i + 1u64] == 0x29u8 {
+        return true
+    }
+    // 0F 0B (ud2), 0F B9 (ud1), 0F FF (ud0)
+    if op == 0x0fu8 && i + 1u64 < n {
+        let op2 = bytes[i + 1u64]
+        return op2 == 0x0bu8 || op2 == 0xb9u8 || op2 == 0xffu8
+    }
+    // int3 (CC), int1 (F1), hlt (F4) -> false (TrapBreak).
+    false
+}
+
+// Stack size described by Win64 UNWIND_INFO unwind codes (exact port of x86.rs::win64_frame_size).
+// Returns .None if frame is not fixed (frame reg, machine frame, unknown op, truncated).
+pub fn win64_frame_size(codes: [u8]) -> Option<i32> {
+    let nslots = codes.len() / 2u64
+    let size: u64 = 0u64
+    let i: u64 = 0u64
+    while i < nslots {
+        let code = std.bytes.load_u16_le(codes, i * 2u64).to_u64()
+        let op = (code >> 8u64) & 0xfu64
+        let info = code >> 12u64
+        let add_bytes: u64 = 0u64
+        let step: u64 = 1u64
+        if op == 0u64 {
+            // UWOP_PUSH_NONVOL
+            add_bytes = 8u64
+            step = 1u64
+        } else if op == 1u64 && info == 0u64 {
+            // UWOP_ALLOC_LARGE (scaled by 8)
+            if i + 1u64 >= nslots { return .None }
+            add_bytes = std.bytes.load_u16_le(codes, (i + 1u64) * 2u64).to_u64() * 8u64
+            step = 2u64
+        } else if op == 1u64 && info == 1u64 {
+            // UWOP_ALLOC_LARGE (unscaled u32)
+            if i + 2u64 >= nslots { return .None }
+            let lo = std.bytes.load_u16_le(codes, (i + 1u64) * 2u64).to_u64()
+            let hi = std.bytes.load_u16_le(codes, (i + 2u64) * 2u64).to_u64()
+            add_bytes = lo | (hi << 16u64)
+            step = 3u64
+        } else if op == 2u64 {
+            // UWOP_ALLOC_SMALL
+            add_bytes = info * 8u64 + 8u64
+            step = 1u64
+        } else if op == 4u64 || op == 8u64 {
+            // UWOP_SAVE_NONVOL / UWOP_SAVE_XMM128
+            add_bytes = 0u64
+            step = 2u64
+        } else if op == 5u64 || op == 9u64 {
+            // UWOP_SAVE_NONVOL_FAR / UWOP_SAVE_XMM128_FAR
+            add_bytes = 0u64
+            step = 3u64
+        } else {
+            return .None
+        }
+        if size > 0x7fff_ffffu64 - add_bytes {
+            return .None
+        }
+        size = size + add_bytes
+        i = i + step
+    }
+    .Some(size.to_i32())
+}
+
+// Register encoding helpers over core.XREG_*.
+pub fn xreg_gpr64_num(r: u8) -> i32 {
+    if r < 16u8 {
+        r.to_i32()
+    } else if r >= 16u8 && r < 32u8 {
+        (r - 16u8).to_i32()
+    } else if r >= 32u8 && r < 48u8 {
+        (r - 32u8).to_i32()
+    } else if r >= 48u8 && r < 64u8 {
+        (r - 48u8).to_i32()
+    } else if r == 64u8 {
+        0i32 // AH -> RAX
+    } else if r == 65u8 {
+        1i32 // CH -> RCX
+    } else if r == 66u8 {
+        2i32 // DH -> RDX
+    } else if r == 67u8 {
+        3i32 // BH -> RBX
+    } else {
+        -1i32
+    }
+}
+
+pub fn xreg_size(r: u8) -> u8 {
+    if r < 16u8 { 8u8 }
+    else if r < 32u8 { 4u8 }
+    else if r < 48u8 { 2u8 }
+    else if r < 68u8 { 1u8 }
+    else if r < 84u8 { 16u8 }
+    else if r < 100u8 { 32u8 }
+    else if r < 116u8 { 64u8 }
+    else if r < 122u8 { 2u8 }
+    else if r < 130u8 { 10u8 }
+    else if r == 130u8 { 8u8 }
+    else { 0u8 }
+}
+
+pub fn xreg_is_gpr(r: u8) -> bool {
+    r < 68u8
+}
+
+pub fn xreg_is_gpr64(r: u8) -> bool {
+    r < 16u8
+}
+
+pub fn xreg_is_gpr32(r: u8) -> bool {
+    r >= 16u8 && r < 32u8
+}
+
+pub fn xreg_is_high_byte(r: u8) -> bool {
+    r >= 64u8 && r < 68u8
+}
+
+pub fn xreg_is_seg(r: u8) -> bool {
+    r >= 116u8 && r < 122u8
+}
+
+pub fn xreg_is_fs_or_gs(r: u8) -> bool {
+    r == 120u8 || r == 121u8 // FS = 116+4, GS = 116+5
+}
+
+// Constant address of an OP_MEM operand (no base/index reg, no segment override, or RIP-relative).
+pub fn insn_constant_address(insn: core.Insn, op_idx: u64) -> Option<u64> {
+    if op_idx >= insn.op_count.to_u64() { return .None }
+    let op = insn.ops[op_idx]
+    if op.kind != core.OP_MEM { return .None }
+    if op.base == core.XREG_RIP || insn.has_flag(core.IF_RIP_REL) {
+        return .Some(insn.target)
+    }
+    if op.base == core.XREG_NONE && op.index == core.XREG_NONE && op.seg == core.XREG_NONE {
+        return .Some(std.i64.cast_unsigned(op.disp))
+    }
+    .None
+}
+
+// Checks for thunk shapes on a 1..3 instruction sequence ending in a tail call.
+// JumpRax (ff e0), Jump (eb rel8 / e9 rel32), ThisAdjust (add/sub/lea rcx + jmp),
+// VirtualCall (mov rax, [rcx]; jmp [rax+disp]).
+@overflow(wrap)
+pub fn thunk_shape_bytes(bytes: [u8], va: u64) -> Option<Thunk> {
+    let n = bytes.len()
+    if n == 0u64 { return .None }
+    // ff e0 => jmp rax
+    if n == 2u64 && bytes[0u64] == 0xffu8 && bytes[1u64] == 0xe0u8 {
+        return .Some(.JumpRax)
+    }
+    // e9 rel32 => jmp target
+    if n == 5u64 && bytes[0u64] == 0xe9u8 {
+        let rel = std.bytes.load_i32_le(bytes, 1u64)
+        return .Some(.Jump { target: va + 5u64 + std.i64.cast_unsigned(rel.to_i64()) })
+    }
+    // eb rel8 => jmp target
+    if n == 2u64 && bytes[0u64] == 0xebu8 {
+        let rel = bytes[1u64].to_i8().to_i64()
+        return .Some(.Jump { target: va + 2u64 + std.i64.cast_unsigned(rel) })
+    }
+    // 48 8b 01 (mov rax, [rcx]) followed by ff 60 disp8 / ff a0 disp32 / ff 20 (jmp [rax+off])
+    if n >= 5u64 && bytes[0u64] == 0x48u8 && bytes[1u64] == 0x8bu8 && bytes[2u64] == 0x01u8 {
+        if n == 5u64 && bytes[3u64] == 0xffu8 && bytes[4u64] == 0x20u8 {
+            return .Some(.VirtualCall { offset: 0u32 })
+        }
+        if n == 6u64 && bytes[3u64] == 0xffu8 && bytes[4u64] == 0x60u8 {
+            let off = bytes[5u64].to_i8().to_i64()
+            if off >= 0i64 {
+                return .Some(.VirtualCall { offset: off.to_u32() })
+            }
+        }
+        if n == 9u64 && bytes[3u64] == 0xffu8 && bytes[4u64] == 0xa0u8 {
+            let off = std.bytes.load_i32_le(bytes, 5u64)
+            if off >= 0i32 {
+                return .Some(.VirtualCall { offset: off.to_u32() })
+            }
+        }
+    }
+    // ThisAdjust: (48 83 c1 imm8 | 48 81 c1 imm32 | 48 83 e9 imm8 | 48 81 e9 imm32 | 48 8d 49 disp8 | 48 8d 89 disp32) + jmp rel8/rel32
+    if n >= 5u64 && bytes[0u64] == 0x48u8 {
+        let b1 = bytes[1u64]
+        let b2 = bytes[2u64]
+        let delta: i32 = 0i32
+        let joff: u64 = 0u64
+        if b1 == 0x83u8 && b2 == 0xc1u8 && n >= 6u64 {
+            delta = bytes[3u64].to_i8().to_i32()
+            joff = 4u64
+        } else if b1 == 0x81u8 && b2 == 0xc1u8 && n >= 9u64 {
+            delta = std.bytes.load_i32_le(bytes, 3u64)
+            joff = 7u64
+        } else if b1 == 0x83u8 && b2 == 0xe9u8 && n >= 6u64 {
+            let d = bytes[3u64].to_i8().to_i32()
+            if d == -2147483648i32 { return .None }
+            delta = 0i32 - d
+            joff = 4u64
+        } else if b1 == 0x81u8 && b2 == 0xe9u8 && n >= 9u64 {
+            let d = std.bytes.load_i32_le(bytes, 3u64)
+            if d == -2147483648i32 { return .None }
+            delta = 0i32 - d
+            joff = 7u64
+        } else if b1 == 0x8du8 && b2 == 0x49u8 && n >= 6u64 {
+            delta = bytes[3u64].to_i8().to_i32()
+            joff = 4u64
+        } else if b1 == 0x8du8 && b2 == 0x89u8 && n >= 9u64 {
+            delta = std.bytes.load_i32_le(bytes, 3u64)
+            joff = 7u64
+        }
+        if joff > 0u64 {
+            if joff + 5u64 == n && bytes[joff] == 0xe9u8 {
+                let rel = std.bytes.load_i32_le(bytes, joff + 1u64)
+                return .Some(.ThisAdjust { target: va + n + std.i64.cast_unsigned(rel.to_i64()), delta })
+            }
+            if joff + 2u64 == n && bytes[joff] == 0xebu8 {
+                let rel = bytes[joff + 1u64].to_i8().to_i64()
+                return .Some(.ThisAdjust { target: va + n + std.i64.cast_unsigned(rel), delta })
+            }
+        }
+    }
+    .None
+}

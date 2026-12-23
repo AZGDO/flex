@@ -1,0 +1,998 @@
+namespace emit
+
+// Linear zero-AST lowering into reusable per-worker scratch arrays.
+// Mirrors fast-decomp's lower/classify.rs, lower/coalesce.rs, and lower/vars.rs.
+
+// Instruction lowering classes
+pub const CLS_NONE: u8 = 0u8
+pub const CLS_LEAF: u8 = 1u8
+pub const CLS_ALIAS: u8 = 2u8
+pub const CLS_INLINE: u8 = 3u8
+pub const CLS_VAR: u8 = 4u8
+pub const CLS_OUT: u8 = 5u8
+pub const CLS_PARAM: u8 = 6u8
+pub const CLS_INPUT: u8 = 7u8
+pub const CLS_STMT: u8 = 8u8
+
+// Per-instruction flags
+pub const FLG_NEEDED: u8 = 1u8
+pub const FLG_ONCE: u8 = 2u8
+pub const FLG_CALL: u8 = 4u8
+
+pub const MAX_EXPR_DEPTH: u8 = 12u8
+pub const NO_SENS: u32 = 4294967295u32
+
+@derive(Copy)
+pub struct VarRec {
+    pub bits: u16,
+    pub kind: u8,       // VK_LOCAL / VK_INPUT / VK_TEMP
+    pub vclass: u8,     // VAR_UNSIGNED / SIGNED / FLOAT / POINTER
+    pub reg: u16,       // for VK_INPUT, else NO_REG
+    pub def_inst: u32,  // first defining inst or NONE_U32
+}
+
+@derive(Copy)
+pub struct FrameObj {
+    pub offset: i64,
+    pub size: u32,
+    pub scalar: bool,
+}
+
+@derive(Copy)
+pub struct MoveRec {
+    pub dst: u32,       // VarId
+    pub src: u32,       // InstId
+    pub src_var: u32,   // Override VarId (e.g. cycle-break temp), or NONE_U32
+    pub done: bool,
+}
+
+@derive(Copy)
+pub struct LabelEntry {
+    pub va: u64,
+    pub block: u32,
+}
+
+// Reusable per-worker scratch buffers: cleared per function, zero steady-state alloc.
+pub struct EmitScratch {
+    // Per-instruction arrays
+    pub uses: Vec<u32>,
+    pub user: Vec<u32>,
+    pub cls: Vec<u8>,
+    pub flg: Vec<u8>,
+    pub epoch: Vec<u32>,
+    pub sens: Vec<u32>,
+    pub depth: Vec<u8>,
+    pub var_of: Vec<u32>,
+    pub first_entry: Vec<u32>,
+    pub work: Vec<u32>,
+    // Union-find for coalescing
+    pub uf_parent: Vec<u32>,
+    pub uf_size: Vec<u32>,
+    pub class_var: Vec<u32>,
+    // Variables
+    pub vars: Vec<VarRec>,
+    pub var_votes_s: Vec<u16>,
+    pub var_votes_u: Vec<u16>,
+    pub var_votes_f: Vec<u16>,
+    pub var_votes_p: Vec<u16>,
+    pub inputs: Vec<u32>,
+    // Printer numbering state
+    pub var_num: Vec<u32>,
+    pub locals: Vec<u32>,
+    pub next_in_group: Vec<u64>,
+    pub next_num: u32,
+    // Labels
+    pub label_used: Vec<bool>,
+    pub label_dup: Vec<bool>,
+    pub label_kind: Vec<u8>, // 0=L_, 1=break_, 2=continue_
+    pub labels: Vec<LabelEntry>,
+    // Blocks carrying edge arguments (avoids full-CFG scans in DCE fixpoint)
+    pub arg_blocks: Vec<u32>,
+    // Frame objects
+    pub frame_objs: Vec<FrameObj>,
+    // Parallel copy scratch
+    pub moves: Vec<MoveRec>,
+    // Sorted case indices scratch
+    pub case_order: Vec<u32>,
+    // Reusable body buffer (printed before header so locals/numbering are known)
+    pub body: std.bytes.Bytes,
+    // Function-level return shape: 0=void, 1=single reg, 2=several (__regs_t)
+    pub ret_kind: u8,
+    pub ret_reg: u16,
+}
+
+pub fn EmitScratch.new() -> EmitScratch {
+    EmitScratch {
+        uses: Vec.new(),
+        user: Vec.new(),
+        cls: Vec.new(),
+        flg: Vec.new(),
+        epoch: Vec.new(),
+        sens: Vec.new(),
+        depth: Vec.new(),
+        var_of: Vec.new(),
+        first_entry: Vec.new(),
+        work: Vec.new(),
+        uf_parent: Vec.new(),
+        uf_size: Vec.new(),
+        class_var: Vec.new(),
+        vars: Vec.new(),
+        var_votes_s: Vec.new(),
+        var_votes_u: Vec.new(),
+        var_votes_f: Vec.new(),
+        var_votes_p: Vec.new(),
+        inputs: Vec.new(),
+        var_num: Vec.new(),
+        locals: Vec.new(),
+        next_in_group: Vec.new(),
+        next_num: 1u32,
+        label_used: Vec.new(),
+        label_dup: Vec.new(),
+        label_kind: Vec.new(),
+        labels: Vec.new(),
+        arg_blocks: Vec.new(),
+        frame_objs: Vec.new(),
+        moves: Vec.new(),
+        case_order: Vec.new(),
+        body: std.bytes.Bytes.with_capacity(4096u64),
+        ret_kind: 0u8,
+        ret_reg: NO_REG,
+    }
+}
+
+@overflow(wrap)
+fn reset_u32(mut v: Vec<u32>, n: u64, val: u32) {
+    let cur = v.len()
+    let keep = if cur < n { cur } else { n }
+    if keep > 0u64 {
+        let sl = v.slice_mut(0u64, keep)
+        for i in 0u64..keep {
+            sl[i] = val
+        }
+    }
+    if cur > n {
+        v.truncate(n)
+    } else {
+        for _ in cur..n {
+            v.push(val)
+        }
+    }
+}
+
+@overflow(wrap)
+fn reset_u16(mut v: Vec<u16>, n: u64, val: u16) {
+    let cur = v.len()
+    let keep = if cur < n { cur } else { n }
+    if keep > 0u64 {
+        let sl = v.slice_mut(0u64, keep)
+        for i in 0u64..keep {
+            sl[i] = val
+        }
+    }
+    if cur > n {
+        v.truncate(n)
+    } else {
+        for _ in cur..n {
+            v.push(val)
+        }
+    }
+}
+
+@overflow(wrap)
+fn reset_u8(mut v: Vec<u8>, n: u64, val: u8) {
+    let cur = v.len()
+    let keep = if cur < n { cur } else { n }
+    if keep > 0u64 {
+        let sl = v.slice_mut(0u64, keep)
+        for i in 0u64..keep {
+            sl[i] = val
+        }
+    }
+    if cur > n {
+        v.truncate(n)
+    } else {
+        for _ in cur..n {
+            v.push(val)
+        }
+    }
+}
+
+@overflow(wrap)
+fn reset_bool(mut v: Vec<bool>, n: u64, val: bool) {
+    let cur = v.len()
+    let keep = if cur < n { cur } else { n }
+    if keep > 0u64 {
+        let sl = v.slice_mut(0u64, keep)
+        for i in 0u64..keep {
+            sl[i] = val
+        }
+    }
+    if cur > n {
+        v.truncate(n)
+    } else {
+        for _ in cur..n {
+            v.push(val)
+        }
+    }
+}
+
+// Compute frame offset if inst is EntryReg(sp) +/- const chain (up to depth 3).
+@overflow(wrap)
+pub fn frame_offset(func: EmitFunc, inst: u32, fuel: u32) -> Option<i64> {
+    if inst.to_u64() >= func.insts.len() {
+        return .None
+    }
+    let rec = func.insts[inst.to_u64()]
+    if rec.op == OP_ENTRY_REG {
+        if rec.aux.to_u16() == func.sp_reg {
+            return .Some(0i64)
+        }
+        return .None
+    }
+    if (rec.op == OP_ADD || rec.op == OP_SUB) && fuel > 0u32 && rec.arg_len == 2u32 {
+        let a = func.args[rec.arg_start.to_u64()]
+        let b = func.args[rec.arg_start.to_u64() + 1u64]
+        let br = func.insts[b.to_u64()]
+        if br.op == OP_CONST {
+            if frame_offset(func, a, fuel - 1u32) is .Some(base) {
+                let k = std.u64.cast_signed(br.imm)
+                let res = if rec.op == OP_ADD { base + k } else { base - k }
+                return .Some(res)
+            }
+            return .None
+        }
+        if rec.op == OP_ADD {
+            let ar = func.insts[a.to_u64()]
+            if ar.op == OP_CONST {
+                if frame_offset(func, b, fuel - 1u32) is .Some(base) {
+                    let k = std.u64.cast_signed(ar.imm)
+                    return .Some(base + k)
+                }
+            }
+        }
+    }
+    .None
+}
+
+// Is operand `idx` of a site-carrying instruction shown in readable presentation?
+// Mirrors lower/mod.rs entry_shown (premise P1: hide undef.clobber r, frame sp, preserved entry regs).
+pub fn entry_shown(func: EmitFunc, inst_id: u32, idx: u32, raw: bool) -> bool {
+    let rec = func.insts[inst_id.to_u64()]
+    let op = rec.op
+    let fixed: u32 = if op == OP_CALL || op == OP_TAILCALL || op == OP_IJUMP {
+        1u32
+    } else if op == OP_RETURN || op == OP_UNKNOWN {
+        0u32
+    } else {
+        return true
+    }
+    if raw || idx < fixed {
+        return true
+    }
+    if idx >= rec.arg_len {
+        return true
+    }
+    let val_id = func.args[rec.arg_start.to_u64() + idx.to_u64()]
+    if val_id.to_u64() >= func.insts.len() {
+        return false
+    }
+    let site = func.sites[rec.aux.to_u64()]
+    let r_idx = idx - fixed
+    if r_idx >= site.read_len {
+        return true
+    }
+    let reg = func.site_reads[site.read_start.to_u64() + r_idx.to_u64()]
+    let vrec = func.insts[val_id.to_u64()]
+    // P1: clobbered value of its own register is never passed.
+    if vrec.op == OP_UNDEF && vrec.sub == UNDEF_CLOBBER && vrec.aux.to_u16() == reg {
+        return false
+    }
+    if op == OP_UNKNOWN {
+        return true
+    }
+    if reg == func.sp_reg {
+        if frame_offset(func, val_id, 3u32) is .Some(off) {
+            if op == OP_RETURN {
+                return off != func.ret_addr_bytes.to_i64()
+            } else if op == OP_TAILCALL {
+                return off != 0i64
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+    let unchanged = vrec.op == OP_ENTRY_REG && vrec.aux.to_u16() == reg
+    if unchanged {
+        if op == OP_RETURN {
+            return func.is_first_result(reg)
+        }
+        if op == OP_TAILCALL || op == OP_IJUMP {
+            return !func.is_callee_saved(reg)
+        }
+    }
+    true
+}
+
+fn is_barrier(op: u8) -> bool {
+    op == OP_STORE || op == OP_CALL || op == OP_UNKNOWN || op == OP_INTRINSIC || op == OP_TRAPIF
+}
+
+fn is_leaf_op(op: u8) -> bool {
+    op == OP_CONST || op == OP_CONST_WIDE || op == OP_UNDEF
+}
+
+@overflow(wrap)
+fn mark_needed(mut s: EmitScratch, inst: u32) {
+    let idx = inst.to_u64()
+    if idx >= s.flg.len() {
+        return
+    }
+    let f = s.flg[idx]
+    if (f & FLG_NEEDED) == 0u8 {
+        s.flg[idx] = f | FLG_NEEDED
+        s.work.push(inst)
+    }
+}
+
+@overflow(wrap)
+fn add_use(mut s: EmitScratch, val: u32, u: u32) {
+    let idx = val.to_u64()
+    if idx >= s.uses.len() {
+        return
+    }
+    s.uses[idx] = s.uses[idx] + 1u32
+    s.user[idx] = u
+}
+
+fn uf_find(mut s: EmitScratch, x: u32) -> u32 {
+    loop (cur: u32 = x) {
+        let p = s.uf_parent[cur.to_u64()]
+        if p == cur {
+            break cur
+        }
+        let gp = s.uf_parent[p.to_u64()]
+        s.uf_parent[cur.to_u64()] = gp
+        continue(gp)
+    }
+}
+
+fn uf_union(mut s: EmitScratch, a: u32, b: u32) -> bool {
+    let ra = uf_find(mut s, a)
+    let rb = uf_find(mut s, b)
+    if ra == rb {
+        return false
+    }
+    let sa = s.uf_size[ra.to_u64()]
+    let sb = s.uf_size[rb.to_u64()]
+    if sa >= 256u32 || sb >= 256u32 {
+        return false
+    }
+    if sa >= sb {
+        s.uf_parent[rb.to_u64()] = ra
+        s.uf_size[ra.to_u64()] = sa + sb
+    } else {
+        s.uf_parent[ra.to_u64()] = rb
+        s.uf_size[rb.to_u64()] = sa + sb
+    }
+    true
+}
+
+fn can_inline(func: EmitFunc, s: EmitScratch, val: u32, user: u32) -> bool {
+    let vi = val.to_u64()
+    let ui = user.to_u64()
+    let vrec = func.insts[vi]
+    let urec = func.insts[ui]
+    let op = vrec.op
+    // Only single-use values that aren't params, entries, outputs, or void
+    if s.uses[vi] != 1u32 {
+        return false
+    }
+    if op == OP_PARAM || op == OP_ENTRY_REG || op == OP_CALLDEF || op == OP_EFFECTDEF || op == OP_RESULT {
+        return false
+    }
+    if vrec.bits == 0u16 {
+        return false
+    }
+    if s.depth[vi] >= MAX_EXPR_DEPTH {
+        return false
+    }
+    let v_sens = s.sens[vi]
+    if v_sens != NO_SENS {
+        // Contains a load or trapping op: only inline in same block and same barrier epoch.
+        if vrec.block != urec.block {
+            return false
+        }
+        if v_sens != s.epoch[ui] {
+            return false
+        }
+        // Never inline a trapping op or load across block args (caller handles edge args).
+        if (s.flg[vi] & FLG_ONCE) != 0u8 && (urec.op == OP_JUMP || urec.op == OP_SWITCH) {
+            return false
+        }
+    }
+    // Never inline into a different block if it's a load or trapping division.
+    if (op == OP_LOAD || op_may_trap(op)) && vrec.block != urec.block {
+        return false
+    }
+    true
+}
+
+@overflow(wrap)
+pub fn lower(func: EmitFunc, regions: EmitRegions, opts: EmitOptions, mut s: EmitScratch, mut stats: EmitStats) {
+    let n_insts = func.insts.len()
+    let n_blocks = func.blocks.len()
+    let n_regs = func.reg_names.len()
+    let insts_v = func.insts.view_of()
+    let args_v = func.args.view_of()
+    let blocks_v = func.blocks.view_of()
+    let edges_v = func.edges.view_of()
+    let edge_args_v = func.edge_args.view_of()
+    let rpo_v = func.rpo.view_of()
+
+    reset_u32(mut s.uses, n_insts, 0u32)
+    reset_u32(mut s.user, n_insts, NONE_U32)
+    reset_u8(mut s.cls, n_insts, CLS_NONE)
+    reset_u8(mut s.flg, n_insts, 0u8)
+    reset_u32(mut s.epoch, n_insts, 0u32)
+    reset_u32(mut s.sens, n_insts, NO_SENS)
+    reset_u8(mut s.depth, n_insts, 0u8)
+    reset_u32(mut s.var_of, n_insts, NONE_U32)
+    reset_u32(mut s.first_entry, n_regs, NONE_U32)
+    s.work.clear()
+    s.vars.clear()
+    s.inputs.clear()
+    s.frame_objs.clear()
+    s.moves.clear()
+    s.body.clear()
+    s.locals.clear()
+    s.labels.clear()
+    s.arg_blocks.clear()
+    s.next_num = 1u32
+    reset_bool(mut s.label_used, n_blocks, false)
+    reset_bool(mut s.label_dup, n_blocks, false)
+    reset_u8(mut s.label_kind, n_blocks, 0u8)
+
+    // 1. Seed roots for dead-code elimination + compute barrier epochs per block.
+    for bi in 0u64..n_blocks {
+        let blk = blocks_v[bi]
+        if !blk.live {
+            continue
+        }
+        let start = blk.first_inst.to_u64()
+        let end = start + blk.num_insts.to_u64()
+        let cur_epoch: u32 = 0u32
+        for ii in start..end {
+            s.epoch[ii] = cur_epoch
+            let rec = insts_v[ii]
+            let op = rec.op
+            if op == OP_ENTRY_REG {
+                let ri = rec.aux.to_u64()
+                if ri < n_regs && s.first_entry[ri] == NONE_U32 {
+                    s.first_entry[ri] = ii.to_u32()
+                }
+            }
+            let is_root = op == OP_STORE || op == OP_CALL || op == OP_UNKNOWN || op == OP_INTRINSIC
+                || op == OP_TRAPIF || op_may_trap(op) || op_is_terminator(op)
+            if is_root {
+                mark_needed(mut s, ii.to_u32())
+            }
+            if is_barrier(op) {
+                cur_epoch = cur_epoch + 1u32
+            }
+        }
+    }
+
+    // Pre-collect blocks that actually have edge args (sparse on real code!).
+    if edge_args_v.len() > 0u64 {
+        for bi in 0u64..n_blocks {
+            let blk = blocks_v[bi]
+            if !blk.live { continue }
+            let e_start = blk.first_edge.to_u64()
+            let e_end = e_start + blk.num_edges.to_u64()
+            for ei in e_start..e_end {
+                if edges_v[ei].arg_len > 0u32 {
+                    s.arg_blocks.push(bi.to_u32())
+                    break
+                }
+            }
+        }
+    }
+    // 2. Propagate needed backwards via worklist (skipping hidden snapshot entries).
+    loop {
+        loop {
+            let wl = s.work.len()
+            if wl == 0u64 {
+                break
+            }
+            let inst_id = s.work[wl - 1u64]
+            s.work.truncate(wl - 1u64)
+            let rec = insts_v[inst_id.to_u64()]
+            let op = rec.op
+            let has_site = op_has_site(op)
+            let a_s = rec.arg_start.to_u64()
+            for ai in 0u32..rec.arg_len {
+                if has_site && !entry_shown(func, inst_id, ai, opts.raw) {
+                    continue
+                }
+                let arg = args_v[a_s + ai.to_u64()]
+                mark_needed(mut s, arg)
+                add_use(mut s, arg, inst_id)
+            }
+        }
+        let n_ab = s.arg_blocks.len()
+        if n_ab == 0u64 {
+            break
+        }
+        let pushed_any = false
+        for abi in 0u64..n_ab {
+            let bi = s.arg_blocks[abi].to_u64()
+            let blk = blocks_v[bi]
+            let term_id = blk.term
+            if term_id == NONE_U32 || (s.flg[term_id.to_u64()] & FLG_NEEDED) == 0u8 {
+                continue
+            }
+            let e_start = blk.first_edge.to_u64()
+            let e_end = e_start + blk.num_edges.to_u64()
+            for ei in e_start..e_end {
+                let edge = edges_v[ei]
+                if edge.arg_len == 0u32 {
+                    continue
+                }
+                let tblk = blocks_v[edge.target.to_u64()]
+                let ea_start = edge.arg_start.to_u64()
+                for pi in 0u32..edge.arg_len {
+                    let param_id = tblk.first_inst + pi
+                    if (s.flg[param_id.to_u64()] & FLG_NEEDED) != 0u8 {
+                        let arg = edge_args_v[ea_start + pi.to_u64()]
+                        if arg.to_u64() < n_insts && (s.flg[arg.to_u64()] & FLG_NEEDED) == 0u8 {
+                            mark_needed(mut s, arg)
+                            pushed_any = true
+                        }
+                    }
+                }
+            }
+        }
+        if !pushed_any {
+            break
+        }
+    }
+    // Count every needed edge-argument use once so single-use inlining is 100% exact.
+    let n_ab2 = s.arg_blocks.len()
+    for abi in 0u64..n_ab2 {
+        let bi = s.arg_blocks[abi].to_u64()
+        let blk = blocks_v[bi]
+        if blk.term == NONE_U32 || (s.flg[blk.term.to_u64()] & FLG_NEEDED) == 0u8 {
+            continue
+        }
+        let e_start = blk.first_edge.to_u64()
+        let e_end = e_start + blk.num_edges.to_u64()
+        for ei in e_start..e_end {
+            let edge = edges_v[ei]
+            if edge.arg_len == 0u32 { continue }
+            let tblk = blocks_v[edge.target.to_u64()]
+            let ea_start = edge.arg_start.to_u64()
+            for pi in 0u32..edge.arg_len {
+                let param_id = tblk.first_inst + pi
+                if (s.flg[param_id.to_u64()] & FLG_NEEDED) != 0u8 {
+                    let arg = edge_args_v[ea_start + pi.to_u64()]
+                    add_use(mut s, arg, blk.term)
+                }
+            }
+        }
+    }
+
+    // 3. Classify needed instructions in RPO order and determine inlineability.
+    let n_rpo = rpo_v.len()
+    for ri in 0u64..n_rpo {
+        let bi = rpo_v[ri].to_u64()
+        let blk = blocks_v[bi]
+        if !blk.live {
+            continue
+        }
+        let start = blk.first_inst.to_u64()
+        let end = start + blk.num_insts.to_u64()
+        for ii in start..end {
+            let id = ii.to_u32()
+            if (s.flg[ii] & FLG_NEEDED) == 0u8 {
+                continue
+            }
+            let rec = insts_v[ii]
+            let op = rec.op
+            if op == OP_PARAM {
+                s.cls[ii] = CLS_PARAM
+            } else if op == OP_ENTRY_REG {
+                let r = rec.aux.to_u64()
+                if r < n_regs && s.first_entry[r] != id {
+                    s.cls[ii] = CLS_ALIAS
+                } else {
+                    s.cls[ii] = CLS_INPUT
+                }
+            } else if op == OP_CALLDEF || op == OP_EFFECTDEF || op == OP_RESULT {
+                s.cls[ii] = CLS_OUT
+            } else if op == OP_STORE || op == OP_CALL || op == OP_UNKNOWN || op == OP_INTRINSIC || op == OP_TRAPIF {
+                s.cls[ii] = CLS_STMT
+            } else if op_is_terminator(op) {
+                s.cls[ii] = CLS_NONE
+            } else if is_leaf_op(op) {
+                s.cls[ii] = CLS_LEAF
+            } else if (op == OP_ADD || op == OP_SUB) && rec.arg_len == 2u32 && frame_offset(func, id, 3u32) is .Some(_) {
+                s.cls[ii] = CLS_LEAF
+            } else {
+                // Track expression depth & sensitivity (load/div epoch).
+                let max_d: u8 = 0u8
+                let sens: u32 = if op == OP_LOAD || op_may_trap(op) { s.epoch[ii] } else { NO_SENS }
+                let once: u8 = if op_may_trap(op) { FLG_ONCE } else { 0u8 }
+                let a_s = rec.arg_start.to_u64()
+                for ai in 0u32..rec.arg_len {
+                    let arg = args_v[a_s + ai.to_u64()]
+                    let ai_u = arg.to_u64()
+                    if s.cls[ai_u] == CLS_INLINE {
+                        let ad = s.depth[ai_u] + 1u8
+                        if ad > max_d {
+                            max_d = ad
+                        }
+                        if s.sens[ai_u] != NO_SENS && sens == NO_SENS {
+                            sens = s.sens[ai_u]
+                        }
+                        once = once | (s.flg[ai_u] & FLG_ONCE)
+                    }
+                }
+                s.depth[ii] = max_d
+                s.sens[ii] = sens
+                s.flg[ii] = s.flg[ii] | once
+                let u = s.user[ii]
+                if u != NONE_U32 && can_inline(func, s, id, u) {
+                    s.cls[ii] = CLS_INLINE
+                } else {
+                    s.cls[ii] = CLS_VAR
+                }
+            }
+        }
+    }
+
+    // 4. Coalesce block parameters with their edge arguments via union-find (fast conservative pass).
+    let has_edge_args = !opts.no_coalesce && func.edge_args.len() > 0u64
+    if has_edge_args {
+        let cur_uf = s.uf_parent.len()
+        let keep_uf = if cur_uf < n_insts { cur_uf } else { n_insts }
+        if keep_uf > 0u64 {
+            let p_sl = s.uf_parent.slice_mut(0u64, keep_uf)
+            let sz_sl = s.uf_size.slice_mut(0u64, keep_uf)
+            let cv_sl = s.class_var.slice_mut(0u64, keep_uf)
+            for ii in 0u64..keep_uf {
+                p_sl[ii] = ii.to_u32()
+                sz_sl[ii] = 1u32
+                cv_sl[ii] = NONE_U32
+            }
+        }
+        if cur_uf > n_insts {
+            s.uf_parent.truncate(n_insts)
+            s.uf_size.truncate(n_insts)
+            s.class_var.truncate(n_insts)
+        } else {
+            for ii in cur_uf..n_insts {
+                s.uf_parent.push(ii.to_u32())
+                s.uf_size.push(1u32)
+                s.class_var.push(NONE_U32)
+            }
+        }
+        // Merge params with variable-like args when arg is only used in this edge or same block.
+        for bi in 0u64..n_blocks {
+            let blk = func.blocks[bi]
+            if !blk.live {
+                continue
+            }
+            let e_start = blk.first_edge.to_u64()
+            let e_end = e_start + blk.num_edges.to_u64()
+            for ei in e_start..e_end {
+                let edge = func.edges[ei]
+                let tblk = func.blocks[edge.target.to_u64()]
+                let a_start = edge.arg_start.to_u64()
+                for pi in 0u32..edge.arg_len {
+                    let param_id = tblk.first_inst + pi
+                    let arg_id = func.edge_args[a_start + pi.to_u64()]
+                    let p_u = param_id.to_u64()
+                    let a_u = arg_id.to_u64()
+                    if s.cls[p_u] != CLS_PARAM {
+                        continue
+                    }
+                    let ac = s.cls[a_u]
+                    if ac != CLS_VAR && ac != CLS_PARAM && ac != CLS_OUT {
+                        continue
+                    }
+                    let prec = func.insts[p_u]
+                    let arec = func.insts[a_u]
+                    if prec.bits != arec.bits {
+                        continue
+                    }
+                    // Safe merge when single-use or param feeds its own self-update in same loop.
+                    if s.uses[a_u] == 1u32 {
+                        if uf_union(mut s, param_id, arg_id) {
+                            stats.coalesced = stats.coalesced + 1u32
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Assign variables (one per coalescing class or lone variable-like instruction).
+    for ri in 0u64..n_rpo {
+        let bi = func.rpo[ri].to_u64()
+        let blk = func.blocks[bi]
+        if !blk.live {
+            continue
+        }
+        let start = blk.first_inst.to_u64()
+        let end = start + blk.num_insts.to_u64()
+        for ii in start..end {
+            let id = ii.to_u32()
+            let c = s.cls[ii]
+            if c == CLS_ALIAS {
+                let r = func.insts[ii].aux.to_u64()
+                if r < s.first_entry.len() {
+                    let first = s.first_entry[r]
+                    if first != NONE_U32 {
+                        s.var_of[ii] = s.var_of[first.to_u64()]
+                    }
+                }
+                continue
+            }
+            if c != CLS_VAR && c != CLS_OUT && c != CLS_PARAM && c != CLS_INPUT {
+                continue
+            }
+            let root = if has_edge_args { uf_find(mut s, id) } else { id }
+            let existing = if has_edge_args { s.class_var[root.to_u64()] } else { NONE_U32 }
+            if existing != NONE_U32 {
+                s.var_of[ii] = existing
+                continue
+            }
+            let rec = func.insts[ii]
+            let vk = if c == CLS_INPUT { VK_INPUT } else { VK_LOCAL }
+            let reg = if c == CLS_INPUT { rec.aux.to_u16() } else { NO_REG }
+            let vid = s.vars.len().to_u32()
+            s.vars.push(VarRec {
+                bits: rec.bits,
+                kind: vk,
+                vclass: VAR_UNSIGNED,
+                reg,
+                def_inst: id,
+            })
+            if has_edge_args {
+                s.class_var[root.to_u64()] = vid
+            }
+            s.var_of[ii] = vid
+            if c == CLS_INPUT {
+                s.inputs.push(vid)
+            }
+        }
+    }
+    stats.vars = s.vars.len().to_u32()
+    reset_u32(mut s.var_num, s.vars.len(), 0u32)
+
+    // 6. Infer signed / float / pointer variable classes from defining & using ops.
+    let n_vars = s.vars.len()
+    reset_u16(mut s.var_votes_s, n_vars, 0u16)
+    reset_u16(mut s.var_votes_u, n_vars, 0u16)
+    reset_u16(mut s.var_votes_f, n_vars, 0u16)
+    reset_u16(mut s.var_votes_p, n_vars, 0u16)
+
+    for ii in 0u64..n_insts {
+        if (s.flg[ii] & FLG_NEEDED) == 0u8 {
+            continue
+        }
+        let rec = func.insts[ii]
+        let op = rec.op
+        let def_v = s.var_of[ii]
+        if def_v != NONE_U32 {
+            let dv = def_v.to_u64()
+            if (op >= OP_FADD && op <= OP_FTOUI && op != OP_FCMP) {
+                if rec.bits == 32u16 || rec.bits == 64u16 {
+                    s.var_votes_f[dv] = s.var_votes_f[dv] + 1u16
+                }
+            }
+            if op == OP_SEXT || op == OP_SDIV || op == OP_SREM || op == OP_ASHR {
+                s.var_votes_s[dv] = s.var_votes_s[dv] + 1u16
+            }
+            if op == OP_ZEXT || op == OP_UDIV || op == OP_UREM || op == OP_LSHR {
+                s.var_votes_u[dv] = s.var_votes_u[dv] + 1u16
+            }
+        }
+        // Votes from uses: Load/Store address -> pointer vote, signed cmp/div/ashr -> signed vote, float ops -> float vote.
+        if (op == OP_LOAD || op == OP_STORE) && rec.arg_len >= 1u32 {
+            let addr_id = func.args[rec.arg_start.to_u64()]
+            let av = s.var_of[addr_id.to_u64()]
+            if av != NONE_U32 && func.insts[addr_id.to_u64()].bits == func.ptr_bits {
+                s.var_votes_p[av.to_u64()] = s.var_votes_p[av.to_u64()] + 2u16
+            }
+        } else if op == OP_ICMP && int_cc_is_signed(rec.sub) {
+            for ai in 0u32..rec.arg_len {
+                let a = func.args[rec.arg_start.to_u64() + ai.to_u64()]
+                let av = s.var_of[a.to_u64()]
+                if av != NONE_U32 {
+                    s.var_votes_s[av.to_u64()] = s.var_votes_s[av.to_u64()] + 1u16
+                }
+            }
+        } else if op == OP_ICMP && !int_cc_is_signed(rec.sub) && rec.sub >= ICC_ULT {
+            for ai in 0u32..rec.arg_len {
+                let a = func.args[rec.arg_start.to_u64() + ai.to_u64()]
+                let av = s.var_of[a.to_u64()]
+                if av != NONE_U32 {
+                    s.var_votes_u[av.to_u64()] = s.var_votes_u[av.to_u64()] + 1u16
+                }
+            }
+        } else if op >= OP_FADD && op <= OP_FCMP {
+            for ai in 0u32..rec.arg_len {
+                let a = func.args[rec.arg_start.to_u64() + ai.to_u64()]
+                let av = s.var_of[a.to_u64()]
+                if av != NONE_U32 && (func.insts[a.to_u64()].bits == 32u16 || func.insts[a.to_u64()].bits == 64u16) {
+                    s.var_votes_f[av.to_u64()] = s.var_votes_f[av.to_u64()] + 1u16
+                }
+            }
+        }
+    }
+
+    for vi in 0u64..n_vars {
+        let bits = s.vars[vi].bits
+        let vf = s.var_votes_f[vi]
+        let vp = s.var_votes_p[vi]
+        let vs = s.var_votes_s[vi]
+        let vu = s.var_votes_u[vi]
+        if vf > 0u16 && (bits == 32u16 || bits == 64u16) && vp == 0u16 && vs == 0u16 && vu == 0u16 {
+            s.vars[vi].vclass = VAR_FLOAT
+        } else if vp >= 2u16 && bits == func.ptr_bits {
+            s.vars[vi].vclass = VAR_POINTER
+        } else if vs > 0u16 && vu == 0u16 && is_standard(bits.to_u32()) {
+            s.vars[vi].vclass = VAR_SIGNED
+        }
+    }
+
+    // 7. Determine return shape (0=void, 1=single reg, 2=multiple regs).
+    // Filter out unchanged EntryReg results when another result register was modified (avoids `__regs(rax, xmm0)` noise).
+    s.ret_kind = 0u8
+    s.ret_reg = NO_REG
+    let has_tailcall = false
+    let shown_count: u32 = 0u32
+    let last_shown_reg: u16 = NO_REG
+    let mod_count: u32 = 0u32
+    let last_mod_reg: u16 = NO_REG
+    for bi in 0u64..n_blocks {
+        let blk = func.blocks[bi]
+        if !blk.live || blk.term == NONE_U32 {
+            continue
+        }
+        let trec = func.insts[blk.term.to_u64()]
+        if trec.op == OP_TAILCALL {
+            has_tailcall = true
+        } else if trec.op == OP_RETURN {
+            let site = func.sites[trec.aux.to_u64()]
+            for ai in 0u32..trec.arg_len {
+                if !entry_shown(func, blk.term, ai, opts.raw) {
+                    continue
+                }
+                if ai < site.read_len {
+                    let r = func.site_reads[site.read_start.to_u64() + ai.to_u64()]
+                    let val_id = func.args[trec.arg_start.to_u64() + ai.to_u64()]
+                    let is_unchanged = val_id.to_u64() < n_insts
+                        && func.insts[val_id.to_u64()].op == OP_ENTRY_REG
+                        && func.insts[val_id.to_u64()].aux.to_u16() == r
+                    if !is_unchanged {
+                        if mod_count == 0u32 || last_mod_reg != r {
+                            if mod_count == 0u32 { last_mod_reg = r }
+                            mod_count = mod_count + 1u32
+                        }
+                    }
+                    if shown_count == 0u32 || last_shown_reg != r {
+                        if shown_count == 0u32 {
+                            last_shown_reg = r
+                        }
+                        shown_count = shown_count + 1u32
+                    }
+                }
+            }
+        }
+    }
+    if mod_count == 1u32 && func.is_first_result(last_mod_reg) {
+        s.ret_kind = 1u8
+        s.ret_reg = last_mod_reg
+    } else if shown_count == 1u32 && func.is_first_result(last_shown_reg) {
+        s.ret_kind = 1u8
+        s.ret_reg = last_shown_reg
+    } else if shown_count == 0u32 && has_tailcall && func.int_results.len() > 0u64 {
+        s.ret_kind = 1u8
+        s.ret_reg = func.int_results[0u64]
+    } else if mod_count > 1u32 || (mod_count == 1u32 && !func.is_first_result(last_mod_reg)) {
+        s.ret_kind = 2u8
+    } else if shown_count > 1u32 || (shown_count == 1u32 && !func.is_first_result(last_shown_reg)) {
+        s.ret_kind = 2u8
+    }
+
+    // 8. Collect frame objects from Load/Store addresses that are frame offsets, then sort+dedup once (O(F log F)).
+    for ii in 0u64..n_insts {
+        if (s.flg[ii] & FLG_NEEDED) == 0u8 {
+            continue
+        }
+        let rec = func.insts[ii]
+        if rec.op != OP_LOAD && rec.op != OP_STORE {
+            continue
+        }
+        let addr_id = func.args[rec.arg_start.to_u64()]
+        if frame_offset(func, addr_id, 3u32) is .Some(off) {
+            let bytes: u32 = if rec.op == OP_LOAD {
+                (rec.bits.to_u32() + 7u32) / 8u32
+            } else {
+                let val_id = func.args[rec.arg_start.to_u64() + 1u64]
+                (func.insts[val_id.to_u64()].bits.to_u32() + 7u32) / 8u32
+            }
+            let sz = if bytes == 0u32 { 8u32 } else { bytes }
+            let is_scalar = sz == 1u32 || sz == 2u32 || sz == 4u32 || sz == 8u32
+            s.frame_objs.push(FrameObj { offset: off, size: sz, scalar: is_scalar })
+        }
+    }
+    let nf = s.frame_objs.len()
+    if nf > 1u64 {
+        s.frame_objs.sort_by_key { o => o.offset }
+        let w: u64 = 1u64
+        for r in 1u64..nf {
+            let cur = s.frame_objs[r]
+            if cur.offset == s.frame_objs[w - 1u64].offset {
+                if cur.size > s.frame_objs[w - 1u64].size {
+                    s.frame_objs[w - 1u64].size = cur.size
+                    s.frame_objs[w - 1u64].scalar = false
+                }
+            } else {
+                s.frame_objs[w] = cur
+                w = w + 1u64
+            }
+        }
+        s.frame_objs.truncate(w)
+    }
+
+    // 9. Copy label flags from regions.
+    let n_lab = regions.labels.len()
+    for bi in 0u64..n_lab {
+        if bi < n_blocks && regions.labels[bi] {
+            s.label_used[bi] = true
+        }
+    }
+}
+
+fn add_frame_obj(mut s: EmitScratch, off: i64, size: u32) {
+    let n = s.frame_objs.len()
+    for i in 0u64..n {
+        let obj = s.frame_objs[i]
+        if obj.offset == off {
+            if size > obj.size {
+                s.frame_objs[i].size = size
+                s.frame_objs[i].scalar = false
+            }
+            return
+        }
+    }
+    let is_scalar = size == 1u32 || size == 2u32 || size == 4u32 || size == 8u32
+    s.frame_objs.push(FrameObj {
+        offset: off,
+        size,
+        scalar: is_scalar,
+    })
+}
+
+pub fn lookup_frame_obj(s: EmitScratch, off: i64) -> Option<FrameObj> {
+    let n = s.frame_objs.len()
+    if n == 0u64 {
+        return .None
+    }
+    loop (lo: u64 = 0u64, hi: u64 = n) {
+        if lo >= hi { break .None }
+        let mid = lo + (hi - lo) / 2u64
+        let obj = s.frame_objs[mid]
+        if obj.offset == off {
+            break .Some(obj)
+        } else if obj.offset < off {
+            continue(mid + 1u64, hi)
+        } else {
+            continue(lo, mid)
+        }
+    }
+}

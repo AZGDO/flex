@@ -1,0 +1,1410 @@
+namespace discover
+
+// Symbolic jump-table prover mirroring crates/fd-discover/src/x86_tables.rs.
+// Operates directly on core.Insn + image.Image with zero per-node heap allocation.
+
+const JT_MAX_ENTRIES: u64 = 1u64 << 16u64
+const JT_MAX_UNPROVEN: u64 = 1024u64
+const JT_MIN_UNPROVEN: u64 = 3u64
+const JT_MAX_NODES: u64 = 4096u64
+const JT_NO_VAL: u16 = 0xffffu16
+
+const N_SYM: u8 = 0u8
+const N_CONST: u8 = 1u8
+const N_ZEXT: u8 = 2u8
+const N_SEXT: u8 = 3u8
+const N_ADD: u8 = 4u8
+const N_SUM: u8 = 5u8
+const N_SHL: u8 = 6u8
+const N_LOAD: u8 = 7u8
+
+@derive(Copy, Eq)
+struct SymNode {
+    kind: u8,
+    bits: u8,       // ZExt/SExt bits, Shl shift, Load size
+    has_view: bool, // Load view valid
+    view_shift: u8, // Load view shift
+    a: u16,         // ZExt/SExt/Add/Shl child, Sum lo, Load addr, Sym serial
+    b: u16,         // Sum hi, Load serial
+    view_idx: u16,  // Load view index
+    imm: u64,       // Const val, Add const, Load va
+    view_table: u64,
+}
+
+fn sym_node_eq(x: SymNode, y: SymNode) -> bool {
+    x.kind == y.kind && x.bits == y.bits && x.has_view == y.has_view
+        && x.view_shift == y.view_shift && x.a == y.a && x.b == y.b
+        && x.view_idx == y.view_idx && x.imm == y.imm && x.view_table == y.view_table
+}
+
+@derive(Copy, Eq)
+struct Affine {
+    c: u64,
+    t0_v: u16,
+    t0_s: u8,
+    t1_v: u16,
+    t1_s: u8,
+    len: u8,
+}
+
+fn Affine.empty() -> Affine {
+    Affine { c: 0u64, t0_v: 0u16, t0_s: 0u8, t1_v: 0u16, t1_s: 0u8, len: 0u8 }
+}
+
+@derive(Copy, Eq)
+struct MemSlot {
+    addr: Affine,
+    size: u8,
+    value: u16,
+}
+
+@derive(Copy, Eq)
+struct BoundFact {
+    value: u16,
+    max: u64,
+    guard: bool,
+}
+
+@derive(Copy, Eq)
+struct TableLoad {
+    table: u64,
+    size: u8,
+    index: u16,
+    va: u64,
+}
+
+struct Machine {
+    nodes: Vec<SymNode>,
+    regs: [u16; 16],
+    initial: [u16; 16],
+    facts: Vec<BoundFact>,
+    slots: Vec<MemSlot>,
+    has_flags: bool,
+    flags_lhs: u16,
+    flags_rhs: u64,
+    flags_width: u32,
+    serial: u16,
+    overflow: bool,
+    win64: bool,
+    returned: Vec<u16>,
+    reg_facts: [RegFact; 16],
+}
+
+@overflow(wrap)
+fn bit_mask(bits: u32) -> u64 {
+    if bits >= 64u32 {
+        0xffff_ffff_ffff_ffffu64
+    } else {
+        (1u64 << bits.to_u64()) - 1u64
+    }
+}
+
+fn sym_sym(serial: u16) -> SymNode {
+    SymNode { kind: N_SYM, bits: 0u8, has_view: false, view_shift: 0u8, a: serial, b: 0u16, view_idx: 0u16, imm: 0u64, view_table: 0u64 }
+}
+
+fn sym_const(c: u64) -> SymNode {
+    SymNode { kind: N_CONST, bits: 0u8, has_view: false, view_shift: 0u8, a: 0u16, b: 0u16, view_idx: 0u16, imm: c, view_table: 0u64 }
+}
+
+fn Machine.new(reg_facts: [RegFact; 16], win64: bool) -> Machine {
+    let nodes = Vec.with_capacity<SymNode>(64u64)
+    nodes.push(sym_sym(0u16))
+    Machine {
+        nodes: move nodes,
+        regs: [JT_NO_VAL; 16],
+        initial: [JT_NO_VAL; 16],
+        facts: Vec.new<BoundFact>(),
+        slots: Vec.new<MemSlot>(),
+        has_flags: false,
+        flags_lhs: 0u16,
+        flags_rhs: 0u64,
+        flags_width: 64u32,
+        serial: 0u16,
+        overflow: false,
+        win64,
+        returned: Vec.new<u16>(),
+        reg_facts,
+    }
+}
+
+fn Machine.node(m: Machine, v: u16) -> SymNode {
+    let i = v.to_u64()
+    if i < m.nodes.len() { m.nodes[i] } else { sym_sym(0xffffu16) }
+}
+
+fn Machine.push(mut m: Machine, n: SymNode) -> u16 {
+    if m.nodes.len() >= JT_MAX_NODES {
+        m.overflow = true
+        return 0u16
+    }
+    let id = m.nodes.len().to_u16()
+    m.nodes.push(n)
+    id
+}
+
+fn Machine.intern(mut m: Machine, n: SymNode) -> u16 {
+    for i in 0u64..m.nodes.len() {
+        if sym_node_eq(m.nodes[i], n) {
+            return i.to_u16()
+        }
+    }
+    m.push(n)
+}
+
+@overflow(wrap)
+fn Machine.fresh(mut m: Machine) -> u16 {
+    m.serial = m.serial + 1u16
+    let s = m.serial
+    m.push(sym_sym(s))
+}
+
+fn Machine.constant(mut m: Machine, c: u64) -> u16 {
+    m.intern(sym_const(c))
+}
+
+@overflow(wrap)
+fn Machine.zext(mut m: Machine, bits: u32, v: u16) -> u16 {
+    if bits >= 64u32 { return v }
+    let nd = m.node(v)
+    if nd.kind == N_CONST {
+        return m.constant(nd.imm & bit_mask(bits))
+    }
+    if nd.kind == N_ZEXT {
+        if nd.bits.to_u32() <= bits { return v }
+        return m.zext(bits, nd.a)
+    }
+    if nd.kind == N_SEXT && nd.bits.to_u32() >= bits {
+        return m.zext(bits, nd.a)
+    }
+    if nd.kind == N_LOAD && nd.bits.to_u32() * 8u32 <= bits {
+        return v
+    }
+    m.intern(SymNode { kind: N_ZEXT, bits: bits.to_u8(), has_view: false, view_shift: 0u8, a: v, b: 0u16, view_idx: 0u16, imm: 0u64, view_table: 0u64 })
+}
+
+@overflow(wrap)
+fn Machine.sext(mut m: Machine, bits: u32, v: u16) -> u16 {
+    if bits >= 64u32 { return v }
+    let nd = m.node(v)
+    if nd.kind == N_CONST {
+        let unused = 64u64 - bits.to_u64()
+        let s = std.u64.cast_signed(nd.imm << unused) >> std.u64.cast_signed(unused)
+        return m.constant(std.i64.cast_unsigned(s))
+    }
+    if nd.kind == N_ZEXT && nd.bits.to_u32() < bits {
+        return v
+    }
+    if nd.kind == N_LOAD && nd.bits.to_u32() * 8u32 < bits {
+        return v
+    }
+    m.intern(SymNode { kind: N_SEXT, bits: bits.to_u8(), has_view: false, view_shift: 0u8, a: v, b: 0u16, view_idx: 0u16, imm: 0u64, view_table: 0u64 })
+}
+
+@overflow(wrap)
+fn Machine.add_const(mut m: Machine, v: u16, c: u64) -> u16 {
+    if c == 0u64 { return v }
+    let nd = m.node(v)
+    if nd.kind == N_CONST {
+        return m.constant(nd.imm + c)
+    }
+    if nd.kind == N_ADD {
+        return m.add_const(nd.a, nd.imm + c)
+    }
+    m.intern(SymNode { kind: N_ADD, bits: 0u8, has_view: false, view_shift: 0u8, a: v, b: 0u16, view_idx: 0u16, imm: c, view_table: 0u64 })
+}
+
+@overflow(wrap)
+fn Machine.add(mut m: Machine, a: u16, b: u16) -> u16 {
+    let na = m.node(a)
+    let nb = m.node(b)
+    if na.kind == N_CONST { return m.add_const(b, na.imm) }
+    if nb.kind == N_CONST { return m.add_const(a, nb.imm) }
+    if na.kind == N_ADD {
+        let s = m.add(na.a, b)
+        return m.add_const(s, na.imm)
+    }
+    if nb.kind == N_ADD {
+        let s = m.add(a, nb.a)
+        return m.add_const(s, nb.imm)
+    }
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    m.intern(SymNode { kind: N_SUM, bits: 0u8, has_view: false, view_shift: 0u8, a: lo, b: hi, view_idx: 0u16, imm: 0u64, view_table: 0u64 })
+}
+
+@overflow(wrap)
+fn Machine.shl(mut m: Machine, v: u16, n: u32) -> u16 {
+    if n == 0u32 { return v }
+    if n >= 64u32 { return m.constant(0u64) }
+    let nd = m.node(v)
+    if nd.kind == N_CONST {
+        return m.constant(nd.imm << n.to_u64())
+    }
+    if nd.kind == N_ADD {
+        let sh = m.shl(nd.a, n)
+        return m.add_const(sh, nd.imm << n.to_u64())
+    }
+    if nd.kind == N_SHL {
+        return m.shl(nd.a, n + nd.bits.to_u32())
+    }
+    m.intern(SymNode { kind: N_SHL, bits: n.to_u8(), has_view: false, view_shift: 0u8, a: v, b: 0u16, view_idx: 0u16, imm: 0u64, view_table: 0u64 })
+}
+
+@overflow(wrap)
+fn affine_walk(m: Machine, v: u16, shift: u32, mut out: Affine, depth: u32) -> bool {
+    if depth > 32u32 { return false }
+    let nd = m.node(v)
+    if nd.kind == N_CONST {
+        let add_v = if shift < 64u32 { nd.imm << shift.to_u64() } else { 0u64 }
+        out.c = out.c + add_v
+        return true
+    }
+    if nd.kind == N_ADD {
+        let add_v = if shift < 64u32 { nd.imm << shift.to_u64() } else { 0u64 }
+        out.c = out.c + add_v
+        return affine_walk(m, nd.a, shift, mut out, depth + 1u32)
+    }
+    if nd.kind == N_SUM {
+        return affine_walk(m, nd.a, shift, mut out, depth + 1u32)
+            && affine_walk(m, nd.b, shift, mut out, depth + 1u32)
+    }
+    if nd.kind == N_SHL {
+        return affine_walk(m, nd.a, shift + nd.bits.to_u32(), mut out, depth + 1u32)
+    }
+    if out.len == 2u8 || shift >= 64u32 {
+        return false
+    }
+    if out.len == 0u8 {
+        out.t0_v = v
+        out.t0_s = shift.to_u8()
+    } else {
+        out.t1_v = v
+        out.t1_s = shift.to_u8()
+    }
+    out.len = out.len + 1u8
+    true
+}
+
+fn Machine.affine(m: Machine, v: u16) -> Option<Affine> {
+    let out = Affine.empty()
+    if !affine_walk(m, v, 0u32, mut out, 0u32) { return .None }
+    if out.len == 2u8 {
+        let swap = out.t1_v < out.t0_v || (out.t1_v == out.t0_v && out.t1_s < out.t0_s)
+        if swap {
+            let tv = out.t0_v
+            let ts = out.t0_s
+            out.t0_v = out.t1_v
+            out.t0_s = out.t1_s
+            out.t1_v = tv
+            out.t1_s = ts
+        }
+    }
+    .Some(out)
+}
+
+fn Machine.bound_rec(m: Machine, v: u16, depth: u32) -> Option<(u64, bool)> {
+    if depth > 32u32 { return .None }
+    let nd = m.node(v)
+    let has_s = false
+    let s_max: u64 = 0u64
+    let s_guard = false
+    if nd.kind == N_CONST {
+        has_s = true
+        s_max = nd.imm
+        s_guard = false
+    } else if nd.kind == N_ZEXT {
+        let cap = bit_mask(nd.bits.to_u32())
+        has_s = true
+        s_max = cap
+        s_guard = false
+        if m.bound_rec(nd.a, depth + 1u32) is .Some(inner) {
+            if inner.0 <= cap {
+                s_max = inner.0
+                s_guard = inner.1
+            }
+        }
+    } else if nd.kind == N_SEXT && nd.bits >= 1u8 {
+        let half = bit_mask(nd.bits.to_u32() - 1u32)
+        if m.bound_rec(nd.a, depth + 1u32) is .Some(inner) {
+            if inner.0 <= half {
+                has_s = true
+                s_max = inner.0
+                s_guard = inner.1
+            }
+        }
+    } else if nd.kind == N_LOAD && nd.bits < 8u8 {
+        has_s = true
+        s_max = bit_mask(nd.bits.to_u32() * 8u32)
+        s_guard = false
+    } else if nd.kind == N_ADD && nd.imm < (1u64 << 63u64) {
+        if m.bound_rec(nd.a, depth + 1u32) is .Some(inner) {
+            if inner.0 <= 0xffff_ffff_ffff_ffffu64 - nd.imm {
+                has_s = true
+                s_max = inner.0 + nd.imm
+                s_guard = inner.1
+            }
+        }
+    } else if nd.kind == N_SHL && nd.bits < 64u8 {
+        if m.bound_rec(nd.a, depth + 1u32) is .Some(inner) {
+            let mul = 1u64 << nd.bits.to_u64()
+            if inner.0 <= 0xffff_ffff_ffff_ffffu64 / mul {
+                has_s = true
+                s_max = inner.0 * mul
+                s_guard = inner.1
+            }
+        }
+    }
+
+    let has_f = false
+    let f_max: u64 = 0u64
+    let f_guard = false
+    for f in m.facts {
+        if f.value == v {
+            let better = !has_f || f.max < f_max || (f.max == f_max && f.guard && !f_guard)
+            if better {
+                has_f = true
+                f_max = f.max
+                f_guard = f.guard
+            }
+        }
+    }
+    if has_s && has_f {
+        if f_max < s_max { .Some((f_max, f_guard)) }
+        else if f_max == s_max { .Some((s_max, s_guard || f_guard)) }
+        else { .Some((s_max, s_guard)) }
+    } else if has_s {
+        .Some((s_max, s_guard))
+    } else if has_f {
+        .Some((f_max, f_guard))
+    } else {
+        .None
+    }
+}
+
+fn Machine.bound(m: Machine, v: u16) -> Option<(u64, bool)> {
+    m.bound_rec(v, 0u32)
+}
+
+fn Machine.reg(mut m: Machine, number: u8) -> u16 {
+    let slot = (number & 15u8).to_u64()
+    if m.regs[slot] == JT_NO_VAL {
+        let symbol = m.fresh()
+        m.initial[slot] = symbol
+        let rf = m.reg_facts[slot]
+        let v = match rf {
+            .Const { value } => m.constant(value)
+            .Zext { bits } => m.zext(bits.to_u32(), symbol)
+            .Unknown => symbol
+        }
+        m.regs[slot] = v
+    }
+    m.regs[slot]
+}
+
+fn Machine.read_reg(mut m: Machine, xreg: u8) -> u16 {
+    let g = xreg_gpr64_num(xreg)
+    if g < 0i32 || xreg_is_high_byte(xreg) {
+        return m.fresh()
+    }
+    let full = m.reg(g.to_u8())
+    m.zext(xreg_size(xreg).to_u32() * 8u32, full)
+}
+
+fn Machine.write_reg(mut m: Machine, xreg: u8, value: u16) {
+    let g = xreg_gpr64_num(xreg)
+    if g < 0i32 { return }
+    let sz = xreg_size(xreg)
+    let slot = g.to_u64()
+    if sz == 8u8 {
+        m.regs[slot] = value
+    } else if sz == 4u8 {
+        m.regs[slot] = m.zext(32u32, value)
+    } else {
+        m.regs[slot] = m.fresh()
+    }
+}
+
+fn Machine.kill(mut m: Machine, number: u8) {
+    let v = m.fresh()
+    m.regs[(number & 15u8).to_u64()] = v
+}
+
+fn scale_to_shift(scale: u8) -> u32 {
+    if scale == 2u8 { 1u32 }
+    else if scale == 4u8 { 2u32 }
+    else if scale == 8u8 { 3u32 }
+    else { 0u32 }
+}
+
+@derive(Copy, Eq)
+struct SymAddr {
+    addr: u16,
+    has_view: bool,
+    view_table: u64,
+    view_idx: u16,
+    view_shift: u8,
+}
+
+@overflow(wrap)
+fn Machine.mem_address(mut m: Machine, insn: core.Insn, op_idx: u64) -> Option<SymAddr> {
+    let op = insn.ops[op_idx]
+    if xreg_is_fs_or_gs(op.seg) { return .None }
+    if op.base == core.XREG_RIP || insn.has_flag(core.IF_RIP_REL) {
+        let a = m.constant(insn.target)
+        return .Some(SymAddr { addr: a, has_view: false, view_table: 0u64, view_idx: 0u16, view_shift: 0u8 })
+    }
+    let disp = op_mem_disp_u64(op)
+    let shift = scale_to_shift(op.scale)
+    let sum = m.constant(disp)
+    let any_narrow = false
+    let has_base = false
+    let base_val: u16 = 0u16
+    let has_index = false
+    let index_val: u16 = 0u16
+
+    if op.base != core.XREG_NONE {
+        if !xreg_is_gpr(op.base) { return .None }
+        let v = m.read_reg(op.base)
+        has_base = true
+        base_val = v
+        if xreg_size(op.base) != 8u8 { any_narrow = true }
+        sum = m.add(sum, v)
+    }
+    if op.index != core.XREG_NONE {
+        if !xreg_is_gpr(op.index) { return .None }
+        let v = m.read_reg(op.index)
+        has_index = true
+        index_val = v
+        if xreg_size(op.index) != 8u8 { any_narrow = true }
+        let scaled = m.shl(v, shift)
+        sum = m.add(sum, scaled)
+    }
+    if any_narrow {
+        let s32 = m.zext(32u32, sum)
+        return .Some(SymAddr { addr: s32, has_view: false, view_table: 0u64, view_idx: 0u16, view_shift: 0u8 })
+    }
+    let has_view = false
+    let v_table: u64 = 0u64
+    let v_idx: u16 = 0u16
+    let v_shift: u8 = 0u8
+    if !has_base && has_index {
+        has_view = true
+        v_table = disp
+        v_idx = index_val
+        v_shift = shift.to_u8()
+    } else if has_base && has_index {
+        let bn = m.node(base_val)
+        let in_ = m.node(index_val)
+        if bn.kind == N_CONST {
+            has_view = true
+            v_table = bn.imm + disp
+            v_idx = index_val
+            v_shift = shift.to_u8()
+        } else if in_.kind == N_CONST && shift == 0u32 {
+            has_view = true
+            v_table = in_.imm + disp
+            if bn.kind == N_SHL {
+                v_idx = bn.a
+                v_shift = bn.bits
+            } else {
+                v_idx = base_val
+                v_shift = 0u8
+            }
+        }
+    } else if has_base && !has_index {
+        let bn = m.node(base_val)
+        if bn.kind != N_CONST {
+            has_view = true
+            v_table = disp
+            if bn.kind == N_SHL {
+                v_idx = bn.a
+                v_shift = bn.bits
+            } else {
+                v_idx = base_val
+                v_shift = 0u8
+            }
+        }
+    }
+    .Some(SymAddr { addr: sum, has_view, view_table: v_table, view_idx: v_idx, view_shift: v_shift })
+}
+
+@overflow(wrap)
+fn Machine.load(mut m: Machine, addr_opt: Option<SymAddr>, size: u8, va: u64) -> u16 {
+    let .Some(sa) = addr_opt else { return m.fresh() }
+    if size != 1u8 && size != 2u8 && size != 4u8 && size != 8u8 {
+        return m.fresh()
+    }
+    let .Some(aff) = m.affine(sa.addr) else { return m.fresh() }
+    for sl in m.slots {
+        if sl.addr == aff && sl.size == size {
+            return sl.value
+        }
+    }
+    m.serial = m.serial + 1u16
+    let ser = m.serial
+    let v = m.push(SymNode {
+        kind: N_LOAD,
+        bits: size,
+        has_view: sa.has_view,
+        view_shift: sa.view_shift,
+        a: sa.addr,
+        b: ser,
+        view_idx: sa.view_idx,
+        imm: va,
+        view_table: sa.view_table,
+    })
+    m.slots.push(MemSlot { addr: aff, size, value: v })
+    v
+}
+
+@overflow(wrap)
+fn Machine.store(mut m: Machine, has_addr: bool, addr: u16, size: u8, value: u16) {
+    if !has_addr {
+        m.slots.clear()
+        return
+    }
+    let .Some(aff) = m.affine(addr) else {
+        m.slots.clear()
+        return
+    }
+    let sp = m.initial[4]
+    let aff_frame = sp != JT_NO_VAL && aff.len == 1u8 && aff.t0_v == sp && aff.t0_s == 0u8
+    let aff_uses_sp = sp != JT_NO_VAL && ((aff.len >= 1u8 && aff.t0_v == sp) || (aff.len >= 2u8 && aff.t1_v == sp))
+    let w: u64 = 0u64
+    for i in 0u64..m.slots.len() {
+        let s = m.slots[i]
+        let same_terms = s.addr.len == aff.len
+            && (s.addr.len < 1u8 || (s.addr.t0_v == aff.t0_v && s.addr.t0_s == aff.t0_s))
+            && (s.addr.len < 2u8 || (s.addr.t1_v == aff.t1_v && s.addr.t1_s == aff.t1_s))
+        let apart = false
+        if same_terms {
+            let dist = std.u64.cast_signed(s.addr.c - aff.c)
+            if dist >= size.to_i64() || (0i64 - dist) >= s.size.to_i64() {
+                apart = true
+            }
+        }
+        let s_frame = sp != JT_NO_VAL && s.addr.len == 1u8 && s.addr.t0_v == sp && s.addr.t0_s == 0u8
+        let s_uses_sp = sp != JT_NO_VAL && ((s.addr.len >= 1u8 && s.addr.t0_v == sp) || (s.addr.len >= 2u8 && s.addr.t1_v == sp))
+        let keep = apart || (aff_frame && !s_uses_sp) || (s_frame && !aff_uses_sp)
+        if keep {
+            m.slots[w] = s
+            w = w + 1u64
+        }
+    }
+    m.slots.truncate(w)
+    if size == 1u8 || size == 2u8 || size == 4u8 || size == 8u8 {
+        let zv = m.zext(size.to_u32() * 8u32, value)
+        m.slots.push(MemSlot { addr: aff, size, value: zv })
+    }
+}
+
+fn Machine.operand(mut m: Machine, insn: core.Insn, op_idx: u64) -> u16 {
+    if op_idx >= insn.op_count.to_u64() { return m.fresh() }
+    let op = insn.ops[op_idx]
+    if op.kind == core.OP_REG {
+        m.read_reg(op.reg)
+    } else if op.kind == core.OP_MEM {
+        let sa = m.mem_address(insn, op_idx)
+        m.load(sa, op.size, insn.va)
+    } else if op.kind == core.OP_IMM {
+        m.constant(op_imm_u64(op))
+    } else {
+        m.fresh()
+    }
+}
+
+fn op0_width_bits(insn: core.Insn) -> u32 {
+    if insn.op_count == 0u8 { return 64u32 }
+    let sz = op_size_bytes(insn.ops[0])
+    if sz == 0u8 { 64u32 } else { sz.to_u32() * 8u32 }
+}
+
+fn Machine.assign(mut m: Machine, insn: core.Insn, value: u16) {
+    if insn.op_count == 0u8 { return }
+    if insn.ops[0].kind == core.OP_REG {
+        m.write_reg(insn.ops[0].reg, value)
+    } else if insn.ops[0].kind == core.OP_MEM {
+        match m.mem_address(insn, 0u64) {
+            .Some(sa) => m.store(true, sa.addr, insn.ops[0].size, value)
+            .None => m.store(false, 0u16, insn.ops[0].size, value)
+        }
+    }
+}
+
+fn Machine.unmodelled(mut m: Machine, insn: core.Insn) {
+    if insn.flow == core.FLOW_CALL || insn.flow == core.FLOW_ICALL {
+        for num in 0u8..16u8 {
+            if !call_preserves(num, m.win64) {
+                m.kill(num)
+            }
+        }
+        m.returned.push(m.regs[0])
+        m.slots.clear()
+        m.has_flags = false
+        return
+    }
+    let cond = insn.has_flag(core.IF_COND_EXEC)
+    for num in 0u8..16u8 {
+        if ((insn.reg_writes >> num.to_u64()) & 1u64) != 0u64 {
+            let fresh = m.fresh()
+            let fact = if !cond { written_fact(insn, num) } else { RegFact.Unknown }
+            let nv = match fact {
+                .Const { value } => m.constant(value)
+                .Zext { bits } => m.zext(bits.to_u32(), fresh)
+                .Unknown => fresh
+            }
+            m.regs[num.to_u64()] = nv
+        }
+    }
+    if insn.has_flag(core.IF_MEM_WRITE) {
+        m.slots.clear()
+    }
+    if insn.flag_writes != 0u8 || insn.flag_undef != 0u8 {
+        m.has_flags = false
+    }
+}
+
+@overflow(wrap)
+fn Machine.step(mut m: Machine, insn: core.Insn) {
+    let op = insn.op
+    if op == x86.OP_NOP || op == x86.OP_ENDBR64
+        || op == x86.OP_PREFETCH || op == x86.OP_PREFETCHW
+        || op == x86.OP_PREFETCHT0 || op == x86.OP_PREFETCHNTA
+    {
+        return
+    }
+    let dest_reg = insn.op_count >= 1u8 && insn.ops[0].kind == core.OP_REG && xreg_gpr64_num(insn.ops[0].reg) >= 0i32
+    if op == x86.OP_MOV && insn.op_count == 2u8 && (dest_reg || insn.ops[0].kind == core.OP_MEM) {
+        let v = m.operand(insn, 1u64)
+        m.assign(insn, v)
+        return
+    }
+    if (op == x86.OP_MOVZX || op == x86.OP_MOVSX || op == x86.OP_MOVSXD) && dest_reg && insn.op_count >= 2u8 {
+        let bits = op_size_bytes(insn.ops[1]).to_u32() * 8u32
+        let src = m.operand(insn, 1u64)
+        let val = if op == x86.OP_MOVZX { m.zext(bits, src) } else { m.sext(bits, src) }
+        m.write_reg(insn.ops[0].reg, val)
+        return
+    }
+    if op == x86.OP_LEA && dest_reg && insn.op_count >= 2u8 {
+        let val = match m.mem_address(insn, 1u64) {
+            .Some(sa) => sa.addr
+            .None => m.fresh()
+        }
+        m.write_reg(insn.ops[0].reg, val)
+        return
+    }
+    if (op == x86.OP_ADD || op == x86.OP_SUB || op == x86.OP_CMP) && insn.op_count == 2u8
+        && (dest_reg || op == x86.OP_CMP)
+    {
+        let width = op0_width_bits(insn)
+        let left = m.operand(insn, 0u64)
+        let right = m.operand(insn, 1u64)
+        let rn = m.node(right)
+        let has_c = rn.kind == N_CONST
+        let c = if has_c { rn.imm & bit_mask(width) } else { 0u64 }
+        if (op == x86.OP_CMP || op == x86.OP_SUB) && has_c {
+            m.has_flags = true
+            m.flags_lhs = left
+            m.flags_rhs = c
+            m.flags_width = width
+        } else {
+            m.has_flags = false
+        }
+        if op == x86.OP_CMP { return }
+        let res = if op == x86.OP_ADD {
+            m.add(left, right)
+        } else if has_c {
+            m.add_const(left, 0u64 - c)
+        } else {
+            m.fresh()
+        }
+        let z = m.zext(width, res)
+        m.write_reg(insn.ops[0].reg, z)
+        return
+    }
+    if op == x86.OP_AND && dest_reg && insn.op_count >= 2u8 && insn.ops[1].kind == core.OP_IMM {
+        let width = op0_width_bits(insn)
+        let keep = op_imm_u64(insn.ops[1]) & bit_mask(width)
+        let src = m.read_reg(insn.ops[0].reg)
+        let val = if (keep & (keep + 1u64)) == 0u64 {
+            m.zext(keep.popcount().to_u32(), src)
+        } else {
+            let fv = m.fresh()
+            m.facts.push(BoundFact { value: fv, max: keep, guard: false })
+            fv
+        }
+        m.has_flags = false
+        m.write_reg(insn.ops[0].reg, val)
+        return
+    }
+    if op == x86.OP_SHL && dest_reg && insn.op_count >= 2u8 && insn.ops[1].kind == core.OP_IMM {
+        let width = op0_width_bits(insn)
+        let smask = if width - 1u32 > 31u32 { width - 1u32 } else { 31u32 }
+        let src = m.read_reg(insn.ops[0].reg)
+        let sh = m.shl(src, (op_imm_u64(insn.ops[1]).to_u32()) & smask)
+        let val = m.zext(width, sh)
+        m.has_flags = false
+        m.write_reg(insn.ops[0].reg, val)
+        return
+    }
+    if op == x86.OP_SHR && dest_reg && insn.op_count >= 2u8 && insn.ops[1].kind == core.OP_IMM {
+        let src = m.read_reg(insn.ops[0].reg)
+        let val = m.fresh()
+        if m.bound(src) is .Some(b) {
+            let sh = op_imm_u64(insn.ops[1]) & 63u64
+            m.facts.push(BoundFact { value: val, max: b.0 >> sh, guard: false })
+        }
+        m.has_flags = false
+        m.write_reg(insn.ops[0].reg, val)
+        return
+    }
+    if op == x86.OP_XOR && dest_reg && insn.op_count >= 2u8
+        && insn.ops[1].kind == core.OP_REG && insn.ops[0].reg == insn.ops[1].reg
+    {
+        let zero = m.constant(0u64)
+        m.has_flags = false
+        m.write_reg(insn.ops[0].reg, zero)
+        return
+    }
+    if op == x86.OP_CDQE {
+        let low = m.read_reg(16u8) // EAX
+        let val = m.sext(32u32, low)
+        m.write_reg(0u8, val) // RAX
+        return
+    }
+    if op == x86.OP_PUSH && insn.op_count == 1u8 {
+        let val = m.operand(insn, 0u64)
+        let sp = m.reg(4u8)
+        let sp2 = m.add_const(sp, 0u64 - 8u64)
+        m.regs[4] = sp2
+        m.store(true, sp2, 8u8, val)
+        return
+    }
+    if op == x86.OP_POP && dest_reg && xreg_size(insn.ops[0].reg) == 8u8 {
+        let sp = m.reg(4u8)
+        let val = m.load(.Some(SymAddr { addr: sp, has_view: false, view_table: 0u64, view_idx: 0u16, view_shift: 0u8 }), 8u8, insn.va)
+        m.regs[4] = m.add_const(sp, 8u64)
+        m.write_reg(insn.ops[0].reg, val)
+        return
+    }
+    m.unmodelled(insn)
+}
+
+fn Machine.guard(mut m: Machine, cc: u8, taken: bool) {
+    if !m.has_flags { return }
+    let value = m.flags_lhs
+    let c = m.flags_rhs
+    let width = m.flags_width
+    let unsigned = false
+    let strict = false
+    let valid = false
+
+    if (cc == core.CC_A && !taken) || (cc == core.CC_BE && taken) {
+        unsigned = true; strict = false; valid = true
+    } else if (cc == core.CC_AE && !taken) || (cc == core.CC_B && taken) {
+        unsigned = true; strict = true; valid = true
+    } else if (cc == core.CC_G && !taken) || (cc == core.CC_LE && taken) {
+        unsigned = false; strict = false; valid = true
+    } else if (cc == core.CC_GE && !taken) || (cc == core.CC_L && taken) {
+        unsigned = false; strict = true; valid = true
+    } else if (cc == core.CC_E && taken) || (cc == core.CC_NE && !taken) {
+        unsigned = true; strict = false; valid = true
+    }
+    if !valid { return }
+
+    if !unsigned {
+        let sign_max = bit_mask(width - 1u32)
+        let non_neg = false
+        if m.bound(value) is .Some(b) {
+            non_neg = b.0 <= sign_max
+        }
+        if !non_neg || c > sign_max { return }
+    }
+    if strict && c == 0u64 { return }
+    let max_v = if strict { c - 1u64 } else { c }
+    m.facts.push(BoundFact { value, max: max_v, guard: true })
+
+    // `movsx r14, byte [rbx]; cmp r14d, 33; ja`
+    let nv = m.node(value)
+    if nv.kind == N_ZEXT {
+        let wide = nv.a
+        let nw = m.node(wide)
+        if nw.kind == N_SEXT && nw.bits <= nv.bits && max_v <= bit_mask(nv.bits.to_u32() - 1u32) {
+            m.facts.push(BoundFact { value: wide, max: max_v, guard: true })
+        }
+    }
+}
+
+fn Machine.needs_rec(m: Machine, v: u16, depth: u32) -> u32 {
+    if depth > 32u32 { return 0u32 }
+    let nd = m.node(v)
+    if nd.kind == N_SYM {
+        for num in 0u64..16u64 {
+            if m.initial[num] == v { return 1u32 << num.to_u32() }
+        }
+        0u32
+    } else if nd.kind == N_CONST {
+        0u32
+    } else if nd.kind == N_SUM {
+        m.needs_rec(nd.a, depth + 1u32) | m.needs_rec(nd.b, depth + 1u32)
+    } else {
+        m.needs_rec(nd.a, depth + 1u32)
+    }
+}
+
+fn Machine.table_load(m: Machine, v: u16) -> Option<TableLoad> {
+    let nd = m.node(v)
+    if nd.kind != N_LOAD || !nd.has_view { return .None }
+    if nd.view_shift >= 32u8 { return .None }
+    let step = 1u32 << nd.view_shift.to_u32()
+    if step != nd.bits.to_u32() { return .None }
+    .Some(TableLoad { table: nd.view_table, size: nd.bits, index: nd.view_idx, va: nd.imm })
+}
+
+fn Machine.extended_load(m: Machine, v: u16) -> Option<(TableLoad, bool)> {
+    let nd = m.node(v)
+    if nd.kind == N_LOAD {
+        let .Some(tl) = m.table_load(v) else { return .None }
+        return .Some((tl, false))
+    }
+    if nd.kind == N_SEXT || nd.kind == N_ZEXT {
+        let .Some(tl) = m.table_load(nd.a) else { return .None }
+        if nd.bits.to_u32() == tl.size.to_u32() * 8u32 {
+            return .Some((tl, nd.kind == N_SEXT))
+        }
+    }
+    .None
+}
+
+fn Machine.table_like_rec(m: Machine, img: ImgSnap, v: u16, depth: u32) -> bool {
+    if depth > 32u32 { return false }
+    let nd = m.node(v)
+    if nd.kind == N_SYM || nd.kind == N_CONST { return false }
+    if nd.kind == N_SUM {
+        return m.table_like_rec(img, nd.a, depth + 1u32) || m.table_like_rec(img, nd.b, depth + 1u32)
+    }
+    if nd.kind == N_LOAD {
+        if m.table_load(v) is .Some(tl) {
+            if img.mapping_at(tl.table) is .Some(_) { return true }
+        }
+        return nd.has_view && m.table_like_rec(img, nd.view_idx, depth + 1u32)
+    }
+    m.table_like_rec(img, nd.a, depth + 1u32)
+}
+
+fn Machine.object_base(m: Machine, v: u16) -> bool {
+    let k = m.node(v).kind
+    k == N_SYM || k == N_LOAD
+}
+
+fn may_hold_code_pointers(img: ImgSnap, img_bytes: [u8], va: u64) -> bool {
+    let .Some(target) = img.read_pointer(img_bytes, va) else { return false }
+    let .Some(mp) = img.mapping_at(target) else { return false }
+    if !mp.perm.executable() { return false }
+    match img.section_at(va) {
+        .Some(sec) => sec.is_ptr_kind
+        .None => img.sections.len() == 0u64
+    }
+}
+
+fn is_pointer(img: ImgSnap, va: u64) -> bool {
+    img.pointer_slots.len() == 0u64 || img.is_pointer_slot(va)
+}
+
+@overflow(wrap)
+fn read_entry(img: ImgSnap, img_bytes: [u8], table: u64, size: u8, i: u64) -> Option<u64> {
+    let at = table + i * size.to_u64()
+    let .Some(mp) = img.mapping_at(at) else { return .None }
+    if mp.perm.writable() { return .None }
+    match img.bytes_at(img_bytes, at, size.to_u64()) {
+        .Some(bs) => {
+            if bs.len() < size.to_u64() { return .None }
+            if size == 1u8 { .Some(bs[0u64].to_u64()) }
+            else if size == 2u8 { .Some(std.bytes.load_u16_le(bs, 0u64).to_u64()) }
+            else if size == 4u8 { .Some(std.bytes.load_u32_le(bs, 0u64).to_u64()) }
+            else if size == 8u8 { .Some(std.bytes.load_u64_le(bs, 0u64)) }
+            else { .None }
+        }
+        .None => .None
+    }
+}
+
+@overflow(wrap)
+fn read_pointer_entry(img: ImgSnap, img_bytes: [u8], table: u64, i: u64) -> Option<u64> {
+    let at = table + i * 8u64
+    let .Some(mp) = img.mapping_at(at) else { return .None }
+    if mp.perm.writable() { return .None }
+    if img.pointer_slots.len() == 0u64 {
+        read_entry(img, img_bytes, table, 8u8, i)
+    } else {
+        img.pointer_slot(at)
+    }
+}
+
+@overflow(wrap)
+fn Machine.constant_entry(m: Machine, img: ImgSnap, img_bytes: [u8], v: u16) -> Option<u64> {
+    let inner = v
+    let bits: u32 = 64u32
+    let signed = false
+    let nd = m.node(v)
+    if nd.kind == N_SEXT {
+        inner = nd.a; bits = nd.bits.to_u32(); signed = true
+    } else if nd.kind == N_ZEXT {
+        inner = nd.a; bits = nd.bits.to_u32(); signed = false
+    }
+    let ni = m.node(inner)
+    if ni.kind != N_LOAD || ni.bits >= 8u8 { return .None }
+    let .Some(aff) = m.affine(ni.a) else { return .None }
+    if aff.len != 0u8 { return .None }
+    let .Some(raw) = read_entry(img, img_bytes, aff.c, ni.bits, 0u64) else { return .None }
+    let eff = if bits < ni.bits.to_u32() * 8u32 { bits } else { ni.bits.to_u32() * 8u32 }
+    let unused = 64u64 - eff.to_u64()
+    if signed {
+        let s = std.u64.cast_signed(raw << unused) >> std.u64.cast_signed(unused)
+        .Some(std.i64.cast_unsigned(s))
+    } else {
+        .Some((raw << unused) >> unused)
+    }
+}
+
+fn Machine.pointer_shape(m: Machine, img: ImgSnap, img_bytes: [u8], ctx: Ctx, v: u16) -> bool {
+    for num in 0u64..16u64 {
+        if m.initial[num] == v {
+            return num != 4u64 // not rsp
+        }
+    }
+    for rv in m.returned {
+        if rv == v { return true }
+    }
+    let nd = m.node(v)
+    if nd.kind != N_LOAD || nd.bits != 8u8 { return false }
+    if m.table_load(v) is .Some(tl) {
+        let funcs: u64 = 0u64
+        for i in 0u64..8u64 {
+            match img.read_pointer(img_bytes, tl.table + 8u64 * i) {
+                .Some(0u64) => {}
+                .Some(entry) => {
+                    if ctx.space.code_rva(entry) is .Some(rva) {
+                        let ok = ctx.strong.get(rva) || (ctx.entries.get(rva) && !ctx.has_active_entry_depth(rva))
+                        if !ok { return false }
+                        funcs = funcs + 1u64
+                    } else {
+                        return false
+                    }
+                }
+                .None => { return false }
+            }
+        }
+        return funcs > 0u64
+    }
+    let .Some(aff) = m.affine(nd.a) else { return false }
+    if aff.len == 0u8 {
+        return img.mapping_at(aff.c) is .Some(_)
+    }
+    if aff.len == 1u8 {
+        return aff.t0_s == 0u8 && m.object_base(aff.t0_v) && !may_hold_code_pointers(img, img_bytes, aff.c)
+    }
+    if aff.len == 2u8 {
+        let is_03 = aff.t0_s == 0u8 && aff.t1_s == 3u8
+        let is_30 = aff.t0_s == 3u8 && aff.t1_s == 0u8
+        if !is_03 && !is_30 { return false }
+        let base = if is_03 { aff.t0_v } else { aff.t1_v }
+        let idx = if is_03 { aff.t1_v } else { aff.t0_v }
+        return m.object_base(base) && (m.bound(idx) is .None) && !may_hold_code_pointers(img, img_bytes, aff.c)
+    }
+    false
+}
+
+// Target validation callback state used by Explorer.
+pub struct TableCheckState {
+    pub entry: u32,
+    pub candidate: bool,
+    pub has_reach: bool,
+    pub reach: u32,
+    pub sweep_from: u32,
+    pub sweep_to: u32,
+    pub sweep_stuck: bool,
+}
+
+pub fn TableCheckState.new(entry: u32, candidate: bool) -> TableCheckState {
+    TableCheckState {
+        entry,
+        candidate,
+        has_reach: false,
+        reach: 0u32,
+        sweep_from: NONE,
+        sweep_to: NONE,
+        sweep_stuck: false,
+    }
+}
+
+pub fn resolve_jump(
+    img: ImgSnap,
+    img_bytes: [u8],
+    ctx: Ctx,
+    chain: [ChainBlock],
+    reg_facts: [RegFact; 16],
+    tables: [TableRec],
+    starts: PagedBits,
+    covered: PagedBits,
+    overlay: PagedBits,
+    mut chk: TableCheckState,
+    mut sweep_starts: PagedBits,
+    mut weak_hits: Vec<u32>,
+) -> JumpProof {
+    let unres_empty = JumpProof.Unresolved { table_like: false, needs: 0u32, settled: false, pointer: false }
+    let m = Machine.new(reg_facts, ctx.win64)
+    let insn = core.Insn.invalid(0u64)
+    let has_target = false
+    let target: u16 = 0u16
+
+    for ci in 0u64..chain.len() {
+        let cb = chain[ci]
+        let blen = (cb.end - cb.start).to_u64()
+        let bslice = ctx.space.slice_from(img_bytes, cb.start)
+        if bslice.len() < blen { return unres_empty }
+        let bytes = bslice[0u64..blen]
+        let va_base = ctx.space.va(cb.start)
+        let off: u64 = 0u64
+        while off < blen {
+            let len = decode_one(bytes, off, va_base + off, mut insn)
+            if len == 0u32 || insn.flow == core.FLOW_INVALID { return unres_empty }
+            off = off + len.to_u64()
+            let last = off >= blen
+            if last && ci + 1u64 == chain.len() {
+                if insn.flow != core.FLOW_IJMP || insn.has_flag(core.IF_FAR) {
+                    return unres_empty
+                }
+                has_target = true
+                target = m.operand(insn, 0u64)
+            } else if last && insn.flow == core.FLOW_JCC {
+                if cb.exit == CHAIN_TAKEN {
+                    m.guard(insn.cc, true)
+                } else if cb.exit == CHAIN_NOT_TAKEN {
+                    m.guard(insn.cc, false)
+                }
+            } else if last && insn.flow == core.FLOW_JMP {
+                // direct jump to next block in chain changes no value
+            } else {
+                m.step(insn)
+            }
+        }
+    }
+    if !has_target || m.overflow { return unres_empty }
+    classify_target(m, img, img_bytes, ctx, target, tables, starts, covered, overlay, mut chk, mut sweep_starts, mut weak_hits)
+}
+
+fn check_sweep_boundary(
+    img_bytes: [u8],
+    ctx: Ctx,
+    mut chk: TableCheckState,
+    mut sweep_starts: PagedBits,
+    rva: u32,
+) -> bool {
+    if chk.sweep_from == NONE {
+        chk.sweep_from = chk.entry
+        chk.sweep_to = chk.entry
+    }
+    let sweep_step: u32 = 1u32 << 20u32
+    if rva >= chk.sweep_to && !chk.sweep_stuck && (rva - chk.sweep_to) < sweep_step {
+        let bytes = ctx.space.slice_from(img_bytes, chk.sweep_to)
+        if bytes.len() == 0u64 { return false }
+        let va_base = ctx.space.va(chk.sweep_to)
+        let off: u64 = 0u64
+        let tmp = core.Insn.invalid(va_base)
+        while chk.sweep_to <= rva {
+            sweep_starts.set(chk.sweep_to)
+            let len = decode_one(bytes, off, va_base + off, mut tmp)
+            if len == 0u32 || tmp.flow == core.FLOW_INVALID {
+                chk.sweep_stuck = true
+                break
+            }
+            off = off + len.to_u64()
+            chk.sweep_to = chk.sweep_to + len
+        }
+    }
+    rva < chk.sweep_to && sweep_starts.get(rva)
+}
+
+fn plausible_target(
+    img_bytes: [u8],
+    ctx: Ctx,
+    starts: PagedBits,
+    covered: PagedBits,
+    overlay: PagedBits,
+    mut chk: TableCheckState,
+    mut sweep_starts: PagedBits,
+    mut weak_hits: Vec<u32>,
+    va: u64,
+    strict: bool,
+) -> bool {
+    let .Some(rva) = ctx.space.code_rva(va) else { return false }
+    let owned = chk.candidate && (ctx.frozen.get(rva) || overlay.get(rva))
+    if owned || ctx.foreign_part(rva, chk.entry) || ctx.data_boundary(rva, rva + 1u32) != NONE {
+        return false
+    }
+    if strict {
+        if !chk.has_reach {
+            let strict_reach: u32 = 1u32 << 22u32
+            let limit = if chk.entry <= 0xffff_ffffu32 - strict_reach { chk.entry + strict_reach } else { 0xffff_ffffu32 }
+            let next_e = ctx.entries.next_set(chk.entry + 1u32, limit)
+            chk.reach = if next_e != NONE { next_e } else { limit }
+            chk.has_reach = true
+        }
+        if rva < chk.entry || rva >= chk.reach || !check_sweep_boundary(img_bytes, ctx, mut chk, mut sweep_starts, rva) {
+            return false
+        }
+    }
+    if rva != chk.entry && ctx.entries.get(rva) {
+        if strict || ctx.strong.get(rva) { return false }
+        weak_hits.push(rva)
+        return true
+    }
+    if starts.get(rva) { return true }
+    if covered.get(rva) { return false }
+    let bytes = ctx.space.slice_from(img_bytes, rva)
+    if bytes.len() == 0u64 { return false }
+    let tmp = core.Insn.invalid(va)
+    let len = decode_one(bytes, 0u64, va, mut tmp)
+    len != 0u32 && tmp.flow != core.FLOW_INVALID
+}
+
+fn next_table_after(tables: [TableRec], table_va: u64) -> Option<u64> {
+    let has = false
+    let best: u64 = 0u64
+    for t in tables {
+        if t.table_va > table_va && (!has || t.table_va < best) {
+            has = true
+            best = t.table_va
+        }
+    }
+    if has { .Some(best) } else { .None }
+}
+
+@overflow(wrap)
+fn classify_target(
+    m: Machine,
+    img: ImgSnap,
+    img_bytes: [u8],
+    ctx: Ctx,
+    target: u16,
+    tables: [TableRec],
+    starts: PagedBits,
+    covered: PagedBits,
+    overlay: PagedBits,
+    mut chk: TableCheckState,
+    mut sweep_starts: PagedBits,
+    mut weak_hits: Vec<u32>,
+) -> JumpProof {
+    let needs = m.needs_rec(target, 0u32)
+    let nt = m.node(target)
+    let settled = false
+    if nt.kind == N_LOAD && nt.bits == 8u8 && (m.table_load(target) is .None) {
+        if m.affine(nt.a) is .Some(aff) {
+            settled = aff.len == 1u8 && aff.t0_s == 0u8
+        }
+    }
+    let table_like = m.table_like_rec(img, target, 0u32)
+    let pointer = m.pointer_shape(img, img_bytes, ctx, target)
+    let unres = JumpProof.Unresolved { table_like, needs, settled, pointer }
+
+    let has_load = false
+    let load = TableLoad { table: 0u64, size: 0u8, index: 0u16, va: 0u64 }
+    let encoding = core.EntryEncoding.absolute(8u8)
+
+    if nt.kind == N_CONST {
+        return JumpProof.Constant { target: nt.imm }
+    } else if nt.kind == N_LOAD && nt.bits == 8u8 {
+        if m.affine(nt.a) is .Some(aff) {
+            if aff.len == 0u8 {
+                let writable = match img.mapping_at(aff.c) {
+                    .Some(mp) => mp.perm.writable()
+                    .None => true
+                }
+                if !writable && is_pointer(img, aff.c) {
+                    if img.read_pointer(img_bytes, aff.c) is .Some(ptr) {
+                        return JumpProof.Constant { target: ptr }
+                    }
+                }
+                return unres
+            }
+        }
+        let .Some(tl) = m.table_load(target) else { return unres }
+        has_load = true
+        load = tl
+        encoding = core.EntryEncoding.absolute(8u8)
+    } else {
+        let .Some(aff) = m.affine(target) else { return unres }
+        if aff.len != 1u8 { return unres }
+        let entry_v = aff.t0_v
+        let shift = aff.t0_s
+        match m.extended_load(entry_v) {
+            .Some(el) => {
+                if el.0.size == 8u8 { return unres }
+                has_load = true
+                load = el.0
+                encoding = core.EntryEncoding { size: el.0.size, signed: el.1, shift, base: aff.c }
+            }
+            .None => {
+                match m.constant_entry(img, img_bytes, entry_v) {
+                    .Some(val) => { return JumpProof.Constant { target: aff.c + (val << shift.to_u64()) } }
+                    .None => { return unres }
+                }
+            }
+        }
+    }
+    if !has_load { return unres }
+
+    // Two-level table detection.
+    let li_node = m.node(load.index)
+    let stripped = if li_node.kind == N_ZEXT { li_node.a } else { load.index }
+    let index_guarded = false
+    if m.bound(load.index) is .Some(ib) {
+        index_guarded = ib.1
+    }
+    let has_first = false
+    let first = TableLoad { table: 0u64, size: 0u8, index: 0u16, va: 0u64 }
+    if !index_guarded {
+        if m.table_load(stripped) is .Some(fl) {
+            if fl.size <= 2u8 && (m.bound(fl.index) is .Some(_)) {
+                if img.mapping_at(fl.table) is .Some(mp) {
+                    if !mp.perm.writable() {
+                        has_first = true
+                        first = fl
+                    }
+                }
+            }
+        }
+    }
+    let selector = if has_first { first.index } else { load.index }
+    let max_idx: u64 = 0u64
+    let guarded = false
+    match m.bound(selector) {
+        .Some(b) => {
+            if b.0 < JT_MAX_ENTRIES {
+                max_idx = b.0
+                guarded = b.1
+            } else if b.1 {
+                return unres
+            } else if !has_first && ctx.unproven_tables {
+                max_idx = JT_MAX_UNPROVEN - 1u64
+                guarded = false
+            } else {
+                return unres
+            }
+        }
+        .None => {
+            if !has_first && ctx.unproven_tables {
+                max_idx = JT_MAX_UNPROVEN - 1u64
+                guarded = false
+            } else {
+                return unres
+            }
+        }
+    }
+
+    if !guarded && !ctx.unproven_tables {
+        for i in 0u64..=max_idx {
+            let raw_opt = if encoding.size == 8u8 {
+                read_pointer_entry(img, img_bytes, load.table, i)
+            } else {
+                read_entry(img, img_bytes, load.table, encoding.size, i)
+            }
+            let .Some(raw) = raw_opt else { return unres }
+            let tgt = encoding.decode(raw)
+            if !plausible_target(img_bytes, ctx, starts, covered, overlay, mut chk, mut sweep_starts, mut weak_hits, tgt, false) {
+                return unres
+            }
+        }
+    }
+
+    let end_opt: Option<u64> = if guarded { .None } else { next_table_after(tables, load.table) }
+    let targets = Vec.with_capacity<u64>(if max_idx < 1024u64 { max_idx + 1u64 } else { 1024u64 })
+    let last_entry: u64 = 0u64
+    let sz_u64 = encoding.size.to_u64()
+
+    for i in 0u64..=max_idx {
+        let at = load.table + i * sz_u64
+        if !has_first {
+            if end_opt is .Some(end_va) {
+                if at >= end_va { break }
+            }
+        }
+        let ei_opt = if has_first {
+            read_entry(img, img_bytes, first.table, first.size, i)
+        } else {
+            Option.Some(i)
+        }
+        let target_opt: Option<u64> = match ei_opt {
+            .Some(k) => {
+                if k > last_entry { last_entry = k }
+                let raw_opt = if encoding.size == 8u8 {
+                    read_pointer_entry(img, img_bytes, load.table, k)
+                } else {
+                    read_entry(img, img_bytes, load.table, encoding.size, k)
+                }
+                match raw_opt {
+                    .Some(raw) => {
+                        let va = encoding.decode(raw)
+                        if plausible_target(img_bytes, ctx, starts, covered, overlay, mut chk, mut sweep_starts, mut weak_hits, va, !guarded) {
+                            .Some(va)
+                        } else {
+                            .None
+                        }
+                    }
+                    .None => .None
+                }
+            }
+            .None => .None
+        }
+        match target_opt {
+            .Some(va) => targets.push(va)
+            .None => {
+                if guarded { return unres }
+                break
+            }
+        }
+    }
+
+    let truncated = targets.len() != max_idx + 1u64
+    if truncated && targets.len() < JT_MIN_UNPROVEN {
+        return unres
+    }
+    let e0_va = load.table
+    let e0_len = if has_first { (last_entry + 1u64) * sz_u64 } else { targets.len() * sz_u64 }
+    let e1_va = if has_first { first.table } else { 0u64 }
+    let e1_len = if has_first { targets.len() * first.size.to_u64() } else { 0u64 }
+
+    let bound_needs: u32 = 0u32
+    if truncated {
+        let guarded_regs: u32 = 0u32
+        for f in m.facts {
+            if f.guard {
+                guarded_regs = guarded_regs | m.needs_rec(f.value, 0u32)
+            }
+        }
+        if guarded_regs != 0u32 {
+            let sel_needs = m.needs_rec(selector, 0u32)
+            if (sel_needs & guarded_regs) != 0u32 {
+                bound_needs = sel_needs
+            }
+        }
+    }
+
+    JumpProof.Table {
+        proof: TableProof {
+            table_va: load.table,
+            entry: encoding,
+            load_va: if has_first { first.va } else { load.va },
+            targets: move targets,
+            truncated,
+            extent0_va: e0_va,
+            extent0_len: e0_len,
+            extent1_va: e1_va,
+            extent1_len: e1_len,
+            needs: bound_needs,
+        }
+    }
+}

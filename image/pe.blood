@@ -1,0 +1,883 @@
+namespace image
+
+const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664u16
+const PE32_MAGIC: u16 = 0x10bu16
+const PE32_PLUS_MAGIC: u16 = 0x20bu16
+
+const PE_SECTION_SIZE: u64 = 40u64
+const SCN_CNT_CODE: u32 = 0x20u32
+const SCN_MEM_DISCARDABLE: u32 = 0x02000000u32
+const SCN_MEM_EXECUTE: u32 = 0x20000000u32
+const SCN_MEM_READ: u32 = 0x40000000u32
+const SCN_MEM_WRITE: u32 = 0x80000000u32
+
+const DIR_EXPORT: u64 = 0u64
+const DIR_IMPORT: u64 = 1u64
+const DIR_RESOURCE: u64 = 2u64
+const DIR_EXCEPTION: u64 = 3u64
+const DIR_BASERELOC: u64 = 5u64
+const DIR_DEBUG: u64 = 6u64
+const DIR_TLS: u64 = 9u64
+const DIR_LOAD_CONFIG: u64 = 10u64
+const DIR_IAT: u64 = 12u64
+const DIR_DELAY_IMPORT: u64 = 13u64
+const DIR_COUNT: u64 = 16u64
+
+const REL_BASED_DIR64: u16 = 10u16
+
+const UNW_FLAG_EHANDLER: u8 = 1u8
+const UNW_FLAG_UHANDLER: u8 = 2u8
+const UNW_FLAG_CHAININFO: u8 = 4u8
+const MAX_UNWIND_CHAIN: u32 = 32u32
+
+const DEBUG_TYPE_CODEVIEW: u32 = 2u32
+
+const COFF_SYMBOL_SIZE: u64 = 18u64
+const SYM_CLASS_EXTERNAL: u8 = 2u8
+const SYM_CLASS_STATIC: u8 = 3u8
+const SYM_CLASS_LABEL: u8 = 6u8
+
+@derive(Copy)
+struct PeDir {
+    rva: u32
+    size: u32
+}
+
+@derive(Copy)
+struct PeSecRef {
+    rva: u32
+    executable: bool
+}
+
+struct PeCtx {
+    base: u64
+    dirs: [PeDir; 16]
+    thunk_budget: u64
+    sections: Vec<PeSecRef>
+}
+
+fn PeCtx.va(pe: PeCtx, rva: u32) -> u64 {
+    pe.base.wrapping_add(rva.to_u64())
+}
+
+fn PeCtx.dir(pe: PeCtx, index: u64) -> Option<PeDir> {
+    if index >= DIR_COUNT { return .None }
+    let d = pe.dirs[index]
+    if d.rva != 0u32 && d.size != 0u32 { .Some(d) } else { .None }
+}
+
+fn pe_machine_name(machine: u16) -> str {
+    match machine {
+        0x014cu16 => "x86"
+        0x0200u16 => "Itanium"
+        0x01c0u16 | 0x01c4u16 => "ARM"
+        0x8664u16 => "x86-64"
+        0xaa64u16 => "ARM64"
+        _ => "machine $machine"
+    }
+}
+
+fn parse_decimal_u64(bytes: [u8]) -> Option<u64> {
+    if bytes.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..bytes.len() {
+        let ch = bytes[i]
+        if ch < '0' || ch > '9' { return .None }
+        let m = checked_mul(acc, 10u64)?
+        acc = checked_add(m, (ch - '0').to_u64())?
+    }
+    .Some(acc)
+}
+
+fn pe_section_name(mut b: Builder, data: [u8], off: u64, coff_strings: Option<u64>) -> Name {
+    let inline = b.fixed_name(data, off, 8u64)
+    let text = b.name_bytes(data, inline)
+    let name = inline
+    if text.len() > 1u64 && text[0u64] == '/' && coff_strings is .Some(strings) {
+        if parse_decimal_u64(text[1u64..text.len()]) is .Some(str_off) {
+            name = b.cstr_in(data, sat_add(strings, str_off), std.u64.MAX) ?? inline
+        }
+    }
+    if bytes_eq(b.name_bytes(data, name), b".debug_info") {
+        b.t.debug.has_dwarf = true
+    }
+    name
+}
+
+fn pe_load_sections(
+    mut b: Builder,
+    data: [u8],
+    mut pe: PeCtx,
+    table: u64,
+    count: u16,
+    section_align: u32,
+    headers_size: u32,
+) {
+    let ts = rd_table(data, table, count.to_u64(), PE_SECTION_SIZE)
+    if ts.clamped {
+        b.warn(.Sections, "section table truncated", table)
+    }
+    let coff_strings: Option<u64> = .None
+    if rd_u32(data, 0x3cu64) is .Some(pe_off) {
+        if rd_u32(data, pe_off.to_u64() + 12u64) is .Some(sym_off) {
+            if rd_u32(data, pe_off.to_u64() + 16u64) is .Some(sym_cnt) {
+                if sym_off != 0u32 {
+                    coff_strings = .Some(sym_off.to_u64() + sym_cnt.to_u64() * COFF_SYMBOL_SIZE)
+                }
+            }
+        }
+    }
+
+    let raw: Vec<Mapping> = Vec.with_capacity(ts.count + 1u64)
+    let lowest_rva: u32 = std.u32.MAX
+    for i in 0u64..ts.count {
+        let name_off = table + i * PE_SECTION_SIZE
+        let sh = ts.bytes[(i * PE_SECTION_SIZE)..((i + 1u64) * PE_SECTION_SIZE)]
+        let virtual_size = le32(sh, 8u64)
+        let rva = le32(sh, 12u64)
+        let raw_size = le32(sh, 16u64)
+        let raw_ptr = le32(sh, 20u64)
+        let flags = le32(sh, 36u64)
+        let mem_size = if virtual_size != 0u32 { virtual_size } else { raw_size }
+        let file_size = if raw_ptr == 0u32 { 0u32 } else if raw_size < mem_size { raw_size } else { mem_size }
+        let file_off = if section_align >= 0x1000u32 { raw_ptr & (std.u32.MAX ^ 0x1ffu32) } else { raw_ptr }
+        let executable = (flags & (SCN_MEM_EXECUTE | SCN_CNT_CODE)) != 0u32
+        let perm = PERM_NONE
+        if (flags & SCN_MEM_READ) != 0u32 { perm = perm.union(PERM_R) }
+        if (flags & SCN_MEM_WRITE) != 0u32 { perm = perm.union(PERM_W) }
+        if (flags & SCN_MEM_EXECUTE) != 0u32 { perm = perm.union(PERM_X) }
+        if (flags & SCN_CNT_CODE) != 0u32 { perm = perm.union(PERM_X) }
+        let kind: SectionKind = if executable {
+            .Code
+        } else if (flags & SCN_MEM_DISCARDABLE) != 0u32 || !perm.readable() {
+            .Other
+        } else if file_size == 0u32 {
+            .Bss
+        } else if perm.writable() {
+            .Data
+        } else {
+            .ReadOnlyData
+        }
+        let va = pe.va(rva)
+        let name = pe_section_name(mut b, data, name_off, coff_strings)
+        b.t.sections.push(SectionRow {
+            name,
+            segment: NAME_EMPTY,
+            va,
+            size: mem_size.to_u64(),
+            file_off: file_off.to_u64(),
+            file_size: file_size.to_u64(),
+            flags: flags.to_u64(),
+            kind,
+            perm,
+            addressable: true,
+        })
+        pe.sections.push(PeSecRef { rva, executable: perm.executable() })
+        if mem_size != 0u32 {
+            if rva < lowest_rva { lowest_rva = rva }
+            raw.push(Mapping {
+                va,
+                mem_size: mem_size.to_u64(),
+                file_off: file_off.to_u64(),
+                file_size: file_size.to_u64(),
+                perm,
+            })
+        }
+    }
+    let headers_mem = if headers_size < lowest_rva { headers_size.to_u64() } else { lowest_rva.to_u64() }
+    if headers_mem != 0u64 {
+        raw.push(Mapping {
+            va: pe.base,
+            mem_size: headers_mem,
+            file_off: 0u64,
+            file_size: headers_mem,
+            perm: PERM_R,
+        })
+    }
+    b.set_mappings(move raw)
+}
+
+fn pe_load_relocations(mut b: Builder, data: [u8], pe: PeCtx) {
+    let .Some(dir) = pe.dir(DIR_BASERELOC) else { return }
+    let start = pe.va(dir.rva)
+    let dir_size = dir.size.to_u64()
+    let .Some(dir_off) = b.t.map.file_offset(start) else {
+        b.warn(.Relocations, "base relocation directory is not file-backed", start)
+        return
+    }
+    if b.t.map.slice(data, start, dir_size).is_none() {
+        b.warn(.Relocations, "base relocation directory is not file-backed", start)
+        return
+    }
+    b.t.pointer_slots.reserve(dir_size / 2u64)
+    let pos: u64 = 0u64
+    let unreadable: u32 = 0u32
+    let has_cache: bool = false
+    let cache_va: u64 = 0u64
+    let cache_foff: u64 = 0u64
+    let cache_fsize: u64 = 0u64
+    let dlen = data.len()
+    while pos + 8u64 <= dir_size {
+        let block_off = dir_off + pos
+        let page_rva = le32(data, block_off)
+        let block_size = le32(data, block_off + 4u64).to_u64()
+        if block_size == 0u64 { break }
+        if block_size < 8u64 || block_size > (dir_size - pos) {
+            b.warn(.Relocations, "base relocation block leaves its directory", start + pos)
+            return
+        }
+        let page_va = pe.va(page_rva)
+        let entries_len = block_size - 8u64
+        let count = entries_len / 2u64
+        let entries_off = block_off + 8u64
+        for ei in 0u64..count {
+            let entry = le16(data, entries_off + ei * 2u64)
+            if (entry >> 12u16) != REL_BASED_DIR64 {
+                continue
+            }
+            let slot = page_va.wrapping_add((entry & 0xfffu16).to_u64())
+            let ok: bool = false
+            let target: u64 = 0u64
+            if has_cache && slot >= cache_va && (slot - cache_va) < cache_fsize && (cache_fsize - (slot - cache_va)) >= 8u64 {
+                let foff = cache_foff + (slot - cache_va)
+                if foff + 8u64 <= dlen {
+                    target = le64(data, foff)
+                    ok = true
+                }
+            } else {
+                if b.t.map.find(slot) is .Some(m) {
+                    has_cache = true
+                    cache_va = m.va
+                    cache_foff = m.file_off
+                    cache_fsize = m.file_size
+                    let off = slot - m.va
+                    if off < m.file_size && (m.file_size - off) >= 8u64 {
+                        let foff = m.file_off + off
+                        if checked_add(foff, 8u64) is .Some(fe) && fe <= dlen {
+                            target = le64(data, foff)
+                            ok = true
+                        }
+                    } else if b.t.map.slice(data, slot, 8u64) is .Some(bytes) {
+                        target = le64(bytes, 0u64)
+                        ok = true
+                    }
+                }
+            }
+            if ok {
+                b.t.pointer_slots.push(PointerSlot { slot, target })
+            } else {
+                unreadable += 1u32
+            }
+        }
+        pos += if block_size > 8u64 { block_size } else { 8u64 }
+    }
+    if unreadable > 0u32 {
+        b.warn(.Relocations, "base relocations outside file-backed memory skipped", start)
+    }
+}
+
+fn pe_library_name(mut b: Builder, data: [u8], va: u64) -> Name {
+    match b.cstr_va(data, va) {
+        .Some(name) => {
+            b.data_in_code(va, b.name_bytes(data, name).len() + 1u64, .PeDirectory)
+            b.t.libraries.push(name)
+            name
+        }
+        .None => {
+            b.warn(.Imports, "import library name is not a readable string", va)
+            NAME_EMPTY
+        }
+    }
+}
+
+fn pe_load_thunks(mut b: Builder, data: [u8], mut pe: PeCtx, library: Name, lookup: u64, iat: u64, flags: u8) {
+    let index: u64 = 0u64
+    loop {
+        if pe.thunk_budget == 0u64 {
+            b.warn(.Imports, "more import thunks than the file can hold", lookup)
+            return
+        }
+        pe.thunk_budget -= 1u64
+        let thunk_va = lookup.wrapping_add(index * 8u64)
+        let .Some(thunk) = b.va_u64(data, thunk_va) else {
+            b.warn(.Imports, "import lookup table leaves the image", thunk_va)
+            return
+        }
+        if thunk == 0u64 { break }
+        let slot = iat.wrapping_add(index * 8u64)
+        index += 1u64
+        let row = ImportRow.new(library, NAME_EMPTY, slot)
+        row.flags = flags
+        if (thunk >> 63u64) != 0u64 {
+            row.ordinal = (thunk & 0xffffu64).to_u32()
+        } else {
+            let name_va = pe.va(thunk.to_u32() & 0x7fffffffu32).wrapping_add(2u64)
+            match b.cstr_va(data, name_va) {
+                .Some(name) => {
+                    if !name.is_empty() {
+                        b.data_in_code(name_va.wrapping_sub(2u64), b.name_bytes(data, name).len() + 3u64, .PeDirectory)
+                        row.name = name
+                    } else {
+                        b.warn(.Imports, "import name is not a readable string", thunk_va)
+                        continue
+                    }
+                }
+                .None => {
+                    b.warn(.Imports, "import name is not a readable string", thunk_va)
+                    continue
+                }
+            }
+        }
+        b.t.imports.push(row)
+    }
+    let bytes = (index + 1u64) * 8u64
+    b.data_in_code(lookup, bytes, .PeDirectory)
+    b.data_in_code(iat, bytes, .PeDirectory)
+}
+
+fn pe_load_imports(mut b: Builder, data: [u8], mut pe: PeCtx) {
+    let .Some(dir) = pe.dir(DIR_IMPORT) else { return }
+    let max_desc = data.len() / 20u64 + 1u64
+    for index in 0u64..max_desc {
+        let va = pe.va(dir.rva).wrapping_add(index * 20u64)
+        let .Some(d) = b.va_slice(data, va, 20u64) else {
+            b.warn(.Imports, "import descriptor outside file-backed memory", va)
+            return
+        }
+        let lookup_rva = le32(d, 0u64)
+        let name_rva = le32(d, 12u64)
+        let iat_rva = le32(d, 16u64)
+        if name_rva == 0u32 || iat_rva == 0u32 { return }
+        let library = pe_library_name(mut b, data, pe.va(name_rva))
+        let lookup = if lookup_rva != 0u32 { lookup_rva } else { iat_rva }
+        pe_load_thunks(mut b, data, mut pe, library, pe.va(lookup), pe.va(iat_rva), 0u8)
+    }
+    b.warn(.Imports, "import directory has no terminator", pe.va(dir.rva))
+}
+
+fn pe_load_delay_imports(mut b: Builder, data: [u8], mut pe: PeCtx) {
+    let .Some(dir) = pe.dir(DIR_DELAY_IMPORT) else { return }
+    let max_desc = data.len() / 32u64 + 1u64
+    for index in 0u64..max_desc {
+        let va = pe.va(dir.rva).wrapping_add(index * 32u64)
+        let .Some(d) = b.va_slice(data, va, 32u64) else {
+            b.warn(.Imports, "delay-import descriptor outside file-backed memory", va)
+            return
+        }
+        let attributes = le32(d, 0u64)
+        let name = le32(d, 4u64)
+        let iat = le32(d, 12u64)
+        let names = le32(d, 16u64)
+        if name == 0u32 || iat == 0u32 { return }
+        if (attributes & 1u32) == 0u32 {
+            b.warn(.Imports, "delay-import descriptor uses virtual addresses", va)
+            return
+        }
+        let library = pe_library_name(mut b, data, pe.va(name))
+        if names == 0u32 {
+            b.warn(.Imports, "delay-import descriptor without a name table", va)
+            continue
+        }
+        pe_load_thunks(mut b, data, mut pe, library, pe.va(names), pe.va(iat), IMPORT_DELAY)
+    }
+    b.warn(.Imports, "delay-import directory has no terminator", pe.va(dir.rva))
+}
+
+fn pe_push_export(mut b: Builder, data: [u8], pe: PeCtx, dir: PeDir, ordinal_base: u32, name: Name, index: u64, rva: u32) {
+    let ordinal = ordinal_base.wrapping_add(index.to_u32())
+    let va = pe.va(rva)
+    if rva >= dir.rva && (rva - dir.rva) < dir.size {
+        let forwarder = b.cstr_va(data, va) ?? NAME_EMPTY
+        b.t.exports.push(ExportRow { name, forwarder: .Some(forwarder), va: NO_ADDR, ordinal, kind: .Other })
+        return
+    }
+    let kind: SymbolKind = if b.t.map.is_executable(va) { .Function } else { .Object }
+    b.t.exports.push(ExportRow { name, forwarder: .None, va, ordinal, kind })
+    if !name.is_empty() {
+        b.t.symbols.push(SymbolRow { va, size: 0u64, name, kind, binding: .Global, source: .PeExport })
+    }
+}
+
+fn pe_load_exports(mut b: Builder, data: [u8], pe: PeCtx) {
+    let .Some(dir) = pe.dir(DIR_EXPORT) else { return }
+    let dir_va = pe.va(dir.rva)
+    let .Some(header) = b.va_slice(data, dir_va, 40u64) else {
+        b.warn(.Exports, "export directory is not file-backed", dir_va)
+        return
+    }
+    let ordinal_base = le32(header, 16u64)
+    let function_count = le32(header, 20u64).to_u64()
+    let name_count = le32(header, 24u64).to_u64()
+    let functions_va = pe.va(le32(header, 28u64))
+    let names_va = pe.va(le32(header, 32u64))
+    let ordinals_va = pe.va(le32(header, 36u64))
+    if b.va_slice(data, functions_va, function_count * 4u64).is_none() {
+        b.warn(.Exports, "export address table is not file-backed", functions_va)
+        return
+    }
+    let named: Vec<bool> = Vec.with_capacity(function_count)
+    for _ in 0u64..function_count { named.push(false) }
+    let has_warn: bool = false
+    let warn_what: str = ""
+    let warn_at: u64 = 0u64
+    if name_count != 0u64 {
+        let has_names = b.va_slice(data, names_va, name_count * 4u64).is_some()
+        let has_ords = b.va_slice(data, ordinals_va, name_count * 2u64).is_some()
+        if has_names && has_ords {
+            for i in 0u64..name_count {
+                let name_rva = b.va_u32(data, names_va + i * 4u64) ?? 0u32
+                let name_va = pe.va(name_rva)
+                let index = (b.t.map.read_u16(data, ordinals_va + i * 2u64) ?? 0u16).to_u64()
+                let name_opt = b.cstr_va(data, name_va)
+                if name_opt is .Some(name) && index < function_count {
+                    let rva = b.va_u32(data, functions_va + index * 4u64) ?? 0u32
+                    if rva == 0u32 { continue }
+                    named[index] = true
+                    pe_push_export(mut b, data, pe, dir, ordinal_base, name, index, rva)
+                } else {
+                    has_warn = true
+                    warn_what = "export with an unreadable name or ordinal skipped"
+                    warn_at = name_va
+                }
+            }
+        } else {
+            has_warn = true
+            warn_what = "export name tables are not file-backed"
+            warn_at = names_va
+        }
+    }
+    for index in 0u64..function_count {
+        if !named[index] {
+            let rva = b.va_u32(data, functions_va + index * 4u64) ?? 0u32
+            if rva != 0u32 {
+                pe_push_export(mut b, data, pe, dir, ordinal_base, NAME_EMPTY, index, rva)
+            }
+        }
+    }
+    if has_warn {
+        b.warn(.Exports, warn_what, warn_at)
+    }
+}
+
+@derive(Copy)
+struct PeUnwind {
+    va: u64
+    flags: u8
+    version: u8
+    prolog_size: u8
+    code_count: u8
+    frame_reg: u8
+    frame_offset: u8
+    trailer: u64
+}
+
+fn pe_read_unwind(b: Builder, data: [u8], pe: PeCtx, unwind_rva: u32) -> Option<PeUnwind> {
+    let va = pe.va(unwind_rva)
+    let hdr = b.va_slice(data, va, 4u64)?
+    let code_count = hdr[2u64].to_u64()
+    let padded = (code_count + 1u64) & (std.u64.MAX ^ 1u64)
+    let trailer = checked_add(va, 4u64 + 2u64 * padded)?
+    .Some(PeUnwind {
+        va,
+        flags: hdr[0u64] >> 3u8,
+        version: hdr[0u64] & 7u8,
+        prolog_size: hdr[1u64],
+        code_count: hdr[2u64],
+        frame_reg: hdr[3u64] & 0xfu8,
+        frame_offset: (hdr[3u64] >> 4u8) * 16u8,
+        trailer,
+    })
+}
+
+fn pe_chain_root(b: Builder, data: [u8], pe: PeCtx, first: PeUnwind) -> Option<u64> {
+    let trailer = first.trailer
+    for _ in 0u32..MAX_UNWIND_CHAIN {
+        let parent = b.va_slice(data, trailer, 12u64)?
+        let begin = le32(parent, 0u64)
+        let unwind_rva = le32(parent, 8u64)
+        let uw = pe_read_unwind(b, data, pe, unwind_rva)?
+        if (uw.flags & UNW_FLAG_CHAININFO) == 0u8 {
+            return .Some(pe.va(begin))
+        }
+        trailer = uw.trailer
+    }
+    .None
+}
+
+fn pe_load_pdata(mut b: Builder, data: [u8], pe: PeCtx) {
+    let .Some(dir) = pe.dir(DIR_EXCEPTION) else { return }
+    let table_va = pe.va(dir.rva)
+    let .Some(avail) = b.t.map.tail(data, table_va) else {
+        b.warn(.Unwind, "exception directory is not file-backed", table_va)
+        return
+    }
+    let table_len = min_u64(dir.size.to_u64(), avail.len())
+    let count = table_len / 12u64
+    let truncated = table_len < dir.size.to_u64()
+    b.t.hints.reserve(count)
+    b.t.unwind.reserve(count)
+
+    let bad_ranges: u32 = 0u32
+    let bad_unwind: u32 = 0u32
+    let records: Vec<EhRecord> = []
+    for i in 0u64..count {
+        let entry = avail[(i * 12u64)..((i + 1u64) * 12u64)]
+        let begin = le32(entry, 0u64)
+        let end = le32(entry, 4u64)
+        let unwind_rva = le32(entry, 8u64)
+        if begin == 0u32 && end == 0u32 { continue }
+        let start = pe.va(begin)
+        if begin >= end || !b.t.map.is_executable(start) {
+            bad_ranges += 1u32
+            continue
+        }
+        if (unwind_rva & 1u32) != 0u32 {
+            unwind_rva = b.va_u32(data, pe.va(unwind_rva & (std.u32.MAX ^ 1u32)).wrapping_add(8u64)) ?? 0u32
+        }
+        let hint = FuncHint {
+            start,
+            end: pe.va(end),
+            source: .Pdata,
+            flags: HINT_NONE,
+            unwind: NO_INDEX,
+        }
+        let .Some(uw) = pe_read_unwind(b, data, pe, unwind_rva) else {
+            bad_unwind += 1u32
+            b.t.hints.push(hint)
+            continue
+        }
+        b.data_in_code(uw.va, uw.trailer - uw.va, .PeDirectory)
+        let info = UnwindInfo {
+            record: uw.va,
+            handler: 0u64,
+            lsda: 0u64,
+            chain_root: 0u64,
+            prolog_size: uw.prolog_size,
+            frame_reg: if uw.frame_reg != 0u8 { .Some(uw.frame_reg) } else { .None },
+            frame_offset: uw.frame_offset,
+            version: uw.version,
+        }
+        if uw.prolog_size == 0u8 && uw.code_count > 0u8 {
+            hint.flags = hint.flags.union(HINT_FRAME_AT_START)
+        }
+        if (uw.flags & UNW_FLAG_CHAININFO) != 0u8 {
+            hint.flags = hint.flags.union(HINT_CHAINED)
+            match pe_chain_root(b, data, pe, uw) {
+                .Some(root) => info.chain_root = root
+                .None => bad_unwind += 1u32
+            }
+        } else if (uw.flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER)) != 0u8 {
+            match b.va_u32(data, uw.trailer) {
+                .Some(handler_rva) => {
+                    hint.flags = hint.flags.union(HINT_HANDLER)
+                    info.handler = pe.va(handler_rva)
+                    info.lsda = uw.trailer.wrapping_add(4u64)
+                }
+                .None => bad_unwind += 1u32
+            }
+        }
+        if info.handler != 0u64 {
+            records.push(EhRecord { start, handler: info.handler, data: info.lsda })
+        }
+        b.hint_with_unwind(hint, info)
+    }
+    msvc_eh_analyse(mut b, data, mut records)
+    if truncated {
+        b.warn(.Unwind, "exception directory extends past its section", table_va)
+    }
+    if bad_unwind > 0u32 {
+        b.warn(.Unwind, "unwind info unreadable for some functions", table_va)
+    }
+    if bad_ranges > 0u32 {
+        b.warn(.Unwind, "runtime function entries outside executable memory skipped", table_va)
+    }
+}
+
+fn pe_cfg_field(b: Builder, data: [u8], va: u64, size: u64, off: u64) -> Option<u64> {
+    if off + 8u64 <= size { b.va_u64(data, va.wrapping_add(off)) } else { .None }
+}
+
+fn pe_load_config(mut b: Builder, data: [u8], pe: PeCtx) {
+    let .Some(dir) = pe.dir(DIR_LOAD_CONFIG) else { return }
+    let va = pe.va(dir.rva)
+    let .Some(size32) = b.va_u32(data, va) else {
+        b.warn(.FunctionStarts, "load configuration is not file-backed", va)
+        return
+    }
+    let size = size32.to_u64()
+    if pe_cfg_field(b, data, va, size, 0x58u64) is .Some(cookie) && cookie != 0u64 {
+        b.t.security_cookie = .Some(cookie)
+    }
+    if pe_cfg_field(b, data, va, size, 0x70u64) is .Some(c) && c != 0u64 {
+        b.t.guard_slot_check = .Some(c)
+    }
+    if pe_cfg_field(b, data, va, size, 0x78u64) is .Some(d) && d != 0u64 {
+        b.t.guard_slot_dispatch = .Some(d)
+    }
+    let .Some(table) = pe_cfg_field(b, data, va, size, 0x80u64) else { return }
+    let .Some(count) = pe_cfg_field(b, data, va, size, 0x88u64) else { return }
+    if table == 0u64 || count == 0u64 { return }
+    let guard_flags: u32 = if 0x94u64 <= size { b.va_u32(data, va.wrapping_add(0x90u64)) ?? 0u32 } else { 0u32 }
+    let stride = 4u64 + (guard_flags >> 28u32).to_u64()
+    let .Some(avail) = b.t.map.tail(data, table) else {
+        b.warn(.FunctionStarts, "guard function table is not file-backed", table)
+        return
+    }
+    let ts = rd_table(avail, 0u64, count, stride)
+    b.t.hints.reserve(ts.count)
+    for i in 0u64..ts.count {
+        let target = pe.va(le32(ts.bytes, i * stride))
+        if b.t.map.is_executable(target) {
+            b.hint(target, 0u64, .CfGuard, HINT_NONE)
+        }
+    }
+    b.data_in_code(table, match checked_mul(count, stride) { .Some(v) => v, .None => std.u64.MAX }, .PeDirectory)
+    if ts.clamped {
+        b.warn(.FunctionStarts, "guard function table truncated", table)
+    }
+}
+
+fn pe_load_tls(mut b: Builder, data: [u8], pe: PeCtx) {
+    let .Some(dir) = pe.dir(DIR_TLS) else { return }
+    let va = pe.va(dir.rva)
+    let .Some(d) = b.va_slice(data, va, 40u64) else {
+        b.warn(.Tls, "TLS directory is not file-backed", va)
+        return
+    }
+    let start = le64(d, 0u64)
+    let end = le64(d, 8u64)
+    let index = le64(d, 16u64)
+    let callbacks = le64(d, 24u64)
+    let zero_fill = le32(d, 32u64).to_u64()
+    let chars = le32(d, 36u64)
+    let .Some(template_size) = checked_sub(end, start) else {
+        b.warn(.Tls, "TLS template ends before it starts", va)
+        return
+    }
+    let nibble = (chars >> 20u32) & 0xfu32
+    let align: u64 = if nibble == 0u32 { 0u64 } else { 1u64 << (nibble - 1u32) }
+    b.t.tls = .Some(Tls {
+        template_va: start,
+        template_size,
+        mem_size: sat_add(template_size, zero_fill),
+        align,
+        index_va: if index != 0u64 { .Some(index) } else { .None },
+    })
+    if callbacks == 0u64 { return }
+    let max = data.len() / 8u64 + 1u64
+    for i in 0u64..max {
+        let slot = callbacks.wrapping_add(i * 8u64)
+        let .Some(target) = b.va_pointer(data, slot) else {
+            b.warn(.Tls, "TLS callback array leaves the image", slot)
+            return
+        }
+        if target == 0u64 { return }
+        if b.t.map.is_executable(target) {
+            b.entry(target, .TlsCallback)
+        } else {
+            b.warn(.Tls, "TLS callback is not in executable memory", slot)
+        }
+    }
+    b.warn(.Tls, "TLS callback array has no terminator", callbacks)
+}
+
+fn pe_load_debug(mut b: Builder, data: [u8], pe: PeCtx) {
+    let .Some(dir) = pe.dir(DIR_DEBUG) else { return }
+    let va = pe.va(dir.rva)
+    let .Some(table) = b.va_slice(data, va, dir.size.to_u64()) else {
+        b.warn(.Debug, "debug directory is not file-backed", va)
+        return
+    }
+    let count = table.len() / 28u64
+    for i in 0u64..count {
+        let entry = table[(i * 28u64)..((i + 1u64) * 28u64)]
+        let kind = le32(entry, 12u64)
+        let size = le32(entry, 16u64).to_u64()
+        let rva = le32(entry, 20u64)
+        let file_off = le32(entry, 24u64)
+        if kind != DEBUG_TYPE_CODEVIEW { continue }
+        let off_opt: Option<u64> = if file_off != 0u32 { .Some(file_off.to_u64()) } else { b.t.map.file_offset(pe.va(rva)) }
+        let .Some(off) = off_opt else {
+            b.warn(.Debug, "CodeView record is not in the file", va)
+            return
+        }
+        let .Some(rec) = rd_slice(data, off, size) else {
+            b.warn(.Debug, "CodeView record is not in the file", off)
+            return
+        }
+        if rec.len() < 24u64 || rec[0u64] != 'R' || rec[1u64] != 'S' || rec[2u64] != 'D' || rec[3u64] != 'S' {
+            continue
+        }
+        let guid: [u8; 16] = [0u8; 16]
+        for g in 0u64..16u64 { guid[g] = rec[4u64 + g] }
+        let age = le32(rec, 20u64)
+        let .Some(path) = b.cstr_in(data, off + 24u64, off + size) else {
+            b.warn(.Debug, "CodeView PDB path is not terminated", off)
+            return
+        }
+        b.t.debug.codeview = .Some(CodeViewRow { pdb_path: path, guid, age })
+        return
+    }
+}
+
+fn pe_directories_in_code(mut b: Builder, pe: PeCtx) {
+    let dirs: [u64; 10] = [
+        DIR_EXPORT, DIR_IMPORT, DIR_RESOURCE, DIR_EXCEPTION, DIR_BASERELOC,
+        DIR_DEBUG, DIR_TLS, DIR_LOAD_CONFIG, DIR_IAT, DIR_DELAY_IMPORT,
+    ]
+    for i in 0u64..10u64 {
+        if pe.dir(dirs[i]) is .Some(dir) {
+            b.data_in_code(pe.va(dir.rva), dir.size.to_u64(), .PeDirectory)
+        }
+    }
+}
+
+fn pe_load_coff_symbols(mut b: Builder, data: [u8], pe: PeCtx, table: u64, count: u64) {
+    let ts = rd_table(data, table, count, COFF_SYMBOL_SIZE)
+    if ts.clamped {
+        b.warn(.Symbols, "COFF symbol table truncated", table)
+    }
+    let strings = sat_add(table, match checked_mul(count, COFF_SYMBOL_SIZE) { .Some(v) => v, .None => std.u64.MAX })
+    let strings_end = sat_add(strings, (rd_u32(data, strings) ?? 0u32).to_u64())
+    b.t.symbols.reserve(ts.count / 2u64)
+
+    let aux: u8 = 0u8
+    let bad_names: u32 = 0u32
+    for index in 0u64..ts.count {
+        if aux > 0u8 {
+            aux -= 1u8
+            continue
+        }
+        let rec = ts.bytes[(index * COFF_SYMBOL_SIZE)..((index + 1u64) * COFF_SYMBOL_SIZE)]
+        aux = rec[17u64]
+        let value = le32(rec, 8u64)
+        let section = le16(rec, 12u64).to_u64()
+        let kind_raw = le16(rec, 14u64)
+        let class = rec[16u64]
+        if section == 0u64 || section > pe.sections.len() { continue }
+        let sec = pe.sections[section - 1u64]
+        let binding: Binding = if class == SYM_CLASS_EXTERNAL {
+            .Global
+        } else if class == SYM_CLASS_STATIC || class == SYM_CLASS_LABEL {
+            .Local
+        } else {
+            continue
+        }
+        if class == SYM_CLASS_STATIC && aux > 0u8 && kind_raw == 0u16 && value == 0u32 {
+            continue
+        }
+        let rec_off = table + index * COFF_SYMBOL_SIZE
+        let name_opt: Option<Name> = if le32(rec, 0u64) == 0u32 {
+            b.cstr_in(data, sat_add(strings, le32(rec, 4u64).to_u64()), strings_end)
+        } else {
+            .Some(b.fixed_name(data, rec_off, 8u64))
+        }
+        let .Some(name) = name_opt else {
+            bad_names += 1u32
+            continue
+        }
+        if name.is_empty() {
+            bad_names += 1u32
+            continue
+        }
+        let kind: SymbolKind = if ((kind_raw >> 4u16) & 3u16) == 2u16 {
+            .Function
+        } else if sec.executable {
+            .Other
+        } else {
+            .Object
+        }
+        let va = pe.va(sec.rva).wrapping_add(value.to_u64())
+        b.t.symbols.push(SymbolRow { va, size: 0u64, name, kind, binding, source: .PeCoff })
+    }
+    if bad_names > 0u32 {
+        b.warn(.Symbols, "COFF symbols with unreadable names skipped", table)
+    }
+}
+
+pub fn load_pe(data: [u8]) -> Builder fails { LoadError } {
+    let .Some(pe_off32) = rd_u32(data, 0x3cu64) else {
+        fail LoadError.Unsupported { found: "MZ executable without a PE header (DOS or 16-bit Windows)" }
+    }
+    let pe_off = pe_off32.to_u64()
+    let .Some(sig) = rd_slice(data, pe_off, 4u64) else {
+        fail LoadError.Unsupported { found: "MZ executable without a PE header (DOS or 16-bit Windows)" }
+    }
+    if !bytes_eq(sig, b"PE\0\0") {
+        fail LoadError.Unsupported { found: "MZ executable without a PE header (DOS or 16-bit Windows)" }
+    }
+    let coff_off = pe_off + 4u64
+    let .Some(coff) = rd_slice(data, coff_off, 20u64) else {
+        fail LoadError.Malformed { what: "COFF header truncated", at: coff_off }
+    }
+    let machine = le16(coff, 0u64)
+    let section_count = le16(coff, 2u64)
+    let opt_size = le16(coff, 16u64)
+    let opt_off = coff_off + 20u64
+    let .Some(magic) = rd_u16(data, opt_off) else {
+        fail LoadError.Malformed { what: "optional header missing", at: opt_off }
+    }
+    if magic == PE32_MAGIC {
+        fail LoadError.Unsupported { found: "PE32 (32-bit) image for ${pe_machine_name(machine)}" }
+    } else if magic != PE32_PLUS_MAGIC {
+        fail LoadError.Malformed { what: "unknown optional header magic", at: opt_off }
+    }
+    if machine != IMAGE_FILE_MACHINE_AMD64 {
+        fail LoadError.Unsupported { found: "PE32+ image for ${pe_machine_name(machine)}" }
+    }
+    let .Some(opt) = rd_slice(data, opt_off, 112u64) else {
+        fail LoadError.Malformed { what: "optional header truncated", at: opt_off }
+    }
+    let entry_rva = le32(opt, 16u64)
+    let base = le64(opt, 24u64)
+    let section_align = le32(opt, 32u64)
+    let headers_size = le32(opt, 60u64)
+    let dir_count = le32(opt, 108u64).to_u64()
+
+    let b = Builder.new(data.len(), .Pe, .X86_64, .Win64)
+    b.t.image_base = base
+    let dirs: [PeDir; 16] = [PeDir { rva: 0u32, size: 0u32 }; 16]
+    let dts = rd_table(data, opt_off + 112u64, min_u64(dir_count, DIR_COUNT), 8u64)
+    for i in 0u64..dts.count {
+        dirs[i] = PeDir { rva: le32(dts.bytes, i * 8u64), size: le32(dts.bytes, i * 8u64 + 4u64) }
+    }
+    let pe = PeCtx {
+        base,
+        dirs,
+        thunk_budget: data.len() / 8u64 + 16u64,
+        sections: [],
+    }
+    let section_table = opt_off + opt_size.to_u64()
+    pe_load_sections(mut b, data, mut pe, section_table, section_count, section_align, headers_size)
+
+    if entry_rva != 0u32 {
+        let entry = pe.va(entry_rva)
+        match b.t.map.find(entry) {
+            .Some(m) => {
+                b.entry(entry, .Main)
+                if !m.perm.executable() {
+                    b.warn(.Entries, "entry point is not in executable memory", entry)
+                }
+            }
+            .None => b.warn(.Entries, "entry point is not mapped", entry)
+        }
+    }
+
+    pe_load_relocations(mut b, data, pe)
+    b.sort_pointer_slots()
+    pe_load_imports(mut b, data, mut pe)
+    pe_load_delay_imports(mut b, data, mut pe)
+    pe_load_exports(mut b, data, pe)
+    pe_load_pdata(mut b, data, pe)
+    pe_load_config(mut b, data, pe)
+    pe_load_tls(mut b, data, pe)
+    pe_load_debug(mut b, data, pe)
+    pe_directories_in_code(mut b, pe)
+
+    let symbols_off = le32(coff, 8u64).to_u64()
+    let symbol_count = le32(coff, 12u64).to_u64()
+    if symbols_off != 0u64 && symbol_count != 0u64 {
+        pe_load_coff_symbols(mut b, data, pe, symbols_off, symbol_count)
+    }
+    b
+}

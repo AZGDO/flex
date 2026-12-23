@@ -1,0 +1,205 @@
+namespace cli
+
+fn usage_text() -> str {
+    "flex 0.1.0 - fast static decompiler for x86-64 ELF and PE\nusage: flex COMMAND FILE [OPTIONS]\ncommands: info, functions, disasm, decompile, export, bench\n"
+}
+
+fn prelude_path_for(out_path: view str) -> str {
+    let b: [u8] = out_path
+    let last_slash: u64 = core.NONE.to_u64()
+    for i in 0u64..b.len() {
+        if b[i] == 47u8 { last_slash = i }
+    }
+    if last_slash == core.NONE.to_u64() {
+        "fd_prelude.h"
+    } else {
+        let dir: view str = out_path[0u64..(last_slash + 1u64)]
+        "${dir}fd_prelude.h"
+    }
+}
+
+fn write_stdout(b: [u8]) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(b)?
+    } catch {
+        std.sys.IoError { .. } => {},
+    }
+}
+
+fn run_cmd(argv: [str]) -> i64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let args = try {
+        parse_args(argv)?
+    } catch {
+        ArgError { msg } => {
+            std.sys.Stdio.eprintln("flex: ${msg}")
+            return 2i64
+        },
+    }
+    if args.help_cmd {
+        let u = usage_text()
+        let ub: [u8] = u
+        write_stdout(ub)
+        return 0i64
+    }
+    if args.cmd == CMD_VERSION {
+        write_stdout(b"flex 0.1.0\n")
+        return 0i64
+    }
+
+    let t0 = std.sys.Clock.now()
+    let img = try {
+        image.Image.open(args.file)?
+    } catch {
+        _e => {
+            std.sys.Stdio.eprintln("flex: ${args.file}: failed to load image")
+            return 2i64
+        },
+    }
+    defer img.close_quiet()
+    let t_load = std.sys.Clock.now()
+
+    let dopts = discover.Options.default()
+    let .Some(prog) = discover.discover(img, dopts) else {
+        std.sys.Stdio.eprintln("flex: ${args.file}: unsupported architecture (x86-64 only)")
+        return 2i64
+    }
+    let t_disc = std.sys.Clock.now()
+    let abi_id = abi_id_of(img)
+
+    if args.cmd == CMD_INFO {
+        let out = std.bytes.Bytes.with_capacity(1024u64)
+        emit_info(img, prog, mut out)
+        write_stdout(out.view_of())
+        return 0i64
+    }
+
+    if args.cmd == CMD_FUNCTIONS {
+        let out = std.bytes.Bytes.with_capacity(prog.num_functions() * 64u64 + 128u64)
+        emit_functions_tsv(prog, args.filter_name, args.has_filter_name, mut out)
+        write_stdout(out.view_of())
+        return 0i64
+    }
+
+    if args.cmd == CMD_DISASM {
+        let .Some(fid) = select_function(prog, args) else {
+            std.sys.Stdio.eprintln("flex: ${args.file}: function not found")
+            return 2i64
+        }
+        let out = std.bytes.Bytes.with_capacity(4096u64)
+        emit_disasm(img, prog, fid, mut out)
+        write_stdout(out.view_of())
+        return 0i64
+    }
+
+    let names = build_name_table(img, prog)
+    let maps = build_flat_maps(img)
+    let img_data = img.data()
+    let eopts = emit.EmitOptions.default()
+    eopts.addr_comments = args.addresses
+    eopts.export_header = false
+
+    if args.cmd == CMD_DECOMPILE {
+        let .Some(fid) = select_function(prog, args) else {
+            std.sys.Stdio.eprintln("flex: ${args.file}: function not found")
+            return 2i64
+        }
+        let nf = prog.num_functions()
+        let summaries = Vec.with_capacity<ir.Summary>(nf)
+        let unk = ir.Summary.unknown(abi_id)
+        for _i in 0u64..nf { summaries.push(unk) }
+        let w = Worker.new()
+        let out = std.bytes.Bytes.with_capacity(8192u64)
+        let _sum = decompile_func_raw(maps.view_of(), img_data, prog, names, abi_id, fid, summaries.view_of(), eopts, mut out, mut w)
+        write_stdout(out.view_of())
+        return 0i64
+    }
+
+    if args.cmd == CMD_EXPORT {
+        let sched = build_schedule(prog)
+        let out = std.bytes.Bytes.with_capacity(prog.stats.instructions * 64u64 + 4096u64)
+        push_export_banner(mut out, prog.num_functions(), format_name(img))
+        let _total = run_all_functions(maps.view_of(), img_data, prog, names, abi_id, sched, eopts, true, args.jobs, mut out)
+        try {
+            std.sys.Fs.write(args.out_path, std.bytes.Bytes.into_vec(move out))?
+            let pbuf = std.bytes.Bytes.with_capacity(4096u64)
+            emit.write_prelude_header(mut pbuf)
+            std.sys.Fs.write(prelude_path_for(args.out_path), std.bytes.Bytes.into_vec(move pbuf))?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("flex: failed to write output file")
+                return 1i64
+            },
+        }
+        return 0i64
+    }
+
+    if args.cmd == CMD_BENCH {
+        let sched = build_schedule(prog)
+        let out = std.bytes.Bytes.with_capacity(4096u64)
+        let best_fn_ns: u64 = 0xffff_ffff_ffff_ffffu64
+        let out_bytes: u64 = 0u64
+        for _r in 0u64..args.repeat {
+            let tf0 = std.sys.Clock.now()
+            let tb = run_all_functions(maps.view_of(), img_data, prog, names, abi_id, sched, eopts, false, args.jobs, mut out)
+            let tf1 = std.sys.Clock.now()
+            let dt = tf1 - tf0
+            if dt < best_fn_ns {
+                best_fn_ns = dt
+                out_bytes = tb
+            }
+        }
+        let load_ms = (t_load - t0).to_f64() / 1_000_000.0
+        let disc_ms = (t_disc - t_load).to_f64() / 1_000_000.0
+        let fn_ms = best_fn_ns.to_f64() / 1_000_000.0
+        let total_ms = load_ms + disc_ms + fn_ms
+        let jbuf = std.bytes.Bytes.with_capacity(512u64)
+        if args.json {
+            push_bench_json(mut jbuf, args.file, prog.num_functions(), prog.stats.instructions, 0u64, load_ms, disc_ms, fn_ms, total_ms, out_bytes)
+        } else {
+            let timers = BenchTimers.zero()
+            let _ = run_all_timed(maps.view_of(), img_data, prog, names, abi_id, sched, eopts, mut timers)
+            let g_ms = timers.graph_ns.to_f64() / 1_000_000.0
+            let dec_ms = timers.decode_ns.to_f64() / 1_000_000.0
+            let lift_ms = timers.lift_ns.to_f64() / 1_000_000.0
+            let opt_ms = timers.opt_ns.to_f64() / 1_000_000.0
+            let emit_ms = timers.emit_ns.to_f64() / 1_000_000.0
+            jbuf.push_str("flex bench: ")
+            jbuf.push_u64(prog.num_functions())
+            jbuf.push_str(" functions, ")
+            jbuf.push_u64(prog.stats.instructions)
+            jbuf.push_str(" insns, load=")
+            jbuf.push_str("$load_ms")
+            jbuf.push_str("ms discover=")
+            jbuf.push_str("$disc_ms")
+            jbuf.push_str("ms functions=")
+            jbuf.push_str("$fn_ms")
+            jbuf.push_str("ms total=")
+            jbuf.push_str("$total_ms")
+            jbuf.push_str("ms (1T stages: graph=")
+            jbuf.push_str("$g_ms")
+            jbuf.push_str(" decode=")
+            jbuf.push_str("$dec_ms")
+            jbuf.push_str(" lift=")
+            jbuf.push_str("$lift_ms")
+            jbuf.push_str(" opt=")
+            jbuf.push_str("$opt_ms")
+            jbuf.push_str(" emit=")
+            jbuf.push_str("$emit_ms")
+            jbuf.push_str(")\n")
+        }
+        write_stdout(jbuf.view_of())
+        return 0i64
+    }
+
+    0i64
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let argv = std.os.args()
+        let code = run_cmd(argv.view_of())
+        if code != 0i64 {
+            std.sys.Stdio.eprintln("exit code ${code}")
+        }
+    }
+}

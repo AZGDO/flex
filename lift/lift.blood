@@ -1,0 +1,1599 @@
+namespace lift
+
+// Direct x86-64 -> SoA SSA IR lifter.
+// - Lifts decoded core.Insn DIRECTLY into ir.FORM_SSA (no OP_GET_REG / OP_SET_REG).
+// - Materializes status flags ONLY when live (backward flag liveness + condition fusion).
+// - Uses inline GVN + constant-folding + algebraic peepholes during construction.
+// - Uses reusable LiftScratch (zero per-instruction heap allocation after warmup).
+// - Unknown instructions emit OP_UNKNOWN bounded by decoder read/write/flag/mem sets (never invent).
+
+pub struct LiftStats {
+    pub machine_insts: u32,
+    pub exact: u32,
+    pub intrinsic: u32,
+    pub unknown: u32,
+    pub ir_insts: u32,
+    pub ir_blocks: u32,
+}
+
+pub fn LiftStats.new() -> LiftStats {
+    LiftStats {
+        machine_insts: 0u32,
+        exact: 0u32,
+        intrinsic: 0u32,
+        unknown: 0u32,
+        ir_insts: 0u32,
+        ir_blocks: 0u32,
+    }
+}
+
+// Flat map of target_va -> Summary index for bottom-up SCC interprocedural lifting.
+pub struct CalleeMap {
+    pub map: core.U64Map,
+    pub summaries: Vec<ir.Summary>,
+}
+
+pub fn CalleeMap.new() -> CalleeMap {
+    CalleeMap {
+        map: core.U64Map.new(),
+        summaries: Vec.new<ir.Summary>(),
+    }
+}
+
+pub fn CalleeMap.clear(mut cm: CalleeMap) {
+    cm.map.clear()
+    cm.summaries.clear()
+}
+
+pub fn CalleeMap.insert(mut cm: CalleeMap, va: u64, summary: ir.Summary) {
+    let idx = cm.summaries.len().to_u32()
+    cm.summaries.push(summary)
+    let _ = cm.map.insert(va, idx)
+}
+
+pub fn CalleeMap.lookup(cm: CalleeMap, va: u64) -> Option<ir.Summary> {
+    let idx = cm.map.get_or_none(va)
+    if idx == core.NONE { return .None }
+    .Some(cm.summaries[idx.to_u64()])
+}
+
+pub struct LiftScratch {
+    pub ssa: SsaState,
+    pub gvn: GvnTable,
+    pub flag_infos: Vec<FlagInfo>,
+    pub flag_blocks: Vec<BlockFlagSummary>,
+    pub flag_live: Vec<u8>,
+    pub diags: Vec<core.Diagnostic>,
+    pub call_read_regs: Vec<u16>,
+    pub call_read_vals: Vec<u32>,
+    pub ret_read_regs: Vec<u16>,
+    pub ret_read_vals: Vec<u32>,
+    pub stats: LiftStats,
+    pub abi_id: u8,
+    pub cur_live: u8,
+    pub cur_fused: bool,
+    pub cur_va: u64,
+    pub cur_ea: u32,
+    pub cur_selector: u32,
+}
+
+pub fn LiftScratch.new() -> LiftScratch {
+    LiftScratch {
+        ssa: SsaState.new(),
+        gvn: GvnTable.new(),
+        flag_infos: Vec.new<FlagInfo>(),
+        flag_blocks: Vec.new<BlockFlagSummary>(),
+        flag_live: Vec.new<u8>(),
+        diags: Vec.new<core.Diagnostic>(),
+        call_read_regs: Vec.new<u16>(),
+        call_read_vals: Vec.new<u32>(),
+        ret_read_regs: Vec.new<u16>(),
+        ret_read_vals: Vec.new<u32>(),
+        stats: LiftStats.new(),
+        abi_id: ir.ABI_SYSV,
+        cur_live: 0u8,
+        cur_fused: false,
+        cur_va: 0u64,
+        cur_ea: core.NONE,
+        cur_selector: core.NONE,
+    }
+}
+
+fn want_flag(s: LiftScratch, mask: u8) -> bool {
+    (s.cur_live & mask) != 0u8
+}
+
+fn set_flag_val(mut s: LiftScratch, flag_bit: u8, reg_id: u32, val: u32) {
+    if (s.cur_live & flag_bit) != 0u8 {
+        s.ssa.set_reg(reg_id, val)
+    }
+}
+
+fn set_flag_const(mut f: ir.Function, mut s: LiftScratch, flag_bit: u8, reg_id: u32, b: bool) {
+    if (s.cur_live & flag_bit) != 0u8 {
+        let v = emit_const(mut f, mut s.gvn, s.ssa.cur_blk, ir.TY_I1, if b { 1u64 } else { 0u64 }, s.cur_va)
+        s.ssa.set_reg(reg_id, v)
+    }
+}
+
+fn undef_flags(mut f: ir.Function, mut s: LiftScratch, mask: u8) {
+    let rest = mask & s.cur_live
+    if rest == 0u8 { return }
+    let sub = ir.pack_sub(ir.UNDEF_FLAG, ir.LANE_SCALAR)
+    for bit_i in 0u8..6u8 {
+        if ((rest >> bit_i) & 1u8) != 0u8 {
+            let u = f.push_inst(s.ssa.cur_blk, ir.OP_UNDEF, sub, ir.TY_I1, 0u32, 0u32, 0u32, s.cur_va)
+            s.ssa.set_reg(flag_reg_of_bit(bit_i), u)
+        }
+    }
+}
+
+fn emit_zsp_flags(mut f: ir.Function, mut s: LiftScratch, r: u32) {
+    let blk = s.ssa.cur_blk
+    let va = s.cur_va
+    let ty = f.inst_ty[r.to_u64()]
+    if want_flag(s, core.FL_ZF) {
+        let z = emit_const(mut f, mut s.gvn, blk, ty, 0u64, va)
+        let v = emit_icmp(mut f, mut s.gvn, blk, ir.ICC_EQ, r, z, va)
+        s.ssa.set_reg(core.RREG_ZF, v)
+    }
+    if want_flag(s, core.FL_SF) {
+        let bits = ty.to_u32()
+        let v = emit_extract(mut f, mut s.gvn, blk, ir.TY_I1, r, bits - 1u32, va)
+        s.ssa.set_reg(core.RREG_SF, v)
+    }
+    if want_flag(s, core.FL_PF) {
+        let v = emit_unary(mut f, mut s.gvn, blk, ir.OP_PARITY, ir.TY_I1, r, va)
+        s.ssa.set_reg(core.RREG_PF, v)
+    }
+}
+
+fn emit_af_flag(mut f: ir.Function, mut s: LiftScratch, a: u32, b: u32, r: u32) {
+    if want_flag(s, core.FL_AF) {
+        let blk = s.ssa.cur_blk
+        let va = s.cur_va
+        let ty = f.inst_ty[r.to_u64()]
+        let x = emit_binary(mut f, mut s.gvn, blk, ir.OP_XOR, ty, a, b, va)
+        let y = emit_binary(mut f, mut s.gvn, blk, ir.OP_XOR, ty, x, r, va)
+        let v = emit_extract(mut f, mut s.gvn, blk, ir.TY_I1, y, 4u32, va)
+        s.ssa.set_reg(core.RREG_AF, v)
+    }
+}
+
+fn emit_add_flags(mut f: ir.Function, mut s: LiftScratch, a: u32, b: u32, r: u32, cin: u32, with_cf: bool) {
+    if s.cur_live == 0u8 { return }
+    let blk = s.ssa.cur_blk
+    let va = s.cur_va
+    let c_in = cin
+    if (with_cf && want_flag(s, core.FL_CF)) || want_flag(s, core.FL_OF) {
+        if c_in == core.NONE {
+            c_in = emit_const(mut f, mut s.gvn, blk, ir.TY_I1, 0u64, va)
+        }
+        if with_cf && want_flag(s, core.FL_CF) {
+            let c = emit_pure(mut f, mut s.gvn, blk, ir.OP_ADD_CARRY, 0u8, ir.TY_I1, a, b, c_in, va)
+            s.ssa.set_reg(core.RREG_CF, c)
+        }
+        if want_flag(s, core.FL_OF) {
+            let o = emit_pure(mut f, mut s.gvn, blk, ir.OP_ADD_OVERFLOW, 0u8, ir.TY_I1, a, b, c_in, va)
+            s.ssa.set_reg(core.RREG_OF, o)
+        }
+    }
+    emit_af_flag(mut f, mut s, a, b, r)
+    emit_zsp_flags(mut f, mut s, r)
+}
+
+fn emit_sub_flags(mut f: ir.Function, mut s: LiftScratch, a: u32, b: u32, r: u32, bin: u32, with_cf: bool) {
+    if s.cur_live == 0u8 { return }
+    let blk = s.ssa.cur_blk
+    let va = s.cur_va
+    let b_in = bin
+    if (with_cf && want_flag(s, core.FL_CF)) || want_flag(s, core.FL_OF) {
+        if b_in == core.NONE {
+            b_in = emit_const(mut f, mut s.gvn, blk, ir.TY_I1, 0u64, va)
+        }
+        if with_cf && want_flag(s, core.FL_CF) {
+            let c = emit_pure(mut f, mut s.gvn, blk, ir.OP_SUB_BORROW, 0u8, ir.TY_I1, a, b, b_in, va)
+            s.ssa.set_reg(core.RREG_CF, c)
+        }
+        if want_flag(s, core.FL_OF) {
+            let o = emit_pure(mut f, mut s.gvn, blk, ir.OP_SUB_OVERFLOW, 0u8, ir.TY_I1, a, b, b_in, va)
+            s.ssa.set_reg(core.RREG_OF, o)
+        }
+    }
+    emit_af_flag(mut f, mut s, a, b, r)
+    emit_zsp_flags(mut f, mut s, r)
+}
+
+// Compute effective address of a memory operand (cached per instruction).
+fn calc_ea(mut f: ir.Function, mut s: LiftScratch, op: core.Operand, use_segment: bool) -> u32 {
+    if use_segment && s.cur_ea != core.NONE { return s.cur_ea }
+    let blk = s.ssa.cur_blk
+    let va = s.cur_va
+    let sum = core.NONE
+    if op.base == core.XREG_RIP {
+        sum = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, std.i64.cast_unsigned(op.disp), va)
+    } else {
+        if op.base != core.XREG_NONE {
+            let bl = decode_reg(op.base)
+            if bl.valid {
+                sum = s.ssa.get_reg(mut f, bl.root)
+            }
+        }
+        if op.index != core.XREG_NONE {
+            let il = decode_reg(op.index)
+            if il.valid {
+                let scaled = s.ssa.get_reg(mut f, il.root)
+                let sh: u64 = if op.scale == 2u8 { 1u64 }
+                    else if op.scale == 4u8 { 2u64 }
+                    else if op.scale == 8u8 { 3u64 }
+                    else { 0u64 }
+                if sh != 0u64 {
+                    let shc = emit_const(mut f, mut s.gvn, blk, ir.TY_I8, sh, va)
+                    scaled = emit_binary(mut f, mut s.gvn, blk, ir.OP_SHL, ir.TY_I64, scaled, shc, va)
+                }
+                sum = if sum == core.NONE { scaled } else { emit_binary(mut f, mut s.gvn, blk, ir.OP_ADD, ir.TY_I64, sum, scaled, va) }
+            }
+        }
+        let d = std.i64.cast_unsigned(op.disp)
+        if sum == core.NONE {
+            sum = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, d, va)
+        } else if d != 0u64 {
+            let dc = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, d, va)
+            sum = emit_binary(mut f, mut s.gvn, blk, ir.OP_ADD, ir.TY_I64, sum, dc, va)
+        }
+    }
+    if use_segment {
+        let seg_r = seg_base_root(op.seg)
+        if seg_r != core.NONE {
+            let sbase = s.ssa.get_reg(mut f, seg_r)
+            sum = emit_binary(mut f, mut s.gvn, blk, ir.OP_ADD, ir.TY_I64, sum, sbase, va)
+        }
+        s.cur_ea = sum
+    }
+    sum
+}
+
+fn read_op(mut f: ir.Function, mut s: LiftScratch, op: core.Operand) -> u32 {
+    let blk = s.ssa.cur_blk
+    let va = s.cur_va
+    if op.kind == core.OP_REG {
+        let loc = decode_reg(op.reg)
+        if !loc.valid { return core.NONE }
+        return s.ssa.read_loc(mut f, mut s.gvn, loc, va)
+    }
+    if op.kind == core.OP_IMM {
+        let ty = (if op.size == 0u8 { 8u16 } else { op.size.to_u16() * 8u16 })
+        return emit_const(mut f, mut s.gvn, blk, ty, std.i64.cast_unsigned(op.disp), va)
+    }
+    if op.kind == core.OP_MEM {
+        let ea = calc_ea(mut f, mut s, op, true)
+        let ty = (if op.size == 0u8 { 8u16 } else { op.size.to_u16() * 8u16 })
+        return f.push_inst(blk, ir.OP_LOAD, 0u8, ty, ea, 0u32, 0u32, va)
+    }
+    if op.kind == core.OP_NEAR_BRANCH {
+        return emit_const(mut f, mut s.gvn, blk, ir.TY_I64, std.i64.cast_unsigned(op.disp), va)
+    }
+    core.NONE
+}
+
+fn write_op(mut f: ir.Function, mut s: LiftScratch, op: core.Operand, val: u32) -> bool {
+    if val == core.NONE { return false }
+    if op.kind == core.OP_REG {
+        let loc = decode_reg(op.reg)
+        if !loc.valid { return false }
+        s.ssa.write_loc(mut f, mut s.gvn, loc, val, s.cur_va)
+        return true
+    }
+    if op.kind == core.OP_MEM {
+        let ea = calc_ea(mut f, mut s, op, true)
+        let _st = f.push_inst(s.ssa.cur_blk, ir.OP_STORE, 0u8, ir.TY_VOID, ea, val, 0u32, s.cur_va)
+        return true
+    }
+    false
+}
+
+fn op_bits(op: core.Operand) -> u16 {
+    if op.kind == core.OP_REG {
+        let loc = decode_reg(op.reg)
+        if loc.valid { return loc.bits }
+    }
+    op.size.to_u16() * 8u16
+}
+
+fn eval_cond_cc(mut f: ir.Function, mut s: LiftScratch, cc: u8) -> u32 {
+    let blk = s.ssa.cur_blk
+    let va = s.cur_va
+    let neg = (cc & 1u8) != 0u8
+    let base = cc >> 1u8 // 0=O, 1=B, 2=E, 3=BE, 4=S, 5=P, 6=L, 7=LE
+
+    // Try fused condition directly against flag_src operands!
+    if s.cur_fused && s.ssa.flag_src_kind != FC_NONE {
+        let fsk = s.ssa.flag_src_kind
+        if fsk == FC_SUB {
+            let a = s.ssa.flag_src_a
+            let b = s.ssa.flag_src_b
+            if base == 1u8 { return emit_icmp(mut f, mut s.gvn, blk, if neg { ir.ICC_UGE } else { ir.ICC_ULT }, a, b, va) }
+            if base == 2u8 { return emit_icmp(mut f, mut s.gvn, blk, if neg { ir.ICC_NE } else { ir.ICC_EQ }, a, b, va) }
+            if base == 3u8 { return emit_icmp(mut f, mut s.gvn, blk, if neg { ir.ICC_UGT } else { ir.ICC_ULE }, a, b, va) }
+            if base == 6u8 { return emit_icmp(mut f, mut s.gvn, blk, if neg { ir.ICC_SGE } else { ir.ICC_SLT }, a, b, va) }
+            if base == 7u8 { return emit_icmp(mut f, mut s.gvn, blk, if neg { ir.ICC_SGT } else { ir.ICC_SLE }, a, b, va) }
+            if base == 0u8 {
+                let z = emit_const(mut f, mut s.gvn, blk, ir.TY_I1, 0u64, va)
+                let v = emit_pure(mut f, mut s.gvn, blk, ir.OP_SUB_OVERFLOW, 0u8, ir.TY_I1, a, b, z, va)
+                return if neg { emit_unary(mut f, mut s.gvn, blk, ir.OP_NOT, ir.TY_I1, v, va) } else { v }
+            }
+        } else if fsk == FC_LOGIC {
+            let r = s.ssa.flag_src_r
+            let rty = f.inst_ty[r.to_u64()]
+            let z = emit_const(mut f, mut s.gvn, blk, rty, 0u64, va)
+            if base == 0u8 || base == 1u8 {
+                return emit_const(mut f, mut s.gvn, blk, ir.TY_I1, if neg { 1u64 } else { 0u64 }, va)
+            }
+            if base == 2u8 || base == 3u8 {
+                return emit_icmp(mut f, mut s.gvn, blk, if neg { ir.ICC_NE } else { ir.ICC_EQ }, r, z, va)
+            }
+            if base == 4u8 || base == 6u8 {
+                return emit_icmp(mut f, mut s.gvn, blk, if neg { ir.ICC_SGE } else { ir.ICC_SLT }, r, z, va)
+            }
+            if base == 7u8 {
+                return emit_icmp(mut f, mut s.gvn, blk, if neg { ir.ICC_SGT } else { ir.ICC_SLE }, r, z, va)
+            }
+        } else if fsk == FC_RESULT {
+            let r = s.ssa.flag_src_r
+            let rty = f.inst_ty[r.to_u64()]
+            let z = emit_const(mut f, mut s.gvn, blk, rty, 0u64, va)
+            if base == 2u8 {
+                return emit_icmp(mut f, mut s.gvn, blk, if neg { ir.ICC_NE } else { ir.ICC_EQ }, r, z, va)
+            }
+            if base == 4u8 {
+                return emit_icmp(mut f, mut s.gvn, blk, if neg { ir.ICC_SGE } else { ir.ICC_SLT }, r, z, va)
+            }
+        } else if fsk == FC_CARRY && base == 1u8 {
+            let c = s.ssa.flag_src_r
+            return if neg { emit_unary(mut f, mut s.gvn, blk, ir.OP_NOT, ir.TY_I1, c, va) } else { c }
+        } else if fsk == FC_FCMP {
+            let a = s.ssa.flag_src_a
+            let b = s.ssa.flag_src_b
+            let fcc = match base {
+                1u8 => if neg { ir.FCC_OGE } else { ir.FCC_ULT },
+                2u8 => if neg { ir.FCC_ONE } else { ir.FCC_UEQ },
+                3u8 => if neg { ir.FCC_OGT } else { ir.FCC_ULE },
+                5u8 => if neg { ir.FCC_ORD } else { ir.FCC_UNO },
+                7u8 => if neg { ir.FCC_ONE } else { ir.FCC_UEQ },
+                _ => return emit_const(mut f, mut s.gvn, blk, ir.TY_I1, if neg { 1u64 } else { 0u64 }, va),
+            }
+            let sub = ir.pack_sub(fcc, ir.LANE_SCALAR)
+            return emit_pure(mut f, mut s.gvn, blk, ir.OP_FCMP, sub, ir.TY_I1, a, b, 0u32, va)
+        }
+    }
+
+    // Fallback: read materialized flag register roots directly.
+    let v = match base {
+        0u8 => s.ssa.get_reg(mut f, core.RREG_OF),
+        1u8 => s.ssa.get_reg(mut f, core.RREG_CF),
+        2u8 => s.ssa.get_reg(mut f, core.RREG_ZF),
+        4u8 => s.ssa.get_reg(mut f, core.RREG_SF),
+        5u8 => s.ssa.get_reg(mut f, core.RREG_PF),
+        3u8 => {
+            let cf = s.ssa.get_reg(mut f, core.RREG_CF)
+            let zf = s.ssa.get_reg(mut f, core.RREG_ZF)
+            emit_binary(mut f, mut s.gvn, blk, ir.OP_OR, ir.TY_I1, cf, zf, va)
+        },
+        6u8 => {
+            let sf = s.ssa.get_reg(mut f, core.RREG_SF)
+            let of = s.ssa.get_reg(mut f, core.RREG_OF)
+            emit_binary(mut f, mut s.gvn, blk, ir.OP_XOR, ir.TY_I1, sf, of, va)
+        },
+        _ => {
+            let sf = s.ssa.get_reg(mut f, core.RREG_SF)
+            let of = s.ssa.get_reg(mut f, core.RREG_OF)
+            let less = emit_binary(mut f, mut s.gvn, blk, ir.OP_XOR, ir.TY_I1, sf, of, va)
+            let zf = s.ssa.get_reg(mut f, core.RREG_ZF)
+            emit_binary(mut f, mut s.gvn, blk, ir.OP_OR, ir.TY_I1, zf, less, va)
+        },
+    }
+    if neg { emit_unary(mut f, mut s.gvn, blk, ir.OP_NOT, ir.TY_I1, v, va) } else { v }
+}
+
+// Emit bounded OP_UNKNOWN effect strictly constrained by decoder R/W/flag/mem sets.
+pub fn emit_unknown_insn(mut f: ir.Function, mut s: LiftScratch, ins: core.Insn) {
+    let blk = s.ssa.cur_blk
+    let va = ins.va
+    let reads = core.RegSet.union(expand_reg_mask(ins.reg_reads), flag_mask_to_regset(ins.flag_reads))
+    let writes = core.RegSet.union(expand_reg_mask(ins.reg_writes), flag_mask_to_regset(ins.flag_writes | ins.flag_undef))
+    let mem: u8 = if ins.has_flag(core.IF_MEM_WRITE) {
+        ir.MEM_RW
+    } else if ins.has_flag(core.IF_MEM_READ) {
+        ir.MEM_READ
+    } else {
+        ir.MEM_NONE
+    }
+    let reason: u8 = if ins.flow == core.FLOW_SYSCALL || ins.op == x86.OP_SYSCALL || ins.op == x86.OP_SYSENTER {
+        // Exact syscall state matching fd-x86/src/cx.rs:754-759.
+        reads.add(core.RREG_RAX); reads.add(core.RREG_RDI); reads.add(core.RREG_RSI)
+        reads.add(core.RREG_RDX); reads.add(core.RREG_R10); reads.add(core.RREG_R8)
+        reads.add(core.RREG_R9); reads.add(core.RREG_RSP)
+        writes.add(core.RREG_RAX); writes.add(core.RREG_RCX); writes.add(core.RREG_R11)
+        mem = ir.MEM_RW
+        ir.UNK_SYSCALL
+    } else {
+        ir.UNK_UNLIFTED
+    }
+    s.call_read_regs.clear()
+    s.call_read_vals.clear()
+    for r in 0u32..core.RREG_COUNT {
+        if reads.has(r) {
+            s.call_read_regs.push(r.to_u16())
+            s.call_read_vals.push(s.ssa.get_reg(mut f, r))
+        }
+    }
+    let site = f.new_site(0u64, false, writes, core.RegSet.empty(), mem, reason, false, s.call_read_regs.view_of())
+    let id = f.push_variadic(blk, ir.OP_UNKNOWN, 0u8, ir.TY_VOID, s.call_read_vals.view_of(), site, va)
+    s.ssa.apply_call_effects(id, writes, core.RegSet.empty())
+    s.stats.unknown = s.stats.unknown + 1u32
+}
+
+@overflow(wrap)
+fn lift_plain_kind(mut f: ir.Function, mut s: LiftScratch, ins: core.Insn, k: u8) -> bool {
+    let blk = s.ssa.cur_blk
+    let va = ins.va
+    if k == K_NOP {
+        return true
+    }
+    if k == K_MOV {
+        let v = read_op(mut f, mut s, ins.ops[1])
+        return write_op(mut f, mut s, ins.ops[0], v)
+    }
+    if k == K_LEA {
+        let ea = calc_ea(mut f, mut s, ins.ops[1], false)
+        let dbits = op_bits(ins.ops[0])
+        let v = emit_zext_or_trunc(mut f, mut s.gvn, blk, dbits, ea, va)
+        return write_op(mut f, mut s, ins.ops[0], v)
+    }
+    if k == K_MOVZX || k == K_MOVSX {
+        let v = read_op(mut f, mut s, ins.ops[1])
+        if v == core.NONE { return false }
+        let dbits = op_bits(ins.ops[0])
+        let r = if k == K_MOVSX {
+            emit_sext(mut f, mut s.gvn, blk, dbits, v, va)
+        } else {
+            emit_zext(mut f, mut s.gvn, blk, dbits, v, va)
+        }
+        return write_op(mut f, mut s, ins.ops[0], r)
+    }
+    if k == K_ADD || k == K_ADC {
+        let a = read_op(mut f, mut s, ins.ops[0])
+        let b = read_op(mut f, mut s, ins.ops[1])
+        if a == core.NONE || b == core.NONE { return false }
+        let ty = f.inst_ty[a.to_u64()]
+        let bx = emit_zext_or_trunc(mut f, mut s.gvn, blk, ty, b, va)
+        let r = emit_binary(mut f, mut s.gvn, blk, ir.OP_ADD, ty, a, bx, va)
+        let cin = core.NONE
+        if k == K_ADC {
+            cin = s.ssa.get_reg(mut f, core.RREG_CF)
+            let ce = emit_zext(mut f, mut s.gvn, blk, ty, cin, va)
+            r = emit_binary(mut f, mut s.gvn, blk, ir.OP_ADD, ty, r, ce, va)
+        }
+        let _ = write_op(mut f, mut s, ins.ops[0], r)
+        emit_add_flags(mut f, mut s, a, bx, r, cin, true)
+        s.ssa.flag_src_kind = FC_RESULT
+        s.ssa.flag_src_r = r
+        return true
+    }
+    if k == K_SUB || k == K_SBB || k == K_CMP {
+        let a = read_op(mut f, mut s, ins.ops[0])
+        let b = read_op(mut f, mut s, ins.ops[1])
+        if a == core.NONE || b == core.NONE { return false }
+        let ty = f.inst_ty[a.to_u64()]
+        let bx = emit_zext_or_trunc(mut f, mut s.gvn, blk, ty, b, va)
+        let bin = core.NONE
+        let r = core.NONE
+        if k != K_CMP || want_flag(s, core.FL_AF | core.FL_ZF | core.FL_SF | core.FL_PF) {
+            r = emit_binary(mut f, mut s.gvn, blk, ir.OP_SUB, ty, a, bx, va)
+            if k == K_SBB {
+                bin = s.ssa.get_reg(mut f, core.RREG_CF)
+                let be = emit_zext(mut f, mut s.gvn, blk, ty, bin, va)
+                r = emit_binary(mut f, mut s.gvn, blk, ir.OP_SUB, ty, r, be, va)
+            }
+            if k != K_CMP {
+                let _ = write_op(mut f, mut s, ins.ops[0], r)
+            }
+            emit_sub_flags(mut f, mut s, a, bx, r, bin, true)
+        } else if s.cur_live != 0u8 {
+            emit_sub_flags(mut f, mut s, a, bx, a, bin, true)
+        }
+        if k == K_SBB {
+            s.ssa.flag_src_kind = FC_RESULT
+            s.ssa.flag_src_r = r
+        } else {
+            s.ssa.flag_src_kind = FC_SUB
+            s.ssa.flag_src_a = a
+            s.ssa.flag_src_b = bx
+        }
+        return true
+    }
+    if k == K_INC || k == K_DEC {
+        let a = read_op(mut f, mut s, ins.ops[0])
+        if a == core.NONE { return false }
+        let ty = f.inst_ty[a.to_u64()]
+        let one = emit_const(mut f, mut s.gvn, blk, ty, 1u64, va)
+        let r = if k == K_INC {
+            emit_binary(mut f, mut s.gvn, blk, ir.OP_ADD, ty, a, one, va)
+        } else {
+            emit_binary(mut f, mut s.gvn, blk, ir.OP_SUB, ty, a, one, va)
+        }
+        let _ = write_op(mut f, mut s, ins.ops[0], r)
+        if k == K_INC {
+            emit_add_flags(mut f, mut s, a, one, r, core.NONE, false)
+        } else {
+            emit_sub_flags(mut f, mut s, a, one, r, core.NONE, false)
+        }
+        s.ssa.flag_src_kind = FC_RESULT
+        s.ssa.flag_src_r = r
+        return true
+    }
+    if k == K_NEG {
+        let a = read_op(mut f, mut s, ins.ops[0])
+        if a == core.NONE { return false }
+        let ty = f.inst_ty[a.to_u64()]
+        let zero = emit_const(mut f, mut s.gvn, blk, ty, 0u64, va)
+        let r = emit_unary(mut f, mut s.gvn, blk, ir.OP_NEG, ty, a, va)
+        let _ = write_op(mut f, mut s, ins.ops[0], r)
+        emit_sub_flags(mut f, mut s, zero, a, r, core.NONE, true)
+        s.ssa.flag_src_kind = FC_SUB
+        s.ssa.flag_src_a = zero
+        s.ssa.flag_src_b = a
+        return true
+    }
+    if k == K_NOT {
+        let a = read_op(mut f, mut s, ins.ops[0])
+        if a == core.NONE { return false }
+        let ty = f.inst_ty[a.to_u64()]
+        let r = emit_unary(mut f, mut s.gvn, blk, ir.OP_NOT, ty, a, va)
+        return write_op(mut f, mut s, ins.ops[0], r)
+    }
+    if k == K_AND || k == K_OR || k == K_XOR || k == K_TEST {
+        let a = read_op(mut f, mut s, ins.ops[0])
+        let b = read_op(mut f, mut s, ins.ops[1])
+        if a == core.NONE || b == core.NONE { return false }
+        let ty = f.inst_ty[a.to_u64()]
+        let bx = emit_zext_or_trunc(mut f, mut s.gvn, blk, ty, b, va)
+        let irop = if k == K_OR { ir.OP_OR } else if k == K_XOR { ir.OP_XOR } else { ir.OP_AND }
+        let r = emit_binary(mut f, mut s.gvn, blk, irop, ty, a, bx, va)
+        if k != K_TEST {
+            let _ = write_op(mut f, mut s, ins.ops[0], r)
+        }
+        set_flag_const(mut f, mut s, core.FL_CF, core.RREG_CF, false)
+        set_flag_const(mut f, mut s, core.FL_OF, core.RREG_OF, false)
+        undef_flags(mut f, mut s, core.FL_AF)
+        emit_zsp_flags(mut f, mut s, r)
+        s.ssa.flag_src_kind = FC_LOGIC
+        s.ssa.flag_src_r = r
+        return true
+    }
+    if k == K_PUSH {
+        let v = read_op(mut f, mut s, ins.ops[0])
+        if v == core.NONE { return false }
+        let bytes = (f.inst_ty[v.to_u64()] / 8u16).to_u64()
+        let sp = s.ssa.get_reg(mut f, core.RREG_RSP)
+        let sz = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, bytes, va)
+        let nsp = emit_binary(mut f, mut s.gvn, blk, ir.OP_SUB, ir.TY_I64, sp, sz, va)
+        let _st = f.push_inst(blk, ir.OP_STORE, 0u8, ir.TY_VOID, nsp, v, 0u32, va)
+        s.ssa.set_reg(core.RREG_RSP, nsp)
+        return true
+    }
+    if k == K_POP {
+        let bits = op_bits(ins.ops[0])
+        if bits == 0u16 { return false }
+        let sp = s.ssa.get_reg(mut f, core.RREG_RSP)
+        let val = f.push_inst(blk, ir.OP_LOAD, 0u8, bits, sp, 0u32, 0u32, va)
+        let sz = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, (bits / 8u16).to_u64(), va)
+        let nsp = emit_binary(mut f, mut s.gvn, blk, ir.OP_ADD, ir.TY_I64, sp, sz, va)
+        s.ssa.set_reg(core.RREG_RSP, nsp)
+        return write_op(mut f, mut s, ins.ops[0], val)
+    }
+    if k == K_LEAVE {
+        let bp = s.ssa.get_reg(mut f, core.RREG_RBP)
+        let saved = f.push_inst(blk, ir.OP_LOAD, 0u8, ir.TY_I64, bp, 0u32, 0u32, va)
+        let eight = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, 8u64, va)
+        let nsp = emit_binary(mut f, mut s.gvn, blk, ir.OP_ADD, ir.TY_I64, bp, eight, va)
+        s.ssa.set_reg(core.RREG_RSP, nsp)
+        s.ssa.set_reg(core.RREG_RBP, saved)
+        return true
+    }
+    if k == K_SHL || k == K_SHR || k == K_SAR || k == K_ROL || k == K_ROR {
+        let a = read_op(mut f, mut s, ins.ops[0])
+        let c = read_op(mut f, mut s, ins.ops[1])
+        if a == core.NONE || c == core.NONE { return false }
+        let ty = f.inst_ty[a.to_u64()]
+        let mask_c = emit_const(mut f, mut s.gvn, blk, ir.TY_I8, if ty == 64u16 { 63u64 } else { 31u64 }, va)
+        let c8 = emit_zext_or_trunc(mut f, mut s.gvn, blk, ir.TY_I8, c, va)
+        let cnt = emit_binary(mut f, mut s.gvn, blk, ir.OP_AND, ir.TY_I8, c8, mask_c, va)
+        let irop = if k == K_SHL { ir.OP_SHL }
+            else if k == K_SHR { ir.OP_LSHR }
+            else if k == K_SAR { ir.OP_ASHR }
+            else if k == K_ROL { ir.OP_ROL }
+            else { ir.OP_ROR }
+        let r = emit_binary(mut f, mut s.gvn, blk, irop, ty, a, cnt, va)
+        let _ = write_op(mut f, mut s, ins.ops[0], r)
+        emit_zsp_flags(mut f, mut s, r)
+        undef_flags(mut f, mut s, ins.flag_undef)
+        return true
+    }
+    if k == K_IMUL && ins.op_count >= 2u8 {
+        let a = if ins.op_count >= 3u8 { read_op(mut f, mut s, ins.ops[1]) } else { read_op(mut f, mut s, ins.ops[0]) }
+        let b = if ins.op_count >= 3u8 { read_op(mut f, mut s, ins.ops[2]) } else { read_op(mut f, mut s, ins.ops[1]) }
+        if a == core.NONE || b == core.NONE { return false }
+        let ty = f.inst_ty[a.to_u64()]
+        let bx = emit_zext_or_trunc(mut f, mut s.gvn, blk, ty, b, va)
+        let r = emit_binary(mut f, mut s.gvn, blk, ir.OP_MUL, ty, a, bx, va)
+        let _ = write_op(mut f, mut s, ins.ops[0], r)
+        undef_flags(mut f, mut s, ins.flag_undef | core.FL_CF | core.FL_OF)
+        return true
+    }
+    if k == K_SETCC && ins.cc != core.CC_NONE {
+        let c = eval_cond_cc(mut f, mut s, ins.cc)
+        let v = emit_zext(mut f, mut s.gvn, blk, ir.TY_I8, c, va)
+        return write_op(mut f, mut s, ins.ops[0], v)
+    }
+    if k == K_CMOVCC && ins.cc != core.CC_NONE {
+        let c = eval_cond_cc(mut f, mut s, ins.cc)
+        let old = read_op(mut f, mut s, ins.ops[0])
+        let nw = read_op(mut f, mut s, ins.ops[1])
+        if old == core.NONE || nw == core.NONE { return false }
+        let ty = f.inst_ty[old.to_u64()]
+        let v = emit_select(mut f, mut s.gvn, blk, ty, c, nw, old, va)
+        return write_op(mut f, mut s, ins.ops[0], v)
+    }
+    if k == K_CLC { set_flag_const(mut f, mut s, core.FL_CF, core.RREG_CF, false); return true }
+    if k == K_STC { set_flag_const(mut f, mut s, core.FL_CF, core.RREG_CF, true); return true }
+    if k == K_CMC {
+        if want_flag(s, core.FL_CF) {
+            let cf = s.ssa.get_reg(mut f, core.RREG_CF)
+            let ncf = emit_unary(mut f, mut s.gvn, blk, ir.OP_NOT, ir.TY_I1, cf, va)
+            s.ssa.set_reg(core.RREG_CF, ncf)
+        }
+        return true
+    }
+    if k == K_CLD || k == K_STD {
+        let d = emit_const(mut f, mut s.gvn, blk, ir.TY_I1, if k == K_STD { 1u64 } else { 0u64 }, va)
+        s.ssa.set_reg(core.RREG_DF, d)
+        return true
+    }
+    if k == K_CBW_CWDE_CDQE {
+        let sz = op_bits(ins.ops[0])
+        let src_loc = RegLoc { root: core.RREG_RAX, lo: 0u8, bits: if sz == 16u16 { 8u16 } else if sz == 32u16 { 16u16 } else { 32u16 }, valid: true }
+        let dst_loc = RegLoc { root: core.RREG_RAX, lo: 0u8, bits: if sz == 0u16 { 64u16 } else { sz }, valid: true }
+        let v = s.ssa.read_loc(mut f, mut s.gvn, src_loc, va)
+        let r = emit_sext(mut f, mut s.gvn, blk, dst_loc.bits, v, va)
+        s.ssa.write_loc(mut f, mut s.gvn, dst_loc, r, va)
+        return true
+    }
+    if k == K_CWD_CDQ_CQO {
+        let sz = if ins.op == x86.OP_CWD { 16u16 } else if ins.op == x86.OP_CDQ { 32u16 } else { 64u16 }
+        let ax_loc = RegLoc { root: core.RREG_RAX, lo: 0u8, bits: sz, valid: true }
+        let dx_loc = RegLoc { root: core.RREG_RDX, lo: 0u8, bits: sz, valid: true }
+        let v = s.ssa.read_loc(mut f, mut s.gvn, ax_loc, va)
+        let sh = emit_const(mut f, mut s.gvn, blk, ir.TY_I8, (sz - 1u16).to_u64(), va)
+        let r = emit_binary(mut f, mut s.gvn, blk, ir.OP_ASHR, sz, v, sh, va)
+        s.ssa.write_loc(mut f, mut s.gvn, dx_loc, r, va)
+        return true
+    }
+    if k == K_DIV || k == K_IDIV {
+        let signed = k == K_IDIV
+        let divisor = read_op(mut f, mut s, ins.ops[0])
+        if divisor == core.NONE { return false }
+        let bits = f.inst_ty[divisor.to_u64()]
+        if bits == 8u16 || bits == 16u16 || bits == 32u16 || bits == 64u16 {
+            let wide = bits * 2u16
+            let dividend = if bits == 8u16 {
+                let ax = RegLoc { root: core.RREG_RAX, lo: 0u8, bits: 16u16, valid: true }
+                s.ssa.read_loc(mut f, mut s.gvn, ax, va)
+            } else {
+                let hi_loc = RegLoc { root: core.RREG_RDX, lo: 0u8, bits: bits, valid: true }
+                let lo_loc = RegLoc { root: core.RREG_RAX, lo: 0u8, bits: bits, valid: true }
+                let hi = s.ssa.read_loc(mut f, mut s.gvn, hi_loc, va)
+                let lo = s.ssa.read_loc(mut f, mut s.gvn, lo_loc, va)
+                emit_pure(mut f, mut s.gvn, blk, ir.OP_CONCAT, 0u8, wide, hi, lo, 0u32, va)
+            }
+            let d_ext = if signed {
+                emit_sext(mut f, mut s.gvn, blk, wide, divisor, va)
+            } else {
+                emit_zext(mut f, mut s.gvn, blk, wide, divisor, va)
+            }
+            let qop = if signed { ir.OP_SDIV } else { ir.OP_UDIV }
+            let rop = if signed { ir.OP_SREM } else { ir.OP_UREM }
+            let q_wide = f.push_inst(blk, qop, 0u8, wide, dividend, d_ext, 0u32, va)
+            let r_wide = f.push_inst(blk, rop, 0u8, wide, dividend, d_ext, 0u32, va)
+            let q = emit_trunc(mut f, mut s.gvn, blk, bits, q_wide, va)
+            let rem = emit_trunc(mut f, mut s.gvn, blk, bits, r_wide, va)
+            if bits == 8u16 {
+                let ax_val = emit_pure(mut f, mut s.gvn, blk, ir.OP_CONCAT, 0u8, 16u16, rem, q, 0u32, va)
+                let ax = RegLoc { root: core.RREG_RAX, lo: 0u8, bits: 16u16, valid: true }
+                s.ssa.write_loc(mut f, mut s.gvn, ax, ax_val, va)
+            } else {
+                let lo_loc = RegLoc { root: core.RREG_RAX, lo: 0u8, bits: bits, valid: true }
+                let hi_loc = RegLoc { root: core.RREG_RDX, lo: 0u8, bits: bits, valid: true }
+                s.ssa.write_loc(mut f, mut s.gvn, lo_loc, q, va)
+                s.ssa.write_loc(mut f, mut s.gvn, hi_loc, rem, va)
+            }
+            undef_flags(mut f, mut s, core.FL_STATUS_ALL)
+            return true
+        }
+        return false
+    }
+    if k == K_MUL || (k == K_IMUL && ins.op_count == 1u8) {
+        let signed = k == K_IMUL
+        let src = read_op(mut f, mut s, ins.ops[0])
+        if src == core.NONE { return false }
+        let bits = f.inst_ty[src.to_u64()]
+        let ax_loc = RegLoc { root: core.RREG_RAX, lo: 0u8, bits: bits, valid: true }
+        let a = s.ssa.read_loc(mut f, mut s.gvn, ax_loc, va)
+        if bits == 8u16 {
+            let ae = if signed { emit_sext(mut f, mut s.gvn, blk, 16u16, a, va) } else { emit_zext(mut f, mut s.gvn, blk, 16u16, a, va) }
+            let se = if signed { emit_sext(mut f, mut s.gvn, blk, 16u16, src, va) } else { emit_zext(mut f, mut s.gvn, blk, 16u16, src, va) }
+            let prod = emit_binary(mut f, mut s.gvn, blk, ir.OP_MUL, 16u16, ae, se, va)
+            let ax16 = RegLoc { root: core.RREG_RAX, lo: 0u8, bits: 16u16, valid: true }
+            s.ssa.write_loc(mut f, mut s.gvn, ax16, prod, va)
+        } else {
+            let lo = emit_binary(mut f, mut s.gvn, blk, ir.OP_MUL, bits, a, src, va)
+            let hiop = if signed { ir.OP_MULHIS } else { ir.OP_MULHIU }
+            let hi = emit_binary(mut f, mut s.gvn, blk, hiop, bits, a, src, va)
+            let dx_loc = RegLoc { root: core.RREG_RDX, lo: 0u8, bits: bits, valid: true }
+            s.ssa.write_loc(mut f, mut s.gvn, ax_loc, lo, va)
+            s.ssa.write_loc(mut f, mut s.gvn, dx_loc, hi, va)
+        }
+        undef_flags(mut f, mut s, core.FL_STATUS_ALL)
+        return true
+    }
+    if k == K_BT || k == K_BTS || k == K_BTR || k == K_BTC {
+        let a = read_op(mut f, mut s, ins.ops[0])
+        let off = read_op(mut f, mut s, ins.ops[1])
+        if a == core.NONE || off == core.NONE { return false }
+        let ty = f.inst_ty[a.to_u64()]
+        let mask_c = emit_const(mut f, mut s.gvn, blk, ty, (ty - 1u16).to_u64(), va)
+        let off_e = emit_zext_or_trunc(mut f, mut s.gvn, blk, ty, off, va)
+        let idx = emit_binary(mut f, mut s.gvn, blk, ir.OP_AND, ty, off_e, mask_c, va)
+        let sh = emit_binary(mut f, mut s.gvn, blk, ir.OP_LSHR, ty, a, idx, va)
+        let cf = emit_trunc(mut f, mut s.gvn, blk, ir.TY_I1, sh, va)
+        if k != K_BT {
+            let one = emit_const(mut f, mut s.gvn, blk, ty, 1u64, va)
+            let bit = emit_binary(mut f, mut s.gvn, blk, ir.OP_SHL, ty, one, idx, va)
+            let r = if k == K_BTS {
+                emit_binary(mut f, mut s.gvn, blk, ir.OP_OR, ty, a, bit, va)
+            } else if k == K_BTC {
+                emit_binary(mut f, mut s.gvn, blk, ir.OP_XOR, ty, a, bit, va)
+            } else {
+                let nb = emit_unary(mut f, mut s.gvn, blk, ir.OP_NOT, ty, bit, va)
+                emit_binary(mut f, mut s.gvn, blk, ir.OP_AND, ty, a, nb, va)
+            }
+            let _ = write_op(mut f, mut s, ins.ops[0], r)
+        }
+        set_flag_val(mut s, core.FL_CF, core.RREG_CF, cf)
+        undef_flags(mut f, mut s, ins.flag_undef)
+        s.ssa.flag_src_kind = FC_CARRY
+        s.ssa.flag_src_r = cf
+        return true
+    }
+    if k == K_TZCNT || k == K_LZCNT {
+        let a = read_op(mut f, mut s, ins.ops[1])
+        if a == core.NONE { return false }
+        let ty = f.inst_ty[a.to_u64()]
+        let irop = if k == K_TZCNT { ir.OP_CTZ } else { ir.OP_CLZ }
+        let r = emit_unary(mut f, mut s.gvn, blk, irop, ty, a, va)
+        let _ = write_op(mut f, mut s, ins.ops[0], r)
+        if want_flag(s, core.FL_CF) {
+            let z = emit_const(mut f, mut s.gvn, blk, ty, 0u64, va)
+            let cf = emit_icmp(mut f, mut s.gvn, blk, ir.ICC_EQ, a, z, va)
+            s.ssa.set_reg(core.RREG_CF, cf)
+        }
+        if want_flag(s, core.FL_ZF) {
+            let z = emit_const(mut f, mut s.gvn, blk, ty, 0u64, va)
+            let zf = emit_icmp(mut f, mut s.gvn, blk, ir.ICC_EQ, r, z, va)
+            s.ssa.set_reg(core.RREG_ZF, zf)
+        }
+        undef_flags(mut f, mut s, ins.flag_undef)
+        return true
+    }
+    if k == K_BSF || k == K_BSR {
+        let a = read_op(mut f, mut s, ins.ops[1])
+        if a == core.NONE { return false }
+        let ty = f.inst_ty[a.to_u64()]
+        let z = emit_const(mut f, mut s.gvn, blk, ty, 0u64, va)
+        let is_z = emit_icmp(mut f, mut s.gvn, blk, ir.ICC_EQ, a, z, va)
+        let idx = if k == K_BSF {
+            emit_unary(mut f, mut s.gvn, blk, ir.OP_CTZ, ty, a, va)
+        } else {
+            let clz = emit_unary(mut f, mut s.gvn, blk, ir.OP_CLZ, ty, a, va)
+            let top = emit_const(mut f, mut s.gvn, blk, ty, (ty - 1u16).to_u64(), va)
+            emit_binary(mut f, mut s.gvn, blk, ir.OP_SUB, ty, top, clz, va)
+        }
+        let old = read_op(mut f, mut s, ins.ops[0])
+        if old == core.NONE { return false }
+        let res = emit_select(mut f, mut s.gvn, blk, ty, is_z, old, idx, va)
+        let _ = write_op(mut f, mut s, ins.ops[0], res)
+        set_flag_val(mut s, core.FL_ZF, core.RREG_ZF, is_z)
+        undef_flags(mut f, mut s, ins.flag_undef)
+        return true
+    }
+    if k == K_MOVBE {
+        let v = read_op(mut f, mut s, ins.ops[1])
+        if v == core.NONE { return false }
+        let ty = f.inst_ty[v.to_u64()]
+        let r = emit_unary(mut f, mut s.gvn, blk, ir.OP_BSWAP, ty, v, va)
+        return write_op(mut f, mut s, ins.ops[0], r)
+    }
+    if k == K_XADD {
+        let a = read_op(mut f, mut s, ins.ops[0])
+        let b = read_op(mut f, mut s, ins.ops[1])
+        if a == core.NONE || b == core.NONE { return false }
+        let ty = f.inst_ty[a.to_u64()]
+        let r = emit_binary(mut f, mut s.gvn, blk, ir.OP_ADD, ty, a, b, va)
+        let _ = write_op(mut f, mut s, ins.ops[1], a)
+        let _ = write_op(mut f, mut s, ins.ops[0], r)
+        emit_add_flags(mut f, mut s, a, b, r, core.NONE, true)
+        return true
+    }
+    if k == K_CMPXCHG {
+        let dest = read_op(mut f, mut s, ins.ops[0])
+        let src = read_op(mut f, mut s, ins.ops[1])
+        if dest == core.NONE || src == core.NONE { return false }
+        let ty = f.inst_ty[dest.to_u64()]
+        let acc_loc = RegLoc { root: core.RREG_RAX, lo: 0u8, bits: ty, valid: true }
+        let a = s.ssa.read_loc(mut f, mut s.gvn, acc_loc, va)
+        let eq = emit_icmp(mut f, mut s.gvn, blk, ir.ICC_EQ, a, dest, va)
+        let stored = emit_select(mut f, mut s.gvn, blk, ty, eq, src, dest, va)
+        let _ = write_op(mut f, mut s, ins.ops[0], stored)
+        let new_acc = emit_select(mut f, mut s.gvn, blk, ty, eq, a, dest, va)
+        s.ssa.write_loc(mut f, mut s.gvn, acc_loc, new_acc, va)
+        let r = emit_binary(mut f, mut s.gvn, blk, ir.OP_SUB, ty, a, dest, va)
+        emit_sub_flags(mut f, mut s, a, dest, r, core.NONE, true)
+        return true
+    }
+    if k == K_ANDN {
+        let a = read_op(mut f, mut s, ins.ops[1])
+        let b = read_op(mut f, mut s, ins.ops[2])
+        if a == core.NONE || b == core.NONE { return false }
+        let ty = f.inst_ty[a.to_u64()]
+        let na = emit_unary(mut f, mut s.gvn, blk, ir.OP_NOT, ty, a, va)
+        let r = emit_binary(mut f, mut s.gvn, blk, ir.OP_AND, ty, na, b, va)
+        let _ = write_op(mut f, mut s, ins.ops[0], r)
+        emit_zsp_flags(mut f, mut s, r)
+        set_flag_const(mut f, mut s, core.FL_CF, core.RREG_CF, false)
+        set_flag_const(mut f, mut s, core.FL_OF, core.RREG_OF, false)
+        return true
+    }
+    if k == K_BLSI || k == K_BLSR || k == K_BLSMSK {
+        let a = read_op(mut f, mut s, ins.ops[1])
+        if a == core.NONE { return false }
+        let ty = f.inst_ty[a.to_u64()]
+        let r = if k == K_BLSI {
+            let na = emit_unary(mut f, mut s.gvn, blk, ir.OP_NEG, ty, a, va)
+            emit_binary(mut f, mut s.gvn, blk, ir.OP_AND, ty, na, a, va)
+        } else {
+            let one = emit_const(mut f, mut s.gvn, blk, ty, 1u64, va)
+            let d = emit_binary(mut f, mut s.gvn, blk, ir.OP_SUB, ty, a, one, va)
+            if k == K_BLSR {
+                emit_binary(mut f, mut s.gvn, blk, ir.OP_AND, ty, d, a, va)
+            } else {
+                emit_binary(mut f, mut s.gvn, blk, ir.OP_XOR, ty, d, a, va)
+            }
+        }
+        let _ = write_op(mut f, mut s, ins.ops[0], r)
+        if want_flag(s, core.FL_CF) {
+            let z = emit_const(mut f, mut s.gvn, blk, ty, 0u64, va)
+            let cc = if k == K_BLSI { ir.ICC_NE } else { ir.ICC_EQ }
+            let cf = emit_icmp(mut f, mut s.gvn, blk, cc, a, z, va)
+            s.ssa.set_reg(core.RREG_CF, cf)
+        }
+        set_flag_const(mut f, mut s, core.FL_OF, core.RREG_OF, false)
+        emit_zsp_flags(mut f, mut s, r)
+        return true
+    }
+    if k == K_RORX {
+        let a = read_op(mut f, mut s, ins.ops[1])
+        let c = read_op(mut f, mut s, ins.ops[2])
+        if a == core.NONE || c == core.NONE { return false }
+        let ty = f.inst_ty[a.to_u64()]
+        let r = emit_binary(mut f, mut s.gvn, blk, ir.OP_ROR, ty, a, c, va)
+        return write_op(mut f, mut s, ins.ops[0], r)
+    }
+    if k == K_SHLX || k == K_SHRX || k == K_SARX {
+        let a = read_op(mut f, mut s, ins.ops[1])
+        let c = read_op(mut f, mut s, ins.ops[2])
+        if a == core.NONE || c == core.NONE { return false }
+        let ty = f.inst_ty[a.to_u64()]
+        let mask_c = emit_const(mut f, mut s.gvn, blk, ir.TY_I8, if ty == 64u16 { 63u64 } else { 31u64 }, va)
+        let c8 = emit_zext_or_trunc(mut f, mut s.gvn, blk, ir.TY_I8, c, va)
+        let cnt = emit_binary(mut f, mut s.gvn, blk, ir.OP_AND, ir.TY_I8, c8, mask_c, va)
+        let irop = if k == K_SHLX { ir.OP_SHL } else if k == K_SHRX { ir.OP_LSHR } else { ir.OP_ASHR }
+        let r = emit_binary(mut f, mut s.gvn, blk, irop, ty, a, cnt, va)
+        return write_op(mut f, mut s, ins.ops[0], r)
+    }
+    if k == K_VADD_F || k == K_VSUB_F || k == K_VMUL_F || k == K_VDIV_F || k == K_VMIN_F || k == K_VMAX_F {
+        let is_vex = ins.has_flag(core.IF_VEX) && ins.op_count >= 3u8
+        let a = if is_vex { read_op(mut f, mut s, ins.ops[1]) } else { read_op(mut f, mut s, ins.ops[0]) }
+        let b = if is_vex { read_op(mut f, mut s, ins.ops[2]) } else { read_op(mut f, mut s, ins.ops[1]) }
+        if a == core.NONE || b == core.NONE { return false }
+        let fbits: u16 = if ins.op == x86.OP_ADDSD || ins.op == x86.OP_SUBSD || ins.op == x86.OP_MULSD || ins.op == x86.OP_DIVSD
+            || ins.op == x86.OP_MINSD || ins.op == x86.OP_MAXSD
+            || ins.op == x86.OP_VADDSD || ins.op == x86.OP_VSUBSD || ins.op == x86.OP_VMULSD || ins.op == x86.OP_VDIVSD
+            || ins.op == x86.OP_VMINSD || ins.op == x86.OP_VMAXSD { 64u16 } else { 32u16 }
+        let af = emit_trunc(mut f, mut s.gvn, blk, fbits, a, va)
+        let bf = emit_trunc(mut f, mut s.gvn, blk, fbits, b, va)
+        let fop = if k == K_VADD_F { ir.OP_FADD }
+            else if k == K_VSUB_F { ir.OP_FSUB }
+            else if k == K_VMUL_F { ir.OP_FMUL }
+            else if k == K_VDIV_F { ir.OP_FDIV }
+            else if k == K_VMIN_F { ir.OP_FMIN }
+            else { ir.OP_FMAX }
+        let r = emit_pure(mut f, mut s.gvn, blk, fop, 0u8, fbits, af, bf, 0u32, va)
+        let dst = emit_insert(mut f, mut s.gvn, blk, a, r, 0u32, va)
+        return write_op(mut f, mut s, ins.ops[0], dst)
+    }
+    if k == K_VSQRT_F {
+        let is_vex = ins.has_flag(core.IF_VEX) && ins.op_count >= 3u8
+        let a = if is_vex { read_op(mut f, mut s, ins.ops[1]) } else { read_op(mut f, mut s, ins.ops[0]) }
+        let b = if is_vex { read_op(mut f, mut s, ins.ops[2]) } else { read_op(mut f, mut s, ins.ops[1]) }
+        if a == core.NONE || b == core.NONE { return false }
+        let fbits: u16 = if ins.op == x86.OP_SQRTSD || ins.op == x86.OP_VSQRTSD { 64u16 } else { 32u16 }
+        let bf = emit_trunc(mut f, mut s.gvn, blk, fbits, b, va)
+        let r = emit_pure(mut f, mut s.gvn, blk, ir.OP_FSQRT, 0u8, fbits, bf, 0u32, 0u32, va)
+        let dst = emit_insert(mut f, mut s.gvn, blk, a, r, 0u32, va)
+        return write_op(mut f, mut s, ins.ops[0], dst)
+    }
+    if k == K_VXOR || k == K_VAND || k == K_VOR {
+        let is_vex = ins.has_flag(core.IF_VEX) && ins.op_count >= 3u8
+        let a = if is_vex { read_op(mut f, mut s, ins.ops[1]) } else { read_op(mut f, mut s, ins.ops[0]) }
+        let b = if is_vex { read_op(mut f, mut s, ins.ops[2]) } else { read_op(mut f, mut s, ins.ops[1]) }
+        if a == core.NONE || b == core.NONE { return false }
+        let vty = f.inst_ty[a.to_u64()]
+        let irop = if k == K_VXOR { ir.OP_XOR } else if k == K_VAND { ir.OP_AND } else { ir.OP_OR }
+        let r = emit_binary(mut f, mut s.gvn, blk, irop, vty, a, b, va)
+        return write_op(mut f, mut s, ins.ops[0], r)
+    }
+    if k == K_VCVT_F2F {
+        let is_vex = ins.has_flag(core.IF_VEX) && ins.op_count >= 3u8
+        let a = if is_vex { read_op(mut f, mut s, ins.ops[1]) } else { read_op(mut f, mut s, ins.ops[0]) }
+        let b = if is_vex { read_op(mut f, mut s, ins.ops[2]) } else { read_op(mut f, mut s, ins.ops[1]) }
+        if a == core.NONE || b == core.NONE { return false }
+        let to_d = ins.op == x86.OP_CVTSS2SD || ins.op == x86.OP_VCVTSS2SD
+        let src_bits: u16 = if to_d { 32u16 } else { 64u16 }
+        let dst_bits: u16 = if to_d { 64u16 } else { 32u16 }
+        let bf = emit_trunc(mut f, mut s.gvn, blk, src_bits, b, va)
+        let r = emit_pure(mut f, mut s.gvn, blk, ir.OP_FCONVERT, 0u8, dst_bits, bf, 0u32, 0u32, va)
+        let dst = emit_insert(mut f, mut s.gvn, blk, a, r, 0u32, va)
+        return write_op(mut f, mut s, ins.ops[0], dst)
+    }
+    if k == K_VCVT_I2F {
+        let is_vex = ins.has_flag(core.IF_VEX) && ins.op_count >= 3u8
+        let a = if is_vex { read_op(mut f, mut s, ins.ops[1]) } else { read_op(mut f, mut s, ins.ops[0]) }
+        let b = if is_vex { read_op(mut f, mut s, ins.ops[2]) } else { read_op(mut f, mut s, ins.ops[1]) }
+        if a == core.NONE || b == core.NONE { return false }
+        let to_d = ins.op == x86.OP_CVTSI2SD || ins.op == x86.OP_VCVTSI2SD
+        let dst_bits: u16 = if to_d { 64u16 } else { 32u16 }
+        let r = emit_pure(mut f, mut s.gvn, blk, ir.OP_SITOF, 0u8, dst_bits, b, 0u32, 0u32, va)
+        let dst = emit_insert(mut f, mut s.gvn, blk, a, r, 0u32, va)
+        return write_op(mut f, mut s, ins.ops[0], dst)
+    }
+    if k == K_VCVT_F2I {
+        let b = read_op(mut f, mut s, ins.ops[1])
+        if b == core.NONE { return false }
+        let from_d = ins.op == x86.OP_CVTTSD2SI || ins.op == x86.OP_CVTSD2SI || ins.op == x86.OP_VCVTTSD2SI || ins.op == x86.OP_VCVTSD2SI
+        let src_bits: u16 = if from_d { 64u16 } else { 32u16 }
+        let dst_bits = op_bits(ins.ops[0])
+        if dst_bits == 0u16 { return false }
+        let bf = emit_trunc(mut f, mut s.gvn, blk, src_bits, b, va)
+        let trunc_mode = ins.op == x86.OP_CVTTSS2SI || ins.op == x86.OP_CVTTSD2SI || ins.op == x86.OP_VCVTTSS2SI || ins.op == x86.OP_VCVTTSD2SI
+        let rm = if trunc_mode { ir.RM_RTZ } else { ir.RM_RNE }
+        let r = emit_pure(mut f, mut s.gvn, blk, ir.OP_FTOSI, ir.pack_sub(rm, ir.LANE_SCALAR), dst_bits, bf, 0u32, 0u32, va)
+        return write_op(mut f, mut s, ins.ops[0], r)
+    }
+    if k == K_BSWAP {
+        let a = read_op(mut f, mut s, ins.ops[0])
+        if a == core.NONE { return false }
+        let ty = f.inst_ty[a.to_u64()]
+        let r = emit_unary(mut f, mut s.gvn, blk, ir.OP_BSWAP, ty, a, va)
+        return write_op(mut f, mut s, ins.ops[0], r)
+    }
+    if k == K_POPCNT {
+        let a = read_op(mut f, mut s, ins.ops[1])
+        if a == core.NONE { return false }
+        let ty = f.inst_ty[a.to_u64()]
+        let r = emit_unary(mut f, mut s.gvn, blk, ir.OP_POPCNT, ty, a, va)
+        let _ = write_op(mut f, mut s, ins.ops[0], r)
+        if want_flag(s, core.FL_ZF) {
+            let z = emit_const(mut f, mut s.gvn, blk, ty, 0u64, va)
+            let zf = emit_icmp(mut f, mut s.gvn, blk, ir.ICC_EQ, a, z, va)
+            s.ssa.set_reg(core.RREG_ZF, zf)
+        }
+        set_flag_const(mut f, mut s, core.FL_CF, core.RREG_CF, false)
+        set_flag_const(mut f, mut s, core.FL_OF, core.RREG_OF, false)
+        set_flag_const(mut f, mut s, core.FL_SF, core.RREG_SF, false)
+        set_flag_const(mut f, mut s, core.FL_AF, core.RREG_AF, false)
+        set_flag_const(mut f, mut s, core.FL_PF, core.RREG_PF, false)
+        return true
+    }
+    if k == K_XCHG {
+        let a = read_op(mut f, mut s, ins.ops[0])
+        let b = read_op(mut f, mut s, ins.ops[1])
+        if a == core.NONE || b == core.NONE { return false }
+        let _ = write_op(mut f, mut s, ins.ops[0], b)
+        let _ = write_op(mut f, mut s, ins.ops[1], a)
+        return true
+    }
+    if k == K_STRING {
+        let is_stos = ins.op == x86.OP_STOSB || ins.op == x86.OP_STOSW || ins.op == x86.OP_STOSD || ins.op == x86.OP_STOSQ
+        let elem_bits: u16 = if ins.op == x86.OP_MOVSB || ins.op == x86.OP_STOSB { 8u16 }
+            else if ins.op == x86.OP_MOVSW || ins.op == x86.OP_STOSW { 16u16 }
+            else if ins.op == x86.OP_STOSD { 32u16 }
+            else { 64u16 }
+        let elem_bytes = (elem_bits / 8u16).to_u64()
+        let has_rep = ins.has_flag(core.IF_REP) || ins.has_flag(core.IF_REPNE)
+        if !has_rep {
+            let rdi = s.ssa.get_reg(mut f, core.RREG_RDI)
+            let df = s.ssa.get_reg(mut f, core.RREG_DF)
+            let up = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, elem_bytes, va)
+            let dn = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, 0u64 - elem_bytes, va)
+            let step = emit_select(mut f, mut s.gvn, blk, ir.TY_I64, df, dn, up, va)
+            if is_stos {
+                let ax_loc = RegLoc { root: core.RREG_RAX, lo: 0u8, bits: elem_bits, valid: true }
+                let av = s.ssa.read_loc(mut f, mut s.gvn, ax_loc, va)
+                let _st = f.push_inst(blk, ir.OP_STORE, 0u8, ir.TY_VOID, rdi, av, 0u32, va)
+            } else {
+                let rsi = s.ssa.get_reg(mut f, core.RREG_RSI)
+                let lv = f.push_inst(blk, ir.OP_LOAD, 0u8, elem_bits, rsi, 0u32, 0u32, va)
+                let _st = f.push_inst(blk, ir.OP_STORE, 0u8, ir.TY_VOID, rdi, lv, 0u32, va)
+                let nrsi = emit_binary(mut f, mut s.gvn, blk, ir.OP_ADD, ir.TY_I64, rsi, step, va)
+                s.ssa.set_reg(core.RREG_RSI, nrsi)
+            }
+            let nrdi = emit_binary(mut f, mut s.gvn, blk, ir.OP_ADD, ir.TY_I64, rdi, step, va)
+            s.ssa.set_reg(core.RREG_RDI, nrdi)
+            return true
+        }
+        // `rep movs*` / `rep stos*`: emit explicit count != 0 loop matching fd-x86 sem_str.rs.
+        let rcx0 = s.ssa.get_reg(mut f, core.RREG_RCX)
+        let rdi0 = s.ssa.get_reg(mut f, core.RREG_RDI)
+        let rsi0 = if is_stos { rdi0 } else { s.ssa.get_reg(mut f, core.RREG_RSI) }
+        let df0 = s.ssa.get_reg(mut f, core.RREG_DF)
+        let av0 = if is_stos {
+            let ax_loc = RegLoc { root: core.RREG_RAX, lo: 0u8, bits: elem_bits, valid: true }
+            s.ssa.read_loc(mut f, mut s.gvn, ax_loc, va)
+        } else { 0u32 }
+        let head = f.add_block(va)
+        let body = f.add_block(va)
+        let exit = f.add_block(va)
+        // Ensure SsaState.defs has rows for synthetic head/body/exit blocks AND reset them
+        // (s.ssa.defs may retain stale inst ids from a previous larger function!).
+        let start_cell = head.to_u64() * s.ssa.stride
+        let need_cells = (exit.to_u64() + 1u64) * s.ssa.stride
+        let cur_len = s.ssa.defs.len()
+        if cur_len < need_cells {
+            for _i in cur_len..need_cells {
+                s.ssa.defs.push(DEF_NONE)
+            }
+        }
+        let syn_slice = s.ssa.defs.slice_mut(start_cell, need_cells)
+        for x in mut syn_slice { x = DEF_NONE }
+        // Snapshot orig_blk's live registers into `exit` so post-loop insns in the same block keep live regs.
+        let orig_start = blk.to_u64() * s.ssa.stride
+        let exit_start = exit.to_u64() * s.ssa.stride
+        for r in 0u64..s.ssa.stride {
+            s.ssa.defs[exit_start + r] = s.ssa.defs[orig_start + r]
+        }
+        while s.ssa.blk_param_count.len() <= exit.to_u64() {
+            s.ssa.blk_param_count.push(0u32)
+        }
+        s.ssa.blk_param_count[head.to_u64()] = 0u32
+        s.ssa.blk_param_count[body.to_u64()] = 0u32
+        s.ssa.blk_param_count[exit.to_u64()] = 0u32
+        let p_rcx = f.add_param(head, ir.TY_I64, va)
+        let p_rdi = f.add_param(head, ir.TY_I64, va)
+        let p_rsi = if is_stos { p_rdi } else { f.add_param(head, ir.TY_I64, va) }
+        let init_args: [u32; 3] = [rsi0, rdi0, rcx0]
+        let e_init = if is_stos {
+            let a2: [u32; 2] = [rdi0, rcx0]
+            f.new_edge(head, 0u64, a2)
+        } else {
+            f.new_edge(head, 0u64, init_args)
+        }
+        let _j0 = f.push_inst(blk, ir.OP_JUMP, 0u8, ir.TY_VOID, 0u32, 0u32, e_init, va)
+        let z = f.push_const(head, ir.TY_I64, 0u64, va)
+        let done = f.push_inst(head, ir.OP_ICMP, ir.pack_sub(ir.ICC_EQ, ir.LANE_SCALAR), ir.TY_I1, p_rcx, z, 0u32, va)
+        let e_ex = f.new_edge(exit, 0u64, [])
+        let _e_bd = f.new_edge(body, 0u64, [])
+        let _br = f.push_inst(head, ir.OP_BRANCH, 0u8, ir.TY_VOID, done, e_ex, 0u32, va)
+        let up = f.push_const(body, ir.TY_I64, elem_bytes, va)
+        let dn = f.push_const(body, ir.TY_I64, 0u64 - elem_bytes, va)
+        let step = f.push_inst(body, ir.OP_SELECT, 0u8, ir.TY_I64, df0, dn, up, va)
+        let nrsi = p_rsi
+        if is_stos {
+            let _st = f.push_inst(body, ir.OP_STORE, 0u8, ir.TY_VOID, p_rdi, av0, 0u32, va)
+        } else {
+            let lv = f.push_inst(body, ir.OP_LOAD, 0u8, elem_bits, p_rsi, 0u32, 0u32, va)
+            let _st = f.push_inst(body, ir.OP_STORE, 0u8, ir.TY_VOID, p_rdi, lv, 0u32, va)
+            nrsi = f.push_inst(body, ir.OP_ADD, 0u8, ir.TY_I64, p_rsi, step, 0u32, va)
+        }
+        let nrdi = f.push_inst(body, ir.OP_ADD, 0u8, ir.TY_I64, p_rdi, step, 0u32, va)
+        let one = f.push_const(body, ir.TY_I64, 1u64, va)
+        let nrcx = f.push_inst(body, ir.OP_SUB, 0u8, ir.TY_I64, p_rcx, one, 0u32, va)
+        let e_back = if is_stos {
+            let b2: [u32; 2] = [nrdi, nrcx]
+            f.new_edge(head, 0u64, b2)
+        } else {
+            let b3: [u32; 3] = [nrsi, nrdi, nrcx]
+            f.new_edge(head, 0u64, b3)
+        }
+        let _jb = f.push_inst(body, ir.OP_JUMP, 0u8, ir.TY_VOID, 0u32, 0u32, e_back, va)
+        s.ssa.cur_blk = exit
+        s.ssa.set_reg(core.RREG_RCX, p_rcx)
+        s.ssa.set_reg(core.RREG_RDI, p_rdi)
+        if !is_stos {
+            s.ssa.set_reg(core.RREG_RSI, p_rsi)
+        }
+        // Mirror updated loop-exit values onto orig_blk so CFG successor blocks see them too.
+        let ob = blk.to_u64() * s.ssa.stride
+        s.ssa.defs[ob + core.RREG_RCX.to_u64()] = p_rcx
+        s.ssa.defs[ob + core.RREG_RDI.to_u64()] = p_rdi
+        if !is_stos {
+            s.ssa.defs[ob + core.RREG_RSI.to_u64()] = p_rsi
+        }
+        s.gvn.clear()
+        return true
+    }
+    if k == K_VMOV {
+        let v = read_op(mut f, mut s, ins.ops[1])
+        return write_op(mut f, mut s, ins.ops[0], v)
+    }
+    if k == K_VCOMI_F {
+        let a = read_op(mut f, mut s, ins.ops[0])
+        let b = read_op(mut f, mut s, ins.ops[1])
+        if a == core.NONE || b == core.NONE { return false }
+        s.ssa.flag_src_kind = FC_FCMP
+        s.ssa.flag_src_a = a
+        s.ssa.flag_src_b = b
+        undef_flags(mut f, mut s, ins.flag_writes)
+        return true
+    }
+    false
+}
+
+fn emit_call_site(
+    mut f: ir.Function,
+    mut s: LiftScratch,
+    ins: core.Insn,
+    target_val: u32,
+    direct_va: u64,
+    has_direct: bool,
+    force_noreturn: bool,
+    is_tail: bool,
+    callees: CalleeMap,
+) -> bool {
+    let blk = s.ssa.cur_blk
+    let va = ins.va
+    let abi_id = s.abi_id
+    let writes = ir.abi_call_writes(abi_id)
+    let clobbers = core.RegSet.diff(ir.abi_call_clobbers(abi_id), writes)
+    let reads = core.RegSet.empty()
+    let nint = ir.abi_int_arg_count(abi_id)
+    for i in 0u32..nint { reads.add(ir.abi_int_arg(abi_id, i)) }
+    let nvec: u32 = if abi_id == ir.ABI_WIN64 { 4u32 } else { 8u32 }
+    for i in 0u32..nvec { reads.add(core.RREG_XMM0 + i) }
+    reads.add(core.RREG_RSP)
+    let noreturn = force_noreturn
+
+    if has_direct {
+        if callees.lookup(direct_va) is .Some(csum) {
+            if csum.known {
+                writes = csum.writes
+                clobbers = core.RegSet.union(core.RegSet.diff(csum.clobbers, writes), core.RegSet.diff(status_flag_set(), writes))
+                reads = csum.reads
+                reads.add(core.RREG_RSP)
+                noreturn = noreturn || csum.noreturn
+            }
+        }
+    }
+
+    s.call_read_regs.clear()
+    s.call_read_vals.clear()
+    s.call_read_vals.push(target_val) // operand 0 = callee address
+    for r in 0u32..core.RREG_COUNT {
+        if reads.has(r) {
+            s.call_read_regs.push(r.to_u16())
+            s.call_read_vals.push(s.ssa.get_reg(mut f, r))
+        }
+    }
+    let site = f.new_site(direct_va, has_direct, writes, clobbers, ir.MEM_RW, ir.UNK_OTHER, noreturn, s.call_read_regs.view_of())
+    let op = if is_tail { ir.OP_TAIL_CALL } else { ir.OP_CALL }
+    let call_inst = f.push_variadic(blk, op, 0u8, ir.TY_VOID, s.call_read_vals.view_of(), site, va)
+    if !is_tail {
+        s.ssa.apply_call_effects(call_inst, writes, clobbers)
+    }
+    if noreturn && !is_tail {
+        let _u = f.push_inst(blk, ir.OP_UNREACHABLE, 0u8, ir.TY_VOID, 0u32, 0u32, 0u32, va)
+        return true
+    }
+    is_tail
+}
+
+@overflow(wrap)
+fn emit_ret(mut f: ir.Function, mut s: LiftScratch, va: u64, pop_extra: u64) {
+    let blk = s.ssa.cur_blk
+    let sp = s.ssa.get_reg(mut f, core.RREG_RSP)
+    let amt = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, 8u64 + pop_extra, va)
+    let nsp = emit_binary(mut f, mut s.gvn, blk, ir.OP_ADD, ir.TY_I64, sp, amt, va)
+    s.ssa.set_reg(core.RREG_RSP, nsp)
+
+    let abi_id = s.abi_id
+    let res = ir.abi_call_results(abi_id)
+    let cs = ir.abi_callee_saved_set(abi_id)
+    s.ret_read_regs.clear()
+    s.ret_read_vals.clear()
+    let interesting = core.RegSet.union(res, cs).low64() & s.ssa.modified_lo
+    let is_single = f.num_blocks() == 1u64
+    let base = blk.to_u64() * s.ssa.stride
+    let mask = if is_single { interesting } else { core.RegSet.union(res, cs).low64() & s.ssa.written_lo }
+    let rem = mask
+    while rem != 0u64 {
+        let r = rem.trailing_zeros().to_u32()
+        rem = rem & (rem - 1u64)
+        if r == core.RREG_RSP { continue }
+        if is_single && s.ssa.defs[base + r.to_u64()] == DEF_NONE { continue }
+        s.ret_read_regs.push(r.to_u16())
+        s.ret_read_vals.push(s.ssa.get_reg(mut f, r))
+    }
+    s.ret_read_regs.push(core.RREG_RSP.to_u16())
+    s.ret_read_vals.push(nsp)
+    let site = f.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_NONE, ir.UNK_OTHER, false, s.ret_read_regs.view_of())
+    let _r = f.push_variadic(blk, ir.OP_RETURN, 0u8, ir.TY_VOID, s.ret_read_vals.view_of(), site, va)
+}
+
+// Lift a core.FuncGraph (with retained decoded core.Insn pool in g.insns) directly into SoA SSA IR.
+@overflow(wrap)
+pub fn lift_graph(
+    g: core.FuncGraph,
+    abi_id: u8,
+    callees: CalleeMap,
+    mut out: ir.Function,
+    mut s: LiftScratch,
+) -> LiftStats {
+    out.clear()
+    out.form = ir.FORM_SSA
+    out.va = g.entry
+    out.abi_id = abi_id
+    s.abi_id = abi_id
+    s.diags.clear()
+    s.stats = LiftStats.new()
+    s.gvn.clear()
+
+    let nb = g.blocks.len()
+    if nb == 0u64 {
+        return s.stats
+    }
+
+    // Create IR blocks matching FuncGraph block ids 1:1.
+    for bi in 0u64..nb {
+        let _ = out.add_block(g.blocks[bi].start)
+    }
+    let entry_blk = g.entry_block()
+    if entry_blk != core.NONE {
+        out.entry = entry_blk
+    } else {
+        out.entry = 0u32
+    }
+
+    // Precompute flag info and backward flag liveness across all blocks.
+    s.flag_infos.clear()
+    s.flag_blocks.clear()
+    for bi in 0u64..nb {
+        let irange = g.blocks[bi].insns
+        let first = s.flag_infos.len().to_u32()
+        for k in 0u32..irange.len {
+            let ins = g.insns[(irange.start + k).to_u64()]
+            let fclass = flag_class_of_kind(classify_x86_op(ins.op))
+            s.flag_infos.push(flag_info_of(ins, fclass))
+        }
+        s.flag_blocks.push(BlockFlagSummary {
+            first,
+            count: irange.len,
+            used: 0u8,
+            killed: 0u8,
+            live_in: 0u8,
+        })
+    }
+    compute_flag_liveness(g, s.flag_infos.view_of(), mut s.flag_blocks, mut s.flag_live)
+
+    // Initialize direct-SSA register state + pre-scan possibly-written registers.
+    s.ssa.reset(nb, out.entry)
+    let wlo: u64 = 0u64
+    let abi_clob_lo = ir.abi_call_clobbers(abi_id).low64()
+    for bi in 0u64..nb {
+        let irange = g.blocks[bi].insns
+        for k in 0u32..irange.len {
+            let ins = g.insns[(irange.start + k).to_u64()]
+            if ins.flow != core.FLOW_RET {
+                wlo = wlo | ins.reg_writes
+            }
+            let fw = ins.flag_writes | ins.flag_undef
+            if fw != 0u8 {
+                wlo = wlo | ((fw & 0x7fu8).to_u64() << core.RREG_CF.to_u64())
+            }
+            if ins.flow == core.FLOW_CALL || ins.flow == core.FLOW_ICALL {
+                if ins.flow == core.FLOW_CALL && ins.target != 0u64 {
+                    if callees.lookup(ins.target) is .Some(csum) {
+                        if csum.known {
+                            wlo = wlo | csum.writes.low64() | csum.clobbers.low64()
+                        } else {
+                            wlo = wlo | abi_clob_lo
+                        }
+                    } else {
+                        wlo = wlo | abi_clob_lo
+                    }
+                } else {
+                    wlo = wlo | abi_clob_lo
+                }
+            }
+            // Note: also mark destination operand root in case decoder reg_writes misses a sub-reg/op.
+            if ins.op_count > 0u8 && ins.ops[0].kind == core.OP_REG {
+                let dloc = decode_reg(ins.ops[0].reg)
+                if dloc.valid && dloc.root < 64u32 {
+                    wlo = wlo | (1u64 << dloc.root.to_u64())
+                }
+            }
+        }
+    }
+    s.ssa.written_lo = wlo
+    s.ssa.build_preds(g)
+
+    // Lift each block directly into FORM_SSA.
+    for bi in 0u64..nb {
+        let bdata = g.blocks[bi]
+        let bf = s.flag_blocks[bi]
+        s.ssa.cur_blk = bi.to_u32()
+        s.ssa.clear_low()
+        s.ssa.flag_src_kind = FC_NONE
+        s.cur_selector = core.NONE
+        s.gvn.clear()
+        let sw_load_va = 0u64
+        let sw_has_load = false
+        let sw_bound_proven = false
+        if bdata.end_kind == core.END_SWITCH && bdata.has_end_target {
+            let tid = bdata.end_target
+            if tid < g.tables.len() {
+                sw_load_va = g.tables[tid].load_va
+                sw_has_load = true
+                sw_bound_proven = g.tables[tid].bound_proven
+            }
+        }
+        let terminated = false
+
+        for off in 0u32..bdata.insns.len {
+            let ins = g.insns[(bdata.insns.start + off).to_u64()]
+            let li = (bf.first + off).to_u64()
+            let lbyte = s.flag_live[li]
+            s.cur_live = lbyte & LIVE_ALL
+            s.cur_fused = (lbyte & LIVE_FUSED) != 0u8
+            s.cur_va = ins.va
+            s.cur_ea = core.NONE
+            if (lbyte & LIVE_RESETS) != 0u8 {
+                s.ssa.flag_src_kind = FC_NONE
+            }
+            s.stats.machine_insts = s.stats.machine_insts + 1u32
+
+            // Capture jump-table selector BEFORE lifting the table load instruction!
+            // Handles both 2-op loads (`mov eax, [table + idx*4]`) and 1-op indirect jumps (`jmp [idx*8 + table]`).
+            if sw_has_load && ins.va == sw_load_va {
+                let has_mop = false
+                let mop = core.Operand.none()
+                if ins.op_count >= 2u8 && ins.ops[1].kind == core.OP_MEM {
+                    mop = ins.ops[1]
+                    has_mop = true
+                } else if ins.op_count >= 1u8 && ins.ops[0].kind == core.OP_MEM {
+                    mop = ins.ops[0]
+                    has_mop = true
+                }
+                if has_mop {
+                    let sel_reg = if mop.index != core.XREG_NONE { mop.index } else { mop.base }
+                    if sel_reg != core.XREG_NONE && sel_reg != core.XREG_RIP {
+                        let sloc = decode_reg(sel_reg)
+                        if sloc.valid {
+                            s.cur_selector = s.ssa.read_loc(mut out, mut s.gvn, sloc, ins.va)
+                        }
+                    }
+                }
+            }
+
+            let is_last = off + 1u32 == bdata.insns.len
+            if is_last && bdata.end_kind == core.END_RETURN && ins.flow == core.FLOW_RET {
+                let extra: u64 = if ins.op_count > 0u8 && ins.ops[0].kind == core.OP_IMM {
+                    std.i64.cast_unsigned(ins.ops[0].disp)
+                } else { 0u64 }
+                emit_ret(mut out, mut s, ins.va, extra)
+                s.stats.exact = s.stats.exact + 1u32
+                terminated = true
+                break
+            }
+            if is_last && bdata.end_kind == core.END_JUMP && bdata.edges.len == 1u32 && ins.flow == core.FLOW_JMP {
+                let tgt = g.edges[bdata.edges.start.to_u64()].target
+                let e = out.new_edge(tgt, 0u64, [])
+                let _j = out.push_inst(s.ssa.cur_blk, ir.OP_JUMP, 0u8, ir.TY_VOID, 0u32, 0u32, e, ins.va)
+                s.stats.exact = s.stats.exact + 1u32
+                terminated = true
+                break
+            }
+            if is_last && bdata.end_kind == core.END_COND_JUMP && bdata.edges.len == 2u32 && ins.flow == core.FLOW_JCC {
+                let cond = eval_cond_cc(mut out, mut s, ins.cc)
+                let t0 = g.edges[bdata.edges.start.to_u64()].target
+                let t1 = g.edges[(bdata.edges.start + 1u32).to_u64()].target
+                let e0 = out.new_edge(t0, 0u64, [])
+                let _e1 = out.new_edge(t1, 0u64, [])
+                let _br = out.push_inst(s.ssa.cur_blk, ir.OP_BRANCH, 0u8, ir.TY_VOID, cond, e0, 0u32, ins.va)
+                s.stats.exact = s.stats.exact + 1u32
+                terminated = true
+                break
+            }
+            if is_last && bdata.end_kind == core.END_COND_TAIL_CALL && bdata.edges.len == 1u32 && ins.flow == core.FLOW_JCC {
+                let cond = eval_cond_cc(mut out, mut s, ins.cc)
+                let taken_blk = out.add_block(ins.va)
+                s.ssa.ensure_block(taken_blk)
+                let fall_tgt = g.edges[bdata.edges.start.to_u64()].target
+                let e0 = out.new_edge(taken_blk, 0u64, [])
+                let _e1 = out.new_edge(fall_tgt, 0u64, [])
+                let _br = out.push_inst(s.ssa.cur_blk, ir.OP_BRANCH, 0u8, ir.TY_VOID, cond, e0, 0u32, ins.va)
+                let saved_blk = s.ssa.cur_blk
+                s.ssa.cur_blk = taken_blk
+                // Note: s.ssa.defs row for taken_blk is a snapshot of saved_blk's live regs at the branch.
+                let dst_start = taken_blk.to_u64() * s.ssa.stride
+                let src_start = saved_blk.to_u64() * s.ssa.stride
+                for r in 0u64..s.ssa.stride {
+                    s.ssa.defs[dst_start + r] = s.ssa.defs[src_start + r]
+                }
+                let tval = emit_const(mut out, mut s.gvn, taken_blk, ir.TY_I64, bdata.end_target, ins.va)
+                let _ = emit_call_site(mut out, mut s, ins, tval, bdata.end_target, bdata.has_end_target, false, true, callees)
+                s.ssa.cur_blk = saved_blk
+                s.stats.exact = s.stats.exact + 1u32
+                terminated = true
+                break
+            }
+            if is_last && bdata.end_kind == core.END_COND_FALL_OUT && bdata.edges.len == 1u32 && ins.flow == core.FLOW_JCC {
+                let cond = eval_cond_cc(mut out, mut s, ins.cc)
+                let not_taken_blk = out.add_block(bdata.end)
+                s.ssa.ensure_block(not_taken_blk)
+                let taken_tgt = g.edges[bdata.edges.start.to_u64()].target
+                let e0 = out.new_edge(taken_tgt, 0u64, [])
+                let _e1 = out.new_edge(not_taken_blk, 0u64, [])
+                let _br = out.push_inst(s.ssa.cur_blk, ir.OP_BRANCH, 0u8, ir.TY_VOID, cond, e0, 0u32, ins.va)
+                let saved_blk = s.ssa.cur_blk
+                s.ssa.cur_blk = not_taken_blk
+                let dst_start = not_taken_blk.to_u64() * s.ssa.stride
+                let src_start = saved_blk.to_u64() * s.ssa.stride
+                for r in 0u64..s.ssa.stride {
+                    s.ssa.defs[dst_start + r] = s.ssa.defs[src_start + r]
+                }
+                let tval = emit_const(mut out, mut s.gvn, not_taken_blk, ir.TY_I64, bdata.end_target, bdata.end)
+                let _ = emit_call_site(mut out, mut s, ins, tval, bdata.end_target, bdata.has_end_target, false, true, callees)
+                s.ssa.cur_blk = saved_blk
+                s.stats.exact = s.stats.exact + 1u32
+                terminated = true
+                break
+            }
+            if is_last && bdata.end_kind == core.END_TAIL_CALL {
+                let tval = if ins.op_count > 0u8 { read_op(mut out, mut s, ins.ops[0]) } else if bdata.has_end_target { emit_const(mut out, mut s.gvn, s.ssa.cur_blk, ir.TY_I64, bdata.end_target, ins.va) } else { core.NONE }
+                if tval != core.NONE {
+                    let _ = emit_call_site(mut out, mut s, ins, tval, bdata.end_target, bdata.has_end_target, false, true, callees)
+                    s.stats.exact = s.stats.exact + 1u32
+                    terminated = true
+                    break
+                }
+            }
+            if is_last && bdata.end_kind == core.END_SWITCH && bdata.edges.len > 0u32 && s.cur_selector != core.NONE {
+                let first_edge = out.num_edges().to_u32()
+                let ncases = bdata.edges.len
+                for k in 0u32..ncases {
+                    let ge = g.edges[(bdata.edges.start + k).to_u64()]
+                    let _ce = out.new_edge(ge.target, ge.case_index.to_u64(), [])
+                }
+                let def_blk = out.add_block(ins.va)
+                s.ssa.ensure_block(def_blk)
+                let _de = out.new_edge(def_blk, 0u64, [])
+                let _sw = out.push_inst(s.ssa.cur_blk, ir.OP_SWITCH, 0u8, ir.TY_VOID, s.cur_selector, first_edge, ncases + 1u32, ins.va)
+                if sw_bound_proven {
+                    let _ur = out.push_inst(def_blk, ir.OP_UNREACHABLE, 0u8, ir.TY_VOID, 0u32, 0u32, 0u32, ins.va)
+                } else {
+                    let ud = out.push_inst(def_blk, ir.OP_UNDEF, ir.pack_sub(ir.UNDEF_VALUE, ir.LANE_SCALAR), ir.TY_I64, 0u32, 0u32, 0u32, ins.va)
+                    s.call_read_regs.clear()
+                    s.call_read_vals.clear()
+                    s.call_read_vals.push(ud)
+                    let site = out.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_RW, ir.UNK_OTHER, false, s.call_read_regs.view_of())
+                    let _ij = out.push_variadic(def_blk, ir.OP_INDIRECT_JUMP, 0u8, ir.TY_VOID, s.call_read_vals.view_of(), site, ins.va)
+                }
+                s.stats.exact = s.stats.exact + 1u32
+                terminated = true
+                break
+            }
+            if is_last && (bdata.end_kind == core.END_INDIRECT_JUMP || bdata.end_kind == core.END_SWITCH) {
+                let tval = if ins.op_count > 0u8 { read_op(mut out, mut s, ins.ops[0]) } else { core.NONE }
+                if tval == core.NONE {
+                    tval = out.push_inst(s.ssa.cur_blk, ir.OP_UNDEF, ir.pack_sub(ir.UNDEF_VALUE, ir.LANE_SCALAR), ir.TY_I64, 0u32, 0u32, 0u32, ins.va)
+                }
+                s.call_read_regs.clear()
+                s.call_read_vals.clear()
+                s.call_read_vals.push(tval)
+                for r in 0u32..16u32 {
+                    s.call_read_regs.push(r.to_u16())
+                    s.call_read_vals.push(s.ssa.get_reg(mut out, r))
+                }
+                let site = out.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_RW, ir.UNK_OTHER, false, s.call_read_regs.view_of())
+                let _ij = out.push_variadic(s.ssa.cur_blk, ir.OP_INDIRECT_JUMP, 0u8, ir.TY_VOID, s.call_read_vals.view_of(), site, ins.va)
+                s.stats.unknown = s.stats.unknown + 1u32
+                terminated = true
+                break
+            }
+            if is_last && bdata.end_kind == core.END_TRAP && ins.flow == core.FLOW_TRAP {
+                let tk: u8 = if ins.op == x86.OP_UD0 || ins.op == x86.OP_UD1 || ins.op == x86.OP_UD2 {
+                    ir.TRAP_UD
+                } else if ins.op == x86.OP_INT3 {
+                    ir.TRAP_BP
+                } else if ins.op == x86.OP_HLT {
+                    ir.TRAP_HLT
+                } else if ins.op == x86.OP_INT && ins.op_count > 0u8 && ins.ops[0].kind == core.OP_IMM {
+                    let imm = ins.ops[0].disp
+                    if imm == 3i64 { ir.TRAP_BP }
+                    else if imm == 0x29i64 { ir.TRAP_ABORT }
+                    else { ir.TRAP_OTHER }
+                } else {
+                    ir.TRAP_OTHER
+                }
+                let _tr = out.push_inst(s.ssa.cur_blk, ir.OP_TRAP, ir.pack_sub(tk, ir.LANE_SCALAR), ir.TY_VOID, 0u32, 0u32, 0u32, ins.va)
+                s.stats.exact = s.stats.exact + 1u32
+                terminated = true
+                break
+            }
+            if ins.flow == core.FLOW_CALL || ins.flow == core.FLOW_ICALL {
+                let tval = if ins.flow == core.FLOW_CALL {
+                    emit_const(mut out, mut s.gvn, s.ssa.cur_blk, ir.TY_I64, ins.target, ins.va)
+                } else {
+                    read_op(mut out, mut s, ins.ops[0])
+                }
+                if tval != core.NONE {
+                    let is_nr = is_last && bdata.end_kind == core.END_NORETURN_CALL
+                    if emit_call_site(mut out, mut s, ins, tval, ins.target, ins.flow == core.FLOW_CALL && ins.target != 0u64, is_nr, false, callees) {
+                        terminated = true
+                    }
+                    s.stats.exact = s.stats.exact + 1u32
+                    if terminated { break }
+                    continue
+                }
+            }
+
+            let kind = classify_x86_op(ins.op)
+            if lift_plain_kind(mut out, mut s, ins, kind) {
+                s.stats.exact = s.stats.exact + 1u32
+            } else {
+                emit_unknown_insn(mut out, mut s, ins)
+            }
+        }
+
+        if !terminated {
+            if bdata.end_kind == core.END_FALLTHROUGH && bdata.edges.len > 0u32 {
+                let tgt = g.edges[bdata.edges.start.to_u64()].target
+                let e = out.new_edge(tgt, 0u64, [])
+                let _j = out.push_inst(s.ssa.cur_blk, ir.OP_JUMP, 0u8, ir.TY_VOID, 0u32, 0u32, e, bdata.end)
+            } else if bdata.end_kind == core.END_FALL_OUT && bdata.has_end_target {
+                let tval = emit_const(mut out, mut s.gvn, s.ssa.cur_blk, ir.TY_I64, bdata.end_target, bdata.end)
+                let _ = emit_call_site(mut out, mut s, core.Insn.invalid(bdata.end), tval, bdata.end_target, true, false, true, callees)
+            } else if bdata.end_kind == core.END_TRAP {
+                let _tr = out.push_inst(s.ssa.cur_blk, ir.OP_TRAP, ir.pack_sub(ir.TRAP_OTHER, ir.LANE_SCALAR), ir.TY_VOID, 0u32, 0u32, 0u32, bdata.end)
+            } else {
+                let _ur = out.push_inst(s.ssa.cur_blk, ir.OP_UNREACHABLE, 0u8, ir.TY_VOID, 0u32, 0u32, 0u32, bdata.end)
+            }
+        }
+    }
+
+    // Wire incoming edge arguments for all multi-predecessor / back-edge block parameters!
+    s.ssa.finalize_params(mut out)
+
+    s.stats.ir_insts = out.num_insts().to_u32()
+    s.stats.ir_blocks = out.num_blocks().to_u32()
+    s.stats
+}

@@ -1,0 +1,251 @@
+namespace x86
+
+// Unit tests and benchmark for flex/x86 table-driven decoder + Intel formatter.
+
+fn assert_fmt(raw: [u8], va: u64, expected: view str) {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let insn = format_bytes(raw, 0u64, va, mut out)
+    let got = std.bytes.Bytes.into_str(move out) ?? ""
+    assert(insn.len.to_u64() == raw.len())
+    assert(got == expected)
+}
+
+test "decode basic GP instructions" {
+    // push r15
+    let i1 = decode(b"\x41\x57", 0u64, 0x400220u64)
+    assert(i1.op == OP_PUSH)
+    assert(i1.len == 2u8)
+    assert(i1.ops[0].kind == core.OP_REG && i1.ops[0].reg == core.XREG_GPR64 + 15u8)
+    assert(sp_delta(i1) == -8i64)
+    assert((i1.reg_writes & (1u64 << 4u64)) != 0u64)
+
+    // sub rsp, 0xe8
+    let i2 = decode(b"\x48\x81\xec\xe8\x00\x00\x00", 0u64, 0x40022cu64)
+    assert(i2.op == OP_SUB)
+    assert(i2.len == 7u8)
+    assert(i2.flag_writes == core.FL_STATUS_ALL)
+    assert(i2.ops[1].kind == core.OP_IMM && i2.ops[1].disp == 0xe8i64)
+
+    // xor eax, eax (writes 32-bit zero-extended -> RAX written)
+    let i3 = decode(b"\x31\xc0", 0u64, 0x400248u64)
+    assert(i3.op == OP_XOR)
+    assert(i3.len == 2u8)
+    assert((i3.reg_writes & 1u64) != 0u64)
+
+    // ret
+    let i4 = decode(b"\xc3", 0u64, 0x400300u64)
+    assert(i4.op == OP_RET && i4.flow == core.FLOW_RET && i4.len == 1u8)
+    assert(sp_delta(i4) == 8i64)
+}
+
+test "decode branches calls and RIP-relative" {
+    // jle 0x400450 from 0x400236 (len 6, rel32 0x214)
+    let j = decode(b"\x0f\x8e\x14\x02\x00\x00", 0u64, 0x400236u64)
+    assert(j.flow == core.FLOW_JCC)
+    assert(j.cc == core.CC_LE)
+    assert(j.len == 6u8)
+    assert(j.target == 0x400450u64)
+    assert((j.flag_reads & (core.FL_ZF | core.FL_SF | core.FL_OF)) != 0u8)
+
+    // jne short 0x400250 from 0x40026a
+    let js = decode(b"\x75\xe4", 0u64, 0x40026au64)
+    assert(js.flow == core.FLOW_JCC && js.cc == core.CC_NE)
+    assert(js.target == 0x400250u64)
+    assert((js.flags & core.IF_BRANCH_SHORT) != 0u16)
+
+    // call 0x400990 from 0x40025e
+    let c = decode(b"\xe8\x2d\x07\x00\x00", 0u64, 0x40025eu64)
+    assert(c.flow == core.FLOW_CALL && c.target == 0x400990u64)
+    assert(sp_delta(c) == -8i64)
+
+    // movdqa xmm0, [rip+0x49bc] -> 0x404c30 from 0x40026c (len 8)
+    let r = decode(b"\x66\x0f\x6f\x05\xbc\x49\x00\x00", 0u64, 0x40026cu64)
+    assert(r.op == OP_MOVDQA && r.len == 8u8)
+    assert((r.flags & core.IF_RIP_REL) != 0u16)
+    assert(r.target == 0x404c30u64)
+    assert(r.ops[1].kind == core.OP_MEM && r.ops[1].base == core.XREG_RIP)
+
+    // notrack jmp rax
+    let nt = decode(b"\x3e\xff\xe0", 0u64, 0x40382du64)
+    assert(nt.flow == core.FLOW_IJMP && nt.len == 3u8)
+}
+
+test "decode SSE VEX AVX2 and x87" {
+    // vzeroupper (c5 f8 77)
+    let vz = decode(b"\xc5\xf8\x77", 0u64, 0x400000u64)
+    assert(vz.op == OP_VZEROUPPER && vz.len == 3u8)
+    assert((vz.flags & core.IF_VEX) != 0u16)
+    assert((vz.reg_writes & (1u64 << 39u64)) != 0u64)
+
+    // vpaddd ymm14, ymm0, ymm13 (c4 41 7d fe f5)
+    let vp = decode(b"\xc4\x41\x7d\xfe\xf5", 0u64, 0x400000u64)
+    assert(vp.op == OP_VPADDD && vp.len == 5u8 && vp.vec_bits == 2u8)
+    assert(vp.ops[0].reg == core.XREG_YMM + 14u8)
+    assert(vp.ops[1].reg == core.XREG_YMM + 0u8)
+    assert(vp.ops[2].reg == core.XREG_YMM + 13u8)
+
+    // vpsrlq xmm0, xmm4, 0x20 (c5 f9 73 d4 20) -> writes XMM0 + YMM0H
+    let vps = decode(b"\xc5\xf9\x73\xd4\x20", 0u64, 0x400000u64)
+    assert(vps.op == OP_VPSRLQ && vps.len == 5u8)
+    assert((vps.reg_writes & (1u64 << 23u64)) != 0u64)
+    assert((vps.reg_writes & (1u64 << 39u64)) != 0u64)
+
+    // fld tbyte ptr [rdx] (db 2a)
+    let fl = decode(b"\xdb\x2a", 0u64, 0x401844u64)
+    assert(fl.op == OP_FLD && fl.len == 2u8 && fl.ops[0].size == 10u8)
+    assert((fl.reg_reads & (1u64 << 2u64)) != 0u64)
+
+    // bswap rdx (48 0f ca)
+    let bs = decode(b"\x48\x0f\xca", 0u64, 0x400000u64)
+    assert(bs.op == OP_BSWAP && bs.len == 3u8)
+    assert(bs.ops[0].reg == core.XREG_GPR64 + 2u8)
+
+    // xchg rbx, rax (48 93)
+    let xc = decode(b"\x48\x93", 0u64, 0x400000u64)
+    assert(xc.op == OP_XCHG && xc.len == 2u8)
+    assert(xc.ops[0].reg == core.XREG_GPR64 + 3u8 && xc.ops[1].reg == core.XREG_GPR64)
+
+    // rdsspq rax (f3 48 0f 1e c8)
+    let rd = decode(b"\xf3\x48\x0f\x1e\xc8", 0u64, 0x400000u64)
+    assert(rd.op == OP_RDSSPQ && rd.len == 5u8)
+}
+
+test "format byte-identical to iced-x86 IntelFormatter" {
+    assert_fmt(b"\x41\x57", 0x400220u64, "push    r15")
+    assert_fmt(b"\x48\x81\xec\xe8\x00\x00\x00", 0x40022cu64, "sub     rsp,0E8h")
+    assert_fmt(b"\x0f\x8e\x14\x02\x00\x00", 0x400236u64, "jle     0000000000400450h")
+    assert_fmt(b"\x75\xe4", 0x40026au64, "jne     short 0000000000400250h")
+    assert_fmt(b"\xe8\x2d\x07\x00\x00", 0x40025eu64, "call    0000000000400990h")
+    assert_fmt(b"\x66\x0f\x6f\x05\xbc\x49\x00\x00", 0x40026cu64, "movdqa  xmm0,[404C30h]")
+    assert_fmt(b"\x4b\x8b\x34\xe7", 0x400250u64, "mov     rsi,[r15+r12*8]")
+    assert_fmt(b"\xc7\x44\x24\x30\x03\x00\x00\x00", 0x400288u64, "mov     dword ptr [rsp+30h],3")
+    assert_fmt(b"\x66\x90", 0x40026eu64, "xchg    ax,ax")
+    assert_fmt(b"\x66\x66\x2e\x0f\x1f\x84\x00\x00\x00\x00\x00", 0x400271u64, "nop     [rax+rax]")
+    assert_fmt(b"\xf3\x48\xab", 0x400e23u64, "rep stosq [rdi]")
+    assert_fmt(b"\xf2\x0f\x11\x47\x08", 0x4ee75eu64, "movsd   [rdi+8],xmm0")
+    assert_fmt(b"\xf2\x0f\xc2\xc2\x01", 0x400000u64, "cmpltsd xmm0,xmm2")
+    assert_fmt(b"\x3e\xff\xe0", 0x40382du64, "notrack jmp rax")
+    assert_fmt(b"\xf3\x48\x0f\x1e\xc8", 0x41d4eeu64, "rdsspq  rax")
+    assert_fmt(b"\xdb\x2a", 0x401844u64, "fld     st,tbyte ptr [rdx]")
+    assert_fmt(b"\xdb\x3f", 0x401846u64, "fstp    tbyte ptr [rdi],st")
+    assert_fmt(b"\xdc\xc2", 0x401c69u64, "fadd    st(2),st")
+    assert_fmt(b"\xd8\xc0", 0x4019adu64, "fadd    st,st(0)")
+    assert_fmt(b"\xde\xe9", 0x401be1u64, "fsubp")
+    assert_fmt(b"\xd9\xc9", 0x401000u64, "fxch")
+    assert_fmt(b"\x69\xc0\x93\x01\x00\x01", 0x4005edu64, "imul    eax,1000193h")
+    assert_fmt(b"\xc4\x41\x7d\xfe\xf5", 0x400000u64, "vpaddd  ymm14,ymm0,ymm13")
+    assert_fmt(b"\x48\x93", 0x400000u64, "xchg    rbx,rax")
+    assert_fmt(b"\x48\x0f\xca", 0x400000u64, "bswap   rdx")
+}
+
+test "decode invalid and truncated inputs" {
+    let empty: [u8; 0] = []
+    let i0 = decode(empty, 0u64, 0x1000u64)
+    assert(i0.flow == core.FLOW_INVALID)
+
+    // Truncated call rel32
+    let i1 = decode(b"\xe8\x01\x02", 0u64, 0x1000u64)
+    assert(i1.flow == core.FLOW_INVALID)
+
+    // Truncated RIP-rel
+    let i2 = decode(b"\x48\x8b\x05\x01", 0u64, 0x1000u64)
+    assert(i2.flow == core.FLOW_INVALID)
+
+    // nop_rm16 / nop_rm32 do not read base/index registers
+    let i3 = decode(b"\x0f\x1f\x44\x00\x00", 0u64, 0x40024au64)
+    assert(i3.op == OP_NOP && i3.reg_reads == 0u64)
+
+    // 0xff /5 and /3 mem set IF_FAR (#62)
+    let f1 = decode(b"\xff\x2e", 0u64, 0x405aefu64)
+    assert((f1.flags & core.IF_FAR) != 0u16)
+    let f2 = decode(b"\xff\x28", 0u64, 0x4f5e39u64)
+    assert((f2.flags & core.IF_FAR) != 0u16)
+
+    // 0xff /5 and /3 with mod=11 are invalid on x86-64 (#62)
+    let f3 = decode(b"\xff\xed", 0u64, 0x405ccbu64)
+    assert(f3.flow == core.FLOW_INVALID)
+    let f4 = decode(b"\xff\xee", 0u64, 0x405aa7u64)
+    assert(f4.flow == core.FLOW_INVALID)
+    let f5 = decode(b"\xff\xdf", 0u64, 0x4f5775u64)
+    assert(f5.flow == core.FLOW_INVALID)
+
+    // LOCK on non-lockable lea is invalid (#UD, #62)
+    let lk = decode(b"\x45\xf0\x48\x8d\x15\x70\xfc\x25\x00", 0u64, 0x140b98701u64)
+    assert(lk.flow == core.FLOW_INVALID)
+
+    // LOCK on memory add is valid
+    let lk_ok = decode(b"\xf0\x01\x18", 0u64, 0x400000u64)
+    assert(lk_ok.flow == core.FLOW_NEXT && (lk_ok.flags & core.IF_LOCK) != 0u16)
+}
+
+test "decode_stream covers realistic function prologue and loop" {
+    let code = b"\x41\x57\x41\x56\x41\x55\x41\x54\x55\x89\xfd\x53\x48\x81\xec\xe8\x00\x00\x00\x83\xff\x01\x0f\x8e\x14\x02\x00\x00\x49\x89\xf7\x41\x89\xfe\x41\xbc\x01\x00\x00\x00\x31\xc0\x66\x0f\x1f\x44\x00\x00"
+    let insns = Vec.new<core.Insn>()
+    decode_stream(code, 0x400220u64, mut insns)
+    assert(insns.len() == 15u64)
+    assert(insns[0].va == 0x400220u64 && insns[0].op == OP_PUSH)
+    assert(insns[9].va == 0x400236u64 && insns[9].target == 0x400450u64)
+    assert(insns[14].va == 0x40024au64 && insns[14].op == OP_NOP)
+}
+
+// Realistic 24-instruction sequence (93 bytes) from sqlite/m main().
+const BENCH_CODE: [u8; 93] = [
+    0x41u8,0x57u8,
+    0x41u8,0x56u8,
+    0x89u8,0xfdu8,
+    0x48u8,0x81u8,0xecu8,0xe8u8,0x00u8,0x00u8,0x00u8,
+    0x83u8,0xffu8,0x01u8,
+    0x0fu8,0x8eu8,0x14u8,0x02u8,0x00u8,0x00u8,
+    0x49u8,0x89u8,0xf7u8,
+    0x4bu8,0x8bu8,0x34u8,0xe7u8,
+    0x44u8,0x89u8,0xe7u8,
+    0x49u8,0x83u8,0xc4u8,0x01u8,
+    0xe8u8,0x2du8,0x07u8,0x00u8,0x00u8,
+    0x48u8,0x89u8,0x58u8,0x08u8,
+    0x4du8,0x39u8,0xf4u8,
+    0x75u8,0xe4u8,
+    0x66u8,0x0fu8,0x6fu8,0x05u8,0xbcu8,0x49u8,0x00u8,0x00u8,
+    0x4cu8,0x63u8,0xe5u8,
+    0x4cu8,0x8du8,0xacu8,0x24u8,0xa0u8,0x00u8,0x00u8,0x00u8,
+    0x31u8,0xc0u8,
+    0xc3u8,
+    0x66u8,0x0fu8,0x1fu8,0x44u8,0x00u8,0x00u8,
+    0xc7u8,0x44u8,0x24u8,0x30u8,0x03u8,0x00u8,0x00u8,0x00u8,
+    0x0fu8,0x29u8,0x44u8,0x24u8,0x40u8,
+    0x90u8,0x90u8,
+]
+
+// Benchmark decoding 24 instructions per step (divide ns/iter by 24 for ns/insn).
+@overflow(wrap)
+pub fn bench_decode(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let n = BENCH_CODE.len()
+    let data: [u8] = BENCH_CODE
+    while b.step() {
+        let pos: u64 = 0u64
+        while pos < n {
+            let insn = decode(data, pos, 0x400220u64 + pos)
+            acc = acc + insn.op.to_u64() + insn.target
+            pos = pos + insn.len.to_u64()
+        }
+    }
+    acc.black_box()
+}
+
+// Same 24 instructions using zero-copy decode_into.
+@overflow(wrap)
+pub fn bench_decode_into(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let n = BENCH_CODE.len()
+    let data: [u8] = BENCH_CODE
+    let insn = core.Insn.invalid(0u64)
+    while b.step() {
+        let pos: u64 = 0u64
+        while pos < n {
+            decode_into(data, pos, 0x400220u64 + pos, mut insn)
+            acc = acc + insn.op.to_u64() + insn.target
+            pos = pos + insn.len.to_u64()
+        }
+    }
+    acc.black_box()
+}

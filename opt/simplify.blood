@@ -1,0 +1,1099 @@
+namespace opt
+
+// Fast SSA simplifier (fixpoint with worklist, const-fold, algebraic identities,
+// width/extract/insert/concat, comparisons, division-by-constant magic multiply,
+// terminator/branch folding, param elimination, dominator-based CSE, and DCE).
+// Zero per-instruction heap allocation after warmup via reusable SimplifyScratch.
+
+pub struct SimplifyStats {
+    pub rounds: u32,
+    pub visits: u64,
+    pub const_folds: u32,
+    pub algebra: u32,
+    pub width: u32,
+    pub compare: u32,
+    pub select_fold: u32,
+    pub division: u32,
+    pub cse: u32,
+    pub dce: u32,
+    pub params: u32,
+    pub cfg_folds: u32,
+    pub loads_folded: u32,
+}
+
+pub fn SimplifyStats.new() -> SimplifyStats {
+    SimplifyStats {
+        rounds: 0u32,
+        visits: 0u64,
+        const_folds: 0u32,
+        algebra: 0u32,
+        width: 0u32,
+        compare: 0u32,
+        select_fold: 0u32,
+        division: 0u32,
+        cse: 0u32,
+        dce: 0u32,
+        params: 0u32,
+        cfg_folds: 0u32,
+        loads_folded: 0u32,
+    }
+}
+
+// Open-addressing hash table for CSE over (op, sub, ty, a, b, c) -> inst id.
+// Uses O(1) epoch bump on clear() so small functions never zero huge tables!
+pub struct CseTable {
+    pub keys: Vec<u64>,
+    pub vals: Vec<u32>,
+    pub epoch: Vec<u32>,
+    pub cur_epoch: u32,
+    pub mask: u64,
+    pub count: u64,
+}
+
+fn cse_next_pow2(n: u64) -> u64 {
+    let p: u64 = 64u64
+    while p < n { p = p << 1u64 }
+    p
+}
+
+pub fn CseTable.new() -> CseTable {
+    let cap: u64 = 256u64
+    let keys = Vec.with_capacity<u64>(cap)
+    let vals = Vec.with_capacity<u32>(cap)
+    let epoch = Vec.with_capacity<u32>(cap)
+    for _i in 0u64..cap {
+        keys.push(0u64)
+        vals.push(core.NONE)
+        epoch.push(0u32)
+    }
+    CseTable { keys, vals, epoch, cur_epoch: 1u32, mask: cap - 1u64, count: 0u64 }
+}
+
+@overflow(wrap)
+pub fn CseTable.clear(mut t: CseTable) {
+    t.cur_epoch = t.cur_epoch + 1u32
+    if t.cur_epoch == 0u32 {
+        t.cur_epoch = 1u32
+        for e in mut t.epoch {
+            e = 0u32
+        }
+    }
+    t.count = 0u64
+}
+
+@overflow(wrap)
+fn cse_hash_inst(op: u8, sub: u8, ty: u16, a: u32, b: u32, c: u32) -> u64 {
+    let h = op.to_u64() | (sub.to_u64() << 8u64) | (ty.to_u64() << 16u64)
+    let h1 = core.fx_hash_u64(h, a.to_u64())
+    let h2 = core.fx_hash_u32(h1, b)
+    core.fx_hash_u32(h2, c)
+}
+
+@overflow(wrap)
+fn CseTable.grow(mut t: CseTable, f: ir.Function) {
+    let old_cap = t.vals.len()
+    let new_cap = old_cap << 1u64
+    let new_mask = new_cap - 1u64
+    let nkeys = Vec.with_capacity<u64>(new_cap)
+    let nvals = Vec.with_capacity<u32>(new_cap)
+    let nepoch = Vec.with_capacity<u32>(new_cap)
+    for _i in 0u64..new_cap {
+        nkeys.push(0u64)
+        nvals.push(core.NONE)
+        nepoch.push(0u32)
+    }
+    let ep = t.cur_epoch
+    for i in 0u64..old_cap {
+        if t.epoch[i] == ep {
+            let v = t.vals[i]
+            let k = t.keys[i]
+            let idx = (k >> 16u64) & new_mask
+            loop (p: u64 = idx) {
+                if nepoch[p] != ep {
+                    nkeys[p] = k
+                    nvals[p] = v
+                    nepoch[p] = ep
+                    break ()
+                }
+                continue((p + 1u64) & new_mask)
+            }
+        }
+    }
+    let _ = f
+    t.keys = move nkeys
+    t.vals = move nvals
+    t.epoch = move nepoch
+    t.mask = new_mask
+}
+
+fn inst_key_eq(f: ir.Function, x: u32, op: u8, sub: u8, ty: u16, a: u32, b: u32, c: u32) -> bool {
+    let xi = x.to_u64()
+    f.inst_op[xi] == op && f.inst_sub[xi] == sub && f.inst_ty[xi] == ty
+        && f.inst_a[xi] == a && f.inst_b[xi] == b && f.inst_c[xi] == c
+}
+
+@overflow(wrap)
+pub fn CseTable.find_or_insert(mut t: CseTable, f: ir.Function, dom: ir.DomTree, inst: u32) -> u32 {
+    if (t.count + 1u64) * 4u64 >= t.vals.len() * 3u64 {
+        t.grow(f)
+    }
+    let ii = inst.to_u64()
+    let op = f.inst_op[ii]
+    let sub = f.inst_sub[ii]
+    let ty = f.inst_ty[ii]
+    let a = f.inst_a[ii]
+    let b = f.inst_b[ii]
+    let c = f.inst_c[ii]
+    let blk = f.inst_block[ii]
+    let k = cse_hash_inst(op, sub, ty, a, b, c)
+    let mask = t.mask
+    let ep = t.cur_epoch
+    let idx = (k >> 16u64) & mask
+    loop (p: u64 = idx) {
+        if t.epoch[p] != ep {
+            t.keys[p] = k
+            t.vals[p] = inst
+            t.epoch[p] = ep
+            t.count = t.count + 1u64
+            break inst
+        }
+        let existing = t.vals[p]
+        if t.keys[p] == k && inst_key_eq(f, existing, op, sub, ty, a, b, c) {
+            let eblk = f.inst_block[existing.to_u64()]
+            if eblk != core.NONE && dom.dominates(eblk, blk) {
+                break existing
+            }
+        }
+        continue((p + 1u64) & mask)
+    }
+}
+
+pub struct SimplifyScratch {
+    pub cfg: ir.Cfg,
+    pub dom: ir.DomTree,
+    pub fwd: Vec<u32>,       // forwarding map inst -> replacement (NONE = self)
+    pub cse: CseTable,
+    pub work: Vec<u32>,
+    pub stats: SimplifyStats,
+    pub cfg_dirty: bool,
+    pub changed: bool,
+    pub blk_order: Vec<u32>,
+    pub param_map: Vec<u32>,
+}
+
+pub fn SimplifyScratch.new() -> SimplifyScratch {
+    SimplifyScratch {
+        cfg: ir.Cfg.new(),
+        dom: ir.DomTree.new(),
+        fwd: Vec.new<u32>(),
+        cse: CseTable.new(),
+        work: Vec.new<u32>(),
+        stats: SimplifyStats.new(),
+        cfg_dirty: false,
+        changed: false,
+        blk_order: Vec.new<u32>(),
+        param_map: Vec.new<u32>(),
+    }
+}
+
+fn ensure_fwd(mut fwd: Vec<u32>, n: u64) {
+    let cur = fwd.len()
+    let keep = if n < cur { n } else { cur }
+    if keep > 0u64 {
+        let fs = fwd.slice_mut(0u64, keep)
+        for x in mut fs { x = core.NONE }
+    }
+    if n > cur {
+        for _i in cur..n {
+            fwd.push(core.NONE)
+        }
+    }
+}
+
+fn resolve(fwd: [u32], id0: u32) -> u32 {
+    if id0 == core.NONE { return core.NONE }
+    loop (id: u32 = id0, steps: u32 = 0u32) {
+        if steps >= 64u32 { break id }
+        let idx = id.to_u64()
+        if idx >= fwd.len() { break id }
+        let next = fwd[idx]
+        if next == core.NONE || next == id { break id }
+        continue(next, steps + 1u32)
+    }
+}
+
+fn is_const(f: ir.Function, id: u32) -> bool {
+    id != core.NONE && f.inst_op[id.to_u64()] == ir.OP_CONST
+}
+
+fn is_pure_cse(op: u8) -> bool {
+    if op == ir.OP_CONST || op == ir.OP_ENTRY_REG { return true }
+    if op >= ir.OP_ADD && op <= ir.OP_FTOUI {
+        return op != ir.OP_UDIV && op != ir.OP_UREM && op != ir.OP_SDIV && op != ir.OP_SREM
+    }
+    false
+}
+
+fn is_commutative(op: u8) -> bool {
+    op == ir.OP_ADD || op == ir.OP_MUL || op == ir.OP_AND || op == ir.OP_OR || op == ir.OP_XOR
+        || op == ir.OP_UMIN || op == ir.OP_UMAX || op == ir.OP_SMIN || op == ir.OP_SMAX
+        || op == ir.OP_MULHIU || op == ir.OP_MULHIS
+}
+
+fn is_unary(op: u8) -> bool {
+    (op >= ir.OP_NOT && op <= ir.OP_PARITY)
+        || op == ir.OP_ZEXT || op == ir.OP_SEXT || op == ir.OP_TRUNC
+        || op == ir.OP_TRUNCSATU || op == ir.OP_TRUNCSATS || op == ir.OP_TRUNCSATSU
+        || op == ir.OP_EXTRACT
+}
+
+fn is_binary(op: u8) -> bool {
+    (op >= ir.OP_ADD && op <= ir.OP_SUBSATS)
+        || op == ir.OP_ICMP || op == ir.OP_FCMP
+        || op == ir.OP_INSERT || op == ir.OP_CONCAT
+        || op == ir.OP_SHUFFLE
+}
+
+fn is_ternary(op: u8) -> bool {
+    (op >= ir.OP_ADD_CARRY && op <= ir.OP_SUB_OVERFLOW) || op == ir.OP_SELECT
+}
+
+fn rewrite_to_const(mut f: ir.Function, inst: u32, val: u64) {
+    let ii = inst.to_u64()
+    let m = width_mask(f.inst_ty[ii])
+    let v = val & m
+    f.inst_op[ii] = ir.OP_CONST
+    f.inst_sub[ii] = 0u8
+    f.inst_a[ii] = (v & 0xffff_ffffu64).to_u32()
+    f.inst_b[ii] = (v >> 32u64).to_u32()
+    f.inst_c[ii] = 0u32
+}
+
+// Rewrites every operand reference and edge argument using `fwd` (single linear pass).
+@overflow(wrap)
+pub fn apply_forwarding(mut f: ir.Function, fwd: [u32]) {
+    let ni = f.num_insts()
+    for i in 0u64..ni {
+        let op = f.inst_op[i]
+        if op == ir.OP_NOP { continue }
+        if ir.is_variadic(op) {
+            let s = f.inst_a[i].to_u64()
+            let n = f.inst_b[i].to_u64()
+            for j in s..(s + n) {
+                let r = resolve(fwd, f.pool[j])
+                if r != f.pool[j] { f.pool[j] = r }
+            }
+            continue
+        }
+        if op == ir.OP_CONST || op == ir.OP_CONST_WIDE || op == ir.OP_UNDEF
+            || op == ir.OP_PARAM || op == ir.OP_ENTRY_REG || op == ir.OP_JUMP
+            || op == ir.OP_TRAP || op == ir.OP_UNREACHABLE {
+            continue
+        }
+        if op == ir.OP_BRANCH || op == ir.OP_SWITCH || op == ir.OP_TRAP_IF
+            || op == ir.OP_LOAD || op == ir.OP_CALL_DEF || op == ir.OP_EFFECT_DEF
+            || op == ir.OP_RESULT || is_unary(op)
+            || op == ir.OP_FSQRT || op == ir.OP_FNEG || op == ir.OP_FABS
+            || op == ir.OP_FROUND || op == ir.OP_FCONVERT || op == ir.OP_SITOF
+            || op == ir.OP_UITOF || op == ir.OP_FTOSI || op == ir.OP_FTOUI {
+            let r = resolve(fwd, f.inst_a[i])
+            if r != f.inst_a[i] { f.inst_a[i] = r }
+            continue
+        }
+        if op == ir.OP_STORE || is_binary(op) || (op >= ir.OP_FADD && op <= ir.OP_FDIV)
+            || op == ir.OP_FMIN || op == ir.OP_FMAX {
+            let ra = resolve(fwd, f.inst_a[i])
+            let rb = resolve(fwd, f.inst_b[i])
+            if ra != f.inst_a[i] { f.inst_a[i] = ra }
+            if rb != f.inst_b[i] { f.inst_b[i] = rb }
+            continue
+        }
+        if is_ternary(op) || op == ir.OP_FMULADD {
+            let ra = resolve(fwd, f.inst_a[i])
+            let rb = resolve(fwd, f.inst_b[i])
+            let rc = resolve(fwd, f.inst_c[i])
+            if ra != f.inst_a[i] { f.inst_a[i] = ra }
+            if rb != f.inst_b[i] { f.inst_b[i] = rb }
+            if rc != f.inst_c[i] { f.inst_c[i] = rc }
+        }
+    }
+    let ne = f.num_edges()
+    for e in 0u64..ne {
+        let s = f.edge_arg_start[e].to_u64()
+        let n = f.edge_arg_len[e].to_u64()
+        for j in s..(s + n) {
+            let r = resolve(fwd, f.pool[j])
+            if r != f.pool[j] { f.pool[j] = r }
+        }
+    }
+}
+
+// Recompute exact inst_uses across reachable live blocks and unlink unused pure ops.
+@overflow(wrap)
+pub fn run_dce(mut f: ir.Function, cfg: ir.Cfg, mut stats: SimplifyStats) -> u32 {
+    let ni = f.num_insts()
+    for i in 0u64..ni {
+        f.inst_uses[i] = 0u32
+    }
+    // Count uses from reachable blocks only.
+    for blk in cfg.rpo {
+        let cur = f.blk_first[blk.to_u64()]
+        loop (id: u32 = cur) {
+            if id == core.NONE { break () }
+            let ii = id.to_u64()
+            let next = f.inst_next[ii]
+            let op = f.inst_op[ii]
+            if ir.is_variadic(op) {
+                let s = f.inst_a[ii].to_u64()
+                let n = f.inst_b[ii].to_u64()
+                for j in s..(s + n) {
+                    let u = f.pool[j].to_u64()
+                    if u < ni { f.inst_uses[u] = f.inst_uses[u] + 1u32 }
+                }
+            } else if op == ir.OP_BRANCH || op == ir.OP_SWITCH || op == ir.OP_TRAP_IF
+                || op == ir.OP_LOAD || op == ir.OP_CALL_DEF || op == ir.OP_EFFECT_DEF
+                || op == ir.OP_RESULT || is_unary(op)
+                || op == ir.OP_FSQRT || op == ir.OP_FNEG || op == ir.OP_FABS
+                || op == ir.OP_FROUND || op == ir.OP_FCONVERT || op == ir.OP_SITOF
+                || op == ir.OP_UITOF || op == ir.OP_FTOSI || op == ir.OP_FTOUI {
+                let u = f.inst_a[ii].to_u64()
+                if u < ni { f.inst_uses[u] = f.inst_uses[u] + 1u32 }
+            } else if op == ir.OP_STORE || is_binary(op) || (op >= ir.OP_FADD && op <= ir.OP_FDIV)
+                || op == ir.OP_FMIN || op == ir.OP_FMAX {
+                let ua = f.inst_a[ii].to_u64()
+                let ub = f.inst_b[ii].to_u64()
+                if ua < ni { f.inst_uses[ua] = f.inst_uses[ua] + 1u32 }
+                if ub < ni { f.inst_uses[ub] = f.inst_uses[ub] + 1u32 }
+            } else if is_ternary(op) || op == ir.OP_FMULADD {
+                let ua = f.inst_a[ii].to_u64()
+                let ub = f.inst_b[ii].to_u64()
+                let uc = f.inst_c[ii].to_u64()
+                if ua < ni { f.inst_uses[ua] = f.inst_uses[ua] + 1u32 }
+                if ub < ni { f.inst_uses[ub] = f.inst_uses[ub] + 1u32 }
+                if uc < ni { f.inst_uses[uc] = f.inst_uses[uc] + 1u32 }
+            }
+            if op == ir.OP_JUMP || op == ir.OP_BRANCH || op == ir.OP_SWITCH {
+                let er = f.term_edge_range(blk)
+                for k in 0u32..er.len {
+                    let e = (er.start + k).to_u64()
+                    let s = f.edge_arg_start[e].to_u64()
+                    let n = f.edge_arg_len[e].to_u64()
+                    for j in s..(s + n) {
+                        let u = f.pool[j].to_u64()
+                        if u < ni { f.inst_uses[u] = f.inst_uses[u] + 1u32 }
+                    }
+                }
+            }
+            continue(next)
+        }
+    }
+
+    // Reverse sweep over RPO to cascade dead pure instructions in one pass.
+    let removed: u32 = 0u32
+    let ri = cfg.rpo.len()
+    while ri > 0u64 {
+        ri = ri - 1u64
+        let blk = cfg.rpo[ri]
+        let cur = f.blk_last[blk.to_u64()]
+        loop (id: u32 = cur) {
+            if id == core.NONE { break () }
+            let ii = id.to_u64()
+            let prev = f.inst_prev[ii]
+            let op = f.inst_op[ii]
+            if f.inst_uses[ii] == 0u32 && ir.is_removable_when_unused(op) {
+                // Decrement operand use counts so chains die in the same pass.
+                if op == ir.OP_LOAD || op == ir.OP_CALL_DEF || op == ir.OP_EFFECT_DEF
+                    || op == ir.OP_RESULT || is_unary(op)
+                    || op == ir.OP_FSQRT || op == ir.OP_FNEG || op == ir.OP_FABS
+                    || op == ir.OP_FROUND || op == ir.OP_FCONVERT || op == ir.OP_SITOF
+                    || op == ir.OP_UITOF || op == ir.OP_FTOSI || op == ir.OP_FTOUI {
+                    let ua = f.inst_a[ii].to_u64()
+                    if ua < ni && f.inst_uses[ua] > 0u32 { f.inst_uses[ua] = f.inst_uses[ua] - 1u32 }
+                } else if is_binary(op) || (op >= ir.OP_FADD && op <= ir.OP_FDIV)
+                    || op == ir.OP_FMIN || op == ir.OP_FMAX {
+                    let ua = f.inst_a[ii].to_u64()
+                    let ub = f.inst_b[ii].to_u64()
+                    if ua < ni && f.inst_uses[ua] > 0u32 { f.inst_uses[ua] = f.inst_uses[ua] - 1u32 }
+                    if ub < ni && f.inst_uses[ub] > 0u32 { f.inst_uses[ub] = f.inst_uses[ub] - 1u32 }
+                } else if is_ternary(op) || op == ir.OP_FMULADD {
+                    let ua = f.inst_a[ii].to_u64()
+                    let ub = f.inst_b[ii].to_u64()
+                    let uc = f.inst_c[ii].to_u64()
+                    if ua < ni && f.inst_uses[ua] > 0u32 { f.inst_uses[ua] = f.inst_uses[ua] - 1u32 }
+                    if ub < ni && f.inst_uses[ub] > 0u32 { f.inst_uses[ub] = f.inst_uses[ub] - 1u32 }
+                    if uc < ni && f.inst_uses[uc] > 0u32 { f.inst_uses[uc] = f.inst_uses[uc] - 1u32 }
+                }
+                f.unlink_inst(id)
+                removed = removed + 1u32
+            }
+            continue(prev)
+        }
+    }
+    stats.dce = stats.dce + removed
+    removed
+}
+
+// One algebraic/constant-fold simplification step on instruction `inst`.
+// Returns true if the instruction was modified or forwarded.
+@overflow(wrap)
+fn simplify_inst(mut f: ir.Function, inst: u32, mut fwd: Vec<u32>, mut stats: SimplifyStats) -> bool {
+    let ii = inst.to_u64()
+    let op = f.inst_op[ii]
+    if op == ir.OP_NOP || ir.is_terminator(op) { return false }
+    let sub = f.inst_sub[ii]
+    let lane = ir.sub_lane(sub)
+    if lane != ir.LANE_SCALAR { return false }
+    let ty = f.inst_ty[ii]
+    if ty > 64u16 { return false }
+    let a = f.inst_a[ii]
+    let b = f.inst_b[ii]
+    let c = f.inst_c[ii]
+    let m = width_mask(ty)
+
+    // Constant folding & algebraic identities for binary ops.
+    if op >= ir.OP_ADD && op <= ir.OP_MULHIS {
+        let ca = is_const(f, a)
+        let cb = is_const(f, b)
+        if ca && cb {
+            if eval_binary(op, f.const_u64(a), f.const_u64(b), ty) is .Some(v) {
+                rewrite_to_const(mut f, inst, v)
+                stats.const_folds = stats.const_folds + 1u32
+                return true
+            }
+        }
+        // Canonicalize constant to RHS for commutative ops.
+        if ca && !cb && is_commutative(op) {
+            f.inst_a[ii] = b
+            f.inst_b[ii] = a
+            let tmp = a
+            a = b
+            b = tmp
+            ca = false
+            cb = true
+        }
+        if op == ir.OP_ADD {
+            if cb && (f.const_u64(b) & m) == 0u64 {
+                fwd[ii] = a
+                stats.algebra = stats.algebra + 1u32
+                return true
+            }
+            // add(sub(x, y), y) -> x
+            if f.inst_op[a.to_u64()] == ir.OP_SUB && f.inst_b[a.to_u64()] == b {
+                fwd[ii] = f.inst_a[a.to_u64()]
+                stats.algebra = stats.algebra + 1u32
+                return true
+            }
+        } else if op == ir.OP_SUB {
+            if cb && (f.const_u64(b) & m) == 0u64 {
+                fwd[ii] = a
+                stats.algebra = stats.algebra + 1u32
+                return true
+            }
+            if a == b {
+                rewrite_to_const(mut f, inst, 0u64)
+                stats.algebra = stats.algebra + 1u32
+                return true
+            }
+            // sub(add(x, y), y) -> x
+            if f.inst_op[a.to_u64()] == ir.OP_ADD {
+                if f.inst_b[a.to_u64()] == b {
+                    fwd[ii] = f.inst_a[a.to_u64()]
+                    stats.algebra = stats.algebra + 1u32
+                    return true
+                }
+                if f.inst_a[a.to_u64()] == b {
+                    fwd[ii] = f.inst_b[a.to_u64()]
+                    stats.algebra = stats.algebra + 1u32
+                    return true
+                }
+            }
+        } else if op == ir.OP_MUL {
+            if cb {
+                let bv = f.const_u64(b) & m
+                if bv == 0u64 {
+                    rewrite_to_const(mut f, inst, 0u64)
+                    stats.algebra = stats.algebra + 1u32
+                    return true
+                }
+                if bv == 1u64 {
+                    fwd[ii] = a
+                    stats.algebra = stats.algebra + 1u32
+                    return true
+                }
+            }
+        } else if op == ir.OP_AND {
+            if cb {
+                let bv = f.const_u64(b) & m
+                if bv == 0u64 {
+                    rewrite_to_const(mut f, inst, 0u64)
+                    stats.algebra = stats.algebra + 1u32
+                    return true
+                }
+                if is_all_ones(bv, ty) {
+                    fwd[ii] = a
+                    stats.algebra = stats.algebra + 1u32
+                    return true
+                }
+            }
+            if a == b {
+                fwd[ii] = a
+                stats.algebra = stats.algebra + 1u32
+                return true
+            }
+        } else if op == ir.OP_OR {
+            if cb {
+                let bv = f.const_u64(b) & m
+                if bv == 0u64 {
+                    fwd[ii] = a
+                    stats.algebra = stats.algebra + 1u32
+                    return true
+                }
+                if is_all_ones(bv, ty) {
+                    rewrite_to_const(mut f, inst, m)
+                    stats.algebra = stats.algebra + 1u32
+                    return true
+                }
+            }
+            if a == b {
+                fwd[ii] = a
+                stats.algebra = stats.algebra + 1u32
+                return true
+            }
+        } else if op == ir.OP_XOR {
+            if cb && (f.const_u64(b) & m) == 0u64 {
+                fwd[ii] = a
+                stats.algebra = stats.algebra + 1u32
+                return true
+            }
+            if a == b {
+                rewrite_to_const(mut f, inst, 0u64)
+                stats.algebra = stats.algebra + 1u32
+                return true
+            }
+            // xor(xor(x, c1), c2) when c1 == c2 -> x
+            if f.inst_op[a.to_u64()] == ir.OP_XOR && f.inst_b[a.to_u64()] == b {
+                fwd[ii] = f.inst_a[a.to_u64()]
+                stats.algebra = stats.algebra + 1u32
+                return true
+            }
+        } else if op == ir.OP_SHL || op == ir.OP_LSHR || op == ir.OP_ASHR || op == ir.OP_ROL || op == ir.OP_ROR {
+            if cb && (f.const_u64(b) & 63u64) == 0u64 {
+                fwd[ii] = a
+                stats.algebra = stats.algebra + 1u32
+                return true
+            }
+            if ca && (f.const_u64(a) & m) == 0u64 {
+                rewrite_to_const(mut f, inst, 0u64)
+                stats.algebra = stats.algebra + 1u32
+                return true
+            }
+        }
+        return false
+    }
+
+    // Unary ops.
+    if op >= ir.OP_NOT && op <= ir.OP_PARITY {
+        if is_const(f, a) {
+            if eval_unary(op, f.const_u64(a), ty) is .Some(v) {
+                rewrite_to_const(mut f, inst, v)
+                stats.const_folds = stats.const_folds + 1u32
+                return true
+            }
+        }
+        if op == ir.OP_NOT && f.inst_op[a.to_u64()] == ir.OP_NOT {
+            fwd[ii] = f.inst_a[a.to_u64()]
+            stats.algebra = stats.algebra + 1u32
+            return true
+        }
+        if op == ir.OP_NOT && f.inst_op[a.to_u64()] == ir.OP_ICMP && ir.sub_lane(f.inst_sub[a.to_u64()]) == ir.LANE_SCALAR {
+            let ai = a.to_u64()
+            f.inst_op[ii] = ir.OP_ICMP
+            f.inst_sub[ii] = ir.pack_sub(ir.icc_inverse(ir.sub_kind(f.inst_sub[ai])), ir.LANE_SCALAR)
+            f.inst_a[ii] = f.inst_a[ai]
+            f.inst_b[ii] = f.inst_b[ai]
+            f.inst_c[ii] = 0u32
+            stats.compare = stats.compare + 1u32
+            return true
+        }
+        if op == ir.OP_NEG && f.inst_op[a.to_u64()] == ir.OP_NEG {
+            fwd[ii] = f.inst_a[a.to_u64()]
+            stats.algebra = stats.algebra + 1u32
+            return true
+        }
+        return false
+    }
+
+    // Flag helpers.
+    if op == ir.OP_ADD_CARRY || op == ir.OP_ADD_OVERFLOW || op == ir.OP_SUB_BORROW || op == ir.OP_SUB_OVERFLOW {
+        if is_const(f, a) && is_const(f, b) && is_const(f, c) {
+            let abits = f.inst_ty[a.to_u64()]
+            let res: Option<bool> = if op == ir.OP_ADD_CARRY {
+                eval_add_carry(f.const_u64(a), f.const_u64(b), f.const_u64(c), abits)
+            } else if op == ir.OP_ADD_OVERFLOW {
+                eval_add_overflow(f.const_u64(a), f.const_u64(b), f.const_u64(c), abits)
+            } else if op == ir.OP_SUB_BORROW {
+                eval_sub_borrow(f.const_u64(a), f.const_u64(b), f.const_u64(c), abits)
+            } else {
+                eval_sub_overflow(f.const_u64(a), f.const_u64(b), f.const_u64(c), abits)
+            }
+            if res is .Some(bv) {
+                rewrite_to_const(mut f, inst, if bv { 1u64 } else { 0u64 })
+                stats.const_folds = stats.const_folds + 1u32
+                return true
+            }
+        }
+        return false
+    }
+
+    // Integer comparison.
+    if op == ir.OP_ICMP {
+        let cc = ir.sub_kind(sub)
+        let abits = f.inst_ty[a.to_u64()]
+        if is_const(f, a) && is_const(f, b) {
+            if eval_icmp(cc, f.const_u64(a), f.const_u64(b), abits) is .Some(bv) {
+                rewrite_to_const(mut f, inst, if bv { 1u64 } else { 0u64 })
+                stats.const_folds = stats.const_folds + 1u32
+                return true
+            }
+        }
+        if a == b {
+            let eq_true = cc == ir.ICC_EQ || cc == ir.ICC_ULE || cc == ir.ICC_UGE || cc == ir.ICC_SLE || cc == ir.ICC_SGE
+            rewrite_to_const(mut f, inst, if eq_true { 1u64 } else { 0u64 })
+            stats.compare = stats.compare + 1u32
+            return true
+        }
+        // icmp eq/ne (zext x), 0 -> icmp eq/ne x, 0
+        if (cc == ir.ICC_EQ || cc == ir.ICC_NE) && is_const(f, b) && (f.const_u64(b) & width_mask(abits)) == 0u64 {
+            let ai = a.to_u64()
+            if f.inst_op[ai] == ir.OP_ZEXT {
+                f.inst_a[ii] = f.inst_a[ai]
+                // Create/keep zero of narrow type: use b directly since width_mask covers it? No, b might be wider.
+                // Safer: leave b only if same width; else fold via narrow icmp only for eq/ne against const 0.
+                let src = f.inst_a[ai]
+                if f.inst_ty[src.to_u64()] == f.inst_ty[b.to_u64()] {
+                    f.inst_a[ii] = src
+                    stats.compare = stats.compare + 1u32
+                    return true
+                }
+                f.inst_a[ii] = a
+            }
+            // icmp eq/ne (sub x, y), 0 -> icmp eq/ne x, y
+            if f.inst_op[ai] == ir.OP_SUB {
+                f.inst_a[ii] = f.inst_a[ai]
+                f.inst_b[ii] = f.inst_b[ai]
+                stats.compare = stats.compare + 1u32
+                return true
+            }
+            // icmp ne/eq (and x, x), 0 -> icmp ne/eq x, 0 (already handled by and->x)
+            // icmp ne (zext/icmp), 0 -> icmp itself
+            if cc == ir.ICC_NE && f.inst_op[ai] == ir.OP_ZEXT && f.inst_ty[f.inst_a[ai].to_u64()] == 1u16 {
+                fwd[ii] = f.inst_a[ai]
+                stats.compare = stats.compare + 1u32
+                return true
+            }
+            if cc == ir.ICC_EQ && f.inst_op[ai] == ir.OP_ZEXT && f.inst_ty[f.inst_a[ai].to_u64()] == 1u16 {
+                let inner = f.inst_a[ai]
+                if f.inst_op[inner.to_u64()] == ir.OP_ICMP {
+                    f.inst_sub[ii] = ir.pack_sub(ir.icc_inverse(ir.sub_kind(f.inst_sub[inner.to_u64()])), ir.LANE_SCALAR)
+                    f.inst_a[ii] = f.inst_a[inner.to_u64()]
+                    f.inst_b[ii] = f.inst_b[inner.to_u64()]
+                    stats.compare = stats.compare + 1u32
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    // Casts & bitfield.
+    if op == ir.OP_ZEXT || op == ir.OP_SEXT || op == ir.OP_TRUNC {
+        let src_bits = f.inst_ty[a.to_u64()]
+        if src_bits == ty {
+            fwd[ii] = a
+            stats.width = stats.width + 1u32
+            return true
+        }
+        if is_const(f, a) {
+            if eval_cast(op, f.const_u64(a), src_bits, ty) is .Some(v) {
+                rewrite_to_const(mut f, inst, v)
+                stats.const_folds = stats.const_folds + 1u32
+                return true
+            }
+        }
+        let ai = a.to_u64()
+        let aop = f.inst_op[ai]
+        if op == ir.OP_TRUNC {
+            if (aop == ir.OP_ZEXT || aop == ir.OP_SEXT || aop == ir.OP_TRUNC) {
+                let inner = f.inst_a[ai]
+                let inner_bits = f.inst_ty[inner.to_u64()]
+                if inner_bits == ty {
+                    fwd[ii] = inner
+                    stats.width = stats.width + 1u32
+                    return true
+                }
+                if inner_bits > ty {
+                    f.inst_a[ii] = inner
+                    stats.width = stats.width + 1u32
+                    return true
+                }
+                if aop == ir.OP_ZEXT && inner_bits < ty {
+                    f.inst_op[ii] = ir.OP_ZEXT
+                    f.inst_a[ii] = inner
+                    stats.width = stats.width + 1u32
+                    return true
+                }
+                if aop == ir.OP_SEXT && inner_bits < ty {
+                    f.inst_op[ii] = ir.OP_SEXT
+                    f.inst_a[ii] = inner
+                    stats.width = stats.width + 1u32
+                    return true
+                }
+            }
+            // trunc(concat(hi, lo)) when ty <= lo_bits -> trunc(lo)
+            if aop == ir.OP_CONCAT {
+                let lo = f.inst_b[ai]
+                let lo_bits = f.inst_ty[lo.to_u64()]
+                if ty == lo_bits {
+                    fwd[ii] = lo
+                    stats.width = stats.width + 1u32
+                    return true
+                }
+                if ty < lo_bits {
+                    f.inst_a[ii] = lo
+                    stats.width = stats.width + 1u32
+                    return true
+                }
+            }
+        }
+        if op == ir.OP_ZEXT && aop == ir.OP_ZEXT {
+            f.inst_a[ii] = f.inst_a[ai]
+            stats.width = stats.width + 1u32
+            return true
+        }
+        if op == ir.OP_SEXT && aop == ir.OP_SEXT {
+            f.inst_a[ii] = f.inst_a[ai]
+            stats.width = stats.width + 1u32
+            return true
+        }
+        return false
+    }
+
+    if op == ir.OP_EXTRACT {
+        if c == 0u32 && f.inst_ty[a.to_u64()] == ty {
+            fwd[ii] = a
+            stats.width = stats.width + 1u32
+            return true
+        }
+        if is_const(f, a) {
+            if eval_extract(f.const_u64(a), c, ty) is .Some(v) {
+                rewrite_to_const(mut f, inst, v)
+                stats.const_folds = stats.const_folds + 1u32
+                return true
+            }
+        }
+        let ai = a.to_u64()
+        if f.inst_op[ai] == ir.OP_CONCAT {
+            let hi = f.inst_a[ai]
+            let lo = f.inst_b[ai]
+            let lo_bits = f.inst_ty[lo.to_u64()].to_u32()
+            if c == lo_bits && f.inst_ty[hi.to_u64()] == ty {
+                fwd[ii] = hi
+                stats.width = stats.width + 1u32
+                return true
+            }
+            if c == 0u32 && lo_bits == ty.to_u32() {
+                fwd[ii] = lo
+                stats.width = stats.width + 1u32
+                return true
+            }
+        }
+        if f.inst_op[ai] == ir.OP_INSERT {
+            let ins_val = f.inst_b[ai]
+            let ins_off = f.inst_c[ai]
+            let ins_bits = f.inst_ty[ins_val.to_u64()].to_u32()
+            if c == ins_off && ins_bits == ty.to_u32() {
+                fwd[ii] = ins_val
+                stats.width = stats.width + 1u32
+                return true
+            }
+        }
+        return false
+    }
+
+    if op == ir.OP_INSERT {
+        let val_bits = f.inst_ty[b.to_u64()]
+        if c == 0u32 && val_bits == ty {
+            fwd[ii] = b
+            stats.width = stats.width + 1u32
+            return true
+        }
+        if is_const(f, a) && is_const(f, b) {
+            if eval_insert(f.const_u64(a), f.const_u64(b), c, ty, val_bits) is .Some(v) {
+                rewrite_to_const(mut f, inst, v)
+                stats.const_folds = stats.const_folds + 1u32
+                return true
+            }
+        }
+        return false
+    }
+
+    if op == ir.OP_CONCAT {
+        if is_const(f, a) && is_const(f, b) {
+            let hb = f.inst_ty[a.to_u64()]
+            let lb = f.inst_ty[b.to_u64()]
+            if eval_concat(f.const_u64(a), f.const_u64(b), hb, lb) is .Some(v) {
+                rewrite_to_const(mut f, inst, v)
+                stats.const_folds = stats.const_folds + 1u32
+                return true
+            }
+        }
+        return false
+    }
+
+    if op == ir.OP_SELECT {
+        if is_const(f, a) {
+            let cond = (f.const_u64(a) & 1u64) != 0u64
+            fwd[ii] = if cond { b } else { c }
+            stats.select_fold = stats.select_fold + 1u32
+            return true
+        }
+        if b == c {
+            fwd[ii] = b
+            stats.select_fold = stats.select_fold + 1u32
+            return true
+        }
+        if ty == 1u16 && is_const(f, b) && is_const(f, c) {
+            let bv = f.const_u64(b) & 1u64
+            let cv = f.const_u64(c) & 1u64
+            if bv == 1u64 && cv == 0u64 {
+                fwd[ii] = a
+                stats.select_fold = stats.select_fold + 1u32
+                return true
+            }
+            if bv == 0u64 && cv == 1u64 {
+                f.inst_op[ii] = ir.OP_NOT
+                f.inst_b[ii] = 0u32
+                f.inst_c[ii] = 0u32
+                stats.select_fold = stats.select_fold + 1u32
+                return true
+            }
+        }
+        return false
+    }
+    false
+}
+
+// Simplify branch terminators with constant/negated/identical targets and remove unreachable blocks.
+pub fn simplify_terminators(mut f: ir.Function, mut s: SimplifyScratch) -> bool {
+    let changed = false
+    for blk in s.cfg.rpo {
+        let last = f.blk_last[blk.to_u64()]
+        if last == core.NONE { continue }
+        let li = last.to_u64()
+        let op = f.inst_op[li]
+        if op == ir.OP_BRANCH {
+            let cond = f.inst_a[li]
+            let e0 = f.inst_b[li]
+            let e1 = e0 + 1u32
+            let t0 = f.edge_target[e0.to_u64()]
+            let t1 = f.edge_target[e1.to_u64()]
+            if is_const(f, cond) {
+                let take = (f.const_u64(cond) & 1u64) != 0u64
+                f.inst_op[li] = ir.OP_JUMP
+                f.inst_a[li] = 0u32
+                f.inst_b[li] = 0u32
+                f.inst_c[li] = if take { e0 } else { e1 }
+                s.stats.cfg_folds = s.stats.cfg_folds + 1u32
+                changed = true
+            } else if t0 == t1 && f.edge_arg_len[e0.to_u64()] == 0u32 && f.edge_arg_len[e1.to_u64()] == 0u32 {
+                f.inst_op[li] = ir.OP_JUMP
+                f.inst_a[li] = 0u32
+                f.inst_b[li] = 0u32
+                f.inst_c[li] = e0
+                s.stats.cfg_folds = s.stats.cfg_folds + 1u32
+                changed = true
+            } else if f.inst_op[cond.to_u64()] == ir.OP_NOT && f.inst_ty[cond.to_u64()] == 1u16 {
+                // Swap edges so branch doesn't negate condition.
+                let inner = f.inst_a[cond.to_u64()]
+                f.inst_a[li] = inner
+                let tmp_t = f.edge_target[e0.to_u64()]
+                let tmp_s = f.edge_arg_start[e0.to_u64()]
+                let tmp_n = f.edge_arg_len[e0.to_u64()]
+                f.edge_target[e0.to_u64()] = f.edge_target[e1.to_u64()]
+                f.edge_arg_start[e0.to_u64()] = f.edge_arg_start[e1.to_u64()]
+                f.edge_arg_len[e0.to_u64()] = f.edge_arg_len[e1.to_u64()]
+                f.edge_target[e1.to_u64()] = tmp_t
+                f.edge_arg_start[e1.to_u64()] = tmp_s
+                f.edge_arg_len[e1.to_u64()] = tmp_n
+                s.stats.cfg_folds = s.stats.cfg_folds + 1u32
+                changed = true
+            }
+        } else if op == ir.OP_SWITCH {
+            let sel = f.inst_a[li]
+            if is_const(f, sel) {
+                let sv = f.const_u64(sel)
+                let e0 = f.inst_b[li]
+                let n = f.inst_c[li]
+                if n > 0u32 {
+                    let chosen = e0 + (n - 1u32) // default edge is last
+                    for k in 0u32..(n - 1u32) {
+                        let e = e0 + k
+                        if f.edge_case[e.to_u64()] == sv {
+                            chosen = e
+                            break
+                        }
+                    }
+                    f.inst_op[li] = ir.OP_JUMP
+                    f.inst_a[li] = 0u32
+                    f.inst_b[li] = 0u32
+                    f.inst_c[li] = chosen
+                    s.stats.cfg_folds = s.stats.cfg_folds + 1u32
+                    changed = true
+                }
+            }
+        }
+    }
+    // Mark unreachable blocks dead.
+    let nb = f.num_blocks()
+    for bi in 0u64..nb {
+        if f.blk_live[bi] && !s.cfg.is_reachable(bi.to_u32()) {
+            f.blk_live[bi] = false
+            changed = true
+        }
+    }
+    changed
+}
+
+// Eliminates trivial block params: all reachable incoming args equal each other or the param itself.
+pub fn simplify_params(mut f: ir.Function, mut s: SimplifyScratch) -> bool {
+    let changed = false
+    for blk in s.cfg.rpo {
+        let bi = blk.to_u64()
+        let nparams = f.blk_params[bi]
+        if nparams == 0u32 { continue }
+        let ps = s.cfg.preds_view(blk)
+        let pe = s.cfg.pred_edges_view(blk)
+        if ps.len() == 0u64 { continue }
+        let cur = f.blk_first[bi]
+        let pidx: u32 = 0u32
+        loop (id: u32 = cur, k: u32 = 0u32) {
+            if id == core.NONE || k >= nparams { break () }
+            let ii = id.to_u64()
+            let next = f.inst_next[ii]
+            if f.inst_op[ii] == ir.OP_PARAM {
+                let unique = core.NONE
+                let trivial = true
+                for j in 0u64..pe.len() {
+                    let e = pe[j].to_u64()
+                    let arg_len = f.edge_arg_len[e]
+                    if k >= arg_len {
+                        trivial = false
+                        break
+                    }
+                    let arg = f.pool[(f.edge_arg_start[e] + k).to_u64()]
+                    let rarg = resolve(s.fwd.view_of(), arg)
+                    if rarg == id { continue }
+                    if unique == core.NONE {
+                        unique = rarg
+                    } else if unique != rarg {
+                        trivial = false
+                        break
+                    }
+                }
+                if trivial && unique != core.NONE {
+                    s.fwd[ii] = unique
+                    s.stats.params = s.stats.params + 1u32
+                    changed = true
+                }
+                continue(next, k + 1u32)
+            }
+            continue(next, k)
+        }
+        let _ = pidx
+    }
+    changed
+}
+
+// Fast bounded fixpoint simplification over an SSA-form Function.
+@overflow(wrap)
+pub fn simplify(mut f: ir.Function, mut s: SimplifyScratch) -> SimplifyStats {
+    s.stats = SimplifyStats.new()
+    s.changed = false
+    if f.entry == core.NONE || f.num_blocks() == 0u64 {
+        return s.stats
+    }
+    let max_rounds: u32 = if f.num_insts() > 4000u64 { 2u32 } else { 3u32 }
+    let nb = f.num_blocks()
+    for round in 0u32..max_rounds {
+        s.stats.rounds = round + 1u32
+        if round == 0u32 || s.cfg_dirty {
+            s.cfg.compute(f)
+            if nb > 1u64 {
+                s.dom.compute(s.cfg)
+            }
+            s.cfg_dirty = false
+        }
+        ensure_fwd(mut s.fwd, f.num_insts())
+        let round_changed = false
+
+        // 1. Fold & algebra pass in RPO + CSE.
+        // Only hash into CSE when a block has multiple preds or >16 insts (lift already GVN'd per block!).
+        let run_cse = nb > 1u64 && f.num_insts() <= 16000u64
+        if run_cse {
+            s.cse.clear()
+        }
+        for blk in s.cfg.rpo {
+            let cur = f.blk_first[blk.to_u64()]
+            loop (id: u32 = cur) {
+                if id == core.NONE { break () }
+                let ii = id.to_u64()
+                let next = f.inst_next[ii]
+                s.stats.visits = s.stats.visits + 1u64
+                if simplify_inst(mut f, id, mut s.fwd, mut s.stats) {
+                    round_changed = true
+                } else if run_cse && is_pure_cse(f.inst_op[ii]) {
+                    let rep = s.cse.find_or_insert(f, s.dom, id)
+                    if rep != id {
+                        s.fwd[ii] = rep
+                        s.stats.cse = s.stats.cse + 1u32
+                        round_changed = true
+                    }
+                }
+                continue(next)
+            }
+        }
+
+        // 2. Trivial block params (only when multi-block).
+        if nb > 1u64 && simplify_params(mut f, mut s) {
+            round_changed = true
+        }
+
+        // 3. Apply forwarding if anything changed.
+        if round_changed {
+            apply_forwarding(mut f, s.fwd.view_of())
+        }
+
+        // 4. Branch / terminator folding.
+        if nb > 1u64 && simplify_terminators(mut f, mut s) {
+            round_changed = true
+            s.cfg_dirty = true
+            s.cfg.compute(f)
+        }
+
+        // 5. Dead code elimination.
+        // Removing dead pure instructions creates no new fold/CSE opportunities, so do NOT
+        // force another full simplify+CSE+dom round when ONLY DCE fired!
+        let expr_changed = round_changed
+        let dead = run_dce(mut f, s.cfg, mut s.stats)
+        if dead > 0u32 {
+            s.changed = true
+        }
+
+        if expr_changed {
+            s.changed = true
+        } else {
+            break
+        }
+    }
+    s.stats
+}

@@ -1,0 +1,427 @@
+namespace lift
+
+test "decode reg mappings" {
+    let rax = decode_reg(core.XREG_GPR64 + 0u8)
+    assert rax.valid && rax.root == core.RREG_RAX && rax.lo == 0u8 && rax.bits == 64u16
+    let eax = decode_reg(core.XREG_GPR32 + 0u8)
+    assert eax.valid && eax.root == core.RREG_RAX && eax.lo == 0u8 && eax.bits == 32u16
+    let ah = decode_reg(core.XREG_GPR8H + 0u8)
+    assert ah.valid && ah.root == core.RREG_RAX && ah.lo == 8u8 && ah.bits == 8u16
+    let r15b = decode_reg(core.XREG_GPR8L + 15u8)
+    assert r15b.valid && r15b.root == core.RREG_R15 && r15b.lo == 0u8 && r15b.bits == 8u16
+    let xmm3 = decode_reg(core.XREG_XMM + 3u8)
+    assert xmm3.valid && xmm3.root == core.RREG_XMM0 + 3u32 && xmm3.bits == 128u16
+    let fs = decode_reg(core.XREG_SEG + 4u8)
+    assert fs.valid && fs.root == core.RREG_FS_BASE
+    assert !decode_reg(core.XREG_NONE).valid
+}
+
+test "lift decoded add eax edi ret directly to SSA" {
+    // 89 f8       mov eax, edi
+    // 01 f0       add eax, esi
+    // c3          ret
+    let code: [u8; 5] = [0x89u8, 0xf8u8, 0x01u8, 0xf0u8, 0xc3u8]
+    let g = core.FuncGraph.new()
+    g.entry = 0x1000u64
+    x86.decode_stream(code, 0x1000u64, mut g.insns)
+    assert g.insns.len() == 3u64
+    g.blocks.push(core.FgBlockData {
+        start: 0x1000u64,
+        end: 0x1005u64,
+        end_kind: core.END_RETURN,
+        end_target: 0u64,
+        has_end_target: false,
+        edges: core.ListRef.empty(),
+        calls: core.ListRef.empty(),
+        insns: core.ListRef.new(0u32, 3u32),
+    })
+
+    let f = ir.Function.new()
+    let sc = LiftScratch.new()
+    let callees = CalleeMap.new()
+    let st = lift_graph(g, ir.ABI_SYSV, callees, mut f, mut sc)
+    assert f.form == ir.FORM_SSA
+    assert st.machine_insts == 3u32
+    assert st.unknown == 0u32
+    assert st.exact == 3u32
+    // Verify zero GetReg / SetReg emitted!
+    for i in 0u64..f.num_insts() {
+        assert f.inst_op[i] != ir.OP_GET_REG
+        assert f.inst_op[i] != ir.OP_SET_REG
+    }
+    // Last instruction must be OP_RETURN.
+    let term = f.blk_last[0]
+    assert term != core.NONE
+    assert f.inst_op[term.to_u64()] == ir.OP_RETURN
+}
+
+test "flag liveness fuses cmp and jcc with zero dead flags" {
+    // 48 39 f7    cmp rdi, rsi
+    // 7c 05       jl +5  (target 0x100a)
+    // 31 c0       xor eax, eax
+    // c3          ret
+    // b8 01 00 00 00  mov eax, 1
+    // c3          ret
+    let code: [u8; 14] = [
+        0x48u8, 0x39u8, 0xf7u8,
+        0x7cu8, 0x05u8,
+        0x31u8, 0xc0u8,
+        0xc3u8,
+        0xb8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0xc3u8,
+    ]
+    let g = core.FuncGraph.new()
+    g.entry = 0x1000u64
+    x86.decode_stream(code, 0x1000u64, mut g.insns)
+    assert g.insns.len() == 6u64
+    g.edges.push(core.FgEdge { kind: core.EDGE_COND_TAKEN, case_index: 0u32, target: 2u32 })
+    g.edges.push(core.FgEdge { kind: core.EDGE_COND_NOT_TAKEN, case_index: 0u32, target: 1u32 })
+    g.blocks.push(core.FgBlockData {
+        start: 0x1000u64, end: 0x1005u64, end_kind: core.END_COND_JUMP,
+        end_target: 0u64, has_end_target: false,
+        edges: core.ListRef.new(0u32, 2u32), calls: core.ListRef.empty(),
+        insns: core.ListRef.new(0u32, 2u32),
+    })
+    g.blocks.push(core.FgBlockData {
+        start: 0x1005u64, end: 0x1008u64, end_kind: core.END_RETURN,
+        end_target: 0u64, has_end_target: false,
+        edges: core.ListRef.empty(), calls: core.ListRef.empty(),
+        insns: core.ListRef.new(2u32, 2u32),
+    })
+    g.blocks.push(core.FgBlockData {
+        start: 0x1008u64, end: 0x100eu64, end_kind: core.END_RETURN,
+        end_target: 0u64, has_end_target: false,
+        edges: core.ListRef.empty(), calls: core.ListRef.empty(),
+        insns: core.ListRef.new(4u32, 2u32),
+    })
+
+    let f = ir.Function.new()
+    let sc = LiftScratch.new()
+    let callees = CalleeMap.new()
+    let st = lift_graph(g, ir.ABI_SYSV, callees, mut f, mut sc)
+    assert st.unknown == 0u32
+    // jl should be FUSED directly to cmp's operands!
+    assert (sc.flag_live[1] & LIVE_FUSED) != 0u8
+    // No status flags live after cmp because jl fused!
+    assert (sc.flag_live[0] & LIVE_ALL) == 0u8
+    // Verify we emitted an OP_ICMP with ICC_SLT (6) directly!
+    let found_slt = false
+    for i in 0u64..f.num_insts() {
+        if f.inst_op[i] == ir.OP_ICMP && ir.sub_kind(f.inst_sub[i]) == ir.ICC_SLT {
+            found_slt = true
+        }
+    }
+    assert found_slt
+}
+
+test "gvn folds constants and xor self to zero" {
+    let f = ir.Function.new()
+    let b = f.add_block(0x1000u64)
+    let gvn = GvnTable.new()
+    let r = f.push_inst(b, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RAX, 0x1000u64)
+    let z = emit_binary(mut f, mut gvn, b, ir.OP_XOR, ir.TY_I64, r, r, 0x1000u64)
+    assert f.inst_op[z.to_u64()] == ir.OP_CONST
+    assert f.const_u64(z) == 0u64
+    let c1 = emit_const(mut f, mut gvn, b, ir.TY_I64, 7u64, 0x1000u64)
+    let c2 = emit_const(mut f, mut gvn, b, ir.TY_I64, 35u64, 0x1000u64)
+    let s = emit_binary(mut f, mut gvn, b, ir.OP_ADD, ir.TY_I64, c1, c2, 0x1000u64)
+    assert f.inst_op[s.to_u64()] == ir.OP_CONST
+    assert f.const_u64(s) == 42u64
+}
+
+test "callee summary narrows call clobbers and propagates noreturn" {
+    // e8 00 10 00 00   call +0x1000 (target 0x2005)
+    // c3               ret
+    let code: [u8; 6] = [0xe8u8, 0x00u8, 0x10u8, 0x00u8, 0x00u8, 0xc3u8]
+    let g = core.FuncGraph.new()
+    g.entry = 0x1000u64
+    x86.decode_stream(code, 0x1000u64, mut g.insns)
+    assert g.insns.len() == 2u64
+    g.blocks.push(core.FgBlockData {
+        start: 0x1000u64, end: 0x1006u64, end_kind: core.END_RETURN,
+        end_target: 0u64, has_end_target: false,
+        edges: core.ListRef.empty(), calls: core.ListRef.empty(),
+        insns: core.ListRef.new(0u32, 2u32),
+    })
+
+    let callees = CalleeMap.new()
+    let nr = ir.Summary.unknown(ir.ABI_SYSV)
+    nr.known = true
+    nr.noreturn = true
+    nr.reads = core.RegSet.single(core.RREG_RDI)
+    nr.writes = core.RegSet.empty()
+    nr.clobbers = status_flag_set()
+    callees.insert(0x2005u64, nr)
+
+    let f = ir.Function.new()
+    let sc = LiftScratch.new()
+    let st = lift_graph(g, ir.ABI_SYSV, callees, mut f, mut sc)
+    assert st.exact == 1u32
+    // Because callee is noreturn, block terminates with OP_UNREACHABLE instead of falling through to ret!
+    let term = f.blk_last[0]
+    assert f.inst_op[term.to_u64()] == ir.OP_UNREACHABLE
+    assert f.site_noreturn[0]
+    assert f.site_writes[0].is_empty()
+}
+
+test "unknown insn emits bounded OP_UNKNOWN without inventing semantics" {
+    let g = core.FuncGraph.new()
+    g.entry = 0x4000u64
+    let ins = core.Insn.invalid(0x4000u64)
+    ins.flow = core.FLOW_NEXT
+    ins.op = 0u16
+    ins.reg_reads = 1u64 << core.RREG_RCX.to_u64()
+    ins.reg_writes = 1u64 << core.RREG_RAX.to_u64()
+    g.insns.push(ins)
+    g.blocks.push(core.FgBlockData {
+        start: 0x4000u64, end: 0x4001u64, end_kind: core.END_TRAP,
+        end_target: 0u64, has_end_target: false,
+        edges: core.ListRef.empty(), calls: core.ListRef.empty(),
+        insns: core.ListRef.new(0u32, 1u32),
+    })
+
+    let f = ir.Function.new()
+    let sc = LiftScratch.new()
+    let callees = CalleeMap.new()
+    let st = lift_graph(g, ir.ABI_SYSV, callees, mut f, mut sc)
+    assert st.unknown == 1u32
+    assert f.site_writes[0].has(core.RREG_RAX)
+    assert !f.site_writes[0].has(core.RREG_RBX)
+    assert f.site_reads[0].len == 1u32
+    assert f.site_reg_pool[0] == core.RREG_RCX.to_u16()
+}
+
+test "diamond merge wires matching edge arguments to OP_PARAM" {
+    // B0: cmp rdi, rsi; jl B2
+    // B1: mov eax, 1; jmp B3
+    // B2: mov eax, 2; (fallthrough B3)
+    // B3: ret
+    let code: [u8; 18] = [
+        0x48u8, 0x39u8, 0xf7u8,                   // 0: cmp rdi, rsi
+        0x7cu8, 0x07u8,                           // 3: jl B2 (0x100c)
+        0xb8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,   // 5: mov eax, 1
+        0xebu8, 0x05u8,                           // 10: jmp B3 (0x1011)
+        0xb8u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8,   // 12: mov eax, 2
+        0xc3u8,                                   // 17: ret
+    ]
+    let g = core.FuncGraph.new()
+    g.entry = 0x1000u64
+    x86.decode_stream(code, 0x1000u64, mut g.insns)
+    assert g.insns.len() == 6u64
+    g.edges.push(core.FgEdge { kind: core.EDGE_COND_TAKEN, case_index: 0u32, target: 2u32 })
+    g.edges.push(core.FgEdge { kind: core.EDGE_COND_NOT_TAKEN, case_index: 0u32, target: 1u32 })
+    g.edges.push(core.FgEdge { kind: core.EDGE_JUMP, case_index: 0u32, target: 3u32 })
+    g.edges.push(core.FgEdge { kind: core.EDGE_FALLTHROUGH, case_index: 0u32, target: 3u32 })
+    g.blocks.push(core.FgBlockData {
+        start: 0x1000u64, end: 0x1005u64, end_kind: core.END_COND_JUMP,
+        end_target: 0u64, has_end_target: false,
+        edges: core.ListRef.new(0u32, 2u32), calls: core.ListRef.empty(),
+        insns: core.ListRef.new(0u32, 2u32),
+    })
+    g.blocks.push(core.FgBlockData {
+        start: 0x1005u64, end: 0x100cu64, end_kind: core.END_JUMP,
+        end_target: 0u64, has_end_target: false,
+        edges: core.ListRef.new(2u32, 1u32), calls: core.ListRef.empty(),
+        insns: core.ListRef.new(2u32, 2u32),
+    })
+    g.blocks.push(core.FgBlockData {
+        start: 0x100cu64, end: 0x1011u64, end_kind: core.END_FALLTHROUGH,
+        end_target: 0u64, has_end_target: false,
+        edges: core.ListRef.new(3u32, 1u32), calls: core.ListRef.empty(),
+        insns: core.ListRef.new(4u32, 1u32),
+    })
+    g.blocks.push(core.FgBlockData {
+        start: 0x1011u64, end: 0x1012u64, end_kind: core.END_RETURN,
+        end_target: 0u64, has_end_target: false,
+        edges: core.ListRef.empty(), calls: core.ListRef.empty(),
+        insns: core.ListRef.new(5u32, 1u32),
+    })
+
+    let f = ir.Function.new()
+    let sc = LiftScratch.new()
+    let callees = CalleeMap.new()
+    let _st = lift_graph(g, ir.ABI_SYSV, callees, mut f, mut sc)
+    let nparams = f.blk_params[3]
+    assert nparams >= 1u32
+    // Both predecessor edges targeting B3 MUST have exactly nparams arguments!
+    let matched_edges: u32 = 0u32
+    for e in 0u64..f.num_edges() {
+        if f.edge_target[e] == 3u32 {
+            assert f.edge_arg_len[e] == nparams
+            matched_edges = matched_edges + 1u32
+        }
+    }
+    assert matched_edges == 2u32
+}
+
+test "switch jump table emits OP_SWITCH with default block" {
+    // mov eax, [rcx + rdi*4]; jmp rax
+    let code: [u8; 5] = [0x8bu8, 0x04u8, 0xbdu8, 0x00u8, 0x20u8]
+    // Use real valid 6-byte sequence: 8b 04 b9 (mov eax, [rcx+rdi*4]), ff e0 (jmp rax), c3 (ret)
+    let code2: [u8; 6] = [0x8bu8, 0x04u8, 0xb9u8, 0xffu8, 0xe0u8, 0xc3u8]
+    let _ = code
+    let g = core.FuncGraph.new()
+    g.entry = 0x1000u64
+    x86.decode_stream(code2, 0x1000u64, mut g.insns)
+    assert g.insns.len() == 3u64
+    g.tables.push(core.JumpTable {
+        table_va: 0x2000u64,
+        entry: core.EntryEncoding.relative(4u8, 0x2000u64),
+        load_va: 0x1000u64,
+        bound_proven: true,
+        targets: core.ListRef.empty(),
+    })
+    g.edges.push(core.FgEdge { kind: core.EDGE_SWITCH_CASE, case_index: 0u32, target: 1u32 })
+    g.edges.push(core.FgEdge { kind: core.EDGE_SWITCH_CASE, case_index: 1u32, target: 1u32 })
+    g.blocks.push(core.FgBlockData {
+        start: 0x1000u64, end: 0x1005u64, end_kind: core.END_SWITCH,
+        end_target: 0u64, has_end_target: true,
+        edges: core.ListRef.new(0u32, 2u32), calls: core.ListRef.empty(),
+        insns: core.ListRef.new(0u32, 2u32),
+    })
+    g.blocks.push(core.FgBlockData {
+        start: 0x1005u64, end: 0x1006u64, end_kind: core.END_RETURN,
+        end_target: 0u64, has_end_target: false,
+        edges: core.ListRef.empty(), calls: core.ListRef.empty(),
+        insns: core.ListRef.new(2u32, 1u32),
+    })
+
+    let f = ir.Function.new()
+    let sc = LiftScratch.new()
+    let callees = CalleeMap.new()
+    let st = lift_graph(g, ir.ABI_SYSV, callees, mut f, mut sc)
+    assert st.unknown == 0u32
+    let sw = f.blk_last[0]
+    assert f.inst_op[sw.to_u64()] == ir.OP_SWITCH
+    assert f.inst_c[sw.to_u64()] == 3u32 // 2 cases + 1 default
+    // Synthetic default block (id 2) is OP_UNREACHABLE since bound_proven=true.
+    let def_blk = f.edge_target[(f.inst_b[sw.to_u64()] + 2u32).to_u64()]
+    assert f.inst_op[f.blk_last[def_blk.to_u64()].to_u64()] == ir.OP_UNREACHABLE
+}
+
+test "conditional tail call emits branch to tail call block" {
+    // 48 85 ff   test rdi, rdi
+    // 74 05      je +5 (target 0x100a)
+    // c3         ret
+    let code: [u8; 6] = [0x48u8, 0x85u8, 0xffu8, 0x74u8, 0x05u8, 0xc3u8]
+    let g = core.FuncGraph.new()
+    g.entry = 0x1000u64
+    x86.decode_stream(code, 0x1000u64, mut g.insns)
+    assert g.insns.len() == 3u64
+    g.edges.push(core.FgEdge { kind: core.EDGE_COND_NOT_TAKEN, case_index: 0u32, target: 1u32 })
+    g.blocks.push(core.FgBlockData {
+        start: 0x1000u64, end: 0x1005u64, end_kind: core.END_COND_TAIL_CALL,
+        end_target: 0x2000u64, has_end_target: true,
+        edges: core.ListRef.new(0u32, 1u32), calls: core.ListRef.empty(),
+        insns: core.ListRef.new(0u32, 2u32),
+    })
+    g.blocks.push(core.FgBlockData {
+        start: 0x1005u64, end: 0x1006u64, end_kind: core.END_RETURN,
+        end_target: 0u64, has_end_target: false,
+        edges: core.ListRef.empty(), calls: core.ListRef.empty(),
+        insns: core.ListRef.new(2u32, 1u32),
+    })
+
+    let f = ir.Function.new()
+    let sc = LiftScratch.new()
+    let callees = CalleeMap.new()
+    let st = lift_graph(g, ir.ABI_SYSV, callees, mut f, mut sc)
+    assert st.unknown == 0u32
+    let br = f.blk_last[0]
+    assert f.inst_op[br.to_u64()] == ir.OP_BRANCH
+    let taken_blk = f.edge_target[f.inst_b[br.to_u64()].to_u64()]
+    assert f.inst_op[f.blk_last[taken_blk.to_u64()].to_u64()] == ir.OP_TAIL_CALL
+}
+
+test "list_sum loop wires both entry and back-edge args cleanly" {
+    // 31 c0          xor eax, eax
+    // 48 85 ff       test rdi, rdi
+    // 74 19          je B4 (ret)
+    // 66 0f 1f 84 00 00 00 00 00  nop
+    // 03 07          add eax, [rdi]
+    // 48 8b 7f 08    mov rdi, [rdi+8]
+    // 48 85 ff       test rdi, rdi
+    // 75 f5          jne B2
+    // c3             ret
+    // c3             ret
+    let code: [u8; 29] = [
+        0x31u8, 0xc0u8, 0x48u8, 0x85u8, 0xffu8, 0x74u8, 0x19u8,
+        0x66u8, 0x0fu8, 0x1fu8, 0x84u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x03u8, 0x07u8, 0x48u8, 0x8bu8, 0x7fu8, 0x08u8, 0x48u8, 0x85u8, 0xffu8, 0x75u8, 0xf5u8,
+        0xc3u8, 0xc3u8,
+    ]
+    let g = core.FuncGraph.new()
+    g.entry = 0x400650u64
+    x86.decode_stream(code, 0x400650u64, mut g.insns)
+    assert g.insns.len() == 10u64
+    g.edges.push(core.FgEdge { kind: core.EDGE_COND_TAKEN, case_index: 0u32, target: 4u32 })
+    g.edges.push(core.FgEdge { kind: core.EDGE_COND_NOT_TAKEN, case_index: 0u32, target: 1u32 })
+    g.edges.push(core.FgEdge { kind: core.EDGE_FALLTHROUGH, case_index: 0u32, target: 2u32 })
+    g.edges.push(core.FgEdge { kind: core.EDGE_COND_TAKEN, case_index: 0u32, target: 2u32 })
+    g.edges.push(core.FgEdge { kind: core.EDGE_COND_NOT_TAKEN, case_index: 0u32, target: 3u32 })
+    g.blocks.push(core.FgBlockData {
+        start: 0x400650u64, end: 0x400657u64, end_kind: core.END_COND_JUMP,
+        end_target: 0u64, has_end_target: false,
+        edges: core.ListRef.new(0u32, 2u32), calls: core.ListRef.empty(),
+        insns: core.ListRef.new(0u32, 3u32),
+    })
+    g.blocks.push(core.FgBlockData {
+        start: 0x400657u64, end: 0x400660u64, end_kind: core.END_FALLTHROUGH,
+        end_target: 0u64, has_end_target: false,
+        edges: core.ListRef.new(2u32, 1u32), calls: core.ListRef.empty(),
+        insns: core.ListRef.new(3u32, 1u32),
+    })
+    g.blocks.push(core.FgBlockData {
+        start: 0x400660u64, end: 0x40066bu64, end_kind: core.END_COND_JUMP,
+        end_target: 0u64, has_end_target: false,
+        edges: core.ListRef.new(3u32, 2u32), calls: core.ListRef.empty(),
+        insns: core.ListRef.new(4u32, 4u32),
+    })
+    g.blocks.push(core.FgBlockData {
+        start: 0x40066bu64, end: 0x40066cu64, end_kind: core.END_RETURN,
+        end_target: 0u64, has_end_target: false,
+        edges: core.ListRef.empty(), calls: core.ListRef.empty(),
+        insns: core.ListRef.new(8u32, 1u32),
+    })
+    g.blocks.push(core.FgBlockData {
+        start: 0x400670u64, end: 0x400671u64, end_kind: core.END_RETURN,
+        end_target: 0u64, has_end_target: false,
+        edges: core.ListRef.empty(), calls: core.ListRef.empty(),
+        insns: core.ListRef.new(9u32, 1u32),
+    })
+
+    let f = ir.Function.new()
+    let sc = LiftScratch.new()
+    let callees = CalleeMap.new()
+    let st = lift_graph(g, ir.ABI_SYSV, callees, mut f, mut sc)
+    assert st.unknown == 0u32
+    let nparams = f.blk_params[2]
+    assert nparams == 2u32
+    // Both B1->B2 (edge 2) and back-edge B2->B2 (edge 3) MUST carry exactly nparams args!
+    let back_edge = core.NONE
+    let entry_edge = core.NONE
+    for e in 0u64..f.num_edges() {
+        if f.edge_target[e] == 2u32 {
+            assert f.edge_arg_len[e] == nparams
+            if e == 3u64 { back_edge = e.to_u32() } else { entry_edge = e.to_u32() }
+        }
+    }
+    assert back_edge != core.NONE && entry_edge != core.NONE
+    let be_s = f.edge_arg_start[back_edge.to_u64()].to_u64()
+    let ee_s = f.edge_arg_start[entry_edge.to_u64()].to_u64()
+    // Count back-edge args that are OP_LOAD (next ptr) and OP_ZEXT (sum).
+    let has_load = false
+    let has_zext = false
+    for k in 0u64..nparams.to_u64() {
+        let bv = f.pool[be_s + k]
+        let ev = f.pool[ee_s + k]
+        if f.inst_op[bv.to_u64()] == ir.OP_LOAD && f.inst_op[ev.to_u64()] == ir.OP_ENTRY_REG {
+            has_load = true
+        }
+        if f.inst_op[bv.to_u64()] == ir.OP_ZEXT && f.inst_op[ev.to_u64()] == ir.OP_CONST && f.const_u64(ev) == 0u64 {
+            has_zext = true
+        }
+    }
+    assert has_load
+    assert has_zext
+}

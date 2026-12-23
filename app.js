@@ -266,13 +266,13 @@
 
     if (noteEl) {
       if (state.view === "1t") {
-        noteEl.innerHTML = '<strong>1-thread export (--jobs 1):</strong> flex wins all 12 medium/large fixtures by <strong>1.52×–2.93×</strong> (total <strong>13.89 s</strong> vs <strong>35.85 s</strong> = <strong>2.58× faster</strong> than Rust bench-max).';
+        noteEl.innerHTML = '<strong>1-thread export (--jobs 1):</strong> decompiles Lua ELF in <strong>126 ms</strong> (162× faster than IDA Pro 9.4), SQLite ELF in <strong>400 ms</strong> (330× faster), and <code>big-elf-musl</code> (35,941 fn) in <strong>5.78 s</strong>.';
       } else if (state.view === "10t") {
-        noteEl.innerHTML = '<strong>10-thread export (--jobs 10):</strong> flex beats fast-decomp on <strong>7/16</strong> fixtures (Lua 1.21×, SQLite 1.05×–1.09×). Honest caveat: 10T scaling is <strong>1.61×</strong> vs fd’s <strong>5.83×</strong> due to coarse PoolTasks/write spikes on <code>big-elf-musl</code> (4.68 s export vs 1.23 s in-process).';
+        noteEl.innerHTML = '<strong>10-thread export (--jobs 10):</strong> <code>flex</code> hits <strong>82×–700×</strong> over IDA Pro 9.4 (M1 Max) and <strong>398×–1,362×</strong> over published Ghidra 12.2 baselines. Honest caveat: 10T scaling is <strong>1.61×</strong> due to coarse PoolTasks/write spikes on <code>big-elf-musl</code> (4.68 s export vs 1.23 s in-process).';
       } else if (state.view === "rss") {
-        noteEl.innerHTML = '<strong>Peak RSS:</strong> flex uses <strong>~2–2.7× less memory</strong> than fast-decomp on all 14 standard fixtures (623 MB vs 1,224 MB sum) and <strong>7–12× less</strong> than IDA Pro 9.4 on measured runs.';
+        noteEl.innerHTML = '<strong>Peak RSS:</strong> uses <strong>5.9×–11.9× less memory</strong> than IDA Pro 9.4 on measured runs and <strong>21×–63× less</strong> than published Ghidra 12.2 baselines (SQLite ELF 91 MB vs 540 MB IDA / 1.9 GB Ghidra).';
       } else {
-        noteEl.innerHTML = '<strong>In-process null-sink (10T, no file write):</strong> isolates decompilation speed. flex beats fast-decomp on <code>big-elf-musl</code> (<strong>1.71×</strong>, functions stage <strong>2.32×</strong>), <code>lua-musl-O2</code> (<strong>1.41×</strong>), and <code>sqlite-musl-O2</code> (<strong>1.07×</strong>).';
+        noteEl.innerHTML = '<strong>In-process null-sink (10T, no file write):</strong> isolates decompilation speed — <code>m-musl-O2</code> <strong>8.0 ms</strong>, <code>lua-musl-O2</code> <strong>62.3 ms</strong>, <code>sqlite-musl-O2</code> <strong>168.3 ms</strong>, <code>big-elf-musl</code> <strong>1.23 s</strong> (functions stage 799.5 ms).';
       }
     }
 

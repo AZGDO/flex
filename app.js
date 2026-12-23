@@ -10,8 +10,8 @@
     view: "1t",          // 1t | 10t | rss | inproc
     filter: "all",       // all | sqlite | lua | big
     scale: "log",        // log | linear
-    showExternal: true,  // show IDA Pro 9.4 (measured M1 Max) & Ghidra 12.2 (published Linux VM)
-    sortCol: "fd",
+    showFd: false,       // fast-decomp comparison hidden by default
+    sortCol: "flex",
     sortDir: "desc",
     customExternal: null,
   };
@@ -146,36 +146,28 @@
   function getActiveRows() {
     const src = state.view === "inproc" ? DATA.inproc : DATA.exports;
     let rows = src.filter(matchesFilter).map((r) => {
-      let flexVal, fdVal, idaVal = null, ghidraVal = null, isMemory = false;
+      let flexVal, fdVal = null, idaVal = null, ghidraVal = null, isMemory = false;
       if (state.view === "1t") {
         flexVal = r.flex_1t_ms;
-        fdVal = r.fd_1t_ms;
-        if (state.showExternal) {
-          idaVal = r.ida_wall_ms ?? null;
-          ghidraVal = r.ghidra_pub_ms ?? null;
-        }
+        if (state.showFd) fdVal = r.fd_1t_ms;
+        idaVal = r.ida_wall_ms ?? null;
+        ghidraVal = r.ghidra_pub_ms ?? null;
       } else if (state.view === "10t") {
         flexVal = r.flex_10t_ms;
-        fdVal = r.fd_10t_ms;
-        if (state.showExternal) {
-          idaVal = r.ida_wall_ms ?? null;
-          ghidraVal = r.ghidra_pub_ms ?? null;
-        }
+        if (state.showFd) fdVal = r.fd_10t_ms;
+        idaVal = r.ida_wall_ms ?? null;
+        ghidraVal = r.ghidra_pub_ms ?? null;
       } else if (state.view === "rss") {
         flexVal = r.flex_rss_mb;
-        fdVal = r.fd_rss_mb;
+        if (state.showFd) fdVal = r.fd_rss_mb;
         isMemory = true;
-        if (state.showExternal) {
-          idaVal = r.ida_rss_mb ?? null;
-          ghidraVal = r.ghidra_pub_rss_mb ?? null;
-        }
+        idaVal = r.ida_rss_mb ?? null;
+        ghidraVal = r.ghidra_pub_rss_mb ?? null;
       } else {
         flexVal = r.flex_total_10t_ms;
-        fdVal = r.fd_total_10t_ms;
-        if (state.showExternal) {
-          idaVal = r.ida_wall_ms ?? null;
-          ghidraVal = r.ghidra_pub_ms ?? null;
-        }
+        if (state.showFd) fdVal = r.fd_total_10t_ms;
+        idaVal = r.ida_wall_ms ?? null;
+        ghidraVal = r.ghidra_pub_ms ?? null;
       }
 
       if (state.customExternal && state.customExternal[r.name]) {
@@ -186,13 +178,18 @@
         if (isMemory && typeof ce.ghidra_rss_mb === "number") ghidraVal = ce.ghidra_rss_mb;
       }
 
+      const refVal = idaVal ?? ghidraVal ?? fdVal;
+      const refKind = idaVal != null ? "IDA" : (ghidraVal != null ? "Ghidra*" : (fdVal != null ? "fd" : null));
+
       return {
         ...r,
         flexVal,
         fdVal,
         idaVal,
         ghidraVal,
-        ratio: flexVal > 0 ? fdVal / flexVal : 0,
+        refVal,
+        refKind,
+        ratio: flexVal > 0 && fdVal != null ? fdVal / flexVal : 0,
         isMemory,
       };
     });
@@ -207,7 +204,7 @@
         case "ida": av = a.idaVal ?? -1; bv = b.idaVal ?? -1; break;
         case "ghidra": av = a.ghidraVal ?? -1; bv = b.ghidraVal ?? -1; break;
         case "ratio": av = a.ratio; bv = b.ratio; break;
-        default: av = a.fdVal ?? -1; bv = b.fdVal ?? -1;
+        default: av = a.flexVal ?? -1; bv = b.flexVal ?? -1;
       }
       if (av < bv) return state.sortDir === "asc" ? -1 : 1;
       if (av > bv) return state.sortDir === "asc" ? 1 : -1;
@@ -252,11 +249,14 @@
       scaleBtn.setAttribute("aria-pressed", String(state.scale === "log"));
       scaleBtn.textContent = state.scale === "log" ? "Scale: Log" : "Scale: Linear";
     }
-    const extBtn = document.getElementById("ext-toggle");
-    if (extBtn) {
-      extBtn.setAttribute("aria-pressed", String(state.showExternal));
-      extBtn.textContent = state.showExternal ? "IDA + Ghidra: Shown" : "IDA + Ghidra: Hidden";
+    const fdBtn = document.getElementById("fd-toggle");
+    if (fdBtn) {
+      fdBtn.setAttribute("aria-pressed", String(state.showFd));
+      fdBtn.textContent = state.showFd ? "fast-decomp: Shown" : "fast-decomp: Hidden";
     }
+    document.querySelectorAll(".fd-only").forEach((el) => {
+      el.hidden = !state.showFd;
+    });
 
     const isMemory = state.view === "rss";
     const fmt = isMemory ? fmtRss : fmtTime;
@@ -306,14 +306,28 @@
     };
 
     chartEl.innerHTML = rows.map((r) => {
-      const ratioClass = r.ratio >= 1.0 ? "ratio-win" : (r.ratio >= 0.85 ? "ratio-mid" : "ratio-slow");
-      const ratioText = isMemory
-        ? (r.fdVal && r.flexVal ? (r.fdVal / r.flexVal).toFixed(2) + "× less" : "—")
-        : fmtSpeedup(r.fdVal, r.flexVal);
+      let ratioClass = "ratio-mid";
+      let ratioText = "—";
+      if (state.showFd && r.fdVal != null) {
+        ratioClass = r.ratio >= 1.0 ? "ratio-win" : (r.ratio >= 0.85 ? "ratio-mid" : "ratio-slow");
+        ratioText = isMemory
+          ? (r.fdVal / r.flexVal).toFixed(2) + "× less"
+          : fmtSpeedup(r.fdVal, r.flexVal) + " fd";
+      } else if (r.idaVal != null) {
+        ratioClass = "ratio-win";
+        ratioText = isMemory
+          ? (r.idaVal / r.flexVal).toFixed(1) + "× less"
+          : fmtSpeedup(r.idaVal, r.flexVal) + " IDA";
+      } else if (r.ghidraVal != null) {
+        ratioClass = "ratio-win";
+        ratioText = isMemory
+          ? (r.ghidraVal / r.flexVal).toFixed(0) + "× less"
+          : fmtSpeedup(r.ghidraVal, r.flexVal) + " Gh*";
+      }
       const subParts = [];
       if (r.funcs) subParts.push(r.funcs.toLocaleString() + " fn");
       if (r.fmt) subParts.push(r.fmt);
-      const idaNote = r.idaVal ? ` · IDA ${fmtSpeedup(r.idaVal, r.flexVal)}` : "";
+      const idaNote = state.showFd && r.idaVal ? ` · IDA ${fmtSpeedup(r.idaVal, r.flexVal)}` : "";
       return `<div class="chart-row">
         <div class="chart-fixture">
           <div class="chart-fixture-name">${escapeHtml(r.name)}</div>
@@ -321,9 +335,9 @@
         </div>
         <div class="bar-stack">
           ${barHtml("flex", r.flexVal, "flex")}
-          ${barHtml("fd", r.fdVal, "fast-decomp")}
           ${barHtml("ida", r.idaVal, "IDA Pro 9.4 (M1 Max)")}
           ${barHtml("ghidra", r.ghidraVal, "Ghidra 12.2 (Linux 6c ref)")}
+          ${state.showFd ? barHtml("fd", r.fdVal, "fast-decomp") : ""}
         </div>
         <div class="chart-ratio ${ratioClass}">${escapeHtml(ratioText)}</div>
       </div>`;
@@ -333,12 +347,14 @@
       const ratioClass = r.ratio >= 1.0 ? "ratio-win" : (r.ratio >= 0.85 ? "ratio-mid" : "ratio-slow");
       const idaCell = r.idaVal != null ? `${fmt(r.idaVal)} <span style="color:var(--ink-muted)">(${fmtSpeedup(r.idaVal, r.flexVal)})</span>` : "—";
       const ghidraCell = r.ghidraVal != null ? `${fmt(r.ghidraVal)} <span style="color:var(--ink-muted)">(${fmtSpeedup(r.ghidraVal, r.flexVal)})</span>` : "—";
+      const fdCols = state.showFd
+        ? `<td class="num">${escapeHtml(fmt(r.fdVal))}</td><td class="num ${ratioClass}">${escapeHtml(fmtSpeedup(r.fdVal, r.flexVal))}</td>`
+        : "";
       return `<tr>
         <td class="name-cell">${escapeHtml(r.name)}</td>
         <td class="num">${r.funcs ? r.funcs.toLocaleString() : "—"}</td>
         <td class="num" style="color:var(--ink-primary);font-weight:500">${escapeHtml(fmt(r.flexVal))}</td>
-        <td class="num">${escapeHtml(fmt(r.fdVal))}</td>
-        <td class="num ${ratioClass}">${escapeHtml(fmtSpeedup(r.fdVal, r.flexVal))}</td>
+        ${fdCols}
         <td class="num">${idaCell}</td>
         <td class="num">${ghidraCell}</td>
       </tr>`;
@@ -368,10 +384,13 @@
       renderBench();
     });
   }
-  const extBtn = document.getElementById("ext-toggle");
-  if (extBtn) {
-    extBtn.addEventListener("click", () => {
-      state.showExternal = !state.showExternal;
+  const fdBtn = document.getElementById("fd-toggle");
+  if (fdBtn) {
+    fdBtn.addEventListener("click", () => {
+      state.showFd = !state.showFd;
+      if (!state.showFd && (state.sortCol === "fd" || state.sortCol === "ratio")) {
+        state.sortCol = "flex";
+      }
       renderBench();
     });
   }
@@ -417,7 +436,6 @@
           throw new Error('Expected object keyed by fixture name, e.g. {"sqlite-musl-O2": {"ida_ms": 42000}}');
         }
         state.customExternal = parsed;
-        state.showExternal = true;
         renderBench();
       } catch (err) {
         jsonError.textContent = "Invalid JSON: " + err.message;

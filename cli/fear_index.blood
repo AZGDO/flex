@@ -1,0 +1,446 @@
+namespace cli
+
+// Fear Mode bottom-up refactoring queue (`fear_index.tsv`) and `.rodata` string
+// cross-reference index (`fear_strings.tsv`).
+//
+// Ordering invariant for `fear_index.tsv`:
+//   strictly ascending by (wave, va, func_id) — wave 0 leaves first, callers higher.
+
+// Per-function statistics recorded during Fear Mode emission.
+// Populated from emitter stats (zero coupling if emitter adds extra fields).
+@derive(Copy, Eq)
+pub struct FearFuncMeta {
+    pub unknowns: u32,
+    pub indirects: u32,
+    pub string_refs: u32,
+    pub traps: u32,
+    pub calls: u32,
+    pub lines: u32,
+}
+
+pub fn FearFuncMeta.zero() -> FearFuncMeta {
+    FearFuncMeta {
+        unknowns: 0u32,
+        indirects: 0u32,
+        string_refs: 0u32,
+        traps: 0u32,
+        calls: 0u32,
+        lines: 0u32,
+    }
+}
+
+// One (string_va -> func_id) reference pair for building `fear_strings.tsv`.
+@derive(Copy, Eq)
+pub struct FearStringRef {
+    pub str_va: u64,
+    pub func_id: u32,
+}
+
+pub const FEAR_INDEX_HEADER: str = "wave\tscc_id\tmodule\tva\tname\tblood_name\tsize\tinsns\tcallers\tcallees\tunknowns\tindirects\tstring_refs\tflags\n"
+pub const FEAR_STRINGS_HEADER: str = "va\tlen\tref_count\tmodules\tfuncs\tpreview\n"
+
+// Writes bytes sanitized for a single TSV cell (replaces \t, \r, \n with '_').
+fn push_tsv_safe(mut out: std.bytes.Bytes, bytes: [u8]) {
+    for b in bytes {
+        if b == 9u8 || b == 10u8 || b == 13u8 {
+            out.push_byte(95u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+// Writes an escaped single-line preview suitable for TSV (truncated at max_chars).
+fn push_string_preview(mut out: std.bytes.Bytes, bytes: [u8], max_chars: u64) {
+    let n = bytes.len()
+    let lim = if n < max_chars { n } else { max_chars }
+    for i in 0u64..lim {
+        let b = bytes[i]
+        if b == 92u8 { // '\\'
+            out.push_str("\\\\")
+        } else if b == 34u8 { // '"'
+            out.push_str("\\\"")
+        } else if b == 10u8 { // '\n'
+            out.push_str("\\n")
+        } else if b == 13u8 { // '\r'
+            out.push_str("\\r")
+        } else if b == 9u8 { // '\t'
+            out.push_str("\\t")
+        } else if b >= 32u8 && b < 127u8 {
+            out.push_byte(b)
+        } else {
+            out.push_str("\\x")
+            core.push_hex_byte(mut out, b)
+        }
+    }
+    if n > max_chars {
+        out.push_str("...")
+    }
+}
+
+// Stable merge sort for `Vec<u32>` function ids by `(wave ASC, rva ASC, id ASC)`.
+fn sort_funcs_wave_va(nf: u64, wave_of: [u32], rva_of: [u32]) -> Vec<u32> {
+    let ids = Vec.with_capacity<u32>(nf)
+    for fi in 0u64..nf {
+        ids.push(fi.to_u32())
+    }
+    merge_sort_by_2keys(move ids, wave_of, rva_of)
+}
+
+// Emits deterministic `fear_index.tsv` ordered strictly by (wave ASC, va ASC).
+// If `meta` is empty or shorter than `num_functions`, missing entries default to zeros.
+pub fn emit_fear_index_tsv(
+    prog: discover.Program,
+    plan: ClusterPlan,
+    bnames: BloodNameMap,
+    meta: [FearFuncMeta],
+    mut out: std.bytes.Bytes,
+) {
+    out.push_str(FEAR_INDEX_HEADER)
+    let nf = prog.num_functions()
+    if nf == 0u64 { return }
+
+    let rva_of = Vec.with_capacity<u32>(nf)
+    for fi in 0u64..nf {
+        rva_of.push(prog.funcs[fi].entry)
+    }
+    let ordered = sort_funcs_wave_va(nf, plan.wave_of.view_of(), rva_of.view_of())
+
+    let name_buf = std.bytes.Bytes.with_capacity(128u64)
+    let flag_buf = std.bytes.Bytes.with_capacity(64u64)
+    let has_callers = prog.caller_start.len() > nf
+    let has_callees = prog.callee_start.len() > nf
+
+    for fid in ordered {
+        let id = fid.to_u64()
+        let f = prog.funcs[id]
+        let va = prog.image_base + f.entry.to_u64()
+        let sz = prog.func_code_size(id)
+        let wv = plan.wave_of[id]
+        let scc_id = plan.scc_of[id]
+        let mod_idx = plan.mod_of[id]
+        let callers: u64 = if has_callers {
+            (prog.caller_start[id + 1u64] - prog.caller_start[id]).to_u64()
+        } else { 0u64 }
+        let callees: u64 = if has_callees {
+            (prog.callee_start[id + 1u64] - prog.callee_start[id]).to_u64()
+        } else { 0u64 }
+        let fm = if id < meta.len() { meta[id] } else { FearFuncMeta.zero() }
+
+        name_buf.clear()
+        push_func_name(prog, id, mut name_buf)
+        flag_buf.clear()
+        push_func_flags(prog, id, mut flag_buf)
+        let su = scc_id.to_u64()
+        if su < plan.scc_size.len() && plan.scc_size[su] > 1u32 {
+            if flag_buf.len() > 0u64 { flag_buf.push_byte(44u8) }
+            flag_buf.push_str("scc-cycle")
+        }
+
+        out.push_u64(wv.to_u64())
+        out.push_byte(9u8)
+        out.push_u64(scc_id.to_u64())
+        out.push_byte(9u8)
+        push_module_name(mod_idx, mut out)
+        out.push_byte(9u8)
+        core.push_hex_0x(mut out, va)
+        out.push_byte(9u8)
+        push_tsv_safe(mut out, name_buf.view_of())
+        out.push_byte(9u8)
+        bnames.push_name(id, mut out)
+        out.push_byte(9u8)
+        out.push_u64(sz)
+        out.push_byte(9u8)
+        out.push_u64(f.insns.to_u64())
+        out.push_byte(9u8)
+        out.push_u64(callers)
+        out.push_byte(9u8)
+        out.push_u64(callees)
+        out.push_byte(9u8)
+        out.push_u64(fm.unknowns.to_u64())
+        out.push_byte(9u8)
+        out.push_u64(fm.indirects.to_u64())
+        out.push_byte(9u8)
+        out.push_u64(fm.string_refs.to_u64())
+        out.push_byte(9u8)
+        out.push_bytes(flag_buf.view_of())
+        out.push_byte(10u8)
+    }
+}
+
+// Stable merge sort for FearStringRef by (str_va ASC, func_id ASC).
+fn sort_string_refs(refs: [FearStringRef]) -> Vec<FearStringRef> {
+    let n = refs.len()
+    let src = Vec.with_capacity<FearStringRef>(n)
+    for r in refs {
+        src.push(r)
+    }
+    if n <= 1u64 { return src }
+    let dst = Vec.with_capacity<FearStringRef>(n)
+    let z = FearStringRef { str_va: 0u64, func_id: 0u32 }
+    for _i in 0u64..n { dst.push(z) }
+    let width: u64 = 1u64
+    while width < n {
+        let i: u64 = 0u64
+        while i < n {
+            let mid = if i + width < n { i + width } else { n }
+            let end = if i + width * 2u64 < n { i + width * 2u64 } else { n }
+            let l = i
+            let r = mid
+            let k = i
+            while l < mid && r < end {
+                let a = src[l]
+                let b = src[r]
+                let take_left = if a.str_va != b.str_va {
+                    a.str_va < b.str_va
+                } else {
+                    a.func_id <= b.func_id
+                }
+                if take_left {
+                    dst[k] = a
+                    l = l + 1u64
+                } else {
+                    dst[k] = b
+                    r = r + 1u64
+                }
+                k = k + 1u64
+            }
+            while l < mid {
+                dst[k] = src[l]
+                l = l + 1u64
+                k = k + 1u64
+            }
+            while r < end {
+                dst[k] = src[r]
+                r = r + 1u64
+                k = k + 1u64
+            }
+            i = i + width * 2u64
+        }
+        let tmp = move src
+        src = move dst
+        dst = move tmp
+        width = width << 1u64
+    }
+    src
+}
+
+fn vec_contains_u32(v: [u32], x: u32) -> bool {
+    for item in v {
+        if item == x { return true }
+    }
+    false
+}
+
+// Emits deterministic `fear_strings.tsv` mapping `.rodata` string VAs to escaped previews,
+// unique referencing function counts, referencing modules, and sample function names.
+// `names` must be finalized (sorted by `va`). `refs` may be unsorted or contain duplicates.
+pub fn emit_fear_strings_tsv(
+    plan: ClusterPlan,
+    bnames: BloodNameMap,
+    names: emit.NameTable,
+    refs: [FearStringRef],
+    mut out: std.bytes.Bytes,
+) {
+    out.push_str(FEAR_STRINGS_HEADER)
+    let sorted_refs = sort_string_refs(refs)
+    let nrefs = sorted_refs.len()
+    let rcur: u64 = 0u64
+
+    let uniq_mods = Vec.with_capacity<u32>(16u64)
+    let uniq_funcs = Vec.with_capacity<u32>(16u64)
+    let max_list: u64 = 8u64
+
+    for e in names.entries {
+        if e.kind != emit.ADDR_STRING && e.kind != emit.ADDR_WIDE_STRING {
+            continue
+        }
+        while rcur < nrefs && sorted_refs[rcur].str_va < e.va {
+            rcur = rcur + 1u64
+        }
+        uniq_mods.clear()
+        uniq_funcs.clear()
+        let ref_count: u64 = 0u64
+        let prev_fid: u32 = core.NONE
+        let scan = rcur
+        while scan < nrefs && sorted_refs[scan].str_va == e.va {
+            let fid = sorted_refs[scan].func_id
+            scan = scan + 1u64
+            if fid == prev_fid { continue }
+            prev_fid = fid
+            let fu = fid.to_u64()
+            if fu >= plan.num_funcs { continue }
+            ref_count = ref_count + 1u64
+            let mi = plan.mod_of[fu]
+            if uniq_mods.len() <= max_list && !vec_contains_u32(uniq_mods.view_of(), mi) {
+                uniq_mods.push(mi)
+            }
+            if uniq_funcs.len() <= max_list {
+                uniq_funcs.push(fid)
+            }
+        }
+        rcur = scan
+
+        core.push_hex_0x(mut out, e.va)
+        out.push_byte(9u8)
+        out.push_u64(e.str_len.to_u64())
+        out.push_byte(9u8)
+        out.push_u64(ref_count)
+        out.push_byte(9u8)
+        if uniq_mods.len() == 0u64 {
+            out.push_byte(45u8) // '-'
+        } else {
+            let mshow = if uniq_mods.len() < max_list { uniq_mods.len() } else { max_list }
+            for j in 0u64..mshow {
+                if j > 0u64 { out.push_byte(44u8) }
+                push_module_name(uniq_mods[j], mut out)
+            }
+            if uniq_mods.len() > max_list {
+                out.push_str(",+...")
+            }
+        }
+        out.push_byte(9u8)
+        if uniq_funcs.len() == 0u64 {
+            out.push_byte(45u8) // '-'
+        } else {
+            let fshow = if uniq_funcs.len() < max_list { uniq_funcs.len() } else { max_list }
+            for j in 0u64..fshow {
+                if j > 0u64 { out.push_byte(44u8) }
+                bnames.push_name(uniq_funcs[j].to_u64(), mut out)
+            }
+            if ref_count > max_list {
+                out.push_str(",+")
+                out.push_u64(ref_count - max_list)
+            }
+        }
+        out.push_byte(9u8)
+        push_string_preview(mut out, names.bytes_of(e), 120u64)
+        out.push_byte(10u8)
+    }
+}
+
+// Emits `fear_types.blood` inside a Fear Mode workspace with recovered metadata:
+// - Demangled C++ / Rust / MSVC symbol mappings (`// f_name -> human_name`)
+// - DWARF v2-v5 structs/classes/unions (exact byte size & member offsets)
+// - DWARF subprograms (ranges & linkage names)
+// - Objective-C classes, ivars, properties, and protocols
+// All output is strictly valid `blood check`-clean Blood comments/code in `namespace fear_out`.
+pub fn emit_fear_types_blood(
+    img: image.Image,
+    prog: discover.Program,
+    bnames: BloodNameMap,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_str("namespace fear_out\n\n")
+    out.push_str("// Recovered metadata index for Fear Mode refactoring.\n\n")
+
+    // Demangled symbol map for C++ / Rust / MSVC mangled functions.
+    let dm_emitted: u64 = 0u64
+    let nf = prog.num_functions()
+    for id in 0u64..nf {
+        let nb = prog.func_name_bytes(id)
+        if nb.len() == 0u64 { continue }
+        let raw = std.text.from_utf8_slice(nb) ?? ""
+        if raw.len() == 0u64 { continue }
+        let dm = image.demangle(raw)
+        if dm != raw {
+            if dm_emitted == 0u64 {
+                out.push_str("// === Demangled Symbols ===\n")
+            }
+            out.push_str("// ")
+            bnames.push_name(id, mut out)
+            out.push_str(" -> ")
+            out.push_str(dm)
+            out.push_byte('\n')
+            dm_emitted += 1u64
+        }
+    }
+    if dm_emitted > 0u64 { out.push_byte('\n') }
+
+    // Objective-C classes, ivars, properties, and protocols (Mach-O).
+    if img.format() is .MachO {
+        let objc = image.parse_objc_metadata(img)
+        if objc.classes.len() > 0u64 || objc.protocols.len() > 0u64 {
+            out.push_str("// === Objective-C Metadata ===\n")
+            for p in objc.protocols {
+                out.push_str("// @protocol ")
+                out.push_str(p)
+                out.push_byte('\n')
+            }
+            for cls in objc.classes {
+                out.push_str("// @interface ")
+                out.push_str(cls.name)
+                out.push_str(" (instance_size=")
+                out.push_u64(cls.instance_size.to_u64())
+                out.push_str(")\n")
+                for iv in cls.ivars {
+                    out.push_str("//   +0x")
+                    out.push_hex(iv.offset, 0u64, std.enc.Case.Lower)
+                    out.push_str(" ")
+                    out.push_str(iv.name)
+                    if iv.type_enc.len() > 0u64 {
+                        out.push_str(": ")
+                        out.push_str(iv.type_enc)
+                    }
+                    out.push_byte('\n')
+                }
+                for pr in cls.properties {
+                    out.push_str("//   @property ")
+                    out.push_str(pr.name)
+                    out.push_byte('\n')
+                }
+            }
+            out.push_byte('\n')
+        }
+    }
+
+    // DWARF v2-v5 structs/unions & subprograms.
+    if img.debug_info().has_dwarf {
+        let dw = image.parse_dwarf(img)
+        if dw.structs.len() > 0u64 {
+            out.push_str("// === DWARF Structs / Classes / Unions ===\n")
+            for st in dw.structs {
+                out.push_str(if st.is_union { "// union " } else { "// struct " })
+                out.push_str(st.name)
+                out.push_str(" (size=")
+                out.push_u64(st.byte_size)
+                out.push_str(")\n")
+                for m in st.members {
+                    out.push_str("//   +0x")
+                    out.push_hex(m.offset, 0u64, std.enc.Case.Lower)
+                    out.push_str(" ")
+                    out.push_str(m.name)
+                    out.push_byte('\n')
+                }
+            }
+            out.push_byte('\n')
+        }
+        if dw.functions.len() > 0u64 {
+            out.push_str("// === DWARF Subprograms ===\n")
+            for f in dw.functions {
+                out.push_str("// 0x")
+                out.push_hex(f.low_pc, 0u64, std.enc.Case.Lower)
+                out.push_str("..0x")
+                out.push_hex(f.high_pc, 0u64, std.enc.Case.Lower)
+                out.push_str(" ")
+                if f.linkage_name.len() > 0u64 {
+                    out.push_str(image.demangle(f.linkage_name))
+                } else {
+                    out.push_str(f.name)
+                }
+                out.push_byte('\n')
+            }
+            out.push_byte('\n')
+        }
+    }
+
+    // PE CodeView PDB pointer metadata.
+    if img.debug_info().codeview is .Some(cv) {
+        out.push_str("// === CodeView PDB Reference ===\n")
+        out.push_str("// pdb: ")
+        out.push_str(cv.pdb_path)
+        out.push_str(" (age=")
+        out.push_u64(cv.age.to_u64())
+        out.push_str(")\n")
+    }
+}

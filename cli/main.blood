@@ -1,7 +1,7 @@
 namespace cli
 
 fn usage_text() -> str {
-    "flex 0.1.0 - fast static decompiler for x86-64 ELF and PE\nusage: flex COMMAND FILE [OPTIONS]\ncommands: info, functions, disasm, decompile, export, bench\n"
+    "flex 0.1.0 - fast static decompiler for x86-64 ELF and PE\nusage: flex COMMAND FILE [OPTIONS]\ncommands: info, functions, disasm, decompile, export, bench\noptions: --fear | --lang c|blood (Fear Mode emits Blood workspaces)\n"
 }
 
 fn prelude_path_for(out_path: view str) -> str {
@@ -51,8 +51,7 @@ fn run_cmd(argv: [str]) -> i64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock,
         image.Image.open(args.file)?
     } catch {
         _e => {
-            std.sys.Stdio.eprintln("flex: ${args.file}: failed to load image")
-            return 2i64
+            return run_multiarch_cmd(args)
         },
     }
     defer img.close_quiet()
@@ -60,7 +59,236 @@ fn run_cmd(argv: [str]) -> i64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock,
 
     let dopts = discover.Options.default()
     let .Some(prog) = discover.discover(img, dopts) else {
-        std.sys.Stdio.eprintln("flex: ${args.file}: unsupported architecture (x86-64 only)")
+        if args.cmd == CMD_INFO {
+            let fmt_s = match img.format() { .Pe => "PE32+", .Elf => "ELF64", .MachO => "Mach-O 64" }
+            let arch_s = match img.arch() { .X86_64 => "x86-64", .Aarch64 => "AArch64" }
+            let abi_s = match img.abi() { .Win64 => "Win64", .SysV => "SysV", .Darwin => "Darwin" }
+            let syms = img.symbols()
+            let dm_count: u64 = 0u64
+            for s in syms {
+                if image.demangle(s.name) != s.name { dm_count += 1u64 }
+            }
+            let out = std.bytes.Bytes.with_capacity(512u64)
+            out.push_str("format: ")
+            out.push_str(fmt_s)
+            out.push_str("\narch: ")
+            out.push_str(arch_s)
+            out.push_str("\nabi: ")
+            out.push_str(abi_s)
+            out.push_str("\nsymbols: ")
+            out.push_u64(img.symbol_count())
+            out.push_str("\ndemangled_symbols: ")
+            out.push_u64(dm_count)
+            out.push_str("\nimports: ")
+            out.push_u64(img.import_count())
+            out.push_str("\nfunction_hints: ")
+            out.push_u64(img.function_hints().len())
+            out.push_str("\nhas_dwarf: ")
+            let dbg = img.debug_info()
+            out.push_str(if dbg.has_dwarf { "true" } else { "false" })
+            if dbg.codeview is .Some(cv) {
+                out.push_str("\npdb_path: ")
+                out.push_str(cv.pdb_path)
+            }
+            if img.format() is .MachO {
+                let objc = image.parse_objc_metadata(img)
+                out.push_str("\nobjc_classes: ")
+                out.push_u64(objc.classes.len())
+                out.push_str("\nobjc_protocols: ")
+                out.push_u64(objc.protocols.len())
+                out.push_str("\nobjc_methods: ")
+                out.push_u64(objc.method_count)
+            }
+            if dbg.has_dwarf {
+                let dw = image.parse_dwarf(img)
+                out.push_str("\ndwarf_units: ")
+                out.push_u64(dw.units.to_u64())
+                out.push_str("\ndwarf_functions: ")
+                out.push_u64(dw.functions.len())
+                out.push_str("\ndwarf_structs: ")
+                out.push_u64(dw.structs.len())
+            }
+            out.push_str("\n")
+            write_stdout(out.view_of())
+            return 0i64
+        }
+        if args.cmd == CMD_FUNCTIONS && (img.arch() is .Aarch64) {
+            let syms = img.symbols()
+            let out = std.bytes.Bytes.with_capacity(syms.len() * 64u64 + 128u64)
+            out.push_str("address\tsize\tname\tdemangled\tsource\n")
+            for s in syms {
+                if !(s.kind is .Function) { continue }
+                let dm = image.demangle(s.name)
+                if args.has_filter_name && !s.name.contains(args.filter_name) && !dm.contains(args.filter_name) { continue }
+                out.push_str("0x")
+                out.push_hex(s.va, 0u64, std.enc.Case.Lower)
+                out.push_byte('\t')
+                out.push_u64(s.size)
+                out.push_byte('\t')
+                out.push_str(s.name)
+                out.push_byte('\t')
+                out.push_str(dm)
+                out.push_str("\tsymbol\n")
+            }
+            write_stdout(out.view_of())
+            return 0i64
+        }
+        if args.cmd == CMD_DISASM && (img.arch() is .Aarch64) {
+            let target_va: u64 = 0u64
+            let target_len: u64 = 64u64
+            let target_name = ""
+            if args.has_address {
+                target_va = args.address
+            } else if args.has_func_name {
+                let syms = img.symbols()
+                for s in syms {
+                    let dm = image.demangle(s.name)
+                    if s.name == args.func_name || dm == args.func_name || (s.name.len() > 1u64 && s.name[1u64..s.name.len()] == args.func_name) {
+                        target_va = s.va
+                        target_name = dm
+                        if s.size > 0u64 { target_len = s.size }
+                        break
+                    }
+                }
+            }
+            if target_va == 0u64 {
+                std.sys.Stdio.eprintln("flex: ${args.file}: function not found")
+                return 2i64
+            }
+            let out = std.bytes.Bytes.with_capacity(4096u64)
+            if target_name.len() > 0u64 {
+                out.push_str("; ")
+                out.push_str(target_name)
+                out.push_str(" @ 0x")
+                out.push_hex(target_va, 0u64, std.enc.Case.Lower)
+                out.push_byte('\n')
+            }
+            let img_bytes = img.bytes_from(target_va)
+            match img_bytes {
+                .Some(bs) => {
+                    let max_len = if bs.len() < target_len * 4u64 { bs.len() } else { target_len * 4u64 }
+                    let insns: Vec<arm64.ArmInsn> = []
+                    let cap_bytes = if args.has_address { (if bs.len() < 256u64 { bs.len() } else { 256u64 }) } else { max_len }
+                    arm64.decode_range(target_va, bs[0u64..cap_bytes], mut insns)
+                    for ins in insns {
+                        arm64.format_insn_into(ins, mut out)
+                        if !args.has_address && (ins.op == arm64.OP_RET) { break }
+                    }
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("flex: address 0x${target_va} not mapped")
+                    return 2i64
+                }
+            }
+            write_stdout(out.view_of())
+            return 0i64
+        }
+        if (args.cmd == CMD_DECOMPILE || args.cmd == CMD_EXPORT) && (img.arch() is .Aarch64) {
+            let raw_syms = img.symbols()
+            // Build deduplicated sorted list of function VAs and collision-free Blood names.
+            let arm_syms: Vec<arm64.ArmSym> = []
+            let seen_vas: Vec<u64> = []
+            for s in raw_syms {
+                if !(s.kind is .Function) || !img.is_executable(s.va) { continue }
+                let dup = false
+                for sv in seen_vas {
+                    if sv == s.va { dup = true; break }
+                }
+                if dup { continue }
+                seen_vas.push(s.va)
+                let nb = std.bytes.Bytes.with_capacity(64u64)
+                let sb = std.bytes.of_str(s.name)
+                sanitize_blood_ident_into(sb.view_of(), s.va, mut nb)
+                let bn = nb.to_str() ?? "f_sub"
+                // Ensure unique blood_name if collision occurs.
+                let coll = false
+                for ex in arm_syms {
+                    if ex.blood_name == bn { coll = true; break }
+                }
+                let final_bn = if coll {
+                    let cb = std.bytes.Bytes.with_capacity(80u64)
+                    cb.push_str(bn)
+                    cb.push_byte('_')
+                    cb.push_hex(s.va, 0u64, std.enc.Case.Lower)
+                    cb.to_str() ?? bn
+                } else { bn }
+                arm_syms.push(arm64.ArmSym { va: s.va, blood_name: final_bn, raw_name: s.name.clone() })
+            }
+            if args.cmd == CMD_DECOMPILE {
+                let target_idx: u64 = 0xffff_ffff_ffff_ffffu64
+                for i in 0u64..arm_syms.len() {
+                    let dm = image.demangle(arm_syms[i].raw_name)
+                    if (args.has_address && arm_syms[i].va == args.address)
+                        || (args.has_func_name && (arm_syms[i].raw_name == args.func_name || dm == args.func_name)) {
+                        target_idx = i
+                        break
+                    }
+                }
+                if target_idx == 0xffff_ffff_ffff_ffffu64 {
+                    std.sys.Stdio.eprintln("flex: ${args.file}: AArch64 function not found")
+                    return 2i64
+                }
+                let asym = arm_syms[target_idx]
+                let bs = img.bytes_from(asym.va)
+                match bs {
+                    .Some(bytes) => {
+                        // Cap function slice at next symbol VA (or 1024 bytes max).
+                        let next_va = asym.va + 1024u64
+                        for other in arm_syms {
+                            if other.va > asym.va && other.va < next_va { next_va = other.va }
+                        }
+                        let span = if next_va - asym.va < bytes.len() { next_va - asym.va } else { bytes.len() }
+                        let out = std.bytes.Bytes.with_capacity(4096u64)
+                        if args.fear {
+                            let _st = arm64.decompile_arm64_fear(asym.va, asym.blood_name, asym.raw_name, image.demangle(asym.raw_name), bytes[0u64..span], arm_syms.view_of(), mut out)
+                        } else {
+                            let _st = arm64.decompile_arm64_c(asym.va, asym.blood_name, asym.raw_name, image.demangle(asym.raw_name), bytes[0u64..span], arm_syms.view_of(), mut out)
+                        }
+                        write_stdout(out.view_of())
+                        return 0i64
+                    }
+                    .None => {
+                        std.sys.Stdio.eprintln("flex: address not mapped")
+                        return 2i64
+                    }
+                }
+            }
+            // CMD_EXPORT for AArch64 (emits blood-check-clean Fear Mode Blood workspace or single file).
+            let out = std.bytes.Bytes.with_capacity(arm_syms.len() * 2048u64 + 32768u64)
+            emit.write_fear_prelude(mut out)
+            out.push_str("\n// flex Fear Mode AArch64 output\n\n")
+            for i in 0u64..arm_syms.len() {
+                let asym = arm_syms[i]
+                let bs = img.bytes_from(asym.va)
+                if bs is .Some(bytes) {
+                    let next_va = asym.va + 2048u64
+                    for other in arm_syms {
+                        if other.va > asym.va && other.va < next_va { next_va = other.va }
+                    }
+                    let span = if next_va - asym.va < bytes.len() { next_va - asym.va } else { bytes.len() }
+                    let _st = arm64.decompile_arm64_fear(asym.va, asym.blood_name, asym.raw_name, image.demangle(asym.raw_name), bytes[0u64..span], arm_syms.view_of(), mut out)
+                }
+            }
+            out.push_str("pub fn main() {}\n")
+            try {
+                if args.single_file {
+                    std.sys.Fs.write(args.out_path, std.bytes.Bytes.into_vec(move out))?
+                } else {
+                    std.sys.Fs.make_dir_all(args.out_path)?
+                    let pkg_buf = std.bytes.Bytes.with_capacity(128u64)
+                    emit_fear_package_manifest(FEAR_PKG_NAME, mut pkg_buf)
+                    std.sys.Fs.write("${args.out_path}/package.blood", std.bytes.Bytes.into_vec(move pkg_buf))?
+                    std.sys.Fs.write("${args.out_path}/main.blood", std.bytes.Bytes.into_vec(move out))?
+                }
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("flex: failed to write AArch64 Fear Mode output")
+                    return 1i64
+                },
+            }
+            return 0i64
+        }
+        std.sys.Stdio.eprintln("flex: ${args.file}: decompilation pipeline is currently x86-64/AArch64 only")
         return 2i64
     }
     let t_disc = std.sys.Clock.now()
@@ -109,13 +337,41 @@ fn run_cmd(argv: [str]) -> i64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock,
         for _i in 0u64..nf { summaries.push(unk) }
         let w = Worker.new()
         let out = std.bytes.Bytes.with_capacity(8192u64)
-        let _sum = decompile_func_raw(maps.view_of(), img_data, prog, names, abi_id, fid, summaries.view_of(), eopts, mut out, mut w)
+        if args.fear {
+            let bnames = BloodNameMap.build(prog)
+            let fnames = build_fear_name_table(img, prog, bnames)
+            let fopts = emit.FearOptions.default()
+            fopts.addr_comments = args.addresses
+            fopts.names_presanitized = true
+            let srefs = Vec.new<u64>()
+            let _res = decompile_func_fear_raw(maps.view_of(), img_data, prog, fnames, bnames, abi_id, fid, summaries.view_of(), fopts, mut out, mut w, mut srefs)
+        } else {
+            let _sum = decompile_func_raw(maps.view_of(), img_data, prog, names, abi_id, fid, summaries.view_of(), eopts, mut out, mut w)
+        }
         write_stdout(out.view_of())
         return 0i64
     }
 
     if args.cmd == CMD_EXPORT {
         let sched = build_schedule(prog)
+        if args.fear {
+            let bnames = BloodNameMap.build(prog)
+            let fnames = build_fear_name_table(img, prog, bnames)
+            let plan = ClusterPlan.build(prog, sched, ClusterConfig.default())
+            let fopts = emit.FearOptions.default()
+            fopts.addr_comments = args.addresses
+            fopts.names_presanitized = true
+            let exp = run_all_fear_functions(maps.view_of(), img_data, prog, fnames, bnames, abi_id, sched, fopts, args.jobs)
+            try {
+                write_fear_export(img, prog, fnames, bnames, plan, exp, args.out_path, args.single_file)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("flex: failed to write Fear Mode output")
+                    return 1i64
+                },
+            }
+            return 0i64
+        }
         let out = std.bytes.Bytes.with_capacity(prog.stats.instructions * 64u64 + 4096u64)
         push_export_banner(mut out, prog.num_functions(), format_name(img))
         let _total = run_all_functions(maps.view_of(), img_data, prog, names, abi_id, sched, eopts, true, args.jobs, mut out)
@@ -195,11 +451,12 @@ fn run_cmd(argv: [str]) -> i64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock,
 }
 
 pub fn main() {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let argv = std.os.args()
         let code = run_cmd(argv.view_of())
         if code != 0i64 {
             std.sys.Stdio.eprintln("exit code ${code}")
+            std.os.exit(code.to_u8())
         }
     }
 }

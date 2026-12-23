@@ -1,0 +1,390 @@
+namespace arm32
+
+// AArch32 (ARMv7-A, A32) fixed-width 32-bit instruction decoder.
+// Covers the core instruction classes needed for disassembly, CFG recovery,
+// and direct Fear Mode decompilation on 32-bit ARM binaries.
+
+pub const OP_UNKNOWN: u16 = 0u16
+pub const OP_NOP: u16 = 1u16
+pub const OP_BX: u16 = 2u16
+pub const OP_BLX_REG: u16 = 3u16
+pub const OP_B: u16 = 4u16
+pub const OP_BL: u16 = 5u16
+pub const OP_B_COND: u16 = 6u16
+pub const OP_AND: u16 = 7u16
+pub const OP_EOR: u16 = 8u16
+pub const OP_SUB: u16 = 9u16
+pub const OP_RSB: u16 = 10u16
+pub const OP_ADD: u16 = 11u16
+pub const OP_ADC: u16 = 12u16
+pub const OP_SBC: u16 = 13u16
+pub const OP_RSC: u16 = 14u16
+pub const OP_TST: u16 = 15u16
+pub const OP_TEQ: u16 = 16u16
+pub const OP_CMP: u16 = 17u16
+pub const OP_CMN: u16 = 18u16
+pub const OP_ORR: u16 = 19u16
+pub const OP_MOV: u16 = 20u16
+pub const OP_BIC: u16 = 21u16
+pub const OP_MVN: u16 = 22u16
+pub const OP_MUL: u16 = 23u16
+pub const OP_MLA: u16 = 24u16
+pub const OP_LDR: u16 = 25u16
+pub const OP_STR: u16 = 26u16
+pub const OP_LDRB: u16 = 27u16
+pub const OP_STRB: u16 = 28u16
+pub const OP_LDRH: u16 = 29u16
+pub const OP_STRH: u16 = 30u16
+pub const OP_LDM: u16 = 31u16
+pub const OP_STM: u16 = 32u16
+pub const OP_PUSH: u16 = 33u16
+pub const OP_POP: u16 = 34u16
+pub const OP_SVC: u16 = 35u16
+pub const OP_BKPT: u16 = 36u16
+
+// Shift types for operand2 / register offset.
+pub const SH_LSL: u8 = 0u8
+pub const SH_LSR: u8 = 1u8
+pub const SH_ASR: u8 = 2u8
+pub const SH_ROR: u8 = 3u8
+
+// LDM/STM addressing modes (P,U encoded).
+pub const AM_DA: u8 = 0u8
+pub const AM_IA: u8 = 1u8
+pub const AM_DB: u8 = 2u8
+pub const AM_IB: u8 = 3u8
+
+// Register index sentinel meaning "not present".
+pub const NO_REG: u8 = 255u8
+
+@derive(Copy, Eq)
+pub struct Arm32Insn {
+    pub va: u64
+    pub raw: u32
+    pub op: u16
+    pub flow: u8
+    pub cond: u8
+    pub rd: u8
+    pub rn: u8
+    pub rm: u8
+    pub imm: i64
+    pub target: u64
+    pub set_flags: bool
+    pub reg_list: u16
+    pub is_imm: bool
+    pub size: u8
+    pub writeback: bool
+    // Auxiliary decode fields (not part of the required contract surface).
+    pub shift: u8
+    pub shift_imm: u8
+    pub rs: u8
+    pub ra: u8
+    pub post_index: bool
+    pub addr_mode: u8
+}
+
+pub fn Arm32Insn.unknown(va: u64, raw: u32) -> Arm32Insn {
+    Arm32Insn {
+        va,
+        raw,
+        op: OP_UNKNOWN,
+        flow: core.FLOW_NEXT,
+        cond: ((raw >> 28u32) & 0xfu32).to_u8(),
+        rd: NO_REG,
+        rn: NO_REG,
+        rm: NO_REG,
+        imm: 0i64,
+        target: 0u64,
+        set_flags: false,
+        reg_list: 0u16,
+        is_imm: false,
+        size: 0u8,
+        writeback: false,
+        shift: 0u8,
+        shift_imm: 0u8,
+        rs: NO_REG,
+        ra: NO_REG,
+        post_index: false,
+        addr_mode: 0u8,
+    }
+}
+
+fn sext(val: u64, bits: u32) -> i64 {
+    let shift = 64u32 - bits
+    ((val << shift).cast_signed()) >> shift.to_i64()
+}
+
+@overflow(wrap)
+fn pc_add(va: u64, off: i64) -> u64 {
+    va + off.cast_unsigned()
+}
+
+fn ror32(v: u32, amt: u32) -> u32 {
+    let r = amt & 31u32
+    if r == 0u32 {
+        v
+    } else {
+        (v >> r) | (v << (32u32 - r))
+    }
+}
+
+fn dp_op_name(opcode: u32) -> u16 {
+    match opcode {
+        0u32 => OP_AND,
+        1u32 => OP_EOR,
+        2u32 => OP_SUB,
+        3u32 => OP_RSB,
+        4u32 => OP_ADD,
+        5u32 => OP_ADC,
+        6u32 => OP_SBC,
+        7u32 => OP_RSC,
+        8u32 => OP_TST,
+        9u32 => OP_TEQ,
+        10u32 => OP_CMP,
+        11u32 => OP_CMN,
+        12u32 => OP_ORR,
+        13u32 => OP_MOV,
+        14u32 => OP_BIC,
+        _ => OP_MVN,
+    }
+}
+
+pub fn decode_one(va: u64, raw: u32) -> Arm32Insn {
+    let ins = Arm32Insn.unknown(va, raw)
+    let cond = (raw >> 28u32) & 0xfu32
+    if cond == 15u32 {
+        // Unconditional space (BLX imm, PLD, etc.) — not modeled.
+        return ins
+    }
+    ins.cond = cond.to_u8()
+
+    // NOP (canonical ARMv7 hint encoding, cond=AL).
+    if raw == 0xe320f000u32 {
+        ins.op = OP_NOP
+        return ins
+    }
+
+    // BKPT imm16
+    if (raw & 0x0ff000f0u32) == 0x01200070u32 {
+        ins.op = OP_BKPT
+        ins.flow = core.FLOW_TRAP
+        let hi = (raw >> 8u32) & 0xfffu32
+        let lo = raw & 0xfu32
+        ins.imm = ((hi << 4u32) | lo).to_u64().cast_signed()
+        return ins
+    }
+
+    // BX / BLX (register)
+    if (raw & 0x0ffffff0u32) == 0x012fff10u32 {
+        ins.op = OP_BX
+        ins.rm = (raw & 0xfu32).to_u8()
+        ins.flow = if ins.rm == 14u8 { core.FLOW_RET } else { core.FLOW_IJMP }
+        return ins
+    }
+    if (raw & 0x0ffffff0u32) == 0x012fff30u32 {
+        ins.op = OP_BLX_REG
+        ins.rm = (raw & 0xfu32).to_u8()
+        ins.flow = core.FLOW_ICALL
+        return ins
+    }
+
+    // SVC / SWI
+    if (raw & 0x0f000000u32) == 0x0f000000u32 {
+        ins.op = OP_SVC
+        ins.flow = core.FLOW_SYSCALL
+        ins.imm = (raw & 0xffffffu32).to_u64().cast_signed()
+        return ins
+    }
+
+    // B / BL (24-bit signed offset relative to PC+8)
+    if (raw & 0x0e000000u32) == 0x0a000000u32 {
+        let off = sext((raw & 0xffffffu32).to_u64(), 24u32) << 2i64
+        let is_link = ((raw >> 24u32) & 1u32) != 0u32
+        ins.imm = off
+        ins.target = pc_add(va + 8u64, off)
+        if is_link {
+            ins.op = OP_BL
+            ins.flow = core.FLOW_CALL
+        } else if cond == 14u32 {
+            ins.op = OP_B
+            ins.flow = core.FLOW_JMP
+        } else {
+            ins.op = OP_B_COND
+            ins.flow = core.FLOW_JCC
+        }
+        return ins
+    }
+
+    // LDM / STM (incl. PUSH/POP idioms)
+    if (raw & 0x0e000000u32) == 0x08000000u32 {
+        let p = ((raw >> 24u32) & 1u32) != 0u32
+        let u = ((raw >> 23u32) & 1u32) != 0u32
+        let s = ((raw >> 22u32) & 1u32) != 0u32
+        let w = ((raw >> 21u32) & 1u32) != 0u32
+        let l = ((raw >> 20u32) & 1u32) != 0u32
+        let rn = ((raw >> 16u32) & 0xfu32).to_u8()
+        let rl = (raw & 0xffffu32).to_u16()
+        ins.rn = rn
+        ins.reg_list = rl
+        ins.size = 4u8
+        ins.set_flags = s
+        let has_pc = (rl & 0x8000u16) != 0u16
+        if !l && p && !u && w && rn == 13u8 {
+            ins.op = OP_PUSH
+            ins.addr_mode = AM_DB
+            ins.writeback = true
+            ins.flow = core.FLOW_NEXT
+            return ins
+        }
+        if l && !p && u && rn == 13u8 {
+            ins.op = OP_POP
+            ins.addr_mode = AM_IA
+            ins.writeback = true
+            ins.flow = if has_pc { core.FLOW_RET } else { core.FLOW_NEXT }
+            return ins
+        }
+        ins.op = if l { OP_LDM } else { OP_STM }
+        ins.writeback = w
+        if !p && u { ins.addr_mode = AM_IA }
+        else if p && u { ins.addr_mode = AM_IB }
+        else if !p && !u { ins.addr_mode = AM_DA }
+        else { ins.addr_mode = AM_DB }
+        ins.flow = if l && has_pc { core.FLOW_RET } else { core.FLOW_NEXT }
+        return ins
+    }
+
+    let top2 = (raw >> 26u32) & 0x3u32
+
+    // Data processing / multiply / halfword / extra load-store space.
+    if top2 == 0u32 {
+        // MUL / MLA
+        if (raw & 0x0fc000f0u32) == 0x00000090u32 {
+            let acc = ((raw >> 21u32) & 1u32) != 0u32
+            ins.op = if acc { OP_MLA } else { OP_MUL }
+            ins.set_flags = ((raw >> 20u32) & 1u32) != 0u32
+            ins.rd = ((raw >> 16u32) & 0xfu32).to_u8()
+            ins.ra = if acc { ((raw >> 12u32) & 0xfu32).to_u8() } else { NO_REG }
+            ins.rn = ((raw >> 8u32) & 0xfu32).to_u8()
+            ins.rm = (raw & 0xfu32).to_u8()
+            ins.flow = core.FLOW_NEXT
+            return ins
+        }
+
+        // LDRH / STRH (bits 7=1, 4=1, 6:5=01)
+        if (raw & 0x0e000090u32) == 0x00000090u32 {
+            let sh = (raw >> 5u32) & 0x3u32
+            if sh != 1u32 {
+                // Signed byte/halfword and doubleword forms are not modeled.
+                return ins
+            }
+            let p = ((raw >> 24u32) & 1u32) != 0u32
+            let u = ((raw >> 23u32) & 1u32) != 0u32
+            let i = ((raw >> 22u32) & 1u32) != 0u32
+            let w = ((raw >> 21u32) & 1u32) != 0u32
+            let l = ((raw >> 20u32) & 1u32) != 0u32
+            ins.op = if l { OP_LDRH } else { OP_STRH }
+            ins.rn = ((raw >> 16u32) & 0xfu32).to_u8()
+            ins.rd = ((raw >> 12u32) & 0xfu32).to_u8()
+            ins.size = 2u8
+            ins.writeback = w || !p
+            ins.post_index = !p
+            if i {
+                let imm8 = (((raw >> 4u32) & 0xf0u32) | (raw & 0xfu32)).to_i64()
+                ins.is_imm = true
+                ins.imm = if u { imm8 } else { -imm8 }
+            } else {
+                ins.is_imm = false
+                ins.rm = (raw & 0xfu32).to_u8()
+                ins.imm = if u { 0i64 } else { -1i64 }
+            }
+            ins.flow = core.FLOW_NEXT
+            return ins
+        }
+
+        // Data processing (immediate or register operand2)
+        let i_bit = ((raw >> 25u32) & 1u32) != 0u32
+        let opcode = (raw >> 21u32) & 0xfu32
+        let s_bit = ((raw >> 20u32) & 1u32) != 0u32
+        let is_test = opcode >= 8u32 && opcode <= 11u32
+        if is_test && !s_bit {
+            // MRS / MSR / misc (non-test with S=0) — not modeled.
+            return ins
+        }
+        ins.op = dp_op_name(opcode)
+        ins.set_flags = if is_test { true } else { s_bit }
+        ins.rn = ((raw >> 16u32) & 0xfu32).to_u8()
+        ins.rd = if is_test { NO_REG } else { ((raw >> 12u32) & 0xfu32).to_u8() }
+        if i_bit {
+            let imm8 = raw & 0xffu32
+            let rot = ((raw >> 8u32) & 0xfu32) * 2u32
+            let val = ror32(imm8, rot)
+            ins.is_imm = true
+            ins.imm = val.to_u64().cast_signed()
+        } else {
+            ins.is_imm = false
+            ins.rm = (raw & 0xfu32).to_u8()
+            ins.shift = ((raw >> 5u32) & 0x3u32).to_u8()
+            if ((raw >> 4u32) & 1u32) != 0u32 {
+                ins.rs = ((raw >> 8u32) & 0xfu32).to_u8()
+                ins.shift_imm = 0u8
+            } else {
+                ins.shift_imm = ((raw >> 7u32) & 0x1fu32).to_u8()
+                ins.rs = NO_REG
+            }
+        }
+        ins.flow = core.FLOW_NEXT
+        return ins
+    }
+
+    // Single data transfer: LDR / STR / LDRB / STRB
+    if top2 == 1u32 {
+        let i_bit = ((raw >> 25u32) & 1u32) != 0u32
+        let bit4 = ((raw >> 4u32) & 1u32) != 0u32
+        if i_bit && bit4 {
+            // Media / extra load-store (LDRD, STRD, SWP, ...) — not modeled.
+            return ins
+        }
+        let p = ((raw >> 24u32) & 1u32) != 0u32
+        let u = ((raw >> 23u32) & 1u32) != 0u32
+        let b = ((raw >> 22u32) & 1u32) != 0u32
+        let w = ((raw >> 21u32) & 1u32) != 0u32
+        let l = ((raw >> 20u32) & 1u32) != 0u32
+        ins.op = if l {
+            if b { OP_LDRB } else { OP_LDR }
+        } else {
+            if b { OP_STRB } else { OP_STR }
+        }
+        ins.rn = ((raw >> 16u32) & 0xfu32).to_u8()
+        ins.rd = ((raw >> 12u32) & 0xfu32).to_u8()
+        ins.size = if b { 1u8 } else { 4u8 }
+        ins.writeback = w || !p
+        ins.post_index = !p
+        if i_bit {
+            ins.is_imm = false
+            ins.rm = (raw & 0xfu32).to_u8()
+            ins.shift = ((raw >> 5u32) & 0x3u32).to_u8()
+            ins.shift_imm = ((raw >> 7u32) & 0x1fu32).to_u8()
+            ins.rs = NO_REG
+            ins.imm = if u { 0i64 } else { -1i64 }
+        } else {
+            let imm12 = (raw & 0xfffu32).to_i64()
+            ins.is_imm = true
+            ins.imm = if u { imm12 } else { -imm12 }
+        }
+        ins.flow = if l && ins.rd == 15u8 { core.FLOW_IJMP } else { core.FLOW_NEXT }
+        return ins
+    }
+
+    // Coprocessor / SIMD space (top2 == 3) — not modeled.
+    ins
+}
+
+/// Decodes a byte slice of little-endian AArch32 instructions starting at `start_va`.
+pub fn decode_range(start_va: u64, bytes: [u8], mut out: Vec<Arm32Insn>) {
+    let n = bytes.len() / 4u64
+    for i in 0u64..n {
+        let off = i * 4u64
+        let raw = std.bytes.load_u32_le(bytes, off)
+        out.push(decode_one(start_va + off, raw))
+    }
+}

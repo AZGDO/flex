@@ -5,197 +5,232 @@
 <h1 align="center">flex</h1>
 
 <p align="center">
-  <strong>Static x86-64 ELF64 &amp; PE32+ decompiler written in Blood.</strong><br>
-  1.61 MiB native binary · Direct-SSA lifting · Zero-AST C streaming · Byte-deterministic across thread counts
+  <strong>Multi-architecture static decompiler written in Blood.</strong><br>
+  Single native binary · Direct-SSA lifting · Zero-AST streaming · Compiler-checked Fear Mode workspaces
 </p>
 
 <p align="center">
-  <a href="https://azgdo.github.io/flex/"><strong>Live Benchmarks &amp; Site »</strong></a> ·
-  <a href="#ida-pro-94--ghidra-122-benchmarks">IDA &amp; Ghidra Benchmarks</a> ·
+  <a href="https://azgdo.github.io/flex/"><strong>Website &amp; Interactive Explorer »</strong></a> ·
+  <a href="#fear-mode">Fear Mode</a> ·
   <a href="#architecture">Architecture</a> ·
-  <a href="#accuracy-verification">Accuracy</a> ·
-  <a href="#fear-mode-roadmap">Fear Mode</a>
+  <a href="#formats--architectures">Formats &amp; Architectures</a> ·
+  <a href="#metadata-recovery">Metadata Recovery</a> ·
+  <a href="#cli-reference">CLI Reference</a>
 </p>
 
 ---
 
 ## Overview
 
-`flex` is a high-speed static decompiler for **x86-64 ELF64 and PE32+ (Win64)** binaries written in **Blood (`0.0.19`)**, engineered for minimal memory footprint, zero steady-state heap allocation on hot paths, and whole-program throughput hundreds of times faster than traditional interactive decompilers.
+`flex` is a self-contained static disassembler, analyzer, and decompiler written in **Blood (`0.0.19`)**. Rather than wrapping external disassembler or object-parsing libraries, `flex` ships a **15-package acyclic Blood workspace** compiling to a single native executable (`blood build cli.main --release --opt 3 --lto full -o ./flex`, ~2.0 MiB with all 6 architectures and Fear Mode enabled).
 
-Rather than wrapping external disassembler or parsing libraries, `flex` ships a self-contained **10-package acyclic Blood workspace** compiling down to a single **1.61 MiB** native executable (`1,690,049 B`, `blood build cli.main --release --opt 3 --lto full`). It started as a Blood rewrite of [fast-decomp](https://github.com/DimitriFourny/fast-decomp), which is also used as the accuracy golden reference.
+It is designed around four engineering goals:
 
-
----
-
-## Key Measured Results (vs IDA Pro 9.4 & Ghidra 12.2)
-
-- **`635×`–`700×` faster than `IDA Pro 9.4` (Hex-Rays headless)** on SQLite ELF (`207.7 ms` vs `131.88 s`) and SQLite PE (`185.7 ms` vs `129.94 s`) on the exact same Apple M1 Max, with **`5.9×`–`6.8×` less peak RSS**.
-- **`225×` faster than `IDA Pro 9.4`** on Lua ELF (`90.9 ms` vs `20.43 s`, **`7.3×` less RAM**) and **`82×` faster** on `m-musl-O2` (`32.7 ms` vs `2.68 s`, **`11.9×` less RAM**).
-- **`398×`–`1,362×` faster than published `Ghidra 12.2`** headless baselines on Lua ELF (`90.9 ms` vs `36.2 s`), SQLite ELF (`207.7 ms` vs `94.3 s`), and SQLite PE (`185.7 ms` vs `253.0 s`), using **`21×`–`63×` less memory** *(cross-host reference from `fast-decomp/docs/BENCHMARK.md`, 6-core Linux VM)*.
-- **Whole-binary scale:** decompiles **`big-elf-musl`** (`35,941` functions, `12.5 MB` code, `3.23M` instructions) in **`1.23 s`** in-process (`799.5 ms` decompile phase) and **`5.78 s`** single-threaded export.
-- **Tiny footprint:** `1.61 MiB` native binary; **`7–103 MB` peak RSS** across all 14 standard ELF/PE binaries (`m-pe` `7 MB`, `lua` `26–27 MB`, `sqlite-O2` `91 MB`).
+1. **Speed without cutting corners:** zero-copy `mmap` image loading, flat L1D table-driven x86-64 decoding, direct-SSA SoA IR, reusable scratch arenas, and coarse wave-parallel execution.
+2. **Honest semantics:** unmodeled instructions remain explicit (`OP_UNKNOWN` / `fear_unknown_mem`), unresolved indirect jumps stay explicit (`OP_INDIRECT_JUMP` / `fear_indirect_jump`), and traps never fabricate fake logic.
+3. **Deterministic output:** byte-identical results across thread counts (`--jobs 1 == --jobs 10` verified via `cmp`).
+4. **Refactoring-ready output (`--fear`):** emits SCC-clustered, `blood check`-clean Blood workspaces so humans and automated tooling can refactor real binaries with the compiler acting as a type oracle.
 
 ---
 
-## IDA Pro 9.4 & Ghidra 12.2 Benchmarks
+## Formats & Architectures
 
-### Test Environment & Provenance
+| Format / Architecture | `info` | `functions` | `disasm` | `decompile` | `export --fear` |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| **ELF64 / PE32+ x86-64** | full | full | full (Intel) | full SSA → C & Fear | SCC workspace + `fear_index.tsv` + `fear_types.blood` |
+| **Mach-O 64 (thin & fat) AArch64 + ObjC** | full | full | full | structured C & Fear | `blood check` & `blood build` clean |
+| **ELF64 AArch64** | multi-arch | full | full | Fear Mode | `blood check` clean |
+| **ELF32 / PE32 x86-32 (IA-32)** | multi-arch | full | full (Intel) | Fear Mode | `blood check` clean |
+| **ELF32 ARM32 (ARMv7-A)** | multi-arch | full | full | Fear Mode | `blood check` clean |
+| **ELF64 RISC-V (`RV64IM` + basic RVC)** | multi-arch | full | full | Fear Mode | `blood check` clean |
+| **ELF32 / ELF64 MIPS (LE & BE)** | multi-arch | full | full | Fear Mode | `blood check` clean |
 
-| Tool | Version / Mode | Host | Measurement Method |
-| --- | --- | --- | --- |
-| **`flex`** | `17c9571` (`--release --opt 3 --lto full`, `1.61 MiB`) | Apple M1 Max (10c, 32 GiB, macOS arm64) | Uncontended warm median of 5 (`export --single-file`) |
-| **`IDA Pro 9.4`** | Hex-Rays headless (`idat -B -S`) | Apple M1 Max (10c, 32 GiB, macOS arm64) | `/usr/bin/time -l` full process wall time & peak RSS; every `idautils.Functions()` entry decompiled |
-| **`Ghidra 12.2`**\* | `ghidra_12.2_PUBLIC_20261016` (JDK 25, 8 GB cap) | **6-core x86-64 Linux VM, 11 GB** | Published headless import + auto-analysis + decompile-all (`fast-decomp/docs/BENCHMARK.md`, 2026-11-24) |
+### x86-64 Pipeline Details
+- **`image`:** zero-copy `mmap_ro_os` loader covering sections, symbols, imports/exports, PLT/IAT stubs, relocations, `.eh_frame`, `.pdata`, TLS callbacks, COFF symbols, and MSVC EH funclets.
+- **`x86`:** flat L1D table-driven decoder covering Legacy + VEX2/VEX3 + x87 (**2,204** encodings, **2,159** deduplicated templates) plus Intel-syntax formatting.
+- **`discover`:** parallel `PoolTasks` function discovery (`ImgSnap`), settle loop (fragments, shared code, noreturn fixpoint), jump-table recovery, pointer candidates, and monotonic gap scanning.
+- **`lift` → `opt` → `structure` → `emit`:** direct x86 → SoA SSA IR (no `GET_REG`/`SET_REG` pass), backward flag liveness & fusion, epoch-cleared GVN, Braun-style `pending_params`/`finalize_params`, `dirty_slots` stack slot promotion, Lengauer–Tarjan dominators, verified `Regions` tree with flat fallback, and zero-AST streaming C/Blood printing into reusable `std.bytes.Bytes`.
 
-\* *Ghidra 12.2 numbers are published cross-host baselines rather than M1 Max runs.*
+---
 
-### 1. Head-to-Head: `flex` vs `IDA Pro 9.4` (Hex-Rays) vs `Ghidra 12.2`*
+## Fear Mode
 
-| Fixture | Format | `flex` (10T export) | `flex` (1T export) | `IDA Pro 9.4` (M1 Max) | Speedup vs IDA | Memory vs IDA | `Ghidra 12.2`* (Linux 6c VM) | Speedup vs Ghidra* |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `m-musl-O2` (103 fn) | ELF64 | **32.7 ms** (10 MB) | **34.0 ms** | `2.678 s` (`118.5 MB`) | **81.9×** | **11.9× less** | — | — |
-| `lua-musl-O2` (1,028 fn) | ELF64 | **90.9 ms** (27 MB) | **126.0 ms** | `20.426 s` (`197.3 MB`) | **224.7×** | **7.3× less** | `36.2 s` (`1.7 GB`) | **398×** |
-| `sqlite-musl-O2` (1,999 fn) | ELF64 | **207.7 ms** (91 MB) | **399.8 ms** | `131.879 s` (`539.6 MB`) | **634.9×** | **5.9× less** | `94.3 s` (`1.9 GB`) | **454×** |
-| `sqlite-pe-O2.exe` (1,751 fn) | PE32+ | **185.7 ms** (85 MB) | **361.6 ms** | `129.940 s` (`579.5 MB`) | **699.7×** | **6.8× less** | `253.0 s` (`5.0 GB`) | **1,362×** |
+**Fear Mode (`--fear` / `--lang blood`)** emits a valid, self-contained **Blood workspace** instead of C text so the Blood compiler acts as a live refactoring oracle:
 
-### 2. Where `IDA Pro 9.4` Spends Its Time vs `flex`
+- **`fear_prelude.blood` (`namespace fear_out`):** flat byte-addressed `Mem` struct (bounds-checked LE loads/stores for `u8/16/32/64`, `i8/16/32/64`, `f32/f64`), `@overflow(wrap)` integer/bit/float helpers, and explicit `fear_unknown` / `fear_unknown_mem` / `fear_undef` / `fear_trap*` / `fear_indirect_call` / `fear_indirect_jump` / `fear_syscall` / `fear_import_stub` markers.
+- **SCC-clustered modules (`mod_NNNN.blood`):** groups functions along Tarjan strongly connected components (mutually recursive SCCs stay together) with context-sized budgets (`25` funcs / `1,400` insns / `48 KB` default), deterministic collision-free `f_*` identifiers (truncated safely to `< 128` bytes), `while true` loops, flat `match __pc` switch dispatch, and `Vec<u64>` register banks for large functions.
+- **Bottom-up refactoring queue (`fear_index.tsv` & `fear_strings.tsv`):** exports topological wave order (leaves → callers, tie-broken by VA) with `wave`, `scc_id`, `module`, `va`, `name`, `blood_name`, `size`, `insns`, `callers`, `callees`, `unknowns`, `indirects`, `string_refs`, and `flags`.
+- **Recovered metadata (`fear_types.blood`):** exports demangled C++/Rust/MSVC symbol mappings, Objective-C classes/ivars/properties/protocols, DWARF structs/unions with member byte offsets, subprogram ranges, and CodeView PDB references.
+- **Struct-field offset annotations (`emit/fear_fold.blood`):** automatically annotates `fear_load_*` / `fear_store_*` lines matching recovered DWARF/ObjC offsets with end-of-line `// field: Owner.name (+0xOFF)` comments without breaking Blood syntax.
 
-On every non-trivial binary, Hex-Rays single-threaded decompilation dominates `IDA Pro 9.4` wall time (`96%` of SQLite runtime):
+### Example: Decompiled ARM64 Objective-C Method (`-[Greeter greet:]`)
 
-| Fixture | IDA Analysis | IDA Hex-Rays Decompile | IDA Functions / Failed | IDA Output | `flex` In-Process Total (10T) | `flex` Discovery | `flex` Functions Phase |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `m-musl-O2` | `82.5 ms` | `1.33 s` | `101 / 0` | `91.8 KB` | **8.0 ms** | `1.5 ms` | `6.3 ms` |
-| `lua-musl-O2` | `2.19 s` | `16.47 s` | `981 / 0` | `1.18 MB` | **62.3 ms** | `15.7 ms` | `46.3 ms` |
-| `sqlite-musl-O2` | `4.00 s` | `126.00 s` | `1,831 / 0` | `5.11 MB` | **168.3 ms** | `36.7 ms` | `131.2 ms` |
-| `sqlite-pe-O2.exe` | `4.10 s` | `123.46 s` | `1,783 / 0` | `4.96 MB` | **147.4 ms** | `24.3 ms` | `122.5 ms` |
+Structured C (`./flex decompile test_objc_arm64 --function '-[Greeter greet:]'`):
+```c
+// -[Greeter greet:] @ 0x100000868 | arch=arm64 | insns=10 | blocks=1
+uint64_t f___Greeter_greet__(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7) {
+    uint64_t x0 = a0;
+    uint64_t x1 = a1;
+    uint64_t x2 = a2;
+    uint64_t x8;
+    uint64_t x9;
+    uint64_t local_18;
+    uint64_t local_10;
+    uint32_t local_c;
 
-### 3. Where IDA Pro & Ghidra Are Ahead Today
+    local_18 = x0;
+    local_10 = x1;
+    local_c = x2;
+    x8 = local_c;
+    x9 = local_18;
+    x9 = *(uint32_t *)(x9 + 0x8);
+    x0 = (uint32_t)(x8 + x9);
+    return x0;
+}
+```
 
-To keep the comparison honest:
-- **Interactive workbench & ecosystems:** IDA Pro and Ghidra have full GUIs, debuggers, scripting/plugin ecosystems, dozens of CPU architectures, mature FLIRT/FIDB library signature databases, and rich interactive type/struct editors.
-- **Output conciseness & type recovery:** Both produce shorter, more idiomatic C (folding struct offsets like `p->nChar`, recovering more `void` signatures, and demangling C++ symbols).
-- **Large-binary memory & threading:** `flex` currently scales `1.61×` on 10 cores in `export --single-file` (vs much tighter scaling in-process) due to serial discovery sections and `PoolTasks` / `Fs.write` spikes on 36k+ function binaries.
+Fear Mode Blood (`./flex decompile test_objc_arm64 --function '-[Greeter greet:]' --fear`):
+```blood
+// -[Greeter greet:] @ 0x100000868 | arch=arm64 | insns=10 | blocks=1
+pub fn f___Greeter_greet__(mut mem: Mem, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
+    let __r = Vec.with_capacity<u64>(32u64)
+    for _i in 0u64..32u64 { __r.push(0u64) }
+    __r[0u64] = a0
+    __r[1u64] = a1
+    __r[2u64] = a2
+    __r[3u64] = a3
+    __r[4u64] = a4
+    __r[5u64] = a5
+    let __fl_a: u64 = 0u64
+    let __fl_b: u64 = 0u64
+    let __drop: u64 = 0u64
+    let __pc: u64 = 4294969448u64
+    while true {
+        match __pc {
+            4294969448u64 => {
+                mem.sp = fear_sub(mem.sp, 32u64)
+                fear_store_u64(mut mem, fear_add(mem.sp, 24u64), __r[0u64])
+                fear_store_u64(mut mem, fear_add(mem.sp, 16u64), __r[1u64])
+                fear_store_u32(mut mem, fear_add(mem.sp, 12u64), fear_trunc(__r[2u64], 32u64))
+                __r[8u64] = fear_load_u32(mem, fear_add(mem.sp, 12u64))
+                __r[9u64] = fear_load_u64(mem, fear_add(mem.sp, 24u64))
+                __r[9u64] = fear_load_u32(mem, fear_add(__r[9u64], 8u64))
+                __r[0u64] = fear_trunc(fear_add(fear_trunc(__r[8u64], 32u64), fear_trunc(__r[9u64], 32u64)), 32u64)
+                mem.sp = fear_add(mem.sp, 32u64)
+                return __r[0u64]
+            },
+            _ => { return __r[0u64] },
+        }
+    }
+    return __r[0u64]
+}
+```
 
-### 4. `flex` Scaling Across All 16 x86-64 Fixtures (M1 Max, Uncontended)
+Verified `blood check`-clean targets (`0` errors, `0` warnings):
+- **x86-64 ELF64:** `m-musl-O2` *(also `blood build` clean)*, `lua-musl-O2`, `sqlite-musl-O2`, `cpp-musl-O2`
+- **x86-64 PE32+:** `m-pe-O2.exe`
+- **ARM64 Mach-O:** `test_objc_arm64` *(also `blood build` clean)*, `test_cpp_arm64`
 
-| Fixture | Format | Funcs | `flex` 10T export | `flex` 1T export | Peak RSS |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `m-musl-O0` | ELF64 | 100 | `31.9 ms` | `32.9 ms` | `10 MB` |
-| `m-musl-O2` | ELF64 | 103 | `32.7 ms` | `34.0 ms` | `10 MB` |
-| `m-musl-O2-stripped` | ELF64 | 99 | `32.7 ms` | `33.0 ms` | `10 MB` |
-| `m-pe-O2.exe` | PE32+ | 111 | `27.7 ms` | `28.1 ms` | `7 MB` |
-| `minigzip-musl-O2` | ELF64 | 285 | `54.1 ms` | `61.7 ms` | `15 MB` |
-| `lua-musl-O2` | ELF64 | 1,028 | `90.9 ms` | `126.0 ms` | `27 MB` |
-| `lua-pe-O2.exe` | PE32+ | 919 | `90.2 ms` | `115.3 ms` | `26 MB` |
-| `cpp-musl-O2` | ELF64 | 1,068 | `79.4 ms` | `92.5 ms` | `22 MB` |
-| `sqlite-musl-Os` | ELF64 | 2,262 | `146.6 ms` | `290.0 ms` | `63 MB` |
-| `sqlite-musl-O2` | ELF64 | 1,999 | `207.7 ms` | `399.8 ms` | `91 MB` |
-| `sqlite-musl-O2-stripped` | ELF64 | 1,986 | `212.8 ms` | `406.6 ms` | `87 MB` |
-| `sqlite-musl-O3` | ELF64 | 1,898 | `244.6 ms` | `499.2 ms` | `103 MB` |
-| `sqlite-musl-O0` | ELF64 | 3,040 | `152.7 ms` | `323.3 ms` | `67 MB` |
-| `sqlite-pe-O2.exe` | PE32+ | 1,751 | `185.7 ms` | `361.6 ms` | `85 MB` |
-| `big-elf-musl` | ELF64 | 35,941 | `4,682.7 ms` (`1,231.5 ms` inproc) | `5,776.0 ms` | `583 MB` |
-| `big-pe-mingw.exe` | PE32+ | 37,240 | `2,378.4 ms` | `5,313.7 ms` | `561 MB` |
+---
 
-*(For reference against the original Rust implementation `fast-decomp bench-max @ b64727a` on the same M1 Max: `flex` is **2.58× faster** single-threaded across all 16 fixtures — `13.89 s` vs `35.85 s` — uses **1.96× less RSS** on the 14 standard fixtures, and is **1.71× faster** in-process on `big-elf-musl`.)*
+## Metadata Recovery
+
+All metadata parsers live in pure Blood inside [`image/`](image/) with zero external dependencies:
+
+- **Mach-O 64 (`image/macho.blood`):** thin `MH_MAGIC_64` and universal/fat (`FAT_MAGIC` / `FAT_MAGIC_64`), `LC_SEGMENT_64`, `LC_SYMTAB`, `LC_MAIN`/`LC_UNIXTHREAD`, `LC_UUID`, `LC_LOAD_DYLIB` variants, `LC_FUNCTION_STARTS`, `LC_DATA_IN_CODE`, modern `LC_DYLD_CHAINED_FIXUPS`, and legacy `LC_DYLD_INFO`/`LC_DYLD_INFO_ONLY` rebase & bind opcode walkers.
+- **Objective-C 64-bit (`image/objc.blood`):** `__objc_classlist`, metaclasses, `__objc_catlist`, `__objc_protolist`, ivars, properties, and both classic 24-byte `method_t` lists and modern arm64 relative small method lists (`0x80000000`). Automatically emits `-[Class sel:]` / `+[Class sel:]` symbols.
+- **DWARF v2–v5 (`image/dwarf.blood`):** parses ELF `.debug_*` and Mach-O `__debug_*`, including DWARF v5 `DW_FORM_strx*` (`__debug_str_offs`) and `DW_FORM_addrx*` (`__debug_addr`). Recovers subprograms (`name`, `linkage_name`, `low_pc`/`high_pc`), structs/classes/unions with member offsets, and base/typedef/enum types.
+- **Microsoft PDB MSF 7.00 (`image/pdb.blood`):** multi-block MSF container reassembly, Stream 1 (PDB Info version/signature/age/GUID + `matches_codeview`), Stream 2 (TPI `LF_CLASS`/`LF_STRUCTURE`/`LF_UNION`/`LF_ENUM` + `LF_FIELDLIST`/`LF_MEMBER` fields), Stream 3 (DBI), and symbol records (`S_PUB32`, `S_GPROC32`/`S_LPROC32`, `S_GDATA32`/`S_LDATA32`, `S_UDT`).
+- **Symbol Demangler (`image/demangle.blood`):** Itanium C++ (`_Z` and Mach-O `__Z`, templates, ctors/dtors, operators, clone suffixes like `.isra.0`), Rust legacy (`_ZN...E`, hash strip, `$LT$`/`$GT$` unescaping) & v0 (`_R...`), and MSVC (`?...`).
+- **Multi-Arch Loader (`image/elf_multi.blood`):** ELF32/ELF64 (LE & BE) and PE32 (`0x014c`) loader dispatching x86-32, ARM32, AArch64, RISC-V 64, and MIPS32/64.
 
 ---
 
 ## Architecture
 
-### Package Layout & Acyclic Dependency DAG
+### 15-Package Acyclic Workspace DAG
 
 ```text
 core ─────────┬──► ir ─────────┬──► lift ──► opt ──┐
-              │                │                    ├──► cli (flex)
+              │                │                    │
               ├──► x86 ────────┤                    │
+              ├──► x86_32 ─────┤                    ├──► cli (flex)
+              ├──► arm64 ──────┤                    │
+              ├──► arm32 ──────┤                    │
+              ├──► riscv64 ────┤                    │
+              ├──► mips ───────┤                    │
               │                ├──► structure ──► emit
 image ────────┴────────────────┴──► discover ───────┘
 ```
 
-| Package | Deps | Responsibility | Verified Result |
-| --- | --- | --- | --- |
-| `core` | *(none)* | IDs, `Va`, `ListRef`, `RegSet` (256-bit), `BitSet`, `Worklist`, `U64Map` (`FxHash`), zero-alloc `Bytes` formatters, `Diagnostic`, frozen `Insn` & `FuncGraph` | Truncate-and-zero `BitSet.reset` (no oversized memset) |
-| `image` | *(none)* | Zero-copy `mmap_ro_os` loader for ELF64 & PE32+ (sections, symbols, imports/exports, PLT/IAT stubs, relocations, `.eh_frame`, `.pdata`, MSVC EH funclets) | **16/16 byte-exact** vs golden dumps (288k+ lines); `0.261 ms` on SQLite ELF |
-| `x86` | `core` | Flat L1D table-driven x86-64 decoder (Legacy + VEX2/VEX3 + x87, **2,204** encodings, **2,159** deduped templates) + Intel-syntax formatter | **0 errors** across **8,059,911** real insns vs `iced-x86 1.22.0`; **17.3 ns/insn** bench / **27 ns/insn** real `.text` |
-| `ir` | `core` | SoA SSA `Function` (`inst_*`, `blk_*`, `edge_*`, `pool`, `site_*`), `AbiDesc` (SysV/Win64), compact `Summary`, reusable `Cfg` & `DomTree` | Reused per worker via `clear()` |
-| `discover` | `core, image, x86` | Parallel `PoolTasks` function discovery (`ImgSnap`), settle loop (fragments, shared code, noreturn fixpoint), jump tables, pointer candidates, gap scan | **100% exact** on 6 fixtures; `big-elf` `10,980 ms → 426 ms` |
-| `lift` | `core, ir, x86` | Direct x86 → SoA SSA lifting (no `GET_REG`/`SET_REG` form), backward flag liveness & fusion, epoch-cleared GVN + inline folding, Braun-style `pending_params`/`finalize_params`, jump-table `OP_SWITCH` | **56.1 ns/insn** microbench; **243–255 ns/insn** 1T on SQLite/`big-elf` |
-| `opt` | `core, ir` | `@overflow(wrap)` bitwidth-exact `eval_*`, single-pass cascading DCE, `dirty_slots` stack slot promotion, SP balance, bottom-up callee `Summary` | Eliminated `O(B × S)` memset & redundant full-round re-runs |
-| `structure` | `core, ir` | LoopForest, Regions (`If`/`Switch`/`Loop`), Lengauer–Tarjan `DomTree`, `verify_regions_with` + flat fallback (`MAX_COND_DEPTH=24`, `DEFAULT_MAX_DEPTH=96`) | **62/62 tests pass**, **0 heap allocs** steady-state; **91–103 ns/block** |
-| `emit` | `core, ir, structure` | Direct streaming C emitter into reusable `std.bytes.Bytes` (zero AST), inline depth 12 + barrier epochs, parallel-copy sequentializer, `fd_prelude.h` | **14/14 tests pass**, **0 steady-state allocs**, **IPC 6.00** |
-| `cli` | *(all)* | Iterative Tarjan SCC + bottom-up wave scheduler, coarse `n_buckets` `PoolTasks` parallelism, deterministic `1T == 10T` wave snapshots | Byte-identical `1T == 10T` verified up to `189,634,577 B` |
-
-### Frozen Core Contracts
-
-- **`core.Insn`** — Flat `Copy` decoded instruction produced **once** by `x86` and shared by `discover` and `lift` (`va`, `target`, `reg_reads`/`reg_writes` 64-bit root masks covering GPR/flags/XMM/YMMH/MXCSR/FS/GS/x87/AVX-512, `op`, `flags`, `flow`, `len`, `cc`, `flag_reads/writes/undef`, `vec_bits`, `ops[4]`).
-- **`core.FuncGraph`** — Sorted `FgBlockData[]`, `FgEdge[]`, `CallSite[]`, `JumpTable[]`, `table_targets`, optional retained `insns`.
-- **`ir.Function`** — SoA SSA IR using block parameters (no phi nodes) with `inst_*`, `blk_*`, `edge_*`, shared `pool`, and `site_*` (`core.RegSet` R/W/clobber sets).
-- **`ir.Summary`** — Compact `Copy` interprocedural summary committed bottom-up at wave end (`reads/writes/clobbers`, `noreturn`, `balanced`, `variadic`, `stack_bytes`, `param_mask/likely`, `ret_*`).
-- **`structure.Regions`** — Verified region tree with automatic flat fallback on error.
-
-### Blood-Specific Hot-Path Optimizations (`sample` + `llvm-objdump`)
-
-- Replaced `for i in 0..n { v[i] = val }` reset loops with `v.slice_mut(0, keep)` so LLVM hoists Blood's static-buffer `cbz cap, grow_helper` guard out of inner loops.
-- Annotated hash, decoder, `eval`, and index arithmetic loops with `@overflow(wrap)` to eliminate release-mode overflow trap checks.
-- Truncated reusable `BitSet` / `Vec` buffers and zeroed only `0..min(needed, len)` (plus `dirty_slots` tracking in `opt/stack.blood`) — eliminating a `_platform_memset` hotspot that originally consumed **21.7% of all CPU**.
-- Replaced an `O(blocks²)` linear `local` scan in `discover/driver.blood` `gap_stage` with `exp.overlay` + monotonic range cursors (`10,980 ms → 426 ms` on `big-elf-musl`).
-- Switched from singleton large-function chunks to coarse `n_buckets` round-robin buckets (avoiding ~3,500 redundant `Worker.new()` calls) and pre-sized output buffers to `64 B/insn`.
+| Package | Dependencies | Responsibility |
+| --- | --- | --- |
+| `core` | *(none)* | IDs, `Va`, `ListRef`, `RegSet` (256-bit), `BitSet`, `Worklist`, `U64Map` (`FxHash`), zero-alloc `Bytes` formatters, frozen `Insn` & `FuncGraph` |
+| `image` | *(none)* | Zero-copy ELF64/32, PE32+/32, Mach-O 64 (thin/fat), ObjC, DWARF v2–v5, PDB MSF 7.00, C++/Rust/MSVC demangler |
+| `ir` | `core` | SoA SSA `Function` (`inst_*`, `blk_*`, `edge_*`, `pool`, `site_*`), `AbiDesc`, compact `Summary`, reusable `Cfg` & `DomTree` |
+| `x86` | `core` | Flat L1D table-driven x86-64 decoder (`2,204` encodings) + Intel formatter |
+| `x86_32` | `core` | IA-32 protected-mode decoder, Intel formatter, Fear Mode Blood emitter |
+| `arm64` | `core` | AArch64 decoder, formatter, Fear Mode Blood emitter, structured C emitter (stack-slot & `ADRP` folding) |
+| `arm32` | `core` | ARMv7-A / AArch32 decoder, formatter, Fear Mode Blood emitter |
+| `riscv64` | `core` | RV64IM + basic RVC 16-bit decoder, formatter, Fear Mode Blood emitter |
+| `mips` | `core` | MIPS32/MIPS64 LE & BE decoder, formatter, Fear Mode Blood emitter |
+| `discover` | `core, image, x86` | Parallel function discovery (`ImgSnap`), settle loop, jump tables, noreturn fixpoint, gap scan |
+| `lift` | `core, ir, x86` | Direct x86 → SoA SSA lifting, flag liveness & fusion, epoch GVN, Braun block params |
+| `opt` | `core, ir` | `@overflow(wrap)` bitwidth-exact `eval_*`, cascading DCE, `dirty_slots` stack promotion, bottom-up `Summary` |
+| `structure` | `core, ir` | LoopForest, `Regions` (`If`/`Switch`/`Loop`), Lengauer–Tarjan dominators, `verify_regions_with` + flat fallback |
+| `emit` | `core, ir, structure` | Zero-AST streaming C & Fear Mode Blood emitters, `fear_prelude.blood`, `fear_fold.blood` field-offset annotator |
+| `cli` | *(all)* | Tarjan SCC wave scheduler, coarse `n_buckets` `PoolTasks`, Fear Mode cluster/index generators, multi-arch driver, CLI |
 
 ---
 
-## Accuracy Verification
+## CLI Reference
 
-Verified with **zero skipped functions** and **no caching**:
-
-- **`image`:** **16/16 byte-exact** dumps (0 diffs across 288k+ lines).
-- **`x86`:** **8,059,911 real instructions** cross-checked vs `iced-x86 1.22.0` (**0** length/flow/flag/target/format errors; **686/686** unique fixture opcodes covered).
-- **`functions`:** **89,746 / 89,830** address matches (**99.91%**), **3/16 byte-exact TSV**, **3/16 100% addr & core-4 match**, **0** size/insn/name/flag diffs on matched functions across all 13 ELF fixtures.
-- **`disasm`:** **6/14 byte-exact** (`m-musl-O0/O2/O2-str`, `m-pe`, `lua-pe`, `sqlite-pe`); remaining 8 ELF fixtures hit **99.4%–99.95% line match**, **0 errors**.
-- **Structural C score** (14 core fixtures, C-body only — mean of `calls`, `consts`, `refs`, `cfg` similarity per VA vs reference golden):
-  - `sqlite-musl-O0`: **84.5%** (`calls 99.4%`, `cfg 95.2%`)
-  - `sqlite-musl-Os`: **84.1%** (`calls 94.6%`, `cfg 95.3%`)
-  - `m-musl-O2`: **82.6%** (`calls 95.9%`, `cfg 96.3%`)
-  - `lua-musl-O2`: **82.3%** (`calls 96.1%`, `cfg 95.0%`)
-  - `m-musl-O0`: **81.9%** (`calls 95.7%`, `cfg 97.7%`)
-  - `sqlite-musl-O2`: **81.1%** (`calls 92.2%`, `cfg 93.6%`)
-  - `sqlite-musl-O2-stripped`: **77.8%** (`calls 99.7%`, `cfg 93.5%`)
-  - `lua-pe-O2.exe`: **80.1%** (`cfg 93.6%`)
-- **Determinism (`1T == 10T`, byte-exact `cmp`):** PASS on `m-musl-O2` (`215,226 B`), `sqlite-musl-O2` (`14,071,307 B`), `sqlite-pe-O2.exe` (`11,936,583 B`), and `big-elf-musl` (`189,634,577 B`).
-
----
-
-## CLI & Reproduction
-
+### Build
 ```sh
-# Build flex (Blood 0.0.19+)
+# Requires Blood 0.0.19+
 blood build cli.main --release --opt 3 --lto full -o ./flex
-
-# List functions / disassemble / decompile / export / benchmark
-./flex functions sqlite-musl-O2 [--name SUBSTR] [--json]
-./flex disasm m-musl-O2 --address 0x400650
-./flex decompile m-musl-O2 --function list_sum
-./flex export sqlite-musl-O2 --out out.c --single-file --jobs 10
-./flex bench big-elf-musl --json --repeat 5
-
-# Reproduce IDA Pro 9.4 Hex-Rays headless baseline (macOS)
-/usr/bin/time -l "/Applications/IDA Professional 9.4.app/Contents/MacOS/idat" \
-  -B -S"ida_bench.py out.ida.c" BINARY
 ```
 
+### Commands
+```sh
+# Inspect container headers, sections, symbols, demangled counts, ObjC, DWARF, and PDB refs
+./flex info BINARY
+
+# List discovered functions (exact TSV)
+./flex functions BINARY [--name SUBSTR] [--json]
+
+# Disassemble a function by raw/demangled name or address
+./flex disasm BINARY (--function NAME | --address 0xVA) [--jobs N]
+
+# Decompile one function to C (default) or Fear Mode Blood (--fear / --lang blood)
+./flex decompile BINARY (--function NAME | --address 0xVA) [--fear | --lang c|blood] [--addresses] [--jobs N]
+
+# Export full binary to C (--single-file) or SCC-clustered Fear Mode Blood workspace
+./flex export BINARY --out OUT [--fear | --lang c|blood] [--single-file] [--jobs N]
+
+# In-process benchmark with per-phase timing JSON
+./flex bench BINARY [--jobs N] [--repeat N] [--json]
+```
+
+Exit codes: `0` ok, `1` runtime/IO error, `2` invalid usage/input (e.g., unknown `--lang`).
+
 ---
 
-## Fear Mode (Roadmap)
+## Verification & Performance Snapshot
 
-**Fear Mode (`--fear` / `--lang blood`)** is a planned backend layered onto `flex`'s existing `lower` + `structure.Regions` pipeline:
+Core engineering checks performed on Apple M1 Max (10 cores, 32 GiB, macOS arm64):
 
-1. **`blood check`-clean output:** Emit a valid Blood workspace backed by `fear_prelude.blood` (flat `Mem` struct, `@overflow(wrap)` ops, explicit `fear.unknown(...)` / `fear.trap()`) so the compiler acts as a refactoring oracle.
-2. **SCC-clustered modules:** Split binaries along Tarjan SCCs + shared `.rodata` strings and globals into small `.blood` files suited to human or AI-agent context windows.
-3. **Bottom-up refactoring queue (`fear_index.tsv`):** Export `flex`'s topological wave ordering (leaves → callers, xrefs, string refs, `unknown` counts) so renaming propagates naturally upward.
+- **Decoder accuracy:** `0` length/flow/flag/target/format errors across **8,059,911** real x86-64 instructions cross-checked against `iced-x86 1.22.0` (`17.3 ns/insn` bench, `27 ns/insn` real `.text`).
+- **Image loader:** **16/16** ELF64/PE32+ fixtures byte-exact (`0` diffs across 288k+ lines); `sqlite-musl-O2` loads in `0.261 ms`.
+- **Function & disasm parity:** **89,746 / 89,830** address matches (`99.91%`); `6/14` byte-exact disassembly fixtures, remaining ELF fixtures at `99.4%–99.95%` line match.
+- **Determinism (`1T == 10T`, byte-exact `cmp`):** verified on C exports up to `big-elf-musl` (`189,634,577 B`) and on Fear Mode workspaces (`m-musl-O2`, `lua-musl-O2`).
+- **Throughput & footprint:** `m-musl-O2` exports in `32.7 ms` (`10 MB` RSS), `lua-musl-O2` in `90.9 ms` (`27 MB` RSS), `sqlite-musl-O2` in `207.7 ms` (`91 MB` RSS), and `big-elf-musl` (`35,941` functions, `3.23M` insns) in `1.23 s` in-process (`799.5 ms` decompile phase).
+- **Package tests:** unit suites pass across `structure` (`62/62`), `emit` (`14/14` + `7/7` fold), `image` (`131/131` + Mach-O/ObjC/DWARF/demangle/PDB/dyld_info + `8/8` multi-arch), `arm64` (`12/12`), `arm32` (`14/14`), `riscv64` (`12/12`), `mips` (`12/12`), and `x86_32` (`12/12`).
+
+For interactive charts and optional external comparison data (`IDA Pro 9.4`, published `Ghidra 12.2`, and upstream `fast-decomp`), see the **[live site](https://azgdo.github.io/flex/)**.
 
 ---
 
 ## Upstream & License
 
-Originates as a Blood rewrite of [DimitriFourny/fast-decomp](https://github.com/DimitriFourny/fast-decomp) (MIT). Third-party benchmark tools (`IDA Pro 9.4`, `Ghidra 12.2`) and target binaries (`SQLite`, `Lua`, `zlib`/`minigzip`) remain subject to their respective licenses.
+Started as a Blood rewrite of [DimitriFourny/fast-decomp](https://github.com/DimitriFourny/fast-decomp) (MIT). Third-party target binaries used in local verification (`SQLite`, `Lua`, `zlib`/`minigzip`) remain subject to their respective licenses.

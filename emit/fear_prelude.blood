@@ -1,0 +1,682 @@
+namespace fear_out
+
+// Fear Mode runtime & oracle prelude for emitted Blood 0.0.19 workspaces.
+//
+// Design goals:
+// - Zero panics and deterministic execution on stub/partial init.
+// - Explicit wrapping arithmetic via `@overflow(wrap)` (no hidden overflow traps).
+// - Uniform `u64` register/value helpers so emitted cross-module calls and
+//   expressions always type-check cleanly under `blood check`.
+// - Explicit no-invented-semantics markers (`fear_unknown*`, `fear_indirect_*`,
+//   `fear_trap*`, `fear_syscall`, `fear_import_stub`, `fear_undef`).
+//
+// Humans and AI agents refactoring a module should treat `fear_*` markers as
+// boundaries requiring evidence from the binary before replacing semantics.
+
+// Flat, bounds-checked, little-endian byte-addressed memory model.
+pub struct Mem {
+    pub bytes: Vec<u8>,
+    pub base: u64,
+    pub sp: u64,
+    pub last_unknown: u64,
+    pub last_syscall: u64,
+    pub halted: bool,
+}
+
+// Allocate zero-initialized memory of `size` bytes anchored at address 0.
+pub fn Mem.new(size: u64) -> Mem {
+    Mem {
+        bytes: std.Vec.zeroed_u8(size),
+        base: 0u64,
+        sp: size,
+        last_unknown: 0u64,
+        last_syscall: 0u64,
+        halted: false,
+    }
+}
+
+// Allocate zero-initialized memory of `size` bytes anchored at virtual address `base`.
+@overflow(wrap)
+pub fn Mem.with_base(base: u64, size: u64) -> Mem {
+    Mem {
+        bytes: std.Vec.zeroed_u8(size),
+        base,
+        sp: base + size,
+        last_unknown: 0u64,
+        last_syscall: 0u64,
+        halted: false,
+    }
+}
+
+pub fn Mem.len(mem: Mem) -> u64 {
+    mem.bytes.len()
+}
+
+// Copy `.rodata` / `.data` bytes into `mem` at virtual address `addr`.
+// Out-of-range trailing bytes are clipped cleanly instead of panicking.
+@overflow(wrap)
+pub fn Mem.init_bytes(mut mem: Mem, addr: u64, data: [u8]) {
+    let total = mem.bytes.len()
+    let off = addr - mem.base
+    if off >= total {
+        return
+    }
+    let avail = total - off
+    let dlen = data.len()
+    let n = if dlen < avail { dlen } else { avail }
+    for i in 0u64..n {
+        mem.bytes[off + i] = data[i]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typed little-endian loads & stores on `Mem` (bounds-checked, zero-panic).
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn Mem.load_u8(mem: Mem, addr: u64) -> u8 {
+    let n = mem.bytes.len()
+    let off = addr - mem.base
+    if off >= n {
+        return 0u8
+    }
+    mem.bytes[off]
+}
+
+@overflow(wrap)
+pub fn Mem.load_u16(mem: Mem, addr: u64) -> u16 {
+    let n = mem.bytes.len()
+    let off = addr - mem.base
+    if n < 2u64 || off > n - 2u64 {
+        return 0u16
+    }
+    mem.bytes[off].to_u16() | (mem.bytes[off + 1u64].to_u16() << 8u16)
+}
+
+@overflow(wrap)
+pub fn Mem.load_u32(mem: Mem, addr: u64) -> u32 {
+    let n = mem.bytes.len()
+    let off = addr - mem.base
+    if n < 4u64 || off > n - 4u64 {
+        return 0u32
+    }
+    mem.bytes[off].to_u32()
+        | (mem.bytes[off + 1u64].to_u32() << 8u32)
+        | (mem.bytes[off + 2u64].to_u32() << 16u32)
+        | (mem.bytes[off + 3u64].to_u32() << 24u32)
+}
+
+@overflow(wrap)
+pub fn Mem.load_u64(mem: Mem, addr: u64) -> u64 {
+    let n = mem.bytes.len()
+    let off = addr - mem.base
+    if n < 8u64 || off > n - 8u64 {
+        return 0u64
+    }
+    mem.bytes[off].to_u64()
+        | (mem.bytes[off + 1u64].to_u64() << 8u64)
+        | (mem.bytes[off + 2u64].to_u64() << 16u64)
+        | (mem.bytes[off + 3u64].to_u64() << 24u64)
+        | (mem.bytes[off + 4u64].to_u64() << 32u64)
+        | (mem.bytes[off + 5u64].to_u64() << 40u64)
+        | (mem.bytes[off + 6u64].to_u64() << 48u64)
+        | (mem.bytes[off + 7u64].to_u64() << 56u64)
+}
+
+pub fn Mem.load_i8(mem: Mem, addr: u64) -> i8 {
+    mem.load_u8(addr).to_i8()
+}
+
+pub fn Mem.load_i16(mem: Mem, addr: u64) -> i16 {
+    mem.load_u16(addr).to_i16()
+}
+
+pub fn Mem.load_i32(mem: Mem, addr: u64) -> i32 {
+    mem.load_u32(addr).to_i32()
+}
+
+pub fn Mem.load_i64(mem: Mem, addr: u64) -> i64 {
+    std.u64.cast_signed(mem.load_u64(addr))
+}
+
+pub fn Mem.load_f32(mem: Mem, addr: u64) -> f32 {
+    std.f32.from_bits(mem.load_u32(addr))
+}
+
+pub fn Mem.load_f64(mem: Mem, addr: u64) -> f64 {
+    std.f64.from_bits(mem.load_u64(addr))
+}
+
+@overflow(wrap)
+pub fn Mem.store_u8(mut mem: Mem, addr: u64, val: u8) {
+    let n = mem.bytes.len()
+    let off = addr - mem.base
+    if off >= n {
+        return
+    }
+    mem.bytes[off] = val
+}
+
+@overflow(wrap)
+pub fn Mem.store_u16(mut mem: Mem, addr: u64, val: u16) {
+    let n = mem.bytes.len()
+    let off = addr - mem.base
+    if n < 2u64 || off > n - 2u64 {
+        return
+    }
+    mem.bytes[off] = val.to_u8()
+    mem.bytes[off + 1u64] = (val >> 8u16).to_u8()
+}
+
+@overflow(wrap)
+pub fn Mem.store_u32(mut mem: Mem, addr: u64, val: u32) {
+    let n = mem.bytes.len()
+    let off = addr - mem.base
+    if n < 4u64 || off > n - 4u64 {
+        return
+    }
+    mem.bytes[off] = val.to_u8()
+    mem.bytes[off + 1u64] = (val >> 8u32).to_u8()
+    mem.bytes[off + 2u64] = (val >> 16u32).to_u8()
+    mem.bytes[off + 3u64] = (val >> 24u32).to_u8()
+}
+
+@overflow(wrap)
+pub fn Mem.store_u64(mut mem: Mem, addr: u64, val: u64) {
+    let n = mem.bytes.len()
+    let off = addr - mem.base
+    if n < 8u64 || off > n - 8u64 {
+        return
+    }
+    mem.bytes[off] = val.to_u8()
+    mem.bytes[off + 1u64] = (val >> 8u64).to_u8()
+    mem.bytes[off + 2u64] = (val >> 16u64).to_u8()
+    mem.bytes[off + 3u64] = (val >> 24u64).to_u8()
+    mem.bytes[off + 4u64] = (val >> 32u64).to_u8()
+    mem.bytes[off + 5u64] = (val >> 40u64).to_u8()
+    mem.bytes[off + 6u64] = (val >> 48u64).to_u8()
+    mem.bytes[off + 7u64] = (val >> 56u64).to_u8()
+}
+
+pub fn Mem.store_f32(mut mem: Mem, addr: u64, val: f32) {
+    mem.store_u32(addr, std.f32.to_bits(val))
+}
+
+pub fn Mem.store_f64(mut mem: Mem, addr: u64, val: f64) {
+    mem.store_u64(addr, std.f64.to_bits(val))
+}
+
+// ---------------------------------------------------------------------------
+// Uniform u64 memory wrappers for Fear Mode emitted functions.
+// ---------------------------------------------------------------------------
+
+pub fn fear_load_u8(mem: Mem, addr: u64) -> u64 { mem.load_u8(addr).to_u64() }
+pub fn fear_load_u16(mem: Mem, addr: u64) -> u64 { mem.load_u16(addr).to_u64() }
+pub fn fear_load_u32(mem: Mem, addr: u64) -> u64 { mem.load_u32(addr).to_u64() }
+pub fn fear_load_u64(mem: Mem, addr: u64) -> u64 { mem.load_u64(addr) }
+
+pub fn fear_load_i8(mem: Mem, addr: u64) -> u64 { fear_sext(mem.load_u8(addr).to_u64(), 8u64) }
+pub fn fear_load_i16(mem: Mem, addr: u64) -> u64 { fear_sext(mem.load_u16(addr).to_u64(), 16u64) }
+pub fn fear_load_i32(mem: Mem, addr: u64) -> u64 { fear_sext(mem.load_u32(addr).to_u64(), 32u64) }
+pub fn fear_load_i64(mem: Mem, addr: u64) -> u64 { mem.load_u64(addr) }
+
+pub fn fear_load_f32(mem: Mem, addr: u64) -> u64 { mem.load_u32(addr).to_u64() }
+pub fn fear_load_f64(mem: Mem, addr: u64) -> u64 { mem.load_u64(addr) }
+
+pub fn fear_store_u8(mut mem: Mem, addr: u64, val: u64) { mem.store_u8(addr, val.to_u8()) }
+pub fn fear_store_u16(mut mem: Mem, addr: u64, val: u64) { mem.store_u16(addr, val.to_u16()) }
+pub fn fear_store_u32(mut mem: Mem, addr: u64, val: u64) { mem.store_u32(addr, val.to_u32()) }
+pub fn fear_store_u64(mut mem: Mem, addr: u64, val: u64) { mem.store_u64(addr, val) }
+
+pub fn fear_store_f32(mut mem: Mem, addr: u64, val: u64) { mem.store_u32(addr, val.to_u32()) }
+pub fn fear_store_f64(mut mem: Mem, addr: u64, val: u64) { mem.store_u64(addr, val) }
+
+// ---------------------------------------------------------------------------
+// Width masking & wrapping integer arithmetic / bitwise / bit-manip helpers.
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn fear_mask(bits: u64) -> u64 {
+    if bits == 0u64 {
+        0u64
+    } else if bits >= 64u64 {
+        0xffff_ffff_ffff_ffffu64
+    } else {
+        (1u64 << bits) - 1u64
+    }
+}
+
+@overflow(wrap)
+pub fn fear_add(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+pub fn fear_sub(a: u64, b: u64) -> u64 { a - b }
+
+@overflow(wrap)
+pub fn fear_mul(a: u64, b: u64) -> u64 { a * b }
+
+pub fn fear_mulhi_u(a: u64, b: u64) -> u64 { std.u64.mul_hi(a, b) }
+
+@overflow(wrap)
+pub fn fear_mulhi_s(a: u64, b: u64) -> u64 {
+    let hi = std.u64.mul_hi(a, b)
+    let neg_a = if std.u64.cast_signed(a) < 0i64 { b } else { 0u64 }
+    let neg_b = if std.u64.cast_signed(b) < 0i64 { a } else { 0u64 }
+    hi - neg_a - neg_b
+}
+
+@overflow(wrap)
+pub fn fear_neg(a: u64) -> u64 { 0u64 - a }
+
+@overflow(wrap)
+pub fn fear_shl(a: u64, b: u64) -> u64 { a << (b & 63u64) }
+
+@overflow(wrap)
+pub fn fear_shr(a: u64, b: u64) -> u64 { a >> (b & 63u64) }
+
+@overflow(wrap)
+pub fn fear_sar(a: u64, b: u64) -> u64 {
+    let s = std.u64.cast_signed(a) >> std.u64.cast_signed(b & 63u64)
+    std.i64.cast_unsigned(s)
+}
+
+@overflow(wrap)
+pub fn fear_shl_w(a: u64, b: u64, bits: u64) -> u64 {
+    if bits == 0u64 { return 0u64 }
+    let m = fear_mask(bits)
+    let amt = b % bits
+    ((a & m) << amt) & m
+}
+
+@overflow(wrap)
+pub fn fear_shr_w(a: u64, b: u64, bits: u64) -> u64 {
+    if bits == 0u64 { return 0u64 }
+    let m = fear_mask(bits)
+    let amt = b % bits
+    (a & m) >> amt
+}
+
+pub fn fear_sar_w(a: u64, b: u64, bits: u64) -> u64 {
+    if bits == 0u64 { return 0u64 }
+    let amt = b % bits
+    fear_sar(fear_sext(a, bits), amt) & fear_mask(bits)
+}
+
+pub fn fear_div_u(a: u64, b: u64) -> u64 {
+    if b == 0u64 { 0u64 } else { a / b }
+}
+
+pub fn fear_rem_u(a: u64, b: u64) -> u64 {
+    if b == 0u64 { 0u64 } else { a % b }
+}
+
+@overflow(wrap)
+pub fn fear_div_s(a: u64, b: u64) -> u64 {
+    if b == 0u64 {
+        return 0u64
+    }
+    if a == 0x8000_0000_0000_0000u64 && b == 0xffff_ffff_ffff_ffffu64 {
+        return a
+    }
+    let sa = std.u64.cast_signed(a)
+    let sb = std.u64.cast_signed(b)
+    std.i64.cast_unsigned(sa / sb)
+}
+
+@overflow(wrap)
+pub fn fear_rem_s(a: u64, b: u64) -> u64 {
+    if b == 0u64 {
+        return 0u64
+    }
+    if a == 0x8000_0000_0000_0000u64 && b == 0xffff_ffff_ffff_ffffu64 {
+        return 0u64
+    }
+    let sa = std.u64.cast_signed(a)
+    let sb = std.u64.cast_signed(b)
+    std.i64.cast_unsigned(sa % sb)
+}
+
+pub fn fear_and(a: u64, b: u64) -> u64 { a & b }
+pub fn fear_or(a: u64, b: u64) -> u64 { a | b }
+pub fn fear_xor(a: u64, b: u64) -> u64 { a ^ b }
+pub fn fear_not(a: u64) -> u64 { a ^ 0xffff_ffff_ffff_ffffu64 }
+
+pub fn fear_rol(a: u64, b: u64) -> u64 { a.rotate_left(b & 63u64) }
+pub fn fear_ror(a: u64, b: u64) -> u64 { a.rotate_right(b & 63u64) }
+
+@overflow(wrap)
+pub fn fear_rol_w(a: u64, b: u64, bits: u64) -> u64 {
+    if bits == 0u64 { return 0u64 }
+    let m = fear_mask(bits)
+    let x = a & m
+    let r = b % bits
+    if r == 0u64 { x } else { ((x << r) | (x >> (bits - r))) & m }
+}
+
+@overflow(wrap)
+pub fn fear_ror_w(a: u64, b: u64, bits: u64) -> u64 {
+    if bits == 0u64 { return 0u64 }
+    let m = fear_mask(bits)
+    let x = a & m
+    let r = b % bits
+    if r == 0u64 { x } else { ((x >> r) | (x << (bits - r))) & m }
+}
+
+pub fn fear_zext(val: u64, from_bits: u64) -> u64 {
+    val & fear_mask(from_bits)
+}
+
+pub fn fear_trunc(val: u64, to_bits: u64) -> u64 {
+    val & fear_mask(to_bits)
+}
+
+@overflow(wrap)
+pub fn fear_sext(val: u64, from_bits: u64) -> u64 {
+    if from_bits == 0u64 {
+        0u64
+    } else if from_bits >= 64u64 {
+        val
+    } else {
+        let shift = 64u64 - from_bits
+        fear_sar(val << shift, shift)
+    }
+}
+
+pub fn fear_bswap(val: u64, bits: u64) -> u64 {
+    if bits == 16u64 {
+        val.to_u16().swap_bytes().to_u64()
+    } else if bits == 32u64 {
+        val.to_u32().swap_bytes().to_u64()
+    } else if bits == 64u64 {
+        val.swap_bytes()
+    } else {
+        val & fear_mask(bits)
+    }
+}
+
+pub fn fear_popcnt(val: u64) -> u64 { val.popcount() }
+
+pub fn fear_ctz(val: u64, bits: u64) -> u64 {
+    let w = if bits > 64u64 { 64u64 } else { bits }
+    let x = val & fear_mask(w)
+    if x == 0u64 { w } else { x.trailing_zeros() }
+}
+
+@overflow(wrap)
+pub fn fear_clz(val: u64, bits: u64) -> u64 {
+    if bits == 0u64 { return 0u64 }
+    let w = if bits > 64u64 { 64u64 } else { bits }
+    let x = val & fear_mask(w)
+    if x == 0u64 {
+        w
+    } else {
+        x.leading_zeros() - (64u64 - w)
+    }
+}
+
+pub fn fear_parity(val: u64) -> u64 {
+    let low = val & 0xffu64
+    if (low.popcount() & 1u64) == 0u64 { 1u64 } else { 0u64 }
+}
+
+pub fn fear_umin(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+pub fn fear_umax(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+pub fn fear_smin(a: u64, b: u64) -> u64 {
+    if std.u64.cast_signed(a) < std.u64.cast_signed(b) { a } else { b }
+}
+
+pub fn fear_smax(a: u64, b: u64) -> u64 {
+    if std.u64.cast_signed(a) > std.u64.cast_signed(b) { a } else { b }
+}
+
+// ---------------------------------------------------------------------------
+// Comparison predicates (returning 0u64 / 1u64) & select/bool helpers.
+// ---------------------------------------------------------------------------
+
+pub fn fear_bool(v: u64) -> bool { v != 0u64 }
+
+pub fn fear_select(cond: u64, t: u64, f: u64) -> u64 {
+    if cond != 0u64 { t } else { f }
+}
+
+pub fn fear_eq(a: u64, b: u64) -> u64 { if a == b { 1u64 } else { 0u64 } }
+pub fn fear_ne(a: u64, b: u64) -> u64 { if a != b { 1u64 } else { 0u64 } }
+pub fn fear_ult(a: u64, b: u64) -> u64 { if a < b { 1u64 } else { 0u64 } }
+pub fn fear_ule(a: u64, b: u64) -> u64 { if a <= b { 1u64 } else { 0u64 } }
+pub fn fear_ugt(a: u64, b: u64) -> u64 { if a > b { 1u64 } else { 0u64 } }
+pub fn fear_uge(a: u64, b: u64) -> u64 { if a >= b { 1u64 } else { 0u64 } }
+
+pub fn fear_slt(a: u64, b: u64) -> u64 {
+    if std.u64.cast_signed(a) < std.u64.cast_signed(b) { 1u64 } else { 0u64 }
+}
+
+pub fn fear_sle(a: u64, b: u64) -> u64 {
+    if std.u64.cast_signed(a) <= std.u64.cast_signed(b) { 1u64 } else { 0u64 }
+}
+
+pub fn fear_sgt(a: u64, b: u64) -> u64 {
+    if std.u64.cast_signed(a) > std.u64.cast_signed(b) { 1u64 } else { 0u64 }
+}
+
+pub fn fear_sge(a: u64, b: u64) -> u64 {
+    if std.u64.cast_signed(a) >= std.u64.cast_signed(b) { 1u64 } else { 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// IEEE-754 float helpers carried in u64 bit patterns (32-bit or 64-bit).
+// ---------------------------------------------------------------------------
+
+pub fn fear_fadd(a: u64, b: u64, bits: u64) -> u64 {
+    if bits == 32u64 {
+        std.f32.to_bits(std.f32.from_bits(a.to_u32()) + std.f32.from_bits(b.to_u32())).to_u64()
+    } else {
+        std.f64.to_bits(std.f64.from_bits(a) + std.f64.from_bits(b))
+    }
+}
+
+pub fn fear_fsub(a: u64, b: u64, bits: u64) -> u64 {
+    if bits == 32u64 {
+        std.f32.to_bits(std.f32.from_bits(a.to_u32()) - std.f32.from_bits(b.to_u32())).to_u64()
+    } else {
+        std.f64.to_bits(std.f64.from_bits(a) - std.f64.from_bits(b))
+    }
+}
+
+pub fn fear_fmul(a: u64, b: u64, bits: u64) -> u64 {
+    if bits == 32u64 {
+        std.f32.to_bits(std.f32.from_bits(a.to_u32()) * std.f32.from_bits(b.to_u32())).to_u64()
+    } else {
+        std.f64.to_bits(std.f64.from_bits(a) * std.f64.from_bits(b))
+    }
+}
+
+pub fn fear_fdiv(a: u64, b: u64, bits: u64) -> u64 {
+    if bits == 32u64 {
+        std.f32.to_bits(std.f32.from_bits(a.to_u32()) / std.f32.from_bits(b.to_u32())).to_u64()
+    } else {
+        std.f64.to_bits(std.f64.from_bits(a) / std.f64.from_bits(b))
+    }
+}
+
+pub fn fear_fsqrt(a: u64, bits: u64) -> u64 {
+    if bits == 32u64 {
+        std.f32.to_bits(std.f32.sqrt(std.f32.from_bits(a.to_u32()))).to_u64()
+    } else {
+        std.f64.to_bits(std.f64.sqrt(std.f64.from_bits(a)))
+    }
+}
+
+pub fn fear_fmin(a: u64, b: u64, bits: u64) -> u64 {
+    if bits == 32u64 {
+        std.f32.to_bits(std.f32.min(std.f32.from_bits(a.to_u32()), std.f32.from_bits(b.to_u32()))).to_u64()
+    } else {
+        std.f64.to_bits(std.f64.min(std.f64.from_bits(a), std.f64.from_bits(b)))
+    }
+}
+
+pub fn fear_fmax(a: u64, b: u64, bits: u64) -> u64 {
+    if bits == 32u64 {
+        std.f32.to_bits(std.f32.max(std.f32.from_bits(a.to_u32()), std.f32.from_bits(b.to_u32()))).to_u64()
+    } else {
+        std.f64.to_bits(std.f64.max(std.f64.from_bits(a), std.f64.from_bits(b)))
+    }
+}
+
+pub fn fear_fround(a: u64, bits: u64) -> u64 {
+    if bits == 32u64 {
+        std.f32.to_bits(std.f32.round_ties_even(std.f32.from_bits(a.to_u32()))).to_u64()
+    } else {
+        std.f64.to_bits(std.f64.round_ties_even(std.f64.from_bits(a)))
+    }
+}
+
+pub fn fear_fneg(a: u64, bits: u64) -> u64 {
+    if bits == 32u64 {
+        (a ^ 0x8000_0000u64) & 0xffff_ffffu64
+    } else {
+        a ^ 0x8000_0000_0000_0000u64
+    }
+}
+
+pub fn fear_fabs(a: u64, bits: u64) -> u64 {
+    if bits == 32u64 {
+        a & 0x7fff_ffffu64
+    } else {
+        a & 0x7fff_ffff_ffff_ffffu64
+    }
+}
+
+// Float comparison matching flex's emit.FCC_* codes (0..13).
+pub fn fear_fcmp(cc: u64, a: u64, b: u64, bits: u64) -> u64 {
+    let fa = if bits == 32u64 { std.f32.from_bits(a.to_u32()).to_f64() } else { std.f64.from_bits(a) }
+    let fb = if bits == 32u64 { std.f32.from_bits(b.to_u32()).to_f64() } else { std.f64.from_bits(b) }
+    let uno = std.f64.is_nan(fa) || std.f64.is_nan(fb)
+    let res = match cc {
+        0u64 => !uno && fa == fb,       // oeq
+        1u64 => !uno && fa > fb,        // ogt
+        2u64 => !uno && fa >= fb,       // oge
+        3u64 => !uno && fa < fb,        // olt
+        4u64 => !uno && fa <= fb,       // ole
+        5u64 => !uno && fa != fb,       // one
+        6u64 => !uno,                   // ord
+        7u64 => uno || fa == fb,        // ueq
+        8u64 => uno || fa > fb,         // ugt
+        9u64 => uno || fa >= fb,        // uge
+        10u64 => uno || fa < fb,        // ult
+        11u64 => uno || fa <= fb,       // ule
+        12u64 => uno || fa != fb,       // une
+        _ => uno,                       // uno
+    }
+    if res { 1u64 } else { 0u64 }
+}
+
+pub fn fear_fconvert(a: u64, from_bits: u64, to_bits: u64) -> u64 {
+    if from_bits == to_bits {
+        a & fear_mask(to_bits)
+    } else if from_bits == 32u64 && to_bits == 64u64 {
+        std.f64.to_bits(std.f32.from_bits(a.to_u32()).to_f64())
+    } else if from_bits == 64u64 && to_bits == 32u64 {
+        std.f32.to_bits(std.f64.from_bits(a).to_f32()).to_u64()
+    } else {
+        fear_unknown(from_bits, "fconvert")
+    }
+}
+
+pub fn fear_sitof(a: u64, to_bits: u64) -> u64 {
+    let s = std.u64.cast_signed(a)
+    if to_bits == 32u64 {
+        std.f32.to_bits(s.to_f32()).to_u64()
+    } else {
+        std.f64.to_bits(s.to_f64())
+    }
+}
+
+pub fn fear_uitof(a: u64, to_bits: u64) -> u64 {
+    if to_bits == 32u64 {
+        std.f32.to_bits(a.to_f32()).to_u64()
+    } else {
+        std.f64.to_bits(a.to_f64())
+    }
+}
+
+pub fn fear_ftosi(a: u64, from_bits: u64) -> u64 {
+    let f = if from_bits == 32u64 { std.f32.from_bits(a.to_u32()).to_f64() } else { std.f64.from_bits(a) }
+    std.i64.cast_unsigned(f.to_i64())
+}
+
+pub fn fear_ftoui(a: u64, from_bits: u64) -> u64 {
+    let f = if from_bits == 32u64 { std.f32.from_bits(a.to_u32()).to_f64() } else { std.f64.from_bits(a) }
+    f.to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// Explicit no-invented-semantics markers (oracle boundaries).
+// ---------------------------------------------------------------------------
+
+// Unmodeled instruction or pure value whose semantics were not lifted.
+pub fn fear_unknown(id: u64, tag: str) -> u64 {
+    let _ = tag
+    id & 0u64
+}
+
+// Unmodeled instruction that may read/write memory.
+pub fn fear_unknown_mem(mut mem: Mem, id: u64) {
+    mem.last_unknown = id
+}
+
+// Unresolved / uninitialized SSA value.
+pub fn fear_undef(id: u64) -> u64 {
+    id & 0u64
+}
+
+// Architectural trap (UD, DE, BP, OF, abort, hlt).
+pub fn fear_trap() -> u64 {
+    0u64
+}
+
+// Architectural trap with explicit kind label.
+pub fn fear_trap_kind(kind: str) -> u64 {
+    let _ = kind
+    0u64
+}
+
+// Unresolved indirect call target (or static target outside the discovered image).
+pub fn fear_indirect_call(
+    mut mem: Mem,
+    target: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> u64 {
+    let _ = a0
+    let _ = a1
+    let _ = a2
+    let _ = a3
+    let _ = a4
+    let _ = a5
+    mem.last_unknown = target
+    0u64
+}
+
+// Unresolved indirect jump target (jump table not proven or computed tail target).
+pub fn fear_indirect_jump(target: u64) -> u64 {
+    let _ = target
+    0u64
+}
+
+// Operating-system syscall boundary.
+pub fn fear_syscall(mut mem: Mem, nr: u64) -> u64 {
+    mem.last_syscall = nr
+    0u64
+}
+
+// External imported symbol stub (PLT/IAT thunk with no body in this image).
+pub fn fear_import_stub(mut mem: Mem, name: str) -> u64 {
+    let _ = mem
+    let _ = name
+    0u64
+}

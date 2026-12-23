@@ -1,0 +1,533 @@
+namespace riscv64
+
+// Direct RISC-V 64 basic-block CFG recovery and Fear Mode code emission.
+// Emits `blood check`-clean Blood functions backed by the `fear_prelude` helpers.
+// Preserves exact semantics for RV64I/RV64M and basic RVC integer/branch/memory
+// instructions and marks unmodeled instructions explicitly with `fear_unknown_mem`.
+
+pub struct RvSym {
+    pub va: u64
+    pub blood_name: str
+    pub raw_name: str
+}
+
+@derive(Copy)
+pub struct RvStats {
+    pub insns: u32
+    pub blocks: u32
+    pub unknowns: u32
+    pub indirects: u32
+    pub calls: u32
+}
+
+pub fn RvStats.zero() -> RvStats {
+    RvStats { insns: 0u32, blocks: 0u32, unknowns: 0u32, indirects: 0u32, calls: 0u32 }
+}
+
+fn find_sym(syms: [RvSym], va: u64) -> Option<u64> {
+    for i in 0u64..syms.len() {
+        if syms[i].va == va { return .Some(i) }
+    }
+    .None
+}
+
+fn sort_dedup_u64(mut v: Vec<u64>) {
+    let n = v.len()
+    if n <= 1u64 { return }
+    std.slice.sort_unstable_by(mut v.items.slice_mut(0u64, n)) { a, b => a.cmp(b) }
+    let w: u64 = 1u64
+    for r in 1u64..n {
+        if v[r] != v[w - 1u64] {
+            if w != r { v[w] = v[r] }
+            w += 1u64
+        }
+    }
+    v.truncate(w)
+}
+
+fn push_u64_hex(mut out: std.bytes.Bytes, v: u64) {
+    out.push_str("0x")
+    out.push_hex(v, 0u64, std.enc.Case.Lower)
+}
+
+// x0 is hardwired zero, x2 (sp) lives in mem.sp, all others in the __r bank.
+fn push_rv_reg_read(mut out: std.bytes.Bytes, idx: u8) {
+    if idx == 0u8 { out.push_str("0u64"); return }
+    if idx == 2u8 { out.push_str("mem.sp"); return }
+    out.push_str("__r[")
+    out.push_u64(idx.to_u64())
+    out.push_str("u64]")
+}
+
+fn push_rv_reg_write_open(mut out: std.bytes.Bytes, idx: u8) {
+    if idx == 0u8 { out.push_str("__drop = "); return }
+    if idx == 2u8 { out.push_str("mem.sp = "); return }
+    out.push_str("__r[")
+    out.push_u64(idx.to_u64())
+    out.push_str("u64] = ")
+}
+
+fn emit_rv_assign(mut out: std.bytes.Bytes, rd: u8) {
+    out.push_str("                ")
+    push_rv_reg_write_open(mut out, rd)
+}
+
+fn emit_rv_binop(mut out: std.bytes.Bytes, ins: RvInsn, fn_name: str) {
+    emit_rv_assign(mut out, ins.rd)
+    out.push_str(fn_name)
+    out.push_byte('(')
+    push_rv_reg_read(mut out, ins.rs1)
+    out.push_str(", ")
+    push_rv_reg_read(mut out, ins.rs2)
+    out.push_str(")\n")
+}
+
+fn emit_rv_binop_sext32(mut out: std.bytes.Bytes, ins: RvInsn, fn_name: str) {
+    emit_rv_assign(mut out, ins.rd)
+    out.push_str("fear_sext(")
+    out.push_str(fn_name)
+    out.push_byte('(')
+    push_rv_reg_read(mut out, ins.rs1)
+    out.push_str(", ")
+    push_rv_reg_read(mut out, ins.rs2)
+    out.push_str("), 32u64)\n")
+}
+
+fn emit_rv_shiftw(mut out: std.bytes.Bytes, ins: RvInsn, fn_name: str) {
+    emit_rv_assign(mut out, ins.rd)
+    out.push_str("fear_sext(")
+    out.push_str(fn_name)
+    out.push_byte('(')
+    push_rv_reg_read(mut out, ins.rs1)
+    out.push_str(", ")
+    push_rv_reg_read(mut out, ins.rs2)
+    out.push_str(", 32u64), 32u64)\n")
+}
+
+fn emit_rv_divw(mut out: std.bytes.Bytes, ins: RvInsn, fn_name: str, signed_inputs: bool) {
+    emit_rv_assign(mut out, ins.rd)
+    out.push_str("fear_sext(")
+    out.push_str(fn_name)
+    out.push_byte('(')
+    if signed_inputs {
+        out.push_str("fear_sext(")
+        push_rv_reg_read(mut out, ins.rs1)
+        out.push_str(", 32u64), fear_sext(")
+        push_rv_reg_read(mut out, ins.rs2)
+        out.push_str(", 32u64)")
+    } else {
+        out.push_str("fear_trunc(")
+        push_rv_reg_read(mut out, ins.rs1)
+        out.push_str(", 32u64), fear_trunc(")
+        push_rv_reg_read(mut out, ins.rs2)
+        out.push_str(", 32u64)")
+    }
+    out.push_str("), 32u64)\n")
+}
+
+fn emit_rv_iop(mut out: std.bytes.Bytes, ins: RvInsn, fn_name: str) {
+    emit_rv_assign(mut out, ins.rd)
+    out.push_str(fn_name)
+    out.push_byte('(')
+    push_rv_reg_read(mut out, ins.rs1)
+    out.push_str(", ")
+    out.push_u64(ins.imm.cast_unsigned())
+    out.push_str("u64)\n")
+}
+
+fn emit_rv_iop_sext32(mut out: std.bytes.Bytes, ins: RvInsn, fn_name: str) {
+    emit_rv_assign(mut out, ins.rd)
+    out.push_str("fear_sext(")
+    out.push_str(fn_name)
+    out.push_byte('(')
+    push_rv_reg_read(mut out, ins.rs1)
+    out.push_str(", ")
+    out.push_u64(ins.imm.cast_unsigned())
+    out.push_str("u64), 32u64)\n")
+}
+
+fn emit_rv_shiftiw(mut out: std.bytes.Bytes, ins: RvInsn, fn_name: str) {
+    emit_rv_assign(mut out, ins.rd)
+    out.push_str("fear_sext(")
+    out.push_str(fn_name)
+    out.push_byte('(')
+    push_rv_reg_read(mut out, ins.rs1)
+    out.push_str(", ")
+    out.push_u64(ins.imm.cast_unsigned())
+    out.push_str("u64, 32u64), 32u64)\n")
+}
+
+fn emit_rv_load(mut out: std.bytes.Bytes, ins: RvInsn, fn_name: str) {
+    emit_rv_assign(mut out, ins.rd)
+    out.push_str(fn_name)
+    out.push_str("(mem, fear_add(")
+    push_rv_reg_read(mut out, ins.rs1)
+    out.push_str(", ")
+    out.push_u64(ins.imm.cast_unsigned())
+    out.push_str("u64))\n")
+}
+
+fn emit_rv_store(mut out: std.bytes.Bytes, ins: RvInsn, fn_name: str) {
+    out.push_str("                ")
+    out.push_str(fn_name)
+    out.push_str("(mut mem, fear_add(")
+    push_rv_reg_read(mut out, ins.rs1)
+    out.push_str(", ")
+    out.push_u64(ins.imm.cast_unsigned())
+    out.push_str("u64), ")
+    push_rv_reg_read(mut out, ins.rs2)
+    out.push_str(")\n")
+}
+
+fn branch_cond_fn(op: u16) -> str {
+    if op == OP_BEQ { "fear_eq" }
+    else if op == OP_BNE { "fear_ne" }
+    else if op == OP_BLT { "fear_slt" }
+    else if op == OP_BGE { "fear_sge" }
+    else if op == OP_BLTU { "fear_ult" }
+    else { "fear_uge" }
+}
+
+fn push_rv_jalr_target(mut out: std.bytes.Bytes, ins: RvInsn) {
+    out.push_str("fear_and(fear_add(")
+    push_rv_reg_read(mut out, ins.rs1)
+    out.push_str(", ")
+    out.push_u64(ins.imm.cast_unsigned())
+    out.push_str("u64), 0xfffffffffffffffeu64)")
+}
+
+fn emit_rv_return_indirect_call(mut out: std.bytes.Bytes, target: u64, syms: [RvSym], mut stats: RvStats) {
+    match find_sym(syms, target) {
+        .Some(si) => {
+            out.push_str(syms[si].blood_name)
+            out.push_str("(mut mem, __r[10u64], __r[11u64], __r[12u64], __r[13u64], __r[14u64], __r[15u64])")
+        }
+        .None => {
+            stats.indirects += 1u32
+            out.push_str("fear_indirect_call(mut mem, ")
+            out.push_u64(target)
+            out.push_str("u64, __r[10u64], __r[11u64], __r[12u64], __r[13u64], __r[14u64], __r[15u64])")
+        }
+    }
+}
+
+/// Decompiles one RISC-V 64 function into `blood check`-clean Fear Mode Blood (`namespace fear_out`).
+/// Uniform signature matches arm64/x86-64 Fear Mode so cross-module calls always type-check.
+pub fn decompile_riscv64_fear(
+    entry_va: u64,
+    blood_name: str,
+    raw_name: str,
+    demangled: str,
+    bytes: [u8],
+    syms: [RvSym],
+    mut out: std.bytes.Bytes,
+) -> RvStats {
+    let stats = RvStats.zero()
+    let insns: Vec<RvInsn> = []
+    decode_range(entry_va, bytes, mut insns)
+    if insns.len() == 0u64 {
+        out.push_str("// ")
+        out.push_str(raw_name)
+        out.push_str(" @ ")
+        push_u64_hex(mut out, entry_va)
+        out.push_str(" (empty)\npub fn ")
+        out.push_str(blood_name)
+        out.push_str("(mut mem: Mem, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {\n    return fear_unknown(0u64, \"empty\")\n}\n\n")
+        return stats
+    }
+    let last = insns[insns.len() - 1u64]
+    let end_va = last.va + last.len.to_u64()
+    stats.insns = insns.len().to_u32()
+
+    // Discover block leaders inside [entry_va, end_va).
+    let leaders: Vec<u64> = [entry_va]
+    for ins in insns {
+        if ins.flow == core.FLOW_JMP || ins.flow == core.FLOW_JCC {
+            if ins.target >= entry_va && ins.target < end_va {
+                leaders.push(ins.target)
+            }
+            if ins.flow == core.FLOW_JCC && ins.va + ins.len.to_u64() < end_va {
+                leaders.push(ins.va + ins.len.to_u64())
+            }
+        }
+    }
+    sort_dedup_u64(mut leaders)
+    stats.blocks = leaders.len().to_u32()
+
+    out.push_str("// ")
+    out.push_str(raw_name)
+    out.push_str(" @ ")
+    push_u64_hex(mut out, entry_va)
+    out.push_str(" | arch=riscv64 | insns=")
+    out.push_u64(insns.len())
+    out.push_str(" | blocks=")
+    out.push_u64(leaders.len())
+    out.push_byte('\n')
+    if demangled.len() > 0u64 && demangled != raw_name {
+        out.push_str("// demangled: ")
+        out.push_str(demangled)
+        out.push_byte('\n')
+    }
+    out.push_str("pub fn ")
+    out.push_str(blood_name)
+    out.push_str("(mut mem: Mem, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {\n")
+    out.push_str("    let __r = Vec.with_capacity<u64>(32u64)\n")
+    out.push_str("    for _i in 0u64..32u64 { __r.push(0u64) }\n")
+    out.push_str("    __r[10u64] = a0\n    __r[11u64] = a1\n    __r[12u64] = a2\n")
+    out.push_str("    __r[13u64] = a3\n    __r[14u64] = a4\n    __r[15u64] = a5\n")
+    out.push_str("    let __drop: u64 = 0u64\n")
+    out.push_str("    let __pc: u64 = ")
+    out.push_u64(entry_va)
+    out.push_str("u64\n    while true {\n        match __pc {\n")
+
+    let li: u64 = 0u64
+    let cur_idx: u64 = 0u64
+    while li < leaders.len() {
+        let b_start = leaders[li]
+        let b_end = if li + 1u64 < leaders.len() { leaders[li + 1u64] } else { end_va }
+        out.push_str("            ")
+        out.push_u64(b_start)
+        out.push_str("u64 => {\n")
+        let terminated = false
+        while cur_idx < insns.len() && insns[cur_idx].va < b_start { cur_idx += 1u64 }
+        while cur_idx < insns.len() && insns[cur_idx].va < b_end {
+            let ins = insns[cur_idx]
+            cur_idx += 1u64
+            let _ = __emit_rv_fear_insn(ins, entry_va, end_va, syms, mut out, mut stats)
+            if ins.flow == core.FLOW_JCC {
+                terminated = true
+                break
+            }
+            if ins.flow == core.FLOW_JMP || ins.flow == core.FLOW_RET || ins.flow == core.FLOW_IJMP || ins.flow == core.FLOW_TRAP {
+                terminated = true
+            }
+        }
+        if !terminated {
+            if b_end < end_va {
+                out.push_str("                __pc = ")
+                out.push_u64(b_end)
+                out.push_str("u64\n")
+            } else {
+                out.push_str("                return __r[10u64]\n")
+            }
+        }
+        out.push_str("            },\n")
+        li += 1u64
+    }
+
+    out.push_str("            _ => { return __r[10u64] },\n        }\n    }\n    return __r[10u64]\n}\n\n")
+    stats
+}
+
+fn __emit_rv_fear_insn(
+    ins: RvInsn,
+    entry_va: u64,
+    end_va: u64,
+    syms: [RvSym],
+    mut out: std.bytes.Bytes,
+    mut stats: RvStats,
+) -> bool {
+    if ins.op == OP_C_NOP { return false }
+
+    // ---- Address materialization ----
+    if ins.op == OP_LUI || ins.op == OP_C_LUI {
+        emit_rv_assign(mut out, ins.rd)
+        out.push_u64(ins.imm.cast_unsigned())
+        out.push_str("u64\n")
+        return false
+    }
+    if ins.op == OP_AUIPC {
+        emit_rv_assign(mut out, ins.rd)
+        out.push_u64(ins.target)
+        out.push_str("u64\n")
+        return false
+    }
+
+    // ---- Jumps / calls ----
+    if ins.op == OP_JAL || ins.op == OP_C_J {
+        if ins.flow == core.FLOW_JMP {
+            if ins.target >= entry_va && ins.target < end_va {
+                out.push_str("                __pc = ")
+                out.push_u64(ins.target)
+                out.push_str("u64\n")
+            } else {
+                stats.calls += 1u32
+                out.push_str("                return ")
+                emit_rv_return_indirect_call(mut out, ins.target, syms, mut stats)
+                out.push_byte('\n')
+            }
+            return true
+        }
+        // JAL with rd != 0: call and continue (link in rd, result in a0)
+        stats.calls += 1u32
+        if ins.rd != 0u8 {
+            emit_rv_assign(mut out, ins.rd)
+            out.push_u64(ins.va + ins.len.to_u64())
+            out.push_str("u64\n")
+        }
+        out.push_str("                __r[10u64] = ")
+        emit_rv_return_indirect_call(mut out, ins.target, syms, mut stats)
+        out.push_byte('\n')
+        return false
+    }
+    if ins.op == OP_JALR || ins.op == OP_C_JALR {
+        if ins.flow == core.FLOW_RET {
+            out.push_str("                return __r[10u64]\n")
+            return true
+        }
+        if ins.flow == core.FLOW_ICALL {
+            stats.calls += 1u32
+            stats.indirects += 1u32
+            let clobber = ins.rd != 0u8 && ins.rd == ins.rs1
+            if ins.rd != 0u8 && !clobber {
+                emit_rv_assign(mut out, ins.rd)
+                out.push_u64(ins.va + ins.len.to_u64())
+                out.push_str("u64\n")
+            }
+            out.push_str("                __r[10u64] = fear_indirect_call(mut mem, ")
+            push_rv_jalr_target(mut out, ins)
+            out.push_str(", __r[10u64], __r[11u64], __r[12u64], __r[13u64], __r[14u64], __r[15u64])\n")
+            if clobber {
+                emit_rv_assign(mut out, ins.rd)
+                out.push_u64(ins.va + ins.len.to_u64())
+                out.push_str("u64\n")
+            }
+            return false
+        }
+        stats.indirects += 1u32
+        out.push_str("                return fear_indirect_jump(")
+        push_rv_jalr_target(mut out, ins)
+        out.push_str(")\n")
+        return true
+    }
+    if ins.op == OP_C_JR {
+        if ins.flow == core.FLOW_RET {
+            out.push_str("                return __r[10u64]\n")
+            return true
+        }
+        stats.indirects += 1u32
+        out.push_str("                return fear_indirect_jump(fear_and(")
+        push_rv_reg_read(mut out, ins.rs1)
+        out.push_str(", 0xfffffffffffffffeu64))\n")
+        return true
+    }
+
+    // ---- Conditional branches ----
+    if ins.op == OP_BEQ || ins.op == OP_BNE || ins.op == OP_BLT || ins.op == OP_BGE || ins.op == OP_BLTU || ins.op == OP_BGEU {
+        out.push_str("                if fear_bool(")
+        out.push_str(branch_cond_fn(ins.op))
+        out.push_byte('(')
+        push_rv_reg_read(mut out, ins.rs1)
+        out.push_str(", ")
+        push_rv_reg_read(mut out, ins.rs2)
+        out.push_str(")) { __pc = ")
+        out.push_u64(ins.target)
+        out.push_str("u64 } else { __pc = ")
+        out.push_u64(ins.va + ins.len.to_u64())
+        out.push_str("u64 }\n")
+        return true
+    }
+    if ins.op == OP_C_BEQZ || ins.op == OP_C_BNEZ {
+        out.push_str("                if fear_bool(")
+        if ins.op == OP_C_BEQZ { out.push_str("fear_eq(") } else { out.push_str("fear_ne(") }
+        push_rv_reg_read(mut out, ins.rs1)
+        out.push_str(", 0u64)) { __pc = ")
+        out.push_u64(ins.target)
+        out.push_str("u64 } else { __pc = ")
+        out.push_u64(ins.va + ins.len.to_u64())
+        out.push_str("u64 }\n")
+        return true
+    }
+
+    // ---- System ----
+    if ins.op == OP_ECALL {
+        out.push_str("                __r[10u64] = fear_syscall(mut mem, __r[17u64])\n")
+        return false
+    }
+    if ins.op == OP_EBREAK || ins.op == OP_C_EBREAK {
+        out.push_str("                return fear_trap_kind(\"ebreak\")\n")
+        return true
+    }
+
+    // ---- Loads / stores ----
+    if ins.op == OP_LB { emit_rv_load(mut out, ins, "fear_load_i8"); return false }
+    if ins.op == OP_LH { emit_rv_load(mut out, ins, "fear_load_i16"); return false }
+    if ins.op == OP_LW || ins.op == OP_C_LW { emit_rv_load(mut out, ins, "fear_load_i32"); return false }
+    if ins.op == OP_LD || ins.op == OP_C_LD { emit_rv_load(mut out, ins, "fear_load_u64"); return false }
+    if ins.op == OP_LBU { emit_rv_load(mut out, ins, "fear_load_u8"); return false }
+    if ins.op == OP_LHU { emit_rv_load(mut out, ins, "fear_load_u16"); return false }
+    if ins.op == OP_LWU { emit_rv_load(mut out, ins, "fear_load_u32"); return false }
+    if ins.op == OP_SB { emit_rv_store(mut out, ins, "fear_store_u8"); return false }
+    if ins.op == OP_SH { emit_rv_store(mut out, ins, "fear_store_u16"); return false }
+    if ins.op == OP_SW || ins.op == OP_C_SW { emit_rv_store(mut out, ins, "fear_store_u32"); return false }
+    if ins.op == OP_SD || ins.op == OP_C_SD { emit_rv_store(mut out, ins, "fear_store_u64"); return false }
+
+    // ---- Integer immediate ops ----
+    if ins.op == OP_ADDI || ins.op == OP_C_ADDI { emit_rv_iop(mut out, ins, "fear_add"); return false }
+    if ins.op == OP_SLTI { emit_rv_iop(mut out, ins, "fear_slt"); return false }
+    if ins.op == OP_SLTIU { emit_rv_iop(mut out, ins, "fear_ult"); return false }
+    if ins.op == OP_XORI { emit_rv_iop(mut out, ins, "fear_xor"); return false }
+    if ins.op == OP_ORI { emit_rv_iop(mut out, ins, "fear_or"); return false }
+    if ins.op == OP_ANDI { emit_rv_iop(mut out, ins, "fear_and"); return false }
+    if ins.op == OP_SLLI { emit_rv_iop(mut out, ins, "fear_shl"); return false }
+    if ins.op == OP_SRLI { emit_rv_iop(mut out, ins, "fear_shr"); return false }
+    if ins.op == OP_SRAI { emit_rv_iop(mut out, ins, "fear_sar"); return false }
+    if ins.op == OP_ADDIW { emit_rv_iop_sext32(mut out, ins, "fear_add"); return false }
+    if ins.op == OP_SLLIW { emit_rv_shiftiw(mut out, ins, "fear_shl_w"); return false }
+    if ins.op == OP_SRLIW { emit_rv_shiftiw(mut out, ins, "fear_shr_w"); return false }
+    if ins.op == OP_SRAIW { emit_rv_shiftiw(mut out, ins, "fear_sar_w"); return false }
+    if ins.op == OP_C_LI {
+        emit_rv_assign(mut out, ins.rd)
+        out.push_u64(ins.imm.cast_unsigned())
+        out.push_str("u64\n")
+        return false
+    }
+
+    // ---- Register-register ops ----
+    if ins.op == OP_ADD || ins.op == OP_C_ADD { emit_rv_binop(mut out, ins, "fear_add"); return false }
+    if ins.op == OP_SUB { emit_rv_binop(mut out, ins, "fear_sub"); return false }
+    if ins.op == OP_SLL { emit_rv_binop(mut out, ins, "fear_shl"); return false }
+    if ins.op == OP_SLT { emit_rv_binop(mut out, ins, "fear_slt"); return false }
+    if ins.op == OP_SLTU { emit_rv_binop(mut out, ins, "fear_ult"); return false }
+    if ins.op == OP_XOR { emit_rv_binop(mut out, ins, "fear_xor"); return false }
+    if ins.op == OP_SRL { emit_rv_binop(mut out, ins, "fear_shr"); return false }
+    if ins.op == OP_SRA { emit_rv_binop(mut out, ins, "fear_sar"); return false }
+    if ins.op == OP_OR { emit_rv_binop(mut out, ins, "fear_or"); return false }
+    if ins.op == OP_AND { emit_rv_binop(mut out, ins, "fear_and"); return false }
+    if ins.op == OP_MUL { emit_rv_binop(mut out, ins, "fear_mul"); return false }
+    if ins.op == OP_MULH { emit_rv_binop(mut out, ins, "fear_mulhi_s"); return false }
+    if ins.op == OP_MULHU { emit_rv_binop(mut out, ins, "fear_mulhi_u"); return false }
+    if ins.op == OP_DIV { emit_rv_binop(mut out, ins, "fear_div_s"); return false }
+    if ins.op == OP_DIVU { emit_rv_binop(mut out, ins, "fear_div_u"); return false }
+    if ins.op == OP_REM { emit_rv_binop(mut out, ins, "fear_rem_s"); return false }
+    if ins.op == OP_REMU { emit_rv_binop(mut out, ins, "fear_rem_u"); return false }
+
+    // ---- Word (32-bit) register ops ----
+    if ins.op == OP_ADDW { emit_rv_binop_sext32(mut out, ins, "fear_add"); return false }
+    if ins.op == OP_SUBW { emit_rv_binop_sext32(mut out, ins, "fear_sub"); return false }
+    if ins.op == OP_MULW { emit_rv_binop_sext32(mut out, ins, "fear_mul"); return false }
+    if ins.op == OP_SLLW { emit_rv_shiftw(mut out, ins, "fear_shl_w"); return false }
+    if ins.op == OP_SRLW { emit_rv_shiftw(mut out, ins, "fear_shr_w"); return false }
+    if ins.op == OP_SRAW { emit_rv_shiftw(mut out, ins, "fear_sar_w"); return false }
+    if ins.op == OP_DIVW { emit_rv_divw(mut out, ins, "fear_div_s", true); return false }
+    if ins.op == OP_REMW { emit_rv_divw(mut out, ins, "fear_rem_s", true); return false }
+    if ins.op == OP_DIVUW { emit_rv_divw(mut out, ins, "fear_div_u", false); return false }
+    if ins.op == OP_REMUW { emit_rv_divw(mut out, ins, "fear_rem_u", false); return false }
+
+    // ---- Compressed moves ----
+    if ins.op == OP_C_MV {
+        emit_rv_assign(mut out, ins.rd)
+        push_rv_reg_read(mut out, ins.rs2)
+        out.push_byte('\n')
+        return false
+    }
+
+    // ---- Unmodeled ----
+    stats.unknowns += 1u32
+    out.push_str("                fear_unknown_mem(mut mem, ")
+    out.push_u64(ins.raw.to_u64())
+    out.push_str("u64) // riscv64 ")
+    push_u64_hex(mut out, ins.raw.to_u64())
+    out.push_byte('\n')
+    false
+}

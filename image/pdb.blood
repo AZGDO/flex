@@ -1,0 +1,414 @@
+namespace image
+
+// External Microsoft PDB (MSF 7.00) multi-stream container parser.
+// Parses:
+// - MSF 7.00 superblock + free/directory block maps + multi-block stream reassembly
+// - Stream 1: PDB Info (version, signature, age, 16-byte GUID for CodeView matching)
+// - Stream 2: TPI type stream (LF_CLASS, LF_STRUCTURE, LF_UNION, LF_ENUM names & sizes)
+// - Stream 3: DBI debug info stream (machine, sym record stream index, section header stream)
+// - Symbol record stream: S_PUB32, S_GPROC32/S_LPROC32(+_ID), S_GDATA32/S_LDATA32, S_UDT
+
+const MSF_MAGIC: str = "Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0"
+const MSF_HDR_LEN: u64 = 32u64
+
+const S_UDT: u16 = 0x1108u16
+const S_LDATA32: u16 = 0x110cu16
+const S_GDATA32: u16 = 0x110du16
+const S_PUB32: u16 = 0x110eu16
+const S_LPROC32: u16 = 0x110fu16
+const S_GPROC32: u16 = 0x1110u16
+const S_LPROC32_ID: u16 = 0x1146u16
+const S_GPROC32_ID: u16 = 0x1147u16
+
+const LF_CLASS: u16 = 0x1504u16
+const LF_STRUCTURE: u16 = 0x1505u16
+const LF_UNION: u16 = 0x1506u16
+const LF_ENUM: u16 = 0x1507u16
+const LF_FIELDLIST: u16 = 0x1203u16
+const LF_MEMBER: u16 = 0x150du16
+
+const LF_NUMERIC: u16 = 0x8000u16
+const LF_CHAR: u16 = 0x8000u16
+const LF_SHORT: u16 = 0x8001u16
+const LF_USHORT: u16 = 0x8002u16
+const LF_LONG: u16 = 0x8003u16
+const LF_ULONG: u16 = 0x8004u16
+const LF_QUADWORD: u16 = 0x8009u16
+const LF_UQUADWORD: u16 = 0x800au16
+
+pub struct PdbSymbol {
+    pub name: str
+    pub section: u16
+    pub offset: u32
+    pub kind: SymbolKind
+    pub is_public: bool
+}
+
+pub struct PdbField {
+    pub name: str
+    pub offset: u64
+}
+
+pub struct PdbType {
+    pub name: str
+    pub byte_size: u64
+    pub is_enum: bool
+    pub is_union: bool
+    pub fields: Vec<PdbField>
+}
+
+pub struct PdbInfo {
+    pub valid: bool
+    pub version: u32
+    pub signature: u32
+    pub age: u32
+    pub guid: [u8; 16]
+    pub machine: u16
+    pub stream_count: u32
+    pub symbols: Vec<PdbSymbol>
+    pub types: Vec<PdbType>
+}
+
+pub fn PdbInfo.empty() -> PdbInfo {
+    PdbInfo {
+        valid: false,
+        version: 0u32,
+        signature: 0u32,
+        age: 0u32,
+        guid: [0u8; 16],
+        machine: 0u16,
+        stream_count: 0u32,
+        symbols: [],
+        types: [],
+    }
+}
+
+/// Checks whether a parsed PDB matches a PE CodeView (RSDS) record by GUID and age.
+pub fn PdbInfo.matches_codeview(pdb: PdbInfo, cv: CodeView) -> bool {
+    if !pdb.valid || pdb.age != cv.age { return false }
+    for i in 0u64..16u64 {
+        if pdb.guid[i] != cv.guid[i] { return false }
+    }
+    true
+}
+
+/// Resolves a `(section_1based, offset)` pair from PDB symbol records to a virtual address
+/// using the PE image's sections list (matching section order 1:1).
+pub fn PdbInfo.resolve_va(_pdb: PdbInfo, sections: [Section], seg: u16, off: u32) -> u64 {
+    if seg == 0u16 { return 0u64 }
+    let idx = (seg - 1u16).to_u64()
+    if idx < sections.len() {
+        sat_add(sections[idx].va, off.to_u64())
+    } else {
+        0u64
+    }
+}
+
+fn msf_magic_ok(data: [u8]) -> bool {
+    if data.len() < MSF_HDR_LEN + 24u64 { return false }
+    let mb_vec = std.bytes.of_str(MSF_MAGIC)
+    let mb = mb_vec.view_of()
+    if mb.len() != MSF_HDR_LEN { return false }
+    bytes_eq(data[0u64..MSF_HDR_LEN], mb)
+}
+
+fn msf_read_stream(data: [u8], block_size: u64, blocks: [u32], byte_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(byte_len)
+    let rem = byte_len
+    for bi in blocks {
+        if rem == 0u64 { break }
+        let off = bi.to_u64() * block_size
+        let take = min_u64(rem, block_size)
+        if off + take > data.len() { break }
+        for k in 0u64..take {
+            out.push(data[off + k])
+        }
+        rem -= take
+    }
+    out
+}
+
+fn msf_num_blocks(size: u64, block_size: u64) -> u64 {
+    if size == 0u64 || block_size == 0u64 { return 0u64 }
+    (size + block_size - 1u64) / block_size
+}
+
+fn pdb_read_cstr(rec: [u8], off: u64) -> str {
+    if off >= rec.len() { return "" }
+    let tail = rec[off..rec.len()]
+    match cstr_len(tail) {
+        .Some(l) => bytes_to_str(tail[0u64..l])
+        .None => ""
+    }
+}
+
+fn pdb_read_numeric_leaf(rec: [u8], off: u64) -> (u64, u64) {
+    // Returns (value, next_off).
+    if off + 2u64 > rec.len() { return (0u64, rec.len()) }
+    let val = le16(rec, off)
+    if val < LF_NUMERIC {
+        return (val.to_u64(), off + 2u64)
+    }
+    if val == LF_CHAR && off + 3u64 <= rec.len() { return (rec[off + 2u64].to_u64(), off + 3u64) }
+    if (val == LF_SHORT || val == LF_USHORT) && off + 4u64 <= rec.len() {
+        return (le16(rec, off + 2u64).to_u64(), off + 4u64)
+    }
+    if (val == LF_LONG || val == LF_ULONG) && off + 6u64 <= rec.len() {
+        return (le32(rec, off + 2u64).to_u64(), off + 6u64)
+    }
+    if (val == LF_QUADWORD || val == LF_UQUADWORD) && off + 10u64 <= rec.len() {
+        return (le64(rec, off + 2u64), off + 10u64)
+    }
+    (0u64, off + 2u64)
+}
+
+fn pdb_parse_symbols(sym_stream: [u8], mut out: Vec<PdbSymbol>) {
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    while pos + 4u64 <= sym_stream.len() && count < 500000u64 {
+        count += 1u64
+        let rec_len = le16(sym_stream, pos).to_u64()
+        if rec_len < 2u64 { break }
+        let rec_end = pos + 2u64 + rec_len
+        if rec_end > sym_stream.len() { break }
+        let rec_kind = le16(sym_stream, pos + 2u64)
+        let body = sym_stream[(pos + 4u64)..rec_end]
+        if rec_kind == S_PUB32 && body.len() >= 11u64 {
+            // flags(4), off(4), seg(2), name(cstr)
+            let off = le32(body, 4u64)
+            let seg = le16(body, 8u64)
+            let flags = le32(body, 0u64)
+            let name = pdb_read_cstr(body, 10u64)
+            let kind: SymbolKind = if (flags & 2u32) != 0u32 { .Function } else { .Other }
+            if name.len() > 0u64 {
+                out.push(PdbSymbol { name, section: seg, offset: off, kind, is_public: true })
+            }
+        } else if (rec_kind == S_GPROC32 || rec_kind == S_LPROC32 || rec_kind == S_GPROC32_ID || rec_kind == S_LPROC32_ID) && body.len() >= 36u64 {
+            // pParent(4), pEnd(4), pNext(4), len(4), dbgStart(4), dbgEnd(4), type(4), off(4), seg(2), flags(1), name(cstr)
+            let off = le32(body, 28u64)
+            let seg = le16(body, 32u64)
+            let name = pdb_read_cstr(body, 35u64)
+            if name.len() > 0u64 {
+                out.push(PdbSymbol { name, section: seg, offset: off, kind: .Function, is_public: rec_kind == S_GPROC32 || rec_kind == S_GPROC32_ID })
+            }
+        } else if (rec_kind == S_GDATA32 || rec_kind == S_LDATA32) && body.len() >= 11u64 {
+            // type(4), off(4), seg(2), name(cstr)
+            let off = le32(body, 4u64)
+            let seg = le16(body, 8u64)
+            let name = pdb_read_cstr(body, 10u64)
+            if name.len() > 0u64 {
+                out.push(PdbSymbol { name, section: seg, offset: off, kind: .Object, is_public: rec_kind == S_GDATA32 })
+            }
+        } else if rec_kind == S_UDT && body.len() >= 5u64 {
+            let name = pdb_read_cstr(body, 4u64)
+            if name.len() > 0u64 {
+                out.push(PdbSymbol { name, section: 0u16, offset: 0u32, kind: .Other, is_public: false })
+            }
+        }
+        pos = rec_end
+    }
+}
+
+fn pdb_parse_fieldlist(body: [u8], mut out: Vec<PdbField>) {
+    let pos: u64 = 0u64
+    while pos + 2u64 <= body.len() {
+        // Skip LF_PAD0..LF_PAD15 alignment padding bytes (0xf0..0xff).
+        while pos < body.len() && body[pos] >= 0xf0u8 {
+            pos += (body[pos] & 0x0fu8).to_u64()
+            if (body[pos - 1u64] & 0x0fu8) == 0u8 { break }
+        }
+        if pos + 2u64 > body.len() { break }
+        let sub = le16(body, pos)
+        if sub == LF_MEMBER && pos + 10u64 <= body.len() {
+            // sub(2), attr(2), type_idx(4), offset(numeric), name(cstr)
+            let (off, noff) = pdb_read_numeric_leaf(body, pos + 8u64)
+            let name = pdb_read_cstr(body, noff)
+            if name.len() > 0u64 {
+                out.push(PdbField { name, offset: off })
+            }
+            let zpos = std.bytes.find_byte(body, noff, body.len(), 0u8)
+            pos = if zpos < body.len() { zpos + 1u64 } else { body.len() }
+        } else {
+            break
+        }
+    }
+}
+
+fn pdb_parse_tpi(tpi_stream: [u8], mut out: Vec<PdbType>) {
+    if tpi_stream.len() < 56u64 { return }
+    let hdr_size = le32(tpi_stream, 4u64).to_u64()
+    let rec_bytes = le32(tpi_stream, 16u64).to_u64()
+    if hdr_size < 56u64 || hdr_size + rec_bytes > tpi_stream.len() { return }
+    let pos = hdr_size
+    let end = hdr_size + rec_bytes
+    let count: u64 = 0u64
+    let pending_fields: Vec<PdbField> = []
+    while pos + 4u64 <= end && count < 500000u64 {
+        count += 1u64
+        let rec_len = le16(tpi_stream, pos).to_u64()
+        if rec_len < 2u64 { break }
+        let rec_end = pos + 2u64 + rec_len
+        if rec_end > end { break }
+        let leaf = le16(tpi_stream, pos + 2u64)
+        let body = tpi_stream[(pos + 4u64)..rec_end]
+        if leaf == LF_FIELDLIST {
+            pending_fields.clear()
+            pdb_parse_fieldlist(body, mut pending_fields)
+        } else if (leaf == LF_STRUCTURE || leaf == LF_CLASS) && body.len() >= 18u64 {
+            // count(2), property(2), field(4), derived(4), vshape(4), size(numeric), name(cstr)
+            let (sz, noff) = pdb_read_numeric_leaf(body, 16u64)
+            let name = pdb_read_cstr(body, noff)
+            if name.len() > 0u64 {
+                let flds: Vec<PdbField> = []
+                for pf in pending_fields { flds.push(PdbField { name: pf.name.clone(), offset: pf.offset }) }
+                pending_fields.clear()
+                out.push(PdbType { name, byte_size: sz, is_enum: false, is_union: false, fields: flds })
+            }
+        } else if leaf == LF_UNION && body.len() >= 10u64 {
+            // count(2), property(2), field(4), size(numeric), name(cstr)
+            let (sz, noff) = pdb_read_numeric_leaf(body, 8u64)
+            let name = pdb_read_cstr(body, noff)
+            if name.len() > 0u64 {
+                let flds: Vec<PdbField> = []
+                for pf in pending_fields { flds.push(PdbField { name: pf.name.clone(), offset: pf.offset }) }
+                pending_fields.clear()
+                out.push(PdbType { name, byte_size: sz, is_enum: false, is_union: true, fields: flds })
+            }
+        } else if leaf == LF_ENUM && body.len() >= 13u64 {
+            // count(2), property(2), utype(4), field(4), name(cstr)
+            let name = pdb_read_cstr(body, 12u64)
+            if name.len() > 0u64 {
+                out.push(PdbType { name, byte_size: 4u64, is_enum: true, is_union: false, fields: [] })
+            }
+        }
+        pos = rec_end
+    }
+}
+
+fn msf_get_stream(
+    data: [u8],
+    dir: [u8],
+    block_size: u64,
+    num_streams: u64,
+    stream_sizes: [u32],
+    stream_blk_start: [u64],
+    stream_blk_count: [u64],
+    idx: u64
+) -> Vec<u8> {
+    if idx >= num_streams { return [] }
+    let ssz = stream_sizes[idx]
+    if ssz == 0xffffffffu32 || ssz == 0u32 { return [] }
+    let start = stream_blk_start[idx]
+    let cnt = stream_blk_count[idx]
+    if start + cnt * 4u64 > dir.len() { return [] }
+    let blks: Vec<u32> = Vec.with_capacity(cnt)
+    for k in 0u64..cnt {
+        blks.push(le32(dir, start + k * 4u64))
+    }
+    msf_read_stream(data, block_size, blks.view_of(), ssz.to_u64())
+}
+
+/// Parses an MSF 7.00 `.pdb` byte slice into structured PDB metadata, symbols, and types.
+pub fn parse_pdb(data: [u8]) -> PdbInfo {
+    if !msf_magic_ok(data) { return PdbInfo.empty() }
+    let block_size = le32(data, 32u64).to_u64()
+    if block_size != 512u64 && block_size != 1024u64 && block_size != 2048u64 && block_size != 4096u64 && block_size != 8192u64 {
+        return PdbInfo.empty()
+    }
+    let num_blocks = le32(data, 40u64).to_u64()
+    let dir_bytes = le32(data, 44u64).to_u64()
+    let block_map_addr = le32(data, 52u64).to_u64()
+    if num_blocks == 0u64 || dir_bytes < 4u64 { return PdbInfo.empty() }
+
+    // Read directory block list from block_map_addr.
+    let n_dir_blocks = msf_num_blocks(dir_bytes, block_size)
+    let bm_off = block_map_addr * block_size
+    if bm_off + n_dir_blocks * 4u64 > data.len() { return PdbInfo.empty() }
+    let dir_blocks: Vec<u32> = Vec.with_capacity(n_dir_blocks)
+    for i in 0u64..n_dir_blocks {
+        dir_blocks.push(le32(data, bm_off + i * 4u64))
+    }
+    let dir_vec = msf_read_stream(data, block_size, dir_blocks.view_of(), dir_bytes)
+    let dir = dir_vec.view_of()
+    if dir.len() < 4u64 { return PdbInfo.empty() }
+
+    let num_streams = le32(dir, 0u64).to_u64()
+    if num_streams == 0u64 || num_streams > 65536u64 || 4u64 + num_streams * 4u64 > dir.len() {
+        return PdbInfo.empty()
+    }
+    let stream_sizes: Vec<u32> = Vec.with_capacity(num_streams)
+    for si in 0u64..num_streams {
+        stream_sizes.push(le32(dir, 4u64 + si * 4u64))
+    }
+    let blk_cursor = 4u64 + num_streams * 4u64
+    let stream_blk_start: Vec<u64> = Vec.with_capacity(num_streams)
+    let stream_blk_count: Vec<u64> = Vec.with_capacity(num_streams)
+    for si in 0u64..num_streams {
+        let ssz = stream_sizes[si]
+        let cnt = if ssz == 0xffffffffu32 { 0u64 } else { msf_num_blocks(ssz.to_u64(), block_size) }
+        stream_blk_start.push(blk_cursor)
+        stream_blk_count.push(cnt)
+        blk_cursor = sat_add(blk_cursor, cnt * 4u64)
+    }
+
+    let info = PdbInfo.empty()
+    info.valid = true
+    info.stream_count = num_streams.to_u32()
+
+    // Stream 1: PDB Info stream (version:4, signature:4, age:4, guid:16).
+    let s1 = msf_get_stream(data, dir, block_size, num_streams, stream_sizes.view_of(), stream_blk_start.view_of(), stream_blk_count.view_of(), 1u64)
+    if s1.len() >= 28u64 {
+        info.version = le32(s1.view_of(), 0u64)
+        info.signature = le32(s1.view_of(), 4u64)
+        info.age = le32(s1.view_of(), 8u64)
+        let g: [u8; 16] = [
+            s1[12u64], s1[13u64], s1[14u64], s1[15u64],
+            s1[16u64], s1[17u64], s1[18u64], s1[19u64],
+            s1[20u64], s1[21u64], s1[22u64], s1[23u64],
+            s1[24u64], s1[25u64], s1[26u64], s1[27u64],
+        ]
+        info.guid = g
+    }
+
+    // Stream 2: TPI type stream.
+    let s2 = msf_get_stream(data, dir, block_size, num_streams, stream_sizes.view_of(), stream_blk_start.view_of(), stream_blk_count.view_of(), 2u64)
+    if s2.len() >= 56u64 {
+        pdb_parse_tpi(s2.view_of(), mut info.types)
+    }
+
+    // Stream 3: DBI stream.
+    let s3 = msf_get_stream(data, dir, block_size, num_streams, stream_sizes.view_of(), stream_blk_start.view_of(), stream_blk_count.view_of(), 3u64)
+    let sym_record_stream: u64 = 0xffffu64
+    if s3.len() >= 64u64 {
+        let bv = s3.view_of()
+        let sym_rec_idx = le16(bv, 20u64).to_u64()
+        info.machine = le16(bv, 48u64)
+        if sym_rec_idx != 0xffffu64 {
+            sym_record_stream = sym_rec_idx
+        }
+    }
+
+    if sym_record_stream != 0xffffu64 && sym_record_stream < num_streams {
+        let sym_s = msf_get_stream(data, dir, block_size, num_streams, stream_sizes.view_of(), stream_blk_start.view_of(), stream_blk_count.view_of(), sym_record_stream)
+        if sym_s.len() > 0u64 {
+            pdb_parse_symbols(sym_s.view_of(), mut info.symbols)
+        }
+    }
+
+    info
+}
+
+/// Opens and parses an external `.pdb` file using zero-copy mmap.
+pub fn open_pdb(path: str) -> PdbInfo needs { std.sys.Fs } fails { LoadError } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            fail LoadError.Io { message: path.clone() }
+        }
+    }
+    let info = parse_pdb(map.view_of())
+    try { map.close()? } catch { std.os.Errno { code: _ } => {} }
+    if !info.valid {
+        fail LoadError.Malformed { what: "invalid MSF 7.00 PDB header", at: 0u64 }
+    }
+    info
+}

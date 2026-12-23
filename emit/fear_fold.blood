@@ -1,0 +1,339 @@
+namespace emit
+
+// Struct-field & type-offset annotation/folding pass for emitted Fear Mode Blood.
+// Standalone (depends only on std.bytes.Bytes / Vec), so `emit` keeps its acyclic
+// dependency DAG. Annotations are appended as line-end comments and never alter
+// executable Blood syntax.
+
+pub struct FoldField {
+    pub offset: u64,
+    pub name: str,
+    pub owner: str,
+}
+
+pub struct FoldTable {
+    pub fields: Vec<FoldField>,
+}
+
+pub fn FoldTable.new() -> FoldTable {
+    FoldTable { fields: Vec.new<FoldField>() }
+}
+
+pub fn FoldTable.add(mut t: FoldTable, offset: u64, name: str, owner: str) {
+    t.fields.push(FoldField {
+        offset: offset,
+        name: name.clone(),
+        owner: owner.clone(),
+    })
+}
+
+pub fn FoldTable.lookup(t: FoldTable, offset: u64) -> Option<u64> {
+    let i = 0u64
+    while i < t.fields.len() {
+        if t.fields[i].offset == offset {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn FoldTable.lookup_all(t: FoldTable, offset: u64, max_hits: u64, mut out: Vec<u64>) -> u64 {
+    let hits = 0u64
+    let i = 0u64
+    while i < t.fields.len() && hits < max_hits {
+        if t.fields[i].offset == offset {
+            out.push(i)
+            hits = hits + 1u64
+        }
+        i = i + 1u64
+    }
+    hits
+}
+
+fn fold_starts_at(b: [u8], at: u64, end: u64, pat: str) -> bool {
+    let p: [u8] = pat
+    let plen = p.len()
+    if at + plen > end {
+        return false
+    }
+    let i = 0u64
+    while i < plen {
+        if b[at + i] != p[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn fold_is_ident_byte(c: u8) -> bool {
+    if c == 95u8 {
+        return true
+    }
+    if c >= 48u8 && c <= 57u8 {
+        return true
+    }
+    if c >= 65u8 && c <= 90u8 {
+        return true
+    }
+    if c >= 97u8 && c <= 122u8 {
+        return true
+    }
+    false
+}
+
+fn fold_hex_val(c: u8) -> u64 {
+    if c >= 48u8 && c <= 57u8 {
+        return (c - 48u8).to_u64()
+    }
+    if c >= 97u8 && c <= 102u8 {
+        return (c - 97u8).to_u64() + 10u64
+    }
+    if c >= 65u8 && c <= 70u8 {
+        return (c - 65u8).to_u64() + 10u64
+    }
+    256u64
+}
+
+// Returns the byte index of the first `//` comment outside string literals, or `end`.
+fn fold_find_comment(b: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    let in_str = false
+    while i < end {
+        let c = b[i]
+        if in_str {
+            if c == 92u8 {
+                i = i + 1u64
+            } else if c == 34u8 {
+                in_str = false
+            }
+        } else if c == 34u8 {
+            in_str = true
+        } else if c == 47u8 && i + 1u64 < end && b[i + 1u64] == 47u8 {
+            return i
+        }
+        i = i + 1u64
+    }
+    end
+}
+
+fn fold_is_comment_only(b: [u8], start: u64, end: u64) -> bool {
+    let i = start
+    while i < end && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 13u8) {
+        i = i + 1u64
+    }
+    if i >= end {
+        return false
+    }
+    if b[i] == 47u8 && i + 1u64 < end && b[i + 1u64] == 47u8 {
+        return true
+    }
+    false
+}
+
+// Parse `<DECIMAL>u64)` or `0x<HEX>u64)` starting at `pos_in`.
+@overflow(wrap)
+fn fold_parse_offset_tail(b: [u8], pos_in: u64, end: u64) -> Option<u64> {
+    let pos = pos_in
+    while pos < end && (b[pos] == 32u8 || b[pos] == 9u8) {
+        pos = pos + 1u64
+    }
+    if pos >= end {
+        return .None
+    }
+    let value = 0u64
+    let ndigits = 0u64
+    if b[pos] == 48u8 && pos + 1u64 < end && (b[pos + 1u64] == 120u8 || b[pos + 1u64] == 88u8) {
+        pos = pos + 2u64
+        while pos < end {
+            let d = fold_hex_val(b[pos])
+            if d > 15u64 {
+                break
+            }
+            value = value * 16u64 + d
+            ndigits = ndigits + 1u64
+            pos = pos + 1u64
+        }
+    } else {
+        while pos < end {
+            let c = b[pos]
+            if c < 48u8 || c > 57u8 {
+                break
+            }
+            value = value * 10u64 + (c - 48u8).to_u64()
+            ndigits = ndigits + 1u64
+            pos = pos + 1u64
+        }
+    }
+    if ndigits == 0u64 {
+        return .None
+    }
+    if !fold_starts_at(b, pos, end, "u64)") {
+        return .None
+    }
+    .Some(value)
+}
+
+// Given the start of a `fear_add(` call's argument list (just past `(`), parse the
+// second argument when it is a plain `u64` literal and return its value.
+fn fold_parse_fear_add(b: [u8], arg_start: u64, end: u64) -> Option<u64> {
+    let pos = arg_start
+    let depth = 1u64
+    while pos < end {
+        let c = b[pos]
+        if c == 40u8 {
+            depth = depth + 1u64
+        } else if c == 41u8 {
+            depth = depth - 1u64
+            if depth == 0u64 {
+                return .None
+            }
+        } else if c == 44u8 && depth == 1u64 {
+            return fold_parse_offset_tail(b, pos + 1u64, end)
+        }
+        pos = pos + 1u64
+    }
+    .None
+}
+
+// Inside a `fear_load_*` / `fear_store_*` call, inspect its address argument (the
+// second argument, after `mem` / `mut mem`) for a `fear_add(..., <lit>u64)` offset.
+fn fold_parse_mem_call(b: [u8], open: u64, end: u64) -> Option<u64> {
+    let pos = open + 1u64
+    let depth = 1u64
+    while pos < end {
+        let c = b[pos]
+        if c == 40u8 {
+            depth = depth + 1u64
+        } else if c == 41u8 {
+            depth = depth - 1u64
+            if depth == 0u64 {
+                return .None
+            }
+        } else if c == 44u8 && depth == 1u64 {
+            let a = pos + 1u64
+            while a < end && (b[a] == 32u8 || b[a] == 9u8) {
+                a = a + 1u64
+            }
+            if !fold_starts_at(b, a, end, "fear_add(") {
+                return .None
+            }
+            return fold_parse_fear_add(b, a + 9u64, end)
+        }
+        pos = pos + 1u64
+    }
+    .None
+}
+
+fn fold_find_offset(b: [u8], start: u64, end: u64) -> Option<u64> {
+    let pos = start
+    while pos < end {
+        let boundary = pos == start || !fold_is_ident_byte(b[pos - 1u64])
+        if boundary && (fold_starts_at(b, pos, end, "fear_load_") || fold_starts_at(b, pos, end, "fear_store_")) {
+            let q = pos
+            while q < end && fold_is_ident_byte(b[q]) {
+                q = q + 1u64
+            }
+            if q < end && b[q] == 40u8 {
+                let r = fold_parse_mem_call(b, q, end)
+                if r is .Some(off) {
+                    return .Some(off)
+                }
+            }
+            pos = q
+        } else {
+            pos = pos + 1u64
+        }
+    }
+    .None
+}
+
+fn fold_push_hex(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    let buf: [u8; 16] = [0u8; 16]
+    let at: u64 = 16u64
+    let v = value
+    while v != 0u64 {
+        let d = (v & 15u64).to_u8()
+        at = at - 1u64
+        buf[at] = if d < 10u8 { 48u8 + d } else { 87u8 + d }
+        v = v >> 4u64
+    }
+    out.push_bytes(buf[at..16u64])
+}
+
+fn fold_push_annotation(mut out: std.bytes.Bytes, f: FoldField, off: u64) {
+    out.push_str(f.owner)
+    out.push_byte(46u8)
+    out.push_str(f.name)
+    out.push_str(" (+0x")
+    fold_push_hex(mut out, off)
+    out.push_byte(41u8)
+}
+
+// Scan `src` line by line; for each emitted `fear_load_*` / `fear_store_*` call whose
+// address is `fear_add(<expr>, <offset>u64)` with an offset present in `table`,
+// append a line-end field annotation. Existing `//` comments get `; field: ...`
+// appended, otherwise ` // field: ...`. Returns the number of annotations added.
+pub fn annotate_fear_offsets(src: [u8], table: FoldTable, mut out: std.bytes.Bytes) -> u64 {
+    let total = 0u64
+    let n = src.len()
+    let pos = 0u64
+    while pos < n {
+        let line_start = pos
+        let line_end = pos
+        while line_end < n && src[line_end] != 10u8 {
+            line_end = line_end + 1u64
+        }
+        let has_nl = line_end < n
+        let content_end = line_end
+        if content_end > line_start && src[content_end - 1u64] == 13u8 {
+            content_end = content_end - 1u64
+        }
+        let comment_at = fold_find_comment(src, line_start, content_end)
+        let skip = fold_is_comment_only(src, line_start, content_end)
+        let annotated = false
+        if !skip {
+            let off_opt = fold_find_offset(src, line_start, comment_at)
+            if off_opt is .Some(off) {
+                let hits = Vec.new<u64>()
+                let _nh = table.lookup_all(off, 2u64, mut hits)
+                if hits.len() > 0u64 && !(off == 0u64 && hits.len() > 1u64) {
+                    let idx = hits[0u64]
+                    let f = FoldField {
+                        offset: table.fields[idx].offset,
+                        name: table.fields[idx].name.clone(),
+                        owner: table.fields[idx].owner.clone(),
+                    }
+                    out.push_bytes(src[line_start..content_end])
+                    if comment_at < content_end {
+                        out.push_str("; field: ")
+                    } else {
+                        out.push_str(" // field: ")
+                    }
+                    fold_push_annotation(mut out, f, off)
+                    total = total + 1u64
+                    annotated = true
+                }
+            }
+        }
+        if annotated {
+            if content_end < line_end {
+                out.push_byte(13u8)
+            }
+        } else {
+            out.push_bytes(src[line_start..line_end])
+        }
+        if has_nl {
+            out.push_byte(10u8)
+            pos = line_end + 1u64
+        } else {
+            pos = line_end
+        }
+    }
+    total
+}

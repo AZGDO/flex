@@ -1,0 +1,640 @@
+namespace cli
+
+// Fear Mode SCC-clustered module partitioner & Blood identifier sanitizer.
+//
+// Partitions a binary's discovered functions along Tarjan SCC boundaries
+// (mutually-recursive SCCs are NEVER split across modules) into readable,
+// deterministic `mod_NNNN.blood` files sized for human/AI-agent context windows.
+// Also provides the single shared Blood identifier sanitizer (`f_<sanitized>`)
+// and deterministic workspace manifest/stub generators (`package.blood`, `main.blood`,
+// `fear_rodata.blood`).
+
+pub const FEAR_PKG_NAME: str = "fear_out"
+
+// Soft sizing budgets for each emitted `mod_NNNN.blood` file.
+// An individual SCC larger than these budgets stays intact in its own module.
+@derive(Copy, Eq)
+pub struct ClusterConfig {
+    pub target_funcs: u32,
+    pub target_insns: u32,
+    pub target_bytes: u64,
+}
+
+pub fn ClusterConfig.default() -> ClusterConfig {
+    ClusterConfig {
+        target_funcs: 25u32,
+        target_insns: 1400u32,
+        target_bytes: 48000u64,
+    }
+}
+
+// Per-function sanitized, globally unique, Blood-valid, keyword-safe identifier table.
+// Every emitted function is prefixed with `f_` so it can never collide with Blood
+// keywords, `main`, `Mem`, or `fear_*` prelude helpers.
+pub struct BloodNameMap {
+    pub blob: std.bytes.Bytes,
+    pub offsets: Vec<u32>,
+    pub lens: Vec<u32>,
+}
+
+fn is_ident_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+}
+
+// Writes sanitized `f_<name>` (without collision suffix) into `out`.
+// Shared rule between single-function decompile and workspace builds.
+pub fn sanitize_blood_ident_into(raw: [u8], va: u64, mut out: std.bytes.Bytes) {
+    out.push_str("f_")
+    if raw.len() == 0u64 {
+        out.push_str("sub_")
+        core.push_hex_u64(mut out, va)
+        return
+    }
+    let start_len = out.len()
+    let max_body: u64 = 96u64
+    let truncated = raw.len() > max_body
+    let take = if truncated { max_body } else { raw.len() }
+    for i in 0u64..take {
+        let b = raw[i]
+        if is_ident_alnum(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95u8) // '_'
+        }
+    }
+    if truncated {
+        out.push_byte(95u8)
+        core.push_hex_u64(mut out, va)
+    }
+    let _ = start_len
+}
+
+// Convenience wrapper matching `push_func_name` for a single function without collision table.
+pub fn push_blood_func_name(prog: discover.Program, id: u64, mut out: std.bytes.Bytes) {
+    let va = prog.image_base + prog.funcs[id].entry.to_u64()
+    sanitize_blood_ident_into(prog.func_name_bytes(id), va, mut out)
+}
+
+fn next_pow2_cap(n: u64) -> u64 {
+    let p: u64 = 16u64
+    while p < n {
+        p = p << 1u64
+    }
+    p
+}
+
+fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+// Open-addressing hash set over previously stored name slices inside `blob`.
+struct NameDedup {
+    pub slots: Vec<u32>, // func_id + 1, or 0 for empty
+    pub mask: u64,
+    pub count: u64,
+}
+
+fn NameDedup.with_expected(expected: u64) -> NameDedup {
+    let cap = next_pow2_cap((expected * 4u64) / 3u64 + 8u64)
+    let slots = Vec.with_capacity<u32>(cap)
+    for _i in 0u64..cap {
+        slots.push(0u32)
+    }
+    NameDedup { slots, mask: cap - 1u64, count: 0u64 }
+}
+
+@overflow(wrap)
+fn NameDedup.grow(mut d: NameDedup, blob: [u8], offsets: [u32], lens: [u32]) {
+    let old_cap = d.slots.len()
+    let new_cap = old_cap << 1u64
+    let new_mask = new_cap - 1u64
+    let new_slots = Vec.with_capacity<u32>(new_cap)
+    for _i in 0u64..new_cap {
+        new_slots.push(0u32)
+    }
+    for i in 0u64..old_cap {
+        let entry = d.slots[i]
+        if entry != 0u32 {
+            let fid = (entry - 1u32).to_u64()
+            let s = offsets[fid].to_u64()
+            let e = s + lens[fid].to_u64()
+            let h = core.fx_hash_bytes(blob[s..e])
+            loop (p: u64 = h & new_mask) {
+                if new_slots[p] == 0u32 {
+                    new_slots[p] = entry
+                    break ()
+                }
+                continue((p + 1u64) & new_mask)
+            }
+        }
+    }
+    d.slots = move new_slots
+    d.mask = new_mask
+}
+
+@overflow(wrap)
+fn NameDedup.contains(d: NameDedup, blob: [u8], offsets: [u32], lens: [u32], cand: [u8]) -> bool {
+    let h = core.fx_hash_bytes(cand)
+    let mask = d.mask
+    loop (p: u64 = h & mask) {
+        let entry = d.slots[p]
+        if entry == 0u32 {
+            break false
+        }
+        let fid = (entry - 1u32).to_u64()
+        let s = offsets[fid].to_u64()
+        let e = s + lens[fid].to_u64()
+        if bytes_equal(blob[s..e], cand) {
+            break true
+        }
+        continue((p + 1u64) & mask)
+    }
+}
+
+@overflow(wrap)
+fn NameDedup.insert(mut d: NameDedup, fid: u32, blob: [u8], offsets: [u32], lens: [u32]) {
+    if (d.count + 1u64) * 4u64 >= d.slots.len() * 3u64 {
+        d.grow(blob, offsets, lens)
+    }
+    let f = fid.to_u64()
+    let s = offsets[f].to_u64()
+    let e = s + lens[f].to_u64()
+    let h = core.fx_hash_bytes(blob[s..e])
+    let mask = d.mask
+    loop (p: u64 = h & mask) {
+        if d.slots[p] == 0u32 {
+            d.slots[p] = fid + 1u32
+            d.count = d.count + 1u64
+            break ()
+        }
+        continue((p + 1u64) & mask)
+    }
+}
+
+// Builds deterministic, collision-free Blood identifiers for all functions in `prog`.
+// Iteration order is ascending func_id (= ascending VA), so results are invariant across --jobs.
+pub fn BloodNameMap.build(prog: discover.Program) -> BloodNameMap {
+    let nf = prog.num_functions()
+    let blob = std.bytes.Bytes.with_capacity(nf * 20u64 + 64u64)
+    let offsets = Vec.with_capacity<u32>(nf)
+    let lens = Vec.with_capacity<u32>(nf)
+    let dedup = NameDedup.with_expected(nf)
+    let tmp = std.bytes.Bytes.with_capacity(128u64)
+
+    for id in 0u64..nf {
+        let va = prog.image_base + prog.funcs[id].entry.to_u64()
+        tmp.clear()
+        sanitize_blood_ident_into(prog.func_name_bytes(id), va, mut tmp)
+        let bv = blob.view_of()
+        let ov = offsets.view_of()
+        let lv = lens.view_of()
+        if dedup.contains(bv, ov, lv, tmp.view_of()) {
+            // First disambiguation: append _<hex_va>
+            tmp.push_byte(95u8)
+            core.push_hex_u64(mut tmp, va)
+            if dedup.contains(bv, ov, lv, tmp.view_of()) {
+                // Extreme fallback (duplicate VA): append _<id>
+                tmp.push_byte(95u8)
+                tmp.push_u64(id)
+            }
+        }
+        let off = blob.len().to_u32()
+        let v = tmp.view_of()
+        let ln = v.len().to_u32()
+        blob.push_bytes(v)
+        offsets.push(off)
+        lens.push(ln)
+        dedup.insert(id.to_u32(), blob.view_of(), offsets.view_of(), lens.view_of())
+    }
+
+    BloodNameMap { blob, offsets, lens }
+}
+
+pub fn BloodNameMap.name_bytes(m: BloodNameMap, id: u64) -> [u8] {
+    let s = m.offsets[id].to_u64()
+    let e = s + m.lens[id].to_u64()
+    m.blob.view_of()[s..e]
+}
+
+pub fn BloodNameMap.push_name(m: BloodNameMap, id: u64, mut out: std.bytes.Bytes) {
+    out.push_bytes(m.name_bytes(id))
+}
+
+// SCC-clustered module assignment plan.
+pub struct ClusterPlan {
+    pub num_funcs: u64,
+    pub num_modules: u32,
+    pub mod_of: Vec<u32>,       // func_id -> module index
+    pub scc_of: Vec<u32>,       // func_id -> SCC index (copied from Schedule)
+    pub wave_of: Vec<u32>,      // func_id -> topological wave (0 = leaves)
+    pub scc_size: Vec<u32>,     // scc_id -> member count
+    pub mod_start: Vec<u32>,    // module index -> start offset in mod_funcs
+    pub mod_len: Vec<u32>,      // module index -> function count
+    pub mod_insns: Vec<u32>,    // module index -> total instruction count
+    pub mod_bytes: Vec<u64>,    // module index -> total code bytes
+    pub mod_min_wave: Vec<u32>, // module index -> min wave in module
+    pub mod_max_wave: Vec<u32>, // module index -> max wave in module
+    pub mod_funcs: Vec<u32>,    // function ids grouped by module, sorted by entry VA asc
+}
+
+// Stable bottom-up merge sort for Vec<u32> by (key_a ASC, key_b ASC, elem ASC).
+fn merge_sort_by_2keys(move items: Vec<u32>, key_a: [u32], key_b: [u32]) -> Vec<u32> {
+    let n = items.len()
+    if n <= 1u64 { return items }
+    let src = move items
+    let dst = Vec.with_capacity<u32>(n)
+    for _i in 0u64..n { dst.push(0u32) }
+    let width: u64 = 1u64
+    while width < n {
+        let i: u64 = 0u64
+        while i < n {
+            let mid = if i + width < n { i + width } else { n }
+            let end = if i + width * 2u64 < n { i + width * 2u64 } else { n }
+            let l = i
+            let r = mid
+            let k = i
+            while l < mid && r < end {
+                let lv = src[l].to_u64()
+                let rv = src[r].to_u64()
+                let la = key_a[lv]
+                let ra = key_a[rv]
+                let take_left = if la != ra {
+                    la < ra
+                } else {
+                    let lb = key_b[lv]
+                    let rb = key_b[rv]
+                    if lb != rb { lb < rb } else { lv <= rv }
+                }
+                if take_left {
+                    dst[k] = src[l]
+                    l = l + 1u64
+                } else {
+                    dst[k] = src[r]
+                    r = r + 1u64
+                }
+                k = k + 1u64
+            }
+            while l < mid {
+                dst[k] = src[l]
+                l = l + 1u64
+                k = k + 1u64
+            }
+            while r < end {
+                dst[k] = src[r]
+                r = r + 1u64
+                k = k + 1u64
+            }
+            i = i + width * 2u64
+        }
+        let tmp = move src
+        src = move dst
+        dst = move tmp
+        width = width << 1u64
+    }
+    src
+}
+
+// Partitions functions into SCC-preserving modules ordered bottom-up by topological wave.
+pub fn ClusterPlan.build(prog: discover.Program, sched: Schedule, cfg: ClusterConfig) -> ClusterPlan {
+    let nf = prog.num_functions()
+    let ns = sched.num_sccs.to_u64()
+
+    let scc_of = Vec.with_capacity<u32>(nf)
+    let wave_of = Vec.with_capacity<u32>(nf)
+    let mod_of = Vec.with_capacity<u32>(nf)
+    for fi in 0u64..nf {
+        scc_of.push(sched.scc_of[fi])
+        wave_of.push(0u32)
+        mod_of.push(0u32)
+    }
+
+    // Invert Schedule waves -> wave_of[func_id].
+    let nw = sched.wave_start.len()
+    for wi in 0u64..nw {
+        let ws = sched.wave_start[wi].to_u64()
+        let wl = sched.wave_len[wi].to_u64()
+        for pos in ws..(ws + wl) {
+            let fid = sched.order[pos].to_u64()
+            if fid < nf {
+                wave_of[fid] = wi.to_u32()
+            }
+        }
+    }
+
+    // Group functions by SCC via counting sort (O(V)).
+    let scc_size = Vec.with_capacity<u32>(ns)
+    let scc_off = Vec.with_capacity<u32>(ns)
+    let scc_cnt = Vec.with_capacity<u32>(ns)
+    let scc_insns = Vec.with_capacity<u32>(ns)
+    let scc_bytes = Vec.with_capacity<u64>(ns)
+    let scc_wave = Vec.with_capacity<u32>(ns)
+    let scc_min_rva = Vec.with_capacity<u32>(ns)
+    for _s in 0u64..ns {
+        scc_size.push(0u32)
+        scc_off.push(0u32)
+        scc_cnt.push(0u32)
+        scc_insns.push(0u32)
+        scc_bytes.push(0u64)
+        scc_wave.push(0u32)
+        scc_min_rva.push(core.NONE)
+    }
+    for fi in 0u64..nf {
+        let su = scc_of[fi].to_u64()
+        scc_size[su] = scc_size[su] + 1u32
+        scc_insns[su] = scc_insns[su] + prog.funcs[fi].insns
+        scc_bytes[su] = scc_bytes[su] + prog.func_code_size(fi)
+        let wv = wave_of[fi]
+        if wv > scc_wave[su] { scc_wave[su] = wv }
+        let rva = prog.funcs[fi].entry
+        if rva < scc_min_rva[su] { scc_min_rva[su] = rva }
+    }
+    let acc: u32 = 0u32
+    for si in 0u64..ns {
+        scc_off[si] = acc
+        acc = acc + scc_size[si]
+    }
+    let by_scc = Vec.with_capacity<u32>(nf)
+    for _i in 0u64..nf { by_scc.push(0u32) }
+    for fi in 0u64..nf {
+        let su = scc_of[fi].to_u64()
+        let p = (scc_off[su] + scc_cnt[su]).to_u64()
+        by_scc[p] = fi.to_u32()
+        scc_cnt[su] = scc_cnt[su] + 1u32
+    }
+
+    // Sort SCCs deterministically by (wave ASC, min_rva ASC, scc_id ASC).
+    let scc_ids = Vec.with_capacity<u32>(ns)
+    for si in 0u64..ns { scc_ids.push(si.to_u32()) }
+    let sorted_sccs = merge_sort_by_2keys(move scc_ids, scc_wave.view_of(), scc_min_rva.view_of())
+
+    // Pack whole SCCs greedily into modules sized for human/AI context windows.
+    let mod_start = Vec.new<u32>()
+    let mod_len = Vec.new<u32>()
+    let mod_insns = Vec.new<u32>()
+    let mod_bytes = Vec.new<u64>()
+    let mod_min_wave = Vec.new<u32>()
+    let mod_max_wave = Vec.new<u32>()
+    let mod_funcs = Vec.with_capacity<u32>(nf)
+
+    let cur_len: u32 = 0u32
+    let cur_insns: u32 = 0u32
+    let cur_bytes: u64 = 0u64
+    let cur_min_w: u32 = core.NONE
+    let cur_max_w: u32 = 0u32
+    let cur_start: u32 = 0u32
+    let cur_mod: u32 = 0u32
+
+    for k in 0u64..ns {
+        let si = sorted_sccs[k].to_u64()
+        let sc = scc_size[si]
+        if sc == 0u32 { continue }
+        let si_insns = scc_insns[si]
+        let si_bytes = scc_bytes[si]
+        let si_wave = scc_wave[si]
+
+        let would_overflow = (cfg.target_funcs > 0u32 && cur_len + sc > cfg.target_funcs)
+            || (cfg.target_insns > 0u32 && cur_insns + si_insns > cfg.target_insns)
+            || (cfg.target_bytes > 0u64 && cur_bytes + si_bytes > cfg.target_bytes)
+        if cur_len > 0u32 && would_overflow {
+            mod_start.push(cur_start)
+            mod_len.push(cur_len)
+            mod_insns.push(cur_insns)
+            mod_bytes.push(cur_bytes)
+            mod_min_wave.push(cur_min_w)
+            mod_max_wave.push(cur_max_w)
+            cur_mod = cur_mod + 1u32
+            cur_start = mod_funcs.len().to_u32()
+            cur_len = 0u32
+            cur_insns = 0u32
+            cur_bytes = 0u64
+            cur_min_w = core.NONE
+            cur_max_w = 0u32
+        }
+
+        let s = scc_off[si].to_u64()
+        let e = s + sc.to_u64()
+        for pos in s..e {
+            let fid = by_scc[pos]
+            mod_of[fid.to_u64()] = cur_mod
+            mod_funcs.push(fid)
+        }
+        cur_len = cur_len + sc
+        cur_insns = cur_insns + si_insns
+        cur_bytes = cur_bytes + si_bytes
+        if si_wave < cur_min_w { cur_min_w = si_wave }
+        if si_wave > cur_max_w { cur_max_w = si_wave }
+    }
+
+    if cur_len > 0u32 {
+        mod_start.push(cur_start)
+        mod_len.push(cur_len)
+        mod_insns.push(cur_insns)
+        mod_bytes.push(cur_bytes)
+        mod_min_wave.push(cur_min_w)
+        mod_max_wave.push(cur_max_w)
+    }
+
+    // Sort functions inside each module by ascending entry RVA (tie-break func_id ASC).
+    let num_modules = mod_len.len().to_u32()
+    let func_rva = Vec.with_capacity<u32>(nf)
+    let zero_key = Vec.with_capacity<u32>(nf)
+    for fi in 0u64..nf {
+        func_rva.push(prog.funcs[fi].entry)
+        zero_key.push(0u32)
+    }
+    for mi in 0u64..mod_len.len() {
+        let ms = mod_start[mi].to_u64()
+        let ml = mod_len[mi].to_u64()
+        if ml > 1u64 {
+            let sub = Vec.with_capacity<u32>(ml)
+            for p in ms..(ms + ml) { sub.push(mod_funcs[p]) }
+            let sorted = merge_sort_by_2keys(move sub, func_rva.view_of(), zero_key.view_of())
+            for j in 0u64..ml {
+                mod_funcs[ms + j] = sorted[j]
+            }
+        }
+    }
+
+    ClusterPlan {
+        num_funcs: nf,
+        num_modules,
+        mod_of,
+        scc_of,
+        wave_of,
+        scc_size,
+        mod_start,
+        mod_len,
+        mod_insns,
+        mod_bytes,
+        mod_min_wave,
+        mod_max_wave,
+        mod_funcs,
+    }
+}
+
+pub fn ClusterPlan.module_funcs(plan: ClusterPlan, mod_idx: u64) -> [u32] {
+    let s = plan.mod_start[mod_idx].to_u64()
+    let e = s + plan.mod_len[mod_idx].to_u64()
+    plan.mod_funcs.view_of()[s..e]
+}
+
+// Writes deterministic module stem `mod_NNNN` (zero-padded to at least 4 digits).
+pub fn push_module_name(mod_idx: u32, mut out: std.bytes.Bytes) {
+    out.push_str("mod_")
+    if mod_idx < 10u32 {
+        out.push_str("000")
+    } else if mod_idx < 100u32 {
+        out.push_str("00")
+    } else if mod_idx < 1000u32 {
+        out.push_str("0")
+    }
+    out.push_u64(mod_idx.to_u64())
+}
+
+// Writes `mod_NNNN.blood`.
+pub fn push_module_filename(mod_idx: u32, mut out: std.bytes.Bytes) {
+    push_module_name(mod_idx, mut out)
+    out.push_str(".blood")
+}
+
+// Replaces CR/LF/TAB with space for single-line comments.
+fn push_comment_line_safe(mut out: std.bytes.Bytes, bytes: [u8]) {
+    for b in bytes {
+        if b == 10u8 || b == 13u8 || b == 9u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+// Writes `namespace fear_out` and a human-readable header comment for `mod_NNNN.blood`.
+pub fn push_module_header(
+    prog: discover.Program,
+    plan: ClusterPlan,
+    bnames: BloodNameMap,
+    mod_idx: u32,
+    mut out: std.bytes.Bytes,
+) {
+    let mi = mod_idx.to_u64()
+    let funcs = plan.module_funcs(mi)
+    out.push_str("namespace ")
+    out.push_str(FEAR_PKG_NAME)
+    out.push_str("\n\n// Module: ")
+    push_module_name(mod_idx, mut out)
+    out.push_str(" | ")
+    out.push_u64(funcs.len())
+    out.push_str(" functions | ")
+    out.push_u64(plan.mod_insns[mi].to_u64())
+    out.push_str(" insns | ")
+    out.push_u64(plan.mod_bytes[mi])
+    out.push_str(" code bytes | waves ")
+    out.push_u64(plan.mod_min_wave[mi].to_u64())
+    out.push_str("..")
+    out.push_u64(plan.mod_max_wave[mi].to_u64())
+    out.push_str("\n// Symbols: ")
+    let shown: u64 = 0u64
+    let max_show: u64 = 8u64
+    for fid in funcs {
+        if shown >= max_show { break }
+        let fu = fid.to_u64()
+        let nb = prog.func_name_bytes(fu)
+        if nb.len() > 0u64 {
+            if shown > 0u64 { out.push_str(", ") }
+            push_comment_line_safe(mut out, nb)
+            shown = shown + 1u64
+        }
+    }
+    if shown == 0u64 {
+        for fid in funcs {
+            if shown >= max_show { break }
+            if shown > 0u64 { out.push_str(", ") }
+            bnames.push_name(fid.to_u64(), mut out)
+            shown = shown + 1u64
+        }
+    } else if funcs.len() > shown {
+        out.push_str(", ... (+")
+        out.push_u64(funcs.len() - shown)
+        out.push_str(" more)")
+    }
+    out.push_str("\n\n")
+}
+
+// Writes `package.blood` for a Fear Mode generated workspace (Blood 0.0.19 syntax).
+pub fn emit_fear_package_manifest(pkg_name: view str, mut out: std.bytes.Bytes) {
+    out.push_str("Package {\n    name: \"")
+    out.push_bytes(pkg_name)
+    out.push_str("\"\n    version: \"0.1.0\"\n    entry: \"")
+    out.push_bytes(pkg_name)
+    out.push_str(".main\"\n}\n")
+}
+
+// Writes `main.blood` entry stub for a Fear Mode generated workspace.
+pub fn emit_fear_main_stub(
+    prog: discover.Program,
+    plan: ClusterPlan,
+    bnames: BloodNameMap,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_str("namespace ")
+    out.push_str(FEAR_PKG_NAME)
+    out.push_str("\n\n// Fear Mode workspace generated by flex\n// Functions: ")
+    out.push_u64(prog.num_functions())
+    out.push_str(" | Modules: ")
+    out.push_u64(plan.num_modules.to_u64())
+    out.push_str(" | Instructions: ")
+    out.push_u64(prog.stats.instructions)
+    out.push_str("\n")
+    // Hint the binary's `main` or `_start` symbol if discovered.
+    let nf = prog.num_functions()
+    for id in 0u64..nf {
+        let nb = prog.func_name_bytes(id)
+        if bytes_equal(nb, b"main") || bytes_equal(nb, b"_start") {
+            let va = prog.image_base + prog.funcs[id].entry.to_u64()
+            out.push_str("// Discovered entry symbol: ")
+            push_comment_line_safe(mut out, nb)
+            out.push_str(" -> ")
+            bnames.push_name(id, mut out)
+            out.push_str(" @ ")
+            core.push_hex_0x(mut out, va)
+            out.push_str(" (")
+            push_module_filename(plan.mod_of[id], mut out)
+            out.push_str(")\n")
+        }
+    }
+    out.push_str("\npub fn main() {\n}\n")
+}
+
+// Writes banner header for `--single-file --fear` Blood output.
+pub fn emit_fear_single_file_banner(prog: discover.Program, fmt_name: view str, mut out: std.bytes.Bytes) {
+    out.push_str("namespace ")
+    out.push_str(FEAR_PKG_NAME)
+    out.push_str("\n\n// flex Fear Mode single-file output: ")
+    out.push_u64(prog.num_functions())
+    out.push_str(" functions of a ")
+    out.push_bytes(fmt_name)
+    out.push_str(" X86_64 image\n\n")
+}
+
+// Writes a compact comment-indexed `fear_rodata.blood` documenting extracted .rodata strings.
+pub fn emit_fear_rodata_stub(names: emit.NameTable, mut out: std.bytes.Bytes) {
+    out.push_str("namespace ")
+    out.push_str(FEAR_PKG_NAME)
+    out.push_str("\n\n// Extracted .rodata string index (see fear_strings.tsv for cross-references)\n")
+    let count: u64 = 0u64
+    for e in names.entries {
+        if e.kind == emit.ADDR_STRING || e.kind == emit.ADDR_WIDE_STRING {
+            count = count + 1u64
+        }
+    }
+    out.push_str("pub const FEAR_RODATA_STRINGS: u64 = ")
+    out.push_u64(count)
+    out.push_str("u64\n")
+}

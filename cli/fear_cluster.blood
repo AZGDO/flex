@@ -374,7 +374,17 @@ pub fn ClusterPlan.build(prog: discover.Program, sched: Schedule, cfg: ClusterCo
     for si in 0u64..ns { scc_ids.push(si.to_u32()) }
     let sorted_sccs = merge_sort_by_2keys(move scc_ids, scc_wave.view_of(), scc_min_rva.view_of())
 
-    // Pack whole SCCs greedily into modules sized for human/AI context windows.
+    let func_rva = Vec.with_capacity<u32>(nf)
+    let zero_key = Vec.with_capacity<u32>(nf)
+    for fi in 0u64..nf {
+        func_rva.push(prog.funcs[fi].entry)
+        zero_key.push(0u32)
+    }
+
+    // Pack SCCs greedily into modules sized for human/AI context windows and fast checking.
+    // Oversized SCCs (e.g. Chromium's 2,101-func SCC) are deterministically split across
+    // multiple `mod_NNNN.blood` files; Blood resolves `pub fn` package-wide and each
+    // function retains its true `scc_id` and `wave` in `fear_index.tsv`.
     let mod_start = Vec.new<u32>()
     let mod_len = Vec.new<u32>()
     let mod_insns = Vec.new<u32>()
@@ -398,6 +408,78 @@ pub fn ClusterPlan.build(prog: discover.Program, sched: Schedule, cfg: ClusterCo
         let si_insns = scc_insns[si]
         let si_bytes = scc_bytes[si]
         let si_wave = scc_wave[si]
+
+        let scc_too_big = (cfg.target_funcs > 0u32 && sc > cfg.target_funcs)
+            || (cfg.target_insns > 0u32 && si_insns > cfg.target_insns)
+            || (cfg.target_bytes > 0u64 && si_bytes > cfg.target_bytes)
+
+        if scc_too_big && sc > 1u32 {
+            if cur_len > 0u32 {
+                mod_start.push(cur_start)
+                mod_len.push(cur_len)
+                mod_insns.push(cur_insns)
+                mod_bytes.push(cur_bytes)
+                mod_min_wave.push(cur_min_w)
+                mod_max_wave.push(cur_max_w)
+                cur_mod = cur_mod + 1u32
+                cur_start = mod_funcs.len().to_u32()
+                cur_len = 0u32
+                cur_insns = 0u32
+                cur_bytes = 0u64
+                cur_min_w = core.NONE
+                cur_max_w = 0u32
+            }
+            let s = scc_off[si].to_u64()
+            let sub = Vec.with_capacity<u32>(sc.to_u64())
+            for pos in s..(s + sc.to_u64()) { sub.push(by_scc[pos]) }
+            let sorted_members = merge_sort_by_2keys(move sub, func_rva.view_of(), zero_key.view_of())
+            for fid in sorted_members {
+                let fu = fid.to_u64()
+                let fi_insns = prog.funcs[fu].insns
+                let fi_bytes = prog.func_code_size(fu)
+                let fi_over = (cfg.target_funcs > 0u32 && cur_len + 1u32 > cfg.target_funcs)
+                    || (cfg.target_insns > 0u32 && cur_insns + fi_insns > cfg.target_insns)
+                    || (cfg.target_bytes > 0u64 && cur_bytes + fi_bytes > cfg.target_bytes)
+                if cur_len > 0u32 && fi_over {
+                    mod_start.push(cur_start)
+                    mod_len.push(cur_len)
+                    mod_insns.push(cur_insns)
+                    mod_bytes.push(cur_bytes)
+                    mod_min_wave.push(cur_min_w)
+                    mod_max_wave.push(cur_max_w)
+                    cur_mod = cur_mod + 1u32
+                    cur_start = mod_funcs.len().to_u32()
+                    cur_len = 0u32
+                    cur_insns = 0u32
+                    cur_bytes = 0u64
+                    cur_min_w = core.NONE
+                    cur_max_w = 0u32
+                }
+                mod_of[fu] = cur_mod
+                mod_funcs.push(fid)
+                cur_len = cur_len + 1u32
+                cur_insns = cur_insns + fi_insns
+                cur_bytes = cur_bytes + fi_bytes
+                if si_wave < cur_min_w { cur_min_w = si_wave }
+                if si_wave > cur_max_w { cur_max_w = si_wave }
+            }
+            if cur_len > 0u32 {
+                mod_start.push(cur_start)
+                mod_len.push(cur_len)
+                mod_insns.push(cur_insns)
+                mod_bytes.push(cur_bytes)
+                mod_min_wave.push(cur_min_w)
+                mod_max_wave.push(cur_max_w)
+                cur_mod = cur_mod + 1u32
+                cur_start = mod_funcs.len().to_u32()
+                cur_len = 0u32
+                cur_insns = 0u32
+                cur_bytes = 0u64
+                cur_min_w = core.NONE
+                cur_max_w = 0u32
+            }
+            continue
+        }
 
         let would_overflow = (cfg.target_funcs > 0u32 && cur_len + sc > cfg.target_funcs)
             || (cfg.target_insns > 0u32 && cur_insns + si_insns > cfg.target_insns)
@@ -443,12 +525,6 @@ pub fn ClusterPlan.build(prog: discover.Program, sched: Schedule, cfg: ClusterCo
 
     // Sort functions inside each module by ascending entry RVA (tie-break func_id ASC).
     let num_modules = mod_len.len().to_u32()
-    let func_rva = Vec.with_capacity<u32>(nf)
-    let zero_key = Vec.with_capacity<u32>(nf)
-    for fi in 0u64..nf {
-        func_rva.push(prog.funcs[fi].entry)
-        zero_key.push(0u32)
-    }
     for mi in 0u64..mod_len.len() {
         let ms = mod_start[mi].to_u64()
         let ml = mod_len[mi].to_u64()
@@ -621,6 +697,414 @@ pub fn emit_fear_single_file_banner(prog: discover.Program, fmt_name: view str, 
     out.push_str(" functions of a ")
     out.push_bytes(fmt_name)
     out.push_str(" X86_64 image\n\n")
+}
+
+fn section_skip_for_init(name: view str) -> bool {
+    let nb: [u8] = name
+    if nb.len() == 0u64 { return true }
+    if starts_with_bytes(name, ".eh_frame")
+        || starts_with_bytes(name, ".gcc_except_table")
+        || starts_with_bytes(name, ".note")
+        || starts_with_bytes(name, ".gnu.")
+        || starts_with_bytes(name, ".rela")
+        || starts_with_bytes(name, ".rel.")
+        || starts_with_bytes(name, ".dyn")
+        || starts_with_bytes(name, ".comment")
+        || starts_with_bytes(name, ".shstrtab")
+        || starts_with_bytes(name, ".strtab")
+        || starts_with_bytes(name, ".symtab")
+        || starts_with_bytes(name, ".debug")
+    {
+        return true
+    }
+    false
+}
+
+fn read_le_u64_slice(bytes: [u8], off: u64) -> u64 {
+    bytes[off].to_u64()
+        | (bytes[off + 1u64].to_u64() << 8u64)
+        | (bytes[off + 2u64].to_u64() << 16u64)
+        | (bytes[off + 3u64].to_u64() << 24u64)
+        | (bytes[off + 4u64].to_u64() << 32u64)
+        | (bytes[off + 5u64].to_u64() << 40u64)
+        | (bytes[off + 6u64].to_u64() << 48u64)
+        | (bytes[off + 7u64].to_u64() << 56u64)
+}
+
+// Writes `fear_rodata.blood` with string count metadata AND `fear_init_mem(mut mem: Mem)`
+// initializing non-zero `.rodata`, `.data.rel.ro`, `.data` words and applying relocated
+// pointer slots (`R_X86_64_RELATIVE`, `RELR`, defined `R_X86_64_64`) for live execution.
+// Large binaries are capped at 1 MiB of emitted non-zero data / 32,768 relocs so huge
+// workspaces (e.g. Chromium) remain compact and fast to `blood check`.
+pub fn emit_fear_rodata_init(img: image.Image, names: emit.NameTable, mut out: std.bytes.Bytes) {
+    out.push_str("namespace ")
+    out.push_str(FEAR_PKG_NAME)
+    out.push_str("\n\n// Extracted .rodata string index (see fear_strings.tsv for cross-references)\n")
+    let count: u64 = 0u64
+    for e in names.entries {
+        if e.kind == emit.ADDR_STRING || e.kind == emit.ADDR_WIDE_STRING {
+            count = count + 1u64
+        }
+    }
+    out.push_str("pub const FEAR_RODATA_STRINGS: u64 = ")
+    out.push_u64(count)
+    out.push_str("u64\n")
+    out.push_str("pub const FEAR_IMAGE_BASE: u64 = ")
+    core.push_hex_0x(mut out, img.image_base())
+    out.push_str("u64\n\n")
+    out.push_str("// Initialize non-zero .rodata / .data.rel.ro / .data bytes and relocated pointer slots.\n")
+    out.push_str("pub fn fear_init_mem(mut mem: Mem) {\n")
+    let os_id: u64 = match img.format() {
+        .MachO => 2u64, // OS_DARWIN_X64
+        .Pe => 3u64,    // OS_WINDOWS_NT
+        .Elf => 0u64,   // OS_LINUX_X64
+    }
+    out.push_str("    mem.set_os(")
+    out.push_u64(os_id)
+    out.push_str("u64)\n")
+
+    // Chunk init stores across helper functions (512 stmts each) so Blood 0.0.19
+    // checks cleanly even on large .rodata / .data / reloc images.
+    let max_bytes: u64 = 4194304u64
+    let max_relocs: u64 = 131072u64
+    let chunk_limit: u64 = 512u64
+    let emitted_bytes: u64 = 0u64
+    let emitted_stmts: u64 = 0u64
+    let chunk_stmts: u64 = 0u64
+    let chunk_id: u64 = 0u64
+    let truncated = false
+    let chunk_buf = std.bytes.Bytes.with_capacity(65536u64)
+
+    let secs = img.sections()
+    for sec in secs {
+        let is_data = (sec.kind is .ReadOnlyData) || (sec.kind is .Data)
+        if !is_data || sec.file_size == 0u64 || sec.va == 0u64 {
+            continue
+        }
+        if section_skip_for_init(sec.name) {
+            continue
+        }
+        if emitted_bytes >= max_bytes {
+            truncated = true
+            break
+        }
+        let sec_hdr_written = false
+        match img.bytes_at(sec.va, sec.file_size) {
+            .Mapped(bytes) => {
+                let n = bytes.len()
+                let off: u64 = 0u64
+                while off + 8u64 <= n {
+                    let w = read_le_u64_slice(bytes, off)
+                    if w != 0u64 {
+                        if emitted_bytes + 8u64 > max_bytes {
+                            truncated = true
+                            break
+                        }
+                        if chunk_stmts >= chunk_limit {
+                            chunk_buf.push_str("}\n\n")
+                            chunk_id = chunk_id + 1u64
+                            chunk_stmts = 0u64
+                        }
+                        if chunk_stmts == 0u64 {
+                            chunk_buf.push_str("fn fear_init_c")
+                            chunk_buf.push_u64(chunk_id)
+                            chunk_buf.push_str("(mut mem: Mem) {\n")
+                        }
+                        if !sec_hdr_written {
+                            chunk_buf.push_str("    // ")
+                            chunk_buf.push_str(sec.name)
+                            chunk_buf.push_str(" @ ")
+                            core.push_hex_0x(mut chunk_buf, sec.va)
+                            chunk_buf.push_str("\n")
+                            sec_hdr_written = true
+                        }
+                        chunk_buf.push_str("    mem.store_u64(")
+                        core.push_hex_0x(mut chunk_buf, sec.va + off)
+                        chunk_buf.push_str("u64, ")
+                        core.push_hex_0x(mut chunk_buf, w)
+                        chunk_buf.push_str("u64)\n")
+                        emitted_bytes = emitted_bytes + 8u64
+                        emitted_stmts = emitted_stmts + 1u64
+                        chunk_stmts = chunk_stmts + 1u64
+                    }
+                    off = off + 8u64
+                }
+                while off < n {
+                    let b = bytes[off]
+                    if b != 0u8 {
+                        if emitted_bytes + 1u64 > max_bytes {
+                            truncated = true
+                            break
+                        }
+                        if chunk_stmts >= chunk_limit {
+                            chunk_buf.push_str("}\n\n")
+                            chunk_id = chunk_id + 1u64
+                            chunk_stmts = 0u64
+                        }
+                        if chunk_stmts == 0u64 {
+                            chunk_buf.push_str("fn fear_init_c")
+                            chunk_buf.push_u64(chunk_id)
+                            chunk_buf.push_str("(mut mem: Mem) {\n")
+                        }
+                        if !sec_hdr_written {
+                            chunk_buf.push_str("    // ")
+                            chunk_buf.push_str(sec.name)
+                            chunk_buf.push_str(" @ ")
+                            core.push_hex_0x(mut chunk_buf, sec.va)
+                            chunk_buf.push_str("\n")
+                            sec_hdr_written = true
+                        }
+                        chunk_buf.push_str("    mem.store_u8(")
+                        core.push_hex_0x(mut chunk_buf, sec.va + off)
+                        chunk_buf.push_str("u64, ")
+                        core.push_hex_0x(mut chunk_buf, b.to_u64())
+                        chunk_buf.push_str("u8)\n")
+                        emitted_bytes = emitted_bytes + 1u64
+                        emitted_stmts = emitted_stmts + 1u64
+                        chunk_stmts = chunk_stmts + 1u64
+                    }
+                    off = off + 1u64
+                }
+            },
+            _ => {},
+        }
+    }
+
+    // Apply relocated pointer slots (.data.rel.ro, vtables, initialized pointer arrays).
+    let reloc_count: u64 = 0u64
+    let reloc_hdr = false
+    let ptrs = img.pointer_slots()
+    for p in ptrs {
+        if reloc_count >= max_relocs {
+            truncated = true
+            break
+        }
+        if p.slot == 0u64 || p.target == 0u64 {
+            continue
+        }
+        if chunk_stmts >= chunk_limit {
+            chunk_buf.push_str("}\n\n")
+            chunk_id = chunk_id + 1u64
+            chunk_stmts = 0u64
+        }
+        if chunk_stmts == 0u64 {
+            chunk_buf.push_str("fn fear_init_c")
+            chunk_buf.push_u64(chunk_id)
+            chunk_buf.push_str("(mut mem: Mem) {\n")
+        }
+        if !reloc_hdr {
+            chunk_buf.push_str("    // Relocated pointer slots\n")
+            reloc_hdr = true
+        }
+        chunk_buf.push_str("    mem.store_u64(")
+        core.push_hex_0x(mut chunk_buf, p.slot)
+        chunk_buf.push_str("u64, ")
+        core.push_hex_0x(mut chunk_buf, p.target)
+        chunk_buf.push_str("u64)\n")
+        reloc_count = reloc_count + 1u64
+        emitted_stmts = emitted_stmts + 1u64
+        chunk_stmts = chunk_stmts + 1u64
+    }
+
+    // Populate defined GOT slots (e.g. R_X86_64_GLOB_DAT pointing to C++ vtables / globals).
+    let imps = img.imports()
+    let got_hdr = false
+    for imp in imps {
+        if reloc_count >= max_relocs {
+            truncated = true
+            break
+        }
+        if imp.defined_at is .Some(dv) {
+            if imp.slot != 0u64 && dv != 0u64 {
+                if chunk_stmts >= chunk_limit {
+                    chunk_buf.push_str("}\n\n")
+                    chunk_id = chunk_id + 1u64
+                    chunk_stmts = 0u64
+                }
+                if chunk_stmts == 0u64 {
+                    chunk_buf.push_str("fn fear_init_c")
+                    chunk_buf.push_u64(chunk_id)
+                    chunk_buf.push_str("(mut mem: Mem) {\n")
+                }
+                if !got_hdr {
+                    chunk_buf.push_str("    // Defined GOT slots (vtables / globals)\n")
+                    got_hdr = true
+                }
+                let tgt = dv.wrapping_add(std.i64.cast_unsigned(imp.addend))
+                chunk_buf.push_str("    mem.store_u64(")
+                core.push_hex_0x(mut chunk_buf, imp.slot)
+                chunk_buf.push_str("u64, ")
+                core.push_hex_0x(mut chunk_buf, tgt)
+                chunk_buf.push_str("u64)\n")
+                reloc_count = reloc_count + 1u64
+                emitted_stmts = emitted_stmts + 1u64
+                chunk_stmts = chunk_stmts + 1u64
+            }
+        }
+    }
+
+    if chunk_stmts > 0u64 {
+        chunk_buf.push_str("}\n\n")
+        let n_chunks = chunk_id + 1u64
+        for ci in 0u64..n_chunks {
+            out.push_str("    fear_init_c")
+            out.push_u64(ci)
+            out.push_str("(mut mem)\n")
+        }
+        if truncated {
+            out.push_str("    // Note: image exceeded inline init budget (see fear_image_sections.tsv)\n")
+        }
+        out.push_str("}\n\n")
+        out.push_bytes(chunk_buf.view_of())
+    } else {
+        if emitted_stmts == 0u64 {
+            out.push_str("    let _ = mem\n")
+        }
+        out.push_str("}\n")
+    }
+}
+
+// Emits `fear_image_sections.tsv` listing all mapped sections for full-image loaders.
+pub fn emit_fear_image_sections_tsv(img: image.Image, mut out: std.bytes.Bytes) {
+    out.push_str("name\tva\tfile_offset\tfile_size\tmem_size\tkind\n")
+    let secs = img.sections()
+    for sec in secs {
+        let kind_s = match sec.kind {
+            .Code => "code",
+            .ReadOnlyData => "rodata",
+            .Data => "data",
+            .Bss => "bss",
+            .Other => "other",
+        }
+        out.push_str(sec.name)
+        out.push_byte('\t')
+        core.push_hex_0x(mut out, sec.va)
+        out.push_byte('\t')
+        core.push_hex_0x(mut out, sec.file_off)
+        out.push_byte('\t')
+        out.push_u64(sec.file_size)
+        out.push_byte('\t')
+        out.push_u64(sec.size)
+        out.push_byte('\t')
+        out.push_str(kind_s)
+        out.push_byte('\n')
+    }
+}
+
+// Emits `fear_dispatch` mapping runtime code VAs (vtables, function pointers, callbacks)
+// to discovered `f_*` functions in `fear_out`. Uses flat `match` for <= 4096 funcs,
+// and deterministic sorted 512-arm VA-range buckets for huge binaries (no arm cap).
+pub fn emit_fear_dispatch(
+    img: image.Image,
+    prog: discover.Program,
+    bnames: BloodNameMap,
+    mut out: std.bytes.Bytes,
+) {
+    let nf = prog.num_functions()
+    let base = prog.image_base
+    let flat_limit: u64 = 4096u64
+    let bucket_sz: u64 = 512u64
+    if nf <= flat_limit {
+        out.push_str("\n// Indirect-call / vtable / function-pointer dispatcher.\n")
+        out.push_str("pub fn fear_dispatch(\n")
+        out.push_str("    mut mem: Mem,\n")
+        out.push_str("    target: u64,\n")
+        out.push_str("    a0: u64,\n")
+        out.push_str("    a1: u64,\n")
+        out.push_str("    a2: u64,\n")
+        out.push_str("    a3: u64,\n")
+        out.push_str("    a4: u64,\n")
+        out.push_str("    a5: u64,\n")
+        out.push_str(") -> u64 {\n")
+        out.push_str("    match target {\n")
+        for id in 0u64..nf {
+            let f = prog.funcs[id]
+            let is_thunk = (f.thunk != core.NONE && f.source == discover.SRC_IMPORT_STUB)
+                || (f.thunk != core.NONE && f.insns == 1u32 && (f.flags & discover.FFLAG_NORETURN) == 0u16)
+            if is_thunk { continue }
+            let va = base + f.entry.to_u64()
+            out.push_str("        ")
+            core.push_hex_0x(mut out, va)
+            out.push_str("u64 => ")
+            bnames.push_name(id, mut out)
+            out.push_str("(mut mem, a0, a1, a2, a3, a4, a5),\n")
+        }
+        out.push_str("        _ => fear_indirect_call(mut mem, target, a0, a1, a2, a3, a4, a5),\n")
+        out.push_str("    }\n")
+        out.push_str("}\n")
+    } else {
+        // Large binary: collect ALL relocated code targets (vtables / callbacks), sort by VA,
+        // and emit deterministic 512-arm range-dispatched bucket helpers with no cap.
+        let va_to_id = core.U64Map.with_capacity(nf)
+        for id in 0u64..nf {
+            let va = base + prog.funcs[id].entry.to_u64()
+            let _ = va_to_id.insert(va, id.to_u32())
+        }
+        let seen = core.U64Map.with_capacity(4096u64)
+        let tgts = Vec.new<u64>()
+        let tids = Vec.new<u32>()
+        let ptrs = img.pointer_slots()
+        for p in ptrs {
+            let tid = va_to_id.get_or_none(p.target)
+            if tid == core.NONE { continue }
+            if !seen.insert(p.target, 1u32) { continue }
+            tgts.push(p.target)
+            tids.push(tid)
+        }
+        // Sort by target VA (simple bottom-up / Shell sort for determinism & O(n log n)).
+        let nt = tgts.len()
+        let gap = nt / 2u64
+        while gap > 0u64 {
+            for i in gap..nt {
+                let tv = tgts[i]
+                let ti = tids[i]
+                let j = i
+                while j >= gap && tgts[j - gap] > tv {
+                    tgts[j] = tgts[j - gap]
+                    tids[j] = tids[j - gap]
+                    j = j - gap
+                }
+                tgts[j] = tv
+                tids[j] = ti
+            }
+            gap = gap / 2u64
+        }
+        let n_buckets = if nt == 0u64 { 0u64 } else { (nt + bucket_sz - 1u64) / bucket_sz }
+        for b in 0u64..n_buckets {
+            let s0 = b * bucket_sz
+            let e0 = if s0 + bucket_sz < nt { s0 + bucket_sz } else { nt }
+            out.push_str("\nfn fear_dispatch_b")
+            out.push_u64(b)
+            out.push_str("(mut mem: Mem, target: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {\n")
+            out.push_str("    match target {\n")
+            for k in s0..e0 {
+                out.push_str("        ")
+                core.push_hex_0x(mut out, tgts[k])
+                out.push_str("u64 => ")
+                bnames.push_name(tids[k].to_u64(), mut out)
+                out.push_str("(mut mem, a0, a1, a2, a3, a4, a5),\n")
+            }
+            out.push_str("        _ => fear_indirect_call(mut mem, target, a0, a1, a2, a3, a4, a5),\n")
+            out.push_str("    }\n}\n")
+        }
+        out.push_str("\n// Indirect-call / vtable / function-pointer dispatcher (")
+        out.push_u64(nt)
+        out.push_str(" relocated code targets in ")
+        out.push_u64(n_buckets)
+        out.push_str(" buckets).\n")
+        out.push_str("pub fn fear_dispatch(\n")
+        out.push_str("    mut mem: Mem,\n    target: u64,\n    a0: u64,\n    a1: u64,\n    a2: u64,\n    a3: u64,\n    a4: u64,\n    a5: u64,\n) -> u64 {\n")
+        for b in 0u64..n_buckets {
+            let e0 = if (b + 1u64) * bucket_sz < nt { (b + 1u64) * bucket_sz } else { nt }
+            let hi_va = tgts[e0 - 1u64]
+            out.push_str("    if target <= ")
+            core.push_hex_0x(mut out, hi_va)
+            out.push_str("u64 { return fear_dispatch_b")
+            out.push_u64(b)
+            out.push_str("(mut mem, target, a0, a1, a2, a3, a4, a5) }\n")
+        }
+        out.push_str("    fear_indirect_call(mut mem, target, a0, a1, a2, a3, a4, a5)\n}\n")
+    }
 }
 
 // Writes a compact comment-indexed `fear_rodata.blood` documenting extracted .rodata strings.

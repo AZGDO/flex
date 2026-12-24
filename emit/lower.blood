@@ -99,6 +99,7 @@ pub struct EmitScratch {
     // Function-level return shape: 0=void, 1=single reg, 2=several (__regs_t)
     pub ret_kind: u8,
     pub ret_reg: u16,
+    pub ret_float_bits: u16, // 0 = integer, 32 = float, 64 = double
 }
 
 pub fn EmitScratch.new() -> EmitScratch {
@@ -137,6 +138,7 @@ pub fn EmitScratch.new() -> EmitScratch {
         body: std.bytes.Bytes.with_capacity(4096u64),
         ret_kind: 0u8,
         ret_reg: NO_REG,
+        ret_float_bits: 0u16,
     }
 }
 
@@ -391,6 +393,9 @@ fn can_inline(func: EmitFunc, s: EmitScratch, val: u32, user: u32) -> bool {
     if op == OP_PARAM || op == OP_ENTRY_REG || op == OP_CALLDEF || op == OP_EFFECTDEF || op == OP_RESULT {
         return false
     }
+    if op == OP_INTRINSIC {
+        return false
+    }
     if vrec.bits == 0u16 {
         return false
     }
@@ -472,7 +477,7 @@ pub fn lower(func: EmitFunc, regions: EmitRegions, opts: EmitOptions, mut s: Emi
                     s.first_entry[ri] = ii.to_u32()
                 }
             }
-            let is_root = op == OP_STORE || op == OP_CALL || op == OP_UNKNOWN || op == OP_INTRINSIC
+            let is_root = op == OP_STORE || op == OP_CALL || op == OP_UNKNOWN || (op == OP_INTRINSIC && rec.bits == 0u16)
                 || op == OP_TRAPIF || op_may_trap(op) || op_is_terminator(op)
             if is_root {
                 mark_needed(mut s, ii.to_u32())
@@ -610,7 +615,7 @@ pub fn lower(func: EmitFunc, regions: EmitRegions, opts: EmitOptions, mut s: Emi
                 }
             } else if op == OP_CALLDEF || op == OP_EFFECTDEF || op == OP_RESULT {
                 s.cls[ii] = CLS_OUT
-            } else if op == OP_STORE || op == OP_CALL || op == OP_UNKNOWN || op == OP_INTRINSIC || op == OP_TRAPIF {
+            } else if op == OP_STORE || op == OP_CALL || op == OP_UNKNOWN || (op == OP_INTRINSIC && rec.bits == 0u16) || op == OP_TRAPIF {
                 s.cls[ii] = CLS_STMT
             } else if op_is_terminator(op) {
                 s.cls[ii] = CLS_NONE
@@ -848,15 +853,76 @@ pub fn lower(func: EmitFunc, regions: EmitRegions, opts: EmitOptions, mut s: Emi
         }
     }
 
+    // 6b. Promote scalar-float vec_arg inputs (xmm0..xmm7 used strictly by scalar f32/f64 ops)
+    // to `double` / `float` so their SysV/Win64 parameter ABI matches real C callers.
+    for ii in 0u64..n_insts {
+        if (s.flg[ii] & FLG_NEEDED) == 0u8 {
+            continue
+        }
+        let rec = func.insts[ii]
+        let lane = (rec.sub >> 5u8) & 7u8
+        if lane == 0u8 && (rec.op == OP_FADD || rec.op == OP_FSUB || rec.op == OP_FMUL || rec.op == OP_FDIV || rec.op == OP_FCMP) {
+            for ai in 0u32..rec.arg_len {
+                let a = func.args[rec.arg_start.to_u64() + ai.to_u64()]
+                let arec = func.insts[a.to_u64()]
+                let promoted_bits: u16 = if arec.bits == 32u16 || arec.bits == 64u16 {
+                    arec.bits
+                } else if arec.bits == 128u16 && rec.op == OP_FCMP {
+                    64u16
+                } else {
+                    0u16
+                }
+                if promoted_bits > 0u16 {
+                    let root_a = if (arec.op == OP_TRUNC || (arec.op == OP_EXTRACT && arec.aux == 0u32)) && arec.arg_len == 1u32 {
+                        func.args[arec.arg_start.to_u64()]
+                    } else {
+                        a
+                    }
+                    let rv = s.var_of[root_a.to_u64()]
+                    if rv != NONE_U32 && s.vars[rv.to_u64()].kind == VK_INPUT {
+                        let rr = s.vars[rv.to_u64()].reg
+                        let is_vec = false
+                        for vr in func.vec_args { if vr == rr { is_vec = true; break } }
+                        if is_vec {
+                            s.vars[rv.to_u64()].vclass = VAR_FLOAT
+                            s.vars[rv.to_u64()].bits = promoted_bits
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 7. Determine return shape (0=void, 1=single reg, 2=multiple regs).
-    // Filter out unchanged EntryReg results when another result register was modified (avoids `__regs(rax, xmm0)` noise).
+    // Prefer standard C ABI single-register returns (rax, then xmm0) over __regs_t so emitted
+    // functions stay ABI-compatible with real callers even when volatile rdx/xmm1 is clobbered
+    // by idiv, mul, or callee calls. When xmm0 is modified by a scalar float op and rax is only
+    // a loop counter/const (e.g. `double vec_dot(...)`), return double/float in xmm0!
     s.ret_kind = 0u8
     s.ret_reg = NO_REG
+    s.ret_float_bits = 0u16
     let has_tailcall = false
+    let mod_rax = false
+    let mod_xmm0 = false
+    let xmm0_float_bits: u16 = 0u16
     let shown_count: u32 = 0u32
     let last_shown_reg: u16 = NO_REG
-    let mod_count: u32 = 0u32
-    let last_mod_reg: u16 = NO_REG
+    let int_ret0: u16 = if func.int_results.len() > 0u64 { func.int_results[0u64] } else { NO_REG }
+    let vec_ret0: u16 = if func.vec_results.len() > 0u64 { func.vec_results[0u64] } else { NO_REG }
+    // Check if the function computes any scalar float arithmetic (used to detect `double` returns in xmm0).
+    let has_scalar_fop = false
+    let scalar_fbits: u16 = 0u16
+    for ii in 0u64..n_insts {
+        if (s.flg[ii] & FLG_NEEDED) != 0u8 {
+            let r = func.insts[ii]
+            let lane = (r.sub >> 5u8) & 7u8
+            if lane == 0u8 && r.op >= OP_FADD && r.op <= OP_FROUND && (r.bits == 32u16 || r.bits == 64u16) {
+                has_scalar_fop = true
+                if r.bits > scalar_fbits { scalar_fbits = r.bits }
+            }
+        }
+    }
+    let rax_is_call = false
     for bi in 0u64..n_blocks {
         let blk = func.blocks[bi]
         if !blk.live || blk.term == NONE_U32 {
@@ -878,9 +944,23 @@ pub fn lower(func: EmitFunc, regions: EmitRegions, opts: EmitOptions, mut s: Emi
                         && func.insts[val_id.to_u64()].op == OP_ENTRY_REG
                         && func.insts[val_id.to_u64()].aux.to_u16() == r
                     if !is_unchanged {
-                        if mod_count == 0u32 || last_mod_reg != r {
-                            if mod_count == 0u32 { last_mod_reg = r }
-                            mod_count = mod_count + 1u32
+                        if r == int_ret0 {
+                            mod_rax = true
+                            if val_id.to_u64() < n_insts && func.insts[val_id.to_u64()].op == OP_CALLDEF {
+                                rax_is_call = true
+                            }
+                        } else if r == vec_ret0 {
+                            mod_xmm0 = true
+                            if val_id.to_u64() < n_insts {
+                                let vop = func.insts[val_id.to_u64()].op
+                                if vop == OP_INSERT && func.insts[val_id.to_u64()].arg_len >= 2u32 {
+                                    let iv = func.args[func.insts[val_id.to_u64()].arg_start.to_u64() + 1u64]
+                                    let ib = func.insts[iv.to_u64()].bits
+                                    if ib == 32u16 || ib == 64u16 {
+                                        xmm0_float_bits = ib
+                                    }
+                                }
+                            }
                         }
                     }
                     if shown_count == 0u32 || last_shown_reg != r {
@@ -893,41 +973,62 @@ pub fn lower(func: EmitFunc, regions: EmitRegions, opts: EmitOptions, mut s: Emi
             }
         }
     }
-    if mod_count == 1u32 && func.is_first_result(last_mod_reg) {
+    if mod_xmm0 && has_scalar_fop && (xmm0_float_bits > 0u16 || !rax_is_call) && !mod_rax {
         s.ret_kind = 1u8
-        s.ret_reg = last_mod_reg
+        s.ret_reg = vec_ret0
+        s.ret_float_bits = if xmm0_float_bits > 0u16 { xmm0_float_bits } else { scalar_fbits }
+    } else if mod_xmm0 && has_scalar_fop && !rax_is_call {
+        // E.g. `double vec_dot(...)`: rax was modified as a loop counter while xmm0 holds the float accumulator.
+        s.ret_kind = 1u8
+        s.ret_reg = vec_ret0
+        s.ret_float_bits = if xmm0_float_bits > 0u16 { xmm0_float_bits } else { scalar_fbits }
+    } else if mod_rax {
+        s.ret_kind = 1u8
+        s.ret_reg = int_ret0
+    } else if mod_xmm0 {
+        s.ret_kind = 1u8
+        s.ret_reg = vec_ret0
+        if has_scalar_fop {
+            s.ret_float_bits = if xmm0_float_bits > 0u16 { xmm0_float_bits } else { scalar_fbits }
+        }
     } else if shown_count == 1u32 && func.is_first_result(last_shown_reg) {
         s.ret_kind = 1u8
         s.ret_reg = last_shown_reg
-    } else if shown_count == 0u32 && has_tailcall && func.int_results.len() > 0u64 {
+    } else if has_tailcall && int_ret0 != NO_REG {
         s.ret_kind = 1u8
-        s.ret_reg = func.int_results[0u64]
-    } else if mod_count > 1u32 || (mod_count == 1u32 && !func.is_first_result(last_mod_reg)) {
-        s.ret_kind = 2u8
-    } else if shown_count > 1u32 || (shown_count == 1u32 && !func.is_first_result(last_shown_reg)) {
-        s.ret_kind = 2u8
+        s.ret_reg = int_ret0
+    } else if shown_count > 0u32 && func.is_first_result(last_shown_reg) {
+        s.ret_kind = 1u8
+        s.ret_reg = last_shown_reg
     }
 
-    // 8. Collect frame objects from Load/Store addresses that are frame offsets, then sort+dedup once (O(F log F)).
+    // 8. Collect frame objects from Load/Store addresses AND frame-address expressions (e.g. &local_7e8 passed to calls),
+    // then sort+dedup once (O(F log F)).
     for ii in 0u64..n_insts {
         if (s.flg[ii] & FLG_NEEDED) == 0u8 {
             continue
         }
         let rec = func.insts[ii]
-        if rec.op != OP_LOAD && rec.op != OP_STORE {
-            continue
-        }
-        let addr_id = func.args[rec.arg_start.to_u64()]
-        if frame_offset(func, addr_id, 3u32) is .Some(off) {
-            let bytes: u32 = if rec.op == OP_LOAD {
-                (rec.bits.to_u32() + 7u32) / 8u32
-            } else {
-                let val_id = func.args[rec.arg_start.to_u64() + 1u64]
-                (func.insts[val_id.to_u64()].bits.to_u32() + 7u32) / 8u32
+        if rec.op == OP_LOAD || rec.op == OP_STORE {
+            let addr_id = func.args[rec.arg_start.to_u64()]
+            if frame_offset(func, addr_id, 3u32) is .Some(off) {
+                let bytes: u32 = if rec.op == OP_LOAD {
+                    (rec.bits.to_u32() + 7u32) / 8u32
+                } else {
+                    let val_id = func.args[rec.arg_start.to_u64() + 1u64]
+                    (func.insts[val_id.to_u64()].bits.to_u32() + 7u32) / 8u32
+                }
+                let sz = if bytes == 0u32 { 8u32 } else { bytes }
+                let is_scalar = sz == 1u32 || sz == 2u32 || sz == 4u32 || sz == 8u32
+                s.frame_objs.push(FrameObj { offset: off, size: sz, scalar: is_scalar })
             }
-            let sz = if bytes == 0u32 { 8u32 } else { bytes }
-            let is_scalar = sz == 1u32 || sz == 2u32 || sz == 4u32 || sz == 8u32
-            s.frame_objs.push(FrameObj { offset: off, size: sz, scalar: is_scalar })
+        } else if (rec.op == OP_ADD || rec.op == OP_SUB) && rec.arg_len == 2u32 {
+            // Also register frame offsets referenced via address-of (&local_xx) so C always declares them.
+            if frame_offset(func, ii.to_u32(), 3u32) is .Some(off) {
+                if off < 0i64 || off >= func.ret_addr_bytes.to_i64() {
+                    s.frame_objs.push(FrameObj { offset: off, size: 8u32, scalar: true })
+                }
+            }
         }
     }
     let nf = s.frame_objs.len()

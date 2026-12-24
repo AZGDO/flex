@@ -378,3 +378,367 @@ test "session_qa_fixtures_x86_64_and_arm64_determinism" {
         }
     }
 }
+
+test "x86_64_live_patching_cfg_repair_and_file_export" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let p_x64 = "/tmp/flex_qa_fixtures/sample_target_x86_64_O2"
+        if (try std.sys.Fs.exists(p_x64)) is .Ok(true) {
+            let orig_file = std.sys.Fs.read(p_x64) catch { _ => { assert false; return } }
+            let orig_len = orig_file.len()
+            let s = Session.open_file(p_x64) catch { _ => { assert false; return } }
+
+            // Find a real x86-64 function with an invertible conditional branch (jcc).
+            let target_fid = core.NONE
+            let branch_va: u64 = 0u64
+            let branch_blk_idx: u64 = 0u64
+            for fi in 0u64..s.funcs.len() {
+                let fid = fi.to_u32()
+                if s.decompile_func(fid) is .Some(fv) {
+                    for bi in 0u64..fv.cfg_blocks.len() {
+                        let blk = fv.cfg_blocks[bi]
+                        if blk.succs.len() == 2u64 && blk.lines.len() > 0u64 {
+                            let last = blk.lines[blk.lines.len() - 1u64]
+                            if last.flow == core.FLOW_JCC {
+                                let avail = s.inspect_patch_capabilities(last.va)
+                                if avail.can_invert_branch {
+                                    target_fid = fid
+                                    branch_va = last.va
+                                    branch_blk_idx = bi
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if target_fid != core.NONE { break }
+                }
+            }
+            assert target_fid != core.NONE
+            assert s.find_func_containing(branch_va) == target_fid
+
+            let entry_va = s.funcs[target_fid.to_u64()].entry_va
+            let orig_branch_text = ""
+            let orig_c = ""
+            let orig_ir = ""
+            if s.decompile_func(target_fid) is .Some(fv0) {
+                orig_c = fv0.c_text.clone()
+                orig_ir = fv0.ir_text.clone()
+                for ln in fv0.disasm_lines {
+                    if ln.va == branch_va {
+                        orig_branch_text = ln.text.clone()
+                        break
+                    }
+                }
+            }
+            assert orig_branch_text.len() > 0u64
+            let orig_has_ur = orig_ir.contains("unreachable")
+            let orig_has_c_ur = orig_c.contains("__unreachable")
+
+            // 1. InvertBranch: disasm flips condition, CFG keeps 2 edges, C updates, zero NEW UNREACHABLE.
+            let inv_res = s.apply_smart_patch(branch_va, SmartPatchKind.InvertBranch)
+            assert inv_res is .Ok(_)
+            if s.decompile_func(target_fid) is .Some(fv_inv) {
+                let inv_text = ""
+                for ln in fv_inv.disasm_lines {
+                    if ln.va == branch_va {
+                        inv_text = ln.text.clone()
+                        break
+                    }
+                }
+                assert inv_text != orig_branch_text
+                assert fv_inv.c_text != orig_c
+                assert fv_inv.cfg_blocks[branch_blk_idx].succs.len() == 2u64
+                if !orig_has_ur {
+                    assert !fv_inv.ir_text.contains("unreachable")
+                }
+                if !orig_has_c_ur {
+                    assert !fv_inv.c_text.contains("__unreachable")
+                }
+                assert fv_inv.fear_text.len() > 0u64
+            } else {
+                s.close()
+                assert false
+                return
+            }
+            assert s.undo()
+            if s.decompile_func(target_fid) is .Some(fv_back) {
+                assert fv_back.c_text == orig_c
+            }
+
+            // 2. ForceFallthrough (NOP out jcc): CFG repairs to single fallthrough edge!
+            let nop_res = s.apply_smart_patch(branch_va, SmartPatchKind.ForceFallthrough)
+            assert nop_res is .Ok(_)
+            if s.decompile_func(target_fid) is .Some(fv_nop) {
+                let nop_flow: u8 = core.FLOW_JCC
+                for ln in fv_nop.disasm_lines {
+                    if ln.va == branch_va {
+                        nop_flow = ln.flow
+                        break
+                    }
+                }
+                assert nop_flow != core.FLOW_JCC
+                assert fv_nop.cfg_blocks[branch_blk_idx].succs.len() == 1u64
+                if !orig_has_ur {
+                    assert !fv_nop.ir_text.contains("unreachable")
+                }
+                if !orig_has_c_ur {
+                    assert !fv_nop.c_text.contains("__unreachable")
+                }
+            } else {
+                s.close()
+                assert false
+                return
+            }
+            let fg_nop = s.func_graph(target_fid)
+            assert fg_nop.blocks[branch_blk_idx].end_kind == core.END_FALLTHROUGH
+            assert fg_nop.blocks[branch_blk_idx].edges.len == 1u32
+            assert s.undo()
+
+            // 3. ForceJump: jcc becomes unconditional jmp, CFG repairs to <= 1 edge!
+            let jmp_res = s.apply_smart_patch(branch_va, SmartPatchKind.ForceJump)
+            assert jmp_res is .Ok(_)
+            if s.decompile_func(target_fid) is .Some(fv_jmp) {
+                let jmp_flow: u8 = core.FLOW_INVALID
+                for ln in fv_jmp.disasm_lines {
+                    if ln.va == branch_va {
+                        jmp_flow = ln.flow
+                        break
+                    }
+                }
+                assert jmp_flow == core.FLOW_JMP
+                assert fv_jmp.cfg_blocks[branch_blk_idx].succs.len() <= 1u64
+                if !orig_has_ur {
+                    assert !fv_jmp.ir_text.contains("unreachable")
+                }
+                if !orig_has_c_ur {
+                    assert !fv_jmp.c_text.contains("__unreachable")
+                }
+            } else {
+                s.close()
+                assert false
+                return
+            }
+            assert s.undo()
+
+            // 4. RetZero at entry: block truncates to ret, 0 edges, zero UNREACHABLE!
+            let rz_res = s.apply_smart_patch(entry_va, SmartPatchKind.RetZero)
+            assert rz_res is .Ok(_)
+            if s.decompile_func(target_fid) is .Some(fv_rz) {
+                assert fv_rz.cfg_blocks[0u64].succs.len() == 0u64
+                let saw_ret = false
+                for ln in fv_rz.cfg_blocks[0u64].lines {
+                    if ln.is_ret { saw_ret = true }
+                }
+                assert saw_ret
+                if !orig_has_ur {
+                    assert !fv_rz.ir_text.contains("unreachable")
+                }
+                if !orig_has_c_ur {
+                    assert !fv_rz.c_text.contains("__unreachable")
+                }
+                assert fv_rz.fear_text.len() > 0u64
+            } else {
+                s.close()
+                assert false
+                return
+            }
+            let fg_rz = s.func_graph(target_fid)
+            assert fg_rz.blocks[0u64].end_kind == core.END_RETURN
+            assert fg_rz.blocks[0u64].edges.len == 0u32
+
+            // 5. File patch export: reject active mmap overwrite, export copy with exact offset & size.
+            let bad_export = try s.apply_patches_to_file(p_x64)
+            assert bad_export is .Err(_)
+
+            let out_path = "/tmp/flex_test_patched_x64.bin"
+            let rep_res = try s.apply_patches_to_file(out_path)
+            match rep_res {
+                .Ok(rep) => {
+                    assert rep.total_patches > 0u64
+                    assert rep.applied_bytes == rep.total_patches
+                    assert rep.skipped_bytes == 0u64
+                    assert rep.file_size == orig_len
+                    assert rep.needs_codesign_hint
+                    let written = std.sys.Fs.read(out_path) catch { _ => { s.close(); assert false; return } }
+                    assert written.len() == orig_len
+                    if s.va_to_file_offset(entry_va) is .Some(foff) {
+                        assert written[foff] == 0x31u8 // xor eax, eax (RetZero)
+                    } else {
+                        s.close()
+                        assert false
+                        return
+                    }
+                    let _ = try std.sys.Fs.remove(out_path)
+                }
+                .Err(_) => {
+                    s.close()
+                    assert false
+                    return
+                }
+            }
+
+            // 6. Revert patch & undo/redo exact restoration.
+            let reverted = s.revert_all_patches()
+            assert reverted > 0u64
+            assert s.patches.len() == 0u64
+            if s.decompile_func(target_fid) is .Some(fv_rev) {
+                assert fv_rev.c_text == orig_c
+            }
+            assert s.undo() // undo revert -> patches re-applied
+            assert s.patches.len() == reverted
+            assert s.redo() // redo revert -> patches removed again
+            assert s.patches.len() == 0u64
+
+            s.close()
+        }
+    }
+}
+
+test "arm64_smart_patch_round_trip_and_revert" {
+    // cmp x0, #0; b.eq 0x100c; mov w0, #1; b 0x1014; mov w0, #2; ret
+    let code: Vec<u8> = [
+        0x1fu8, 0x00u8, 0x00u8, 0xf1u8, // 0x1000: cmp x0, #0
+        0x40u8, 0x00u8, 0x00u8, 0x54u8, // 0x1004: b.eq 0x100c
+        0x20u8, 0x00u8, 0x80u8, 0x52u8, // 0x1008: mov w0, #1
+        0x02u8, 0x00u8, 0x00u8, 0x14u8, // 0x100c: b 0x1014
+        0x40u8, 0x00u8, 0x80u8, 0x52u8, // 0x1010: mov w0, #2
+        0xc0u8, 0x03u8, 0x5fu8, 0xd6u8, // 0x1014: ret
+    ]
+    let s = Session.open_raw(move code, ARCH_ARM64, true, false, 0x1000u64, 0x1000u64, "a64.bin")
+    let av = s.inspect_patch_capabilities(0x1004u64)
+    assert av.valid && av.can_invert_branch && av.branch_target == 0x100cu64 && !av.is_patched
+
+    // InvertBranch: b.eq (0x40 00 00 54) -> b.ne (0x41 00 00 54)
+    assert s.apply_smart_patch(0x1004u64, SmartPatchKind.InvertBranch) is .Ok(_)
+    assert s.read_byte(0x1004u64) is .Some(b0) && b0 == 0x41u8
+    let av2 = s.inspect_patch_capabilities(0x1004u64)
+    assert av2.is_patched
+
+    // Nop at 0x1004: d503201f LE
+    assert s.apply_smart_patch(0x1004u64, SmartPatchKind.Nop) is .Ok(_)
+    assert s.read_byte(0x1004u64) is .Some(n0) && n0 == 0x1fu8
+    assert s.read_byte(0x1007u64) is .Some(n3) && n3 == 0xd5u8
+
+    // Preview & apply Revert at 0x1004
+    let rplan = s.preview_smart_patch(0x1004u64, SmartPatchKind.Revert { len: 4u32 })
+    assert rplan.ok && rplan.fit_mode == PATCH_FIT_REVERT
+    assert s.apply_patch_plan(rplan) is .Ok(cnt) && cnt == 4u64
+    assert s.read_byte(0x1004u64) is .Some(orig0) && orig0 == 0x40u8
+    assert s.patches.len() == 0u64
+
+    // RetOne at 0x1008
+    assert s.apply_smart_patch(0x1008u64, SmartPatchKind.RetOne) is .Ok(_)
+    assert s.patches.len() > 0u64
+    if s.decompile_func(0u32) is .Some(fv) {
+        assert fv.disasm_lines.len() >= 4u64
+        assert fv.c_text.len() > 0u64
+        assert fv.fear_text.len() > 0u64
+    } else {
+        s.close()
+        assert false
+        return
+    }
+
+    // Assemble at 0x1000
+    assert s.apply_smart_patch(0x1000u64, SmartPatchKind.Assemble { asm_text: "mov w0, #7\nret" }) is .Ok(_)
+    assert s.read_byte(0x1004u64) is .Some(r0) && r0 == 0xc0u8
+    assert s.read_byte(0x1007u64) is .Some(r3) && r3 == 0xd6u8
+
+    // revert_patch_at on [0x1000..0x1008)
+    let rv_cnt = s.revert_patch_at(0x1000u64, 8u64)
+    assert rv_cnt > 0u64
+    assert s.read_byte(0x1000u64) is .Some(orig_cmp) && orig_cmp == 0x1fu8
+
+    // revert_all_patches + undo/redo round-trip
+    let rem_cnt = s.revert_all_patches()
+    assert rem_cnt > 0u64
+    assert s.patches.len() == 0u64
+    assert s.undo()
+    assert s.patches.len() == rem_cnt
+    assert s.redo()
+    assert s.patches.len() == 0u64
+    s.close()
+}
+
+test "session_ida_ghidra_ops_rebase_types_stroff_xrefs_flx" {
+    provide { std.sys.MemFs } {
+        let code: Vec<u8> = [
+            0x40u8, 0x05u8, 0x80u8, 0x52u8, // 0x1000: mov w0, #42
+            0xc0u8, 0x03u8, 0x5fu8, 0xd6u8, // 0x1004: ret
+        ]
+        let s = Session.open_raw(move code, ARCH_ARM64, true, false, 0x1000u64, 0x1000u64, "ops.bin")
+        s.rename_at(0x1000u64, "packet_init")
+        s.add_bookmark(0x1000u64, 0u8, "start")
+
+        // Symbol resolution
+        assert s.resolve_symbol_va("packet_init") is .Some(v1) && v1 == 0x1000u64
+        assert s.resolve_symbol_va("sub_1000") is .Some(v2) && v2 == 0x1000u64
+        assert s.resolve_symbol_va("loc_1004") is .Some(v3) && v3 == 0x1004u64
+        assert s.resolve_symbol_va("0x1004") is .Some(v4) && v4 == 0x1004u64
+
+        // Rebase image upward
+        assert s.rebase_image(0x400000u64)
+        assert s.image_base == 0x400000u64
+        assert s.entry_va == 0x400000u64
+        assert s.segments[0u64].start_va == 0x400000u64
+        assert s.funcs[0u64].entry_va == 0x400000u64
+        assert s.va_to_func.get_or_none(0x400000u64) == 0u32
+        assert s.bookmarks[0u64].va == 0x400000u64
+        assert s.read_byte(0x400000u64) is .Some(rb) && rb == 0x40u8
+        assert !s.rebase_image(0x400000u64) // no-op
+
+        // Parse C types
+        let t_res = s.add_types_from_c("struct Packet { int id; long len; };")
+        assert t_res is .Ok(cnt) && cnt >= 1u32
+        assert s.types.find_by_name("Packet") is .Some(_)
+
+        // Apply struct offset
+        assert s.apply_struct_offset(0x400004u64, "Packet.len")
+        assert s.op_reprs.lookup(0x400004u64) is .Some(rp) && rp == db.REPR_STROFF
+        assert s.comments.get_view(0x400004u64) is .Some(cm) && cm == "stroff: Packet.len"
+
+        // User xref + call path
+        s.add_user_xref(0x400000u64, 0x400004u64, xrefs.XREF_CALL)
+        let xto: Vec<xrefs.XrefRec> = []
+        s.xrefs.xrefs_to(0x400004u64, mut xto)
+        assert xto.len() == 1u64 && xto[0u64].is_user
+        let path = s.compute_call_path(0u32, 0u32)
+        assert path.len() == 1u64 && path[0u64] == 0u32
+
+        // Define item + persist items/op_reprs/user xrefs to .flx
+        s.define_data(0x400004u64, 4u32)
+        let r_save = try s.save_flx("/ops.flx")
+        if r_save is .Err(_) {
+            s.close()
+            assert false
+            return
+        }
+
+        // Snapshots round-trip
+        let snap_res = s.save_db_snapshot("baseline", 12345u64)
+        assert snap_res is .Ok(_)
+        let snaps = s.list_db_snapshots()
+        assert snaps.len() == 1u64 && snaps[0u64].label == "baseline"
+
+        // Export C & Fear workspace
+        let c_cnt = try s.export_all_c("/out.c")
+        assert c_cnt is .Ok(cc) && cc == 1u64
+        let f_cnt = try s.export_fear_workspace("/fear_ws")
+        assert f_cnt is .Ok(fc) && fc >= 1u64
+        s.close()
+
+        // Reload into fresh session & verify items, op_reprs, user xrefs persisted!
+        let code2: Vec<u8> = [0x40u8, 0x05u8, 0x80u8, 0x52u8, 0xc0u8, 0x03u8, 0x5fu8, 0xd6u8]
+        let s2 = Session.open_raw(move code2, ARCH_ARM64, true, false, 0x400000u64, 0x400000u64, "ops.bin")
+        let r_load = try {
+            s2.load_flx("/ops.flx")?
+            assert s2.items.contains(0x400004u64)
+            assert s2.op_reprs.lookup(0x400004u64) is .Some(rp2) && rp2 == db.REPR_STROFF
+            let xto2: Vec<xrefs.XrefRec> = []
+            s2.xrefs.xrefs_to(0x400004u64, mut xto2)
+            assert xto2.len() == 1u64 && xto2[0u64].is_user
+            assert s2.restore_db_snapshot(snaps[0u64].id)
+        }
+        s2.close()
+        r_load?
+    }
+}

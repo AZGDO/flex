@@ -6,7 +6,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 # Automated QA runner for flex and flex-gui:
 #   1. Full workspace `blood check` & `blood test`
 #   2. `cli` zero-GUI/zero-FFI release build, size, `otool -L`, and 1T==10T fixture determinism
-#   3. `flex-gui` release build + headless Metal PNG matrix (10 scenes x Dark/Light x 1440x900 & 760x700)
+#   3. `flex-gui` release build + headless Metal PNG matrix (13 scenes x Dark/Light x 1440x900 & 760x700)
 #   4. `cocos` SVG brand check (`brand_library.py check-svg assets/icons/*.svg`)
 #
 # Usage:
@@ -174,6 +174,9 @@ if [[ "$SKIP_GUI" -eq 0 ]]; then
         fear_studio
         hex_xrefs
         palette
+        smart_patch
+        menu_patch
+        ida_panels
         error
     )
     SIZES=(1440x900 760x700)

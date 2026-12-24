@@ -1,6 +1,7 @@
 namespace gui
 
 // flex-gui CLI entrypoint supporting both real interactive multi-window desktop launch
+// (with native dialogs, clipboard, live TCP GDB RSP debugger, and trackpad pinch)
 // and headless macOS Metal Retina 2x screenshot matrix capture:
 //   flex-gui [BINARY] [--flx FILE] [--light] [--reduced-motion] [--no-startup]
 //            [--headless --snap OUT.png --scene SCENE --size WxH]
@@ -50,7 +51,7 @@ priv fn parse_cli(argv: [str]) -> CliOpts {
         flx_path: "",
         dark: true,
         reduced_motion: false,
-        no_startup: false,
+        no_startup: true,
         headless: false,
         snap_path: "",
         scene: "linear_c",
@@ -78,6 +79,197 @@ priv fn parse_cli(argv: [str]) -> CliOpts {
         i += 1u64
     }
     opts
+}
+
+priv fn ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let off = s.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        let a = s.byte(off + i)
+        let b = suffix.byte(i)
+        let la = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn main_slice(s: str, start: u64, end: u64) -> str {
+    if end <= start || start >= s.len() { return "" }
+    let lim = if end > s.len() { s.len() } else { end }
+    let out = std.bytes.Bytes.with_capacity(lim - start)
+    for i in start..lim { out.push_byte(s.byte(i)) }
+    out.to_str() ?? ""
+}
+
+// Parses `arch:base_va:entry_va` (e.g. `arm64:0x1000:0x1000`, `mips32be:0x80000000:0x80000000`).
+priv fn parse_raw_loader_spec(spec: str) -> (u8, bool, bool, u64, u64) {
+    let s = std.text.trim(spec)
+    let c1: u64 = std.u64.MAX
+    let c2: u64 = std.u64.MAX
+    for i in 0u64..s.len() {
+        if s.byte(i) == ':' {
+            if c1 == std.u64.MAX { c1 = i }
+            else if c2 == std.u64.MAX { c2 = i; break }
+        }
+    }
+    let arch_tok = if c1 == std.u64.MAX { s } else { std.text.trim(main_slice(s, 0u64, c1)) }
+    let base_tok = if c1 == std.u64.MAX { "" }
+        else if c2 == std.u64.MAX { std.text.trim(main_slice(s, c1 + 1u64, s.len())) }
+        else { std.text.trim(main_slice(s, c1 + 1u64, c2)) }
+    let entry_tok = if c2 == std.u64.MAX { base_tok } else { std.text.trim(main_slice(s, c2 + 1u64, s.len())) }
+
+    let (arch, is_64, is_be): (u8, bool, bool) = if arch_tok == "x86-64" || arch_tok == "x86_64" || arch_tok == "amd64" {
+        (session.ARCH_X86_64, true, false)
+    } else if arch_tok == "x86-32" || arch_tok == "x86_32" || arch_tok == "x86" || arch_tok == "i386" {
+        (session.ARCH_X86_32, false, false)
+    } else if arch_tok == "arm32" || arch_tok == "arm" {
+        (session.ARCH_ARM32, false, false)
+    } else if arch_tok == "rv64" || arch_tok == "riscv64" {
+        (session.ARCH_RISCV64, true, false)
+    } else if arch_tok == "mips32be" || arch_tok == "mipsbe" {
+        (session.ARCH_MIPS32, false, true)
+    } else if arch_tok == "mips32" || arch_tok == "mips" {
+        (session.ARCH_MIPS32, false, false)
+    } else if arch_tok == "mips64be" {
+        (session.ARCH_MIPS64, true, true)
+    } else if arch_tok == "mips64" {
+        (session.ARCH_MIPS64, true, false)
+    } else {
+        (session.ARCH_ARM64, true, false)
+    }
+    let base_va = workbench.parse_hex_or_dec_u64(base_tok) ?? 0x1000u64
+    let entry_va = workbench.parse_hex_or_dec_u64(entry_tok) ?? base_va
+    (arch, is_64, is_be, base_va, entry_va)
+}
+
+priv fn dbg_arch_for_session(arch_name: str) -> u8 {
+    if arch_name == "arm64" { dbg.ARCH_AARCH64 } else { dbg.ARCH_X86_64 }
+}
+
+priv fn close_gdb_opt(move g: Option<dbg.TcpGdbClient>) needs { std.sys.Net } {
+    match move g {
+        .Some(c) => c.close(),
+        .None => {},
+    }
+}
+
+priv fn process_gdb_bridge(
+    mut state: AppState,
+    move gdb_in: Option<dbg.TcpGdbClient>,
+    now_ns: u64,
+) -> Option<dbg.TcpGdbClient> needs { std.sys.Net, std.sys.Dns } {
+    let gdb: Option<dbg.TcpGdbClient> = if state.wb.pending_dbg_connect {
+        state.wb.pending_dbg_connect = false
+        close_gdb_opt(move gdb_in)
+        let host = state.wb.dbg_host.clone()
+        let port = state.wb.dbg_port
+        let darch = dbg_arch_for_session(state.wb.arch_name)
+        match (try dbg.TcpGdbClient.connect(host, port, darch)) {
+            .Ok(client) => {
+                let _ = try { client.handshake()? } catch { _ => false }
+                state.wb.debug.init_arch_regs(darch)
+                match (try client.read_all_regs()) {
+                    .Ok(regs) => {
+                        state.wb.debug.apply_regs(regs.view_of())
+                        state.wb.debug.set_paused(5u8, 1i64, "connected")
+                    },
+                    .Err(_) => {
+                        state.wb.debug.set_paused(0u8, 1i64, "connected")
+                    },
+                }
+                state.wb.push_toast("Debugger", "Connected ${host}:${port}", workbench.TOAST_OK, false, now_ns)
+                state.wb.status_msg = "RSP connected ${host}:${port}"
+                .Some(move client)
+            },
+            .Err(_) => {
+                state.wb.debug.set_detached()
+                state.wb.push_toast("Debugger Offline", "Could not connect to ${host}:${port}", workbench.TOAST_WARN, false, now_ns)
+                state.wb.status_msg = "RSP offline (${host}:${port})"
+                .None
+            },
+        }
+    } else {
+        move gdb_in
+    }
+
+    let cmd = state.wb.pending_dbg_cmd
+    if cmd == 0u8 { return move gdb }
+    state.wb.pending_dbg_cmd = 0u8
+
+    if cmd == 1u8 {
+        match move gdb {
+            .Some(client) => {
+                let _ = try { client.detach()? } catch { _ => () }
+                client.close()
+            },
+            .None => {},
+        }
+        state.wb.debug.set_detached()
+        state.wb.push_toast("Debugger", "Detached", workbench.TOAST_NEUTRAL, false, now_ns)
+        return .None
+    }
+
+    if cmd == 3u8 {
+        state.wb.push_toast("Debugger", "Target pause requested (use stub interrupt)", workbench.TOAST_NEUTRAL, false, now_ns)
+        return move gdb
+    }
+
+    match move gdb {
+        .None => {
+            state.wb.push_toast("Debugger", "Not connected — use Debugger -> Connect GDB RSP", workbench.TOAST_WARN, false, now_ns)
+            .None
+        },
+        .Some(client) => {
+            let reply_res = if cmd == 2u8 {
+                state.wb.debug.set_running()
+                try client.cont(.None)
+            } else {
+                try client.step(.None)
+            }
+            match reply_res {
+                .Ok(stop) => {
+                    match stop {
+                        .Signal { sig, thread_id, has_thread, reason, .. } => {
+                            let tid = if has_thread { thread_id } else { 0i64 }
+                            let rsn = if reason.is_empty() { "stop sig=${sig}" } else { reason }
+                            state.wb.debug.set_paused(sig, tid, rsn)
+                        },
+                        .Exited { code } => {
+                            state.wb.debug.set_exited(code)
+                            state.wb.push_toast("Debugger", "Target exited (${code})", workbench.TOAST_NEUTRAL, false, now_ns)
+                        },
+                        .Terminated { sig } => {
+                            state.wb.debug.set_exited(sig)
+                            state.wb.push_toast("Debugger", "Target terminated (sig=${sig})", workbench.TOAST_WARN, false, now_ns)
+                        },
+                        .Output { text } => {
+                            state.wb.status_msg = text
+                        },
+                        .Error { code } => {
+                            state.wb.push_toast("Debugger", "RSP error E${workbench.fmt_hex_u8(code)}", workbench.TOAST_ERR, false, now_ns)
+                        },
+                        .Empty => {
+                            state.wb.debug.set_paused(0u8, 0i64, "stopped")
+                        },
+                    }
+                    if (try client.read_all_regs()) is .Ok(regs) {
+                        state.wb.debug.apply_regs(regs.view_of())
+                        if state.wb.debug.current_pc != 0u64 {
+                            state.wb.goto_va(state.wb.debug.current_pc, now_ns)
+                        }
+                    }
+                    .Some(move client)
+                },
+                .Err(_) => {
+                    client.close()
+                    state.wb.debug.set_detached()
+                    state.wb.push_toast("Debugger", "RSP connection closed", workbench.TOAST_WARN, false, now_ns)
+                    .None
+                },
+            }
+        },
+    }
 }
 
 priv fn run_headless_snap(opts: CliOpts) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
@@ -108,7 +300,7 @@ priv fn run_headless_snap(opts: CliOpts) -> u8 needs { ui.WindowHost, std.sys.Fs
         }
         if opts.scene == "startup" {
             state.motion.start_startup(now_ns)
-            let frame_ns = now_ns + 260_000_000u64
+            let frame_ns = now_ns + 560_000_000u64
             state.motion.tick(frame_ns, false, 0.0, 0u8, 0u32, 0u64)
             state.last_now_ns = frame_ns
             state.no_startup = false
@@ -137,9 +329,7 @@ priv fn run_headless_snap(opts: CliOpts) -> u8 needs { ui.WindowHost, std.sys.Fs
         } else if opts.scene == "cfg_minimap" {
             state.wb.graph_mode = true
             state.wb.dock = workbench.DockLayout.preset(.GraphFocus)
-            let center_w = state.vp_w - (if state.wb.dock.left_rail_open { state.wb.dock.left_rail_w } else { 0.0 }) - (if state.wb.dock.right_inspector_open { state.wb.dock.right_inspector_w } else { 0.0 }) - 8.0
-            let center_h = state.vp_h - 38.0 - 16.0 - 24.0 - 30.0
-            state.cfg_cam.fit_bounds(state.wb.cfg_layout.bounds_w, state.wb.cfg_layout.bounds_h, if center_w < 300.0 { 300.0 } else { center_w }, if center_h < 240.0 { 240.0 } else { center_h })
+            fit_cfg_to_viewport(mut state, false)
             state.motion.skip_startup()
             state.no_startup = true
         } else if opts.scene == "hex_xrefs" {
@@ -166,11 +356,44 @@ priv fn run_headless_snap(opts: CliOpts) -> u8 needs { ui.WindowHost, std.sys.Fs
             let _ = state.wb.filter_palette("")
             state.motion.skip_startup()
             state.no_startup = true
+        } else if opts.scene == "smart_patch" {
+            let pva = state.wb.cursor.va
+            let avail = sess.inspect_patch_capabilities(pva)
+            let preview = sess.preview_smart_patch(pva, .Nop)
+            let orig_txt = if !state.wb.disasm_lines.is_empty() { state.wb.disasm_lines[0u64].text.clone() } else { "" }
+            state.wb.patch_avail = avail
+            state.wb.patch_draft = workbench.PatchDraft.from_preview(orig_txt, avail, preview, 0u8, "nop")
+            state.wb.modal = .SmartPatch
+            state.motion.skip_startup()
+            state.no_startup = true
+        } else if opts.scene == "menu_patch" {
+            state.wb.patch_avail = sess.inspect_patch_capabilities(state.wb.cursor.va)
+            state.active_menu = .Patch
+            state.menu_anchor_x = menu_anchor_x_for(.Patch, state.vp_w)
+            state.motion.skip_startup()
+            state.no_startup = true
+        } else if opts.scene == "ida_panels" {
+            state.wb.dock.left_rail_open = true
+            state.wb.dock.right_inspector_open = true
+            state.wb.dock.bottom_dock_open = true
+            state.left_tab = .Segments
+            state.right_tab = .Structs
+            state.bottom_tab = .ScriptConsole
+            state.motion.skip_startup()
+            state.no_startup = true
         } else if opts.scene == "error" {
             state.wb.fear_active = true
             state.wb.active_code_tab = 1u8
             state.wb.fear_oracle_ok = false
             state.wb.fear_oracle_errs = 1u32
+            state.wb.fear_diags.clear()
+            state.wb.fear_diags.push(session.OracleDiag {
+                file: "mod_0002.blood",
+                line: 19u32,
+                col: 12u32,
+                severity: session.SEV_ERROR,
+                message: "unproven indirect branch target in br x8",
+            })
             state.wb.error_msg = "mod_0002.blood:19:12 — unproven indirect branch target"
             state.wb.push_toast("blood check failed", "1 error in mod_0002.blood:19", workbench.TOAST_ERR, false, now_ns)
             state.left_tab = .FearWaves
@@ -200,6 +423,7 @@ priv fn snap_state(mut state: AppState, opts: CliOpts) -> u8 needs { ui.WindowHo
     let sh = ui.Window.open(opts.width, opts.height, "flex-headless", theme, ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x })
     defer sh.close()
     if !sh.is_open() { return 2u8 }
+    let _ = sh.font(ui.FACE_USER, "SF Pro Rounded", 2u8)
     state.sync_gpu_textures(mut sh)
     let scene = ui.Scene.open<Msg>(1024u64, opts.width, opts.height)
     let _ = scene.step_host_with(state, mut sh, draw_main_scene)
@@ -208,24 +432,105 @@ priv fn snap_state(mut state: AppState, opts: CliOpts) -> u8 needs { ui.WindowHo
 }
 
 priv fn handle_desktop_dialogs(mut state: AppState, mut sess: session.Session) needs { ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
+    let _ = sess
     if state.wb.pending_open_dialog {
         state.wb.pending_open_dialog = false
         let chosen = try { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Open Binary or .flx") })? } catch { _ => .None }
         if chosen is .Some(paths) && !paths.is_empty() {
-            state.wb.pending_ops.push(workbench.SessionOp.OpenBinary { path: paths[0u64].clone() })
+            let p = paths[0u64].clone()
+            if ends_with_ci(p, ".flx") {
+                state.wb.pending_ops.push(workbench.SessionOp.LoadFlx { path: p })
+            } else {
+                state.wb.pending_ops.push(workbench.SessionOp.OpenBinary { path: p })
+            }
+        }
+    }
+    if state.wb.pending_load_flx_dialog {
+        state.wb.pending_load_flx_dialog = false
+        let chosen = try { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Load .flx Database"), allowed_extensions: ["flx"] })? } catch { _ => .None }
+        if chosen is .Some(paths) && !paths.is_empty() {
+            state.wb.pending_ops.push(workbench.SessionOp.LoadFlx { path: paths[0u64].clone() })
         }
     }
     if state.wb.pending_save_dialog {
         state.wb.pending_save_dialog = false
-        let chosen = try { ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Save .flx Database"), default_name: .Some("project.flx") })? } catch { _ => .None }
+        let def_name = if !state.wb.binary_name.is_empty() { "${state.wb.binary_name}.flx" } else { "project.flx" }
+        let chosen = try { ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Save .flx Database"), default_name: .Some(def_name) })? } catch { _ => .None }
         if chosen is .Some(path) {
             state.wb.pending_ops.push(workbench.SessionOp.SaveFlx { path })
         }
     }
-    let _ = sess
+    if state.wb.pending_apply_patches_dialog {
+        state.wb.pending_apply_patches_dialog = false
+        let def_name = if !state.wb.binary_name.is_empty() { "${state.wb.binary_name}.patched" } else { "output.patched" }
+        let chosen = try { ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Export Patched Binary"), default_name: .Some(def_name) })? } catch { _ => .None }
+        if chosen is .Some(out_path) {
+            state.wb.pending_ops.push(workbench.SessionOp.ExportPatchedFile { out_path })
+        }
+    }
+    if state.wb.pending_export_c_dialog {
+        state.wb.pending_export_c_dialog = false
+        let def_name = if !state.wb.binary_name.is_empty() { "${state.wb.binary_name}.c" } else { "decompiled.c" }
+        let chosen = try { ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Export Decompiled C Source"), default_name: .Some(def_name) })? } catch { _ => .None }
+        if chosen is .Some(out_path) {
+            state.wb.pending_ops.push(workbench.SessionOp.ExportCFile { out_path })
+        }
+    }
+    if state.wb.pending_export_fear_dialog {
+        state.wb.pending_export_fear_dialog = false
+        let def_name = if !state.wb.binary_name.is_empty() { "${state.wb.binary_name}_fear" } else { "fear_workspace" }
+        let chosen = try { ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Export Fear Mode Workspace"), default_name: .Some(def_name) })? } catch { _ => .None }
+        if chosen is .Some(out_dir) {
+            state.wb.pending_ops.push(workbench.SessionOp.ExportFearWorkspace { out_dir })
+        }
+    }
+    if state.wb.pending_load_header_dialog {
+        state.wb.pending_load_header_dialog = false
+        let chosen = try { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Load C Header File"), allowed_extensions: ["h", "hh", "hpp", "c"] })? } catch { _ => .None }
+        if chosen is .Some(paths) && !paths.is_empty() {
+            let hp = paths[0u64].clone()
+            match (try std.sys.Fs.read_regular_bounded(hp, 4_194_304u64)) {
+                .Ok(raw) => {
+                    let c_src = raw.to_str() ?? ""
+                    if !c_src.is_empty() {
+                        state.wb.pending_ops.push(workbench.SessionOp.AddTypesFromC { c_src })
+                    }
+                },
+                .Err(_) => {
+                    state.wb.error_msg = "Failed to read header file: ${hp}"
+                },
+            }
+        }
+    }
+    if state.wb.pending_bindiff_dialog {
+        state.wb.pending_bindiff_dialog = false
+        let chosen = try { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Select Binary to Compare (BinDiff)") })? } catch { _ => .None }
+        if chosen is .Some(paths) && !paths.is_empty() {
+            state.wb.pending_ops.push(workbench.SessionOp.RunBinDiff { other_path: paths[0u64].clone() })
+            state.bottom_tab = .BinDiff
+            state.wb.dock.bottom_dock_open = true
+        }
+    }
+    if state.wb.pending_dbg_snapshot_dialog {
+        state.wb.pending_dbg_snapshot_dialog = false
+        let chosen = try { ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Save Memory Snapshot to .flx"), default_name: .Some("snapshot.flx") })? } catch { _ => .None }
+        if chosen is .Some(out_path) {
+            state.wb.pending_ops.push(workbench.SessionOp.DbgSnapshotToFlx { out_path })
+        }
+    }
+    if state.wb.pending_raw_dialog {
+        state.wb.pending_raw_dialog = false
+        let chosen = try { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Open Raw Binary / Firmware") })? } catch { _ => .None }
+        if chosen is .Some(paths) && !paths.is_empty() {
+            let p = paths[0u64].clone()
+            let (arch, is_64, is_be, base_va, entry_va) = parse_raw_loader_spec(state.wb.modal_input)
+            state.raw_load_file_path = p.clone()
+            state.wb.pending_ops.push(workbench.SessionOp.OpenRaw { path: p, arch, is_64, is_be, base_va, entry_va })
+        }
+    }
 }
 
-priv fn run_main() -> u8 needs { ui.WindowHost, ui.desktop.Host, PinchHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+priv fn run_main() -> u8 needs { ui.WindowHost, ui.desktop.Host, PinchHost, NativeMacHost, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
     let argv = std.os.args()
     let opts = parse_cli(argv.view_of())
     if opts.headless {
@@ -235,6 +540,7 @@ priv fn run_main() -> u8 needs { ui.WindowHost, ui.desktop.Host, PinchHost, std.
     let state = AppState.new(opts.dark, opts.reduced_motion, opts.no_startup, opts.width, opts.height)
     let sess = session.Session.new()
     defer sess.close()
+    let gdb_client: Option<dbg.TcpGdbClient> = .None
 
     if !opts.binary_path.is_empty() {
         let opened = try { session.Session.open_file(opts.binary_path)? } catch {
@@ -264,12 +570,16 @@ priv fn run_main() -> u8 needs { ui.WindowHost, ui.desktop.Host, PinchHost, std.
     runner.set_quit_policy(.LastWindowClosed)
     PinchHost.install()
     let pinch_buf: [f64; 3] = [0.0, 0.0, 1.0]
+    state.native_menubar = NativeMacHost.is_native() != 0u32
+    NativeMacHost.install()
+    state.native_wake_fd = NativeMacHost.wake_fd()
+    let prev_menu_flags: u32 = 0xffff_ffffu32
+    let rc_buf: [f64; 2] = [0.0, 0.0]
     runner.sample_clock()
     let start_ns = runner.now_ns()
     state.last_now_ns = start_ns
-    if !opts.no_startup {
-        state.motion.start_startup(start_ns)
-    }
+    state.no_startup = true
+    state.motion.skip_startup()
     if state.wb.loaded {
         state.analyzing = true
         state.motion.begin_analysis(start_ns)
@@ -278,10 +588,78 @@ priv fn run_main() -> u8 needs { ui.WindowHost, ui.desktop.Host, PinchHost, std.
     let prev_data_rev = state.wb.data_rev
     let prev_cfg_rev = state.wb.cfg_layout.rev
     let prev_cursor = state.desired_cursor
+    let custom_font_bound = false
 
     while runner.next(mut state, shell_decl, draw_window, update_state) {
+        if !custom_font_bound {
+            custom_font_bound = runner.with_window(.Main) { mut sh => let _ = sh.font(ui.FACE_USER, "SF Pro Rounded", 2u8) }
+        }
+        if state.wb.pending_quit {
+            break
+        }
         let now_ns = runner.now_ns()
         state.last_now_ns = now_ns
+        if state.native_menubar {
+            NativeMacHost.ensure_menubar()
+            state.native_menubar_installed = true
+            NativeMacHost.drain_wake()
+            let cmd_id = NativeMacHost.take_cmd()
+            while cmd_id >= 0i32 {
+                if workbench.CmdId.from_id(cmd_id.to_u32()) is .Some(cmd) {
+                    run_native_cmd(mut state, cmd, now_ns)
+                    runner.invalidate(.Main)
+                }
+                cmd_id = NativeMacHost.take_cmd()
+            }
+            if state.wb.pending_quit {
+                break
+            }
+            if state.pending_native_ctx {
+                state.pending_native_ctx = false
+                let hit = state.pending_ctx_hit
+                let same_va = hit.va != 0u64 && hit.va == state.wb.cursor.va
+                if same_va {
+                    hit.is_branch = hit.is_branch || state.wb.patch_avail.can_invert_branch
+                    hit.is_patched = hit.is_patched || state.wb.patch_avail.is_patched
+                }
+                let ctx_flags = compute_native_ctx_flags(state, hit)
+                let hdr_b = std.bytes.of_str(SmallText.to_str(hit.header))
+                let jmp_b = std.bytes.of_str(SmallText.to_str(hit.jump_label))
+                let chosen = NativeMacHost.popup_context_menu(
+                    state.pending_ctx_x.to_f64(),
+                    state.pending_ctx_y.to_f64(),
+                    hit.pane_code,
+                    ctx_flags,
+                    hdr_b.view_of(),
+                    jmp_b.view_of(),
+                )
+                if chosen >= 0i32 {
+                    execute_native_context_action(mut state, hit, chosen, now_ns)
+                    runner.invalidate(.Main)
+                    if state.wb.pending_quit {
+                        break
+                    }
+                }
+            }
+            if NativeMacHost.take_right_click(mut rc_buf) != 0u32 {
+                let rx = rc_buf[0u64].to_f32()
+                let ry = rc_buf[1u64].to_f32()
+                let hit = hit_test_right_click(mut state, rx, ry)
+                if hit.valid {
+                    state.wb.flush_session_ops(mut sess)
+                    let same_va = hit.va != 0u64 && hit.va == state.wb.cursor.va
+                    if same_va {
+                        hit.is_branch = hit.is_branch || state.wb.patch_avail.can_invert_branch
+                        hit.is_patched = hit.is_patched || state.wb.patch_avail.is_patched
+                    }
+                    state.pending_native_ctx = true
+                    state.pending_ctx_x = rx
+                    state.pending_ctx_y = ry
+                    state.pending_ctx_hit = hit
+                    runner.invalidate(.Main)
+                }
+            }
+        }
         if state.motion.is_active() || state.cfg_cam.is_animating() || state.analyzing {
             let target_p: f32 = if state.wb.loaded { 1.0 } else { state.wb.progress.progress_01 }
             let stage: u8 = if state.wb.loaded { 4u8 } else { 2u8 }
@@ -296,6 +674,16 @@ priv fn run_main() -> u8 needs { ui.WindowHost, ui.desktop.Host, PinchHost, std.
         state.wb.prune_toasts(now_ns)
         let was_loaded = state.wb.loaded
         handle_desktop_dialogs(mut state, mut sess)
+        if state.wb.pending_dbg_connect || state.wb.pending_dbg_cmd != 0u8 {
+            let old_gdb = move gdb_client
+            gdb_client = process_gdb_bridge(mut state, move old_gdb, now_ns)
+            runner.invalidate(.Main)
+        }
+        if !state.wb.pending_clipboard_text.is_empty() {
+            let txt = state.wb.pending_clipboard_text.clone()
+            state.wb.pending_clipboard_text = ""
+            let _ = runner.with_window(.Main) { mut sh => let _ = sh.clipboard_write(txt) }
+        }
         state.wb.flush_session_ops(mut sess)
         if state.wb.loaded && !was_loaded {
             let init_id = state.wb.pick_initial_func_id()
@@ -323,13 +711,21 @@ priv fn run_main() -> u8 needs { ui.WindowHost, ui.desktop.Host, PinchHost, std.
                 runner.invalidate(.Main)
             }
         }
+        if state.native_menubar {
+            let mflags = compute_native_menu_flags(state)
+            if mflags != prev_menu_flags {
+                NativeMacHost.sync_state(mflags)
+                prev_menu_flags = mflags
+            }
+        }
         state.refresh_code_cache()
     }
+    close_gdb_opt(move gdb_client)
     0u8
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, PinchHost, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } {
+    provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, PinchHost, NativeMacHost, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
         run_main()
     }
 }

@@ -70,16 +70,16 @@ import math, struct, sys, zlib
 W = H = 1024
 out_path = sys.argv[1]
 
-# Exact Tempered Steel Dark icon geometry from assets/icons/flex-icon-1024.svg
+# Exact Surgical Carbon & Vermilion icon geometry from assets/icons/flex-icon-1024.svg
 POLYS = [
     # top blade: M204 188h636l-92 152H364L204 188z
-    ([(204, 188), (840, 188), (748, 340), (364, 340)], (0xE7, 0xEA, 0xF0)),
+    ([(204, 188), (840, 188), (748, 340), (364, 340)], (0xF2, 0xF2, 0xF4)),
     # stem blade: M204 266l160 152v160L204 670V266z
-    ([(204, 266), (364, 418), (364, 578), (204, 670)], (0xE7, 0xEA, 0xF0)),
+    ([(204, 266), (364, 418), (364, 578), (204, 670)], (0xF2, 0xF2, 0xF4)),
     # mid blade: M418 432h326l-84 144H418V432z
-    ([(418, 432), (744, 432), (660, 576), (418, 576)], (0xE7, 0xEA, 0xF0)),
-    # honed cutting edge: M204 732l160-92v196H204V732z
-    ([(204, 732), (364, 640), (364, 836), (204, 836)], (0x92, 0xBC, 0xE6)),
+    ([(418, 432), (744, 432), (660, 576), (418, 576)], (0xF2, 0xF2, 0xF4)),
+    # surgical vermilion honed cutting edge: M204 732l160-92v196H204V732z
+    ([(204, 732), (364, 640), (364, 836), (204, 836)], (0xFF, 0x45, 0x4A)),
 ]
 
 def pip(px, py, poly):
@@ -101,31 +101,31 @@ for y in range(H):
     rows.append(0)
     t_base = y / (H - 1)
     for x in range(W):
-        t = 0.5 * (x / (W - 1) + t_base)
-        r = int(0x0D + (0x14 - 0x0D) * t)
-        g = int(0x0F + (0x17 - 0x0F) * t)
-        b = int(0x13 + (0x1E - 0x13) * t)
+        t = t_base
+        r = int(0x19 + (0x0A - 0x19) * t)
+        g = int(0x19 + (0x0A - 0x19) * t)
+        b = int(0x1D + (0x0C - 0x1D) * t)
         px = x + 0.5
         py = y + 0.5
         # subtle 45-deg scorelines
         if abs((x + y) - 884) <= 1:
-            r = int(r * 0.94 + 0xE7 * 0.06)
-            g = int(g * 0.94 + 0xEA * 0.06)
-            b = int(b * 0.94 + 0xF0 * 0.06)
+            r = int(r * 0.95 + 0xF2 * 0.05)
+            g = int(g * 0.95 + 0xF2 * 0.05)
+            b = int(b * 0.95 + 0xF4 * 0.05)
         elif abs((x + y) - 1164) <= 1:
-            r = int(r * 0.92 + 0x92 * 0.08)
-            g = int(g * 0.92 + 0xBC * 0.08)
-            b = int(b * 0.92 + 0xE6 * 0.08)
+            r = int(r * 0.88 + 0xFF * 0.12)
+            g = int(g * 0.88 + 0x45 * 0.12)
+            b = int(b * 0.88 + 0x4A * 0.12)
         for poly, col in POLYS:
             if pip(px, py, poly):
-                if col == (0x92, 0xBC, 0xE6):
-                    r = int(0xA8 + (0x92 - 0xA8) * t)
-                    g = int(0xCC + (0xBC - 0xCC) * t)
-                    b = int(0xF0 + (0xE6 - 0xF0) * t)
+                if col == (0xFF, 0x45, 0x4A):
+                    r = int(0xFF + (0xD9 - 0xFF) * t)
+                    g = int(0x6B + (0x2B - 0x6B) * t)
+                    b = int(0x6F + (0x32 - 0x6F) * t)
                 else:
-                    r = int(0xED + (0xC9 - 0xED) * t)
-                    g = int(0xF0 + (0xD2 - 0xF0) * t)
-                    b = int(0xF5 + (0xE0 - 0xF5) * t)
+                    r = int(0xF7 + (0xCE - 0xF7) * t)
+                    g = int(0xF7 + (0xCE - 0xF7) * t)
+                    b = int(0xF9 + (0xD6 - 0xF9) * t)
                 break
         rows.extend((r, g, b, 255))
 

@@ -299,6 +299,14 @@ fn populate_from_native_image(mut s: Session) needs { std.tasks.Tasks } {
         let syms = ref_img.symbols()
         for sym in syms {
             if sym.kind is .Function && sym.va != 0u64 && !seen.contains(sym.va) {
+                let in_code = false
+                for seg in s.segments {
+                    if seg.seg_class == "CODE" && sym.va >= seg.start_va && sym.va < seg.end_va {
+                        in_code = true
+                        break
+                    }
+                }
+                if !in_code { continue }
                 let _ = seen.insert(sym.va)
                 let id = s.funcs.len().to_u32()
                 let _ = s.va_to_func.insert(sym.va, id)
@@ -313,6 +321,14 @@ fn populate_from_native_image(mut s: Session) needs { std.tasks.Tasks } {
         }
         for h in ref_img.function_hints() {
             if h.is_function_start() && !seen.contains(h.start) {
+                let in_code = false
+                for seg in s.segments {
+                    if seg.seg_class == "CODE" && h.start >= seg.start_va && h.start < seg.end_va {
+                        in_code = true
+                        break
+                    }
+                }
+                if !in_code { continue }
                 let _ = seen.insert(h.start)
                 let id = s.funcs.len().to_u32()
                 let _ = s.va_to_func.insert(h.start, id)
@@ -329,14 +345,45 @@ fn populate_from_native_image(mut s: Session) needs { std.tasks.Tasks } {
                 })
             }
         }
+        // Compute exact function sizes for AArch64 funcs whose symbol/hint had size==0
+        // by bounding each function at the next sorted function start or enclosing CODE section end.
+        let nf_a64 = s.funcs.len()
+        if nf_a64 > 0u64 {
+            let starts: Vec<u64> = Vec.with_capacity(nf_a64)
+            for f in s.funcs { starts.push(f.entry_va) }
+            std.slice.sort_unstable_by(mut starts.items.slice_mut(0u64, nf_a64)) { a, b => a.cmp(b) }
+            for fi in 0u64..nf_a64 {
+                let va = s.funcs[fi].entry_va
+                if s.funcs[fi].size == 0u32 || s.funcs[fi].end_va <= va {
+                    let sec_end = va + 4096u64
+                    for seg in s.segments {
+                        if va >= seg.start_va && va < seg.end_va {
+                            sec_end = seg.end_va
+                            break
+                        }
+                    }
+                    let next_va = sec_end
+                    let idx = std.slice.partition_point(starts.view_of()) { x => x <= va }
+                    if idx < starts.len() && starts[idx] < next_va {
+                        next_va = starts[idx]
+                    }
+                    if next_va > va {
+                        let span = next_va - va
+                        let capped = if span > 65536u64 { 65536u64 } else { span }
+                        s.funcs[fi].end_va = va + capped
+                        s.funcs[fi].size = capped.to_u32()
+                        s.funcs[fi].insns = (capped / 4u64).to_u32()
+                    }
+                }
+            }
+        }
         s.progress.entry_funcs = s.funcs.len().to_u32()
         s.progress.total_funcs = s.funcs.len().to_u32()
         // Populate real AArch64 call/branch/ADRP+ADD/LDR/STR + pointer/vtable xrefs
         let xr = xrefs.XrefIndex.empty()
-        let nf_a64 = s.funcs.len()
         for fi in 0u64..nf_a64 {
             let f = s.funcs[fi]
-            let span: u64 = if f.size > 0u32 && f.size <= 16384u32 { f.size.to_u64() } else { 256u64 }
+            let span: u64 = if f.size > 0u32 && f.size <= 65536u32 { f.size.to_u64() } else { 256u64 }
             if ref_img.bytes_at(f.entry_va, span) is .Mapped(bbytes) {
                 scan_arm64_xrefs(ref_img, f.entry_va, bbytes, fi.to_u32(), s.va_to_func, mut xr)
             }
@@ -350,6 +397,25 @@ fn populate_from_native_image(mut s: Session) needs { std.tasks.Tasks } {
         xr.finalize(nf_a64, s.va_to_func)
         s.xrefs = move xr
         s.progress.xrefs_count = s.xrefs.len().to_u32()
+
+        // Build Tarjan SCC bottom-up waves for AArch64 from recovered call graph
+        let a64_cstart: Vec<u32> = Vec.with_capacity(nf_a64 + 1u64)
+        let a64_callees: Vec<u32> = []
+        let tmp_ce: Vec<u32> = []
+        for fi in 0u64..nf_a64 {
+            a64_cstart.push(a64_callees.len().to_u32())
+            tmp_ce.clear()
+            s.xrefs.callees_of(fi.to_u32(), mut tmp_ce)
+            for ce in tmp_ce { a64_callees.push(ce) }
+        }
+        a64_cstart.push(a64_callees.len().to_u32())
+        s.fear.build_plan(nf_a64, a64_cstart.view_of(), a64_callees.view_of())
+        for fi in 0u64..nf_a64 {
+            if fi < s.fear.plan.scc_of.len() {
+                s.funcs[fi].scc_id = s.fear.plan.scc_of[fi]
+                s.funcs[fi].wave = s.fear.plan.wave_of[fi]
+            }
+        }
     }
 
     s.rebuild_name_pool()
@@ -839,6 +905,17 @@ fn build_name_table(s: Session) -> emit.NameTable {
         }
         nt.add_str(f.entry_va, emit.ADDR_CODE, nm)
     }
+    for imp in s.imports {
+        if imp.va != 0u64 && imp.name.len() > 0u64 {
+            let nm = if s.user_names.get_view(imp.va) is .Some(un) { un.to_owned() } else { imp.name.clone() }
+            nt.add_str(imp.va, emit.ADDR_IMPORT, nm)
+        }
+    }
+    s.user_names.for_each({ va, nm =>
+        if s.va_to_func.get_or_none(va) == core.NONE && nm.len() > 0u64 {
+            nt.add_str(va, emit.ADDR_DATA, nm.clone())
+        }
+    })
     for st in s.strings {
         nt.add_str(st.va, if st.is_wide { emit.ADDR_WIDE_STRING } else { emit.ADDR_STRING }, st.text)
     }
@@ -848,13 +925,60 @@ fn build_name_table(s: Session) -> emit.NameTable {
 
 fn build_multi_syms(s: Session) -> Vec<MultiSymLite> {
     let out: Vec<MultiSymLite> = []
+    let seen = Set.new<u64>()
     for f in s.funcs {
+        let nm = s.display_name_at(f.entry_va)
+        let _ = seen.insert(f.entry_va)
         out.push(MultiSymLite {
             va: f.entry_va,
-            blood_name: sanitize_blood_name(f.name, f.entry_va),
-            raw_name: f.name.clone(),
+            blood_name: sanitize_blood_name(nm, f.entry_va),
+            raw_name: nm,
         })
     }
+    for imp in s.imports {
+        if imp.va != 0u64 && imp.name.len() > 0u64 && !seen.contains(imp.va) {
+            let _ = seen.insert(imp.va)
+            let nm = if s.user_names.get_view(imp.va) is .Some(un) { un.to_owned() } else { imp.name.clone() }
+            out.push(MultiSymLite {
+                va: imp.va,
+                blood_name: sanitize_blood_name(nm, imp.va),
+                raw_name: nm,
+            })
+        }
+    }
+    if s.img is .Some(img) {
+        for imp in img.imports() {
+            if imp.name.len() == 0u64 { continue }
+            if imp.stub is .Some(sva) {
+                if sva != 0u64 && !seen.contains(sva) {
+                    let _ = seen.insert(sva)
+                    out.push(MultiSymLite {
+                        va: sva,
+                        blood_name: sanitize_blood_name(imp.name, sva),
+                        raw_name: imp.name.clone(),
+                    })
+                }
+            }
+            if imp.slot != 0u64 && imp.slot != image.NO_ADDR && !seen.contains(imp.slot) {
+                let _ = seen.insert(imp.slot)
+                out.push(MultiSymLite {
+                    va: imp.slot,
+                    blood_name: sanitize_blood_name(imp.name, imp.slot),
+                    raw_name: imp.name.clone(),
+                })
+            }
+        }
+    }
+    s.user_names.for_each({ va, nm =>
+        if !seen.contains(va) && nm.len() > 0u64 {
+            let _ = seen.insert(va)
+            out.push(MultiSymLite {
+                va,
+                blood_name: sanitize_blood_name(nm, va),
+                raw_name: nm.clone(),
+            })
+        }
+    })
     out
 }
 
@@ -1182,7 +1306,7 @@ pub fn Session.decompile_func(mut s: Session, func_id: u32) -> Option<view FuncV
         fv.fear_text = f_out.to_str() ?? ""
     } else {
         // Unified multi-arch / AArch64 / Raw binary path
-        let span: u64 = if f.size > 0u32 && f.size <= 8192u32 { f.size.to_u64() } else { 512u64 }
+        let span: u64 = if f.size > 0u32 && f.size <= 65536u32 { f.size.to_u64() } else { 512u64 }
         let bytes: Vec<u8> = []
         s.read_bytes(f.entry_va, span, mut bytes)
         let lines = decode_multiarch_lines(s.arch, s.is_be, f.entry_va, bytes.view_of())
@@ -1322,7 +1446,76 @@ pub fn Session.set_func_end(mut s: Session, func_id: u32, end_va: u64) -> bool {
     if fi >= s.funcs.len() || end_va <= s.funcs[fi].entry_va { return false }
     s.funcs[fi].end_va = end_va
     s.funcs[fi].size = (end_va - s.funcs[fi].entry_va).to_u32()
+    if s.arch == ARCH_ARM64 || s.arch == ARCH_ARM32 || s.arch == ARCH_MIPS32 || s.arch == ARCH_MIPS64 {
+        s.funcs[fi].insns = s.funcs[fi].size / 4u32
+    }
     let _ = s.dirty_funcs.insert(func_id)
+    s.data_rev += 1u64
+    true
+}
+
+pub fn Session.split_func(mut s: Session, split_va: u64) -> Option<u32> {
+    let existing = s.va_to_func.get_or_none(split_va)
+    if existing != core.NONE { return .Some(existing) }
+    let parent_id = s.find_func_containing(split_va)
+    let new_end = split_va + 64u64
+    if parent_id != core.NONE && parent_id.to_u64() < s.funcs.len() {
+        let pi = parent_id.to_u64()
+        if s.funcs[pi].end_va > split_va {
+            new_end = s.funcs[pi].end_va
+            s.funcs[pi].end_va = split_va
+            s.funcs[pi].size = (split_va - s.funcs[pi].entry_va).to_u32()
+            let _ = s.dirty_funcs.insert(parent_id)
+        }
+    }
+    let id = s.create_func(split_va)?
+    let _ = s.set_func_end(id, new_end)
+    .Some(id)
+}
+
+pub fn Session.merge_func(mut s: Session, keep_va: u64, absorb_va: u64) -> bool {
+    let fid_a = s.va_to_func.get_or_none(keep_va)
+    let fid_b = s.va_to_func.get_or_none(absorb_va)
+    if fid_a == core.NONE || fid_b == core.NONE || fid_a == fid_b { return false }
+    let ia = fid_a.to_u64()
+    let ib = fid_b.to_u64()
+    if ia >= s.funcs.len() || ib >= s.funcs.len() { return false }
+    let new_end = if s.funcs[ib].end_va > s.funcs[ia].end_va { s.funcs[ib].end_va } else { s.funcs[ia].end_va }
+    s.funcs[ia].end_va = new_end
+    s.funcs[ia].size = if new_end > s.funcs[ia].entry_va { (new_end - s.funcs[ia].entry_va).to_u32() } else { s.funcs[ia].size }
+    s.funcs[ib].end_va = s.funcs[ib].entry_va
+    s.funcs[ib].size = 0u32
+    s.funcs[ib].flags = s.funcs[ib].flags | 0x8000u16 // marked merged/removed
+    let _ = s.dirty_funcs.insert(fid_a)
+    let _ = s.dirty_funcs.insert(fid_b)
+    s.data_rev += 1u64
+    true
+}
+
+pub fn Session.delete_func(mut s: Session, va: u64) -> bool {
+    let fid = s.va_to_func.get_or_none(va)
+    if fid == core.NONE || fid.to_u64() >= s.funcs.len() { return false }
+    let idx = fid.to_u64()
+    let keep: Vec<SessionFunc> = Vec.with_capacity(s.funcs.len())
+    for i in 0u64..s.funcs.len() {
+        if i == idx { continue }
+        let f = s.funcs[i]
+        let new_id = keep.len().to_u32()
+        keep.push(SessionFunc {
+            id: new_id, entry_va: f.entry_va, end_va: f.end_va, size: f.size, insns: f.insns,
+            name: f.name.clone(), demangled: f.demangled.clone(), source: f.source, flags: f.flags,
+            scc_id: f.scc_id, wave: f.wave, proto_id: f.proto_id, is_user_named: f.is_user_named,
+        })
+    }
+    s.funcs = move keep
+    s.va_to_func = core.U64Map.with_capacity(s.funcs.len() + 16u64)
+    for f in s.funcs {
+        let _ = s.va_to_func.insert(f.entry_va, f.id)
+    }
+    s.func_cache.clear()
+    s.progress.total_funcs = s.funcs.len().to_u32()
+    s.rebuild_name_pool()
+    s.rebuild_nav_band(512u64)
     s.data_rev += 1u64
     true
 }
@@ -1750,6 +1943,7 @@ pub fn Session.search_text(s: Session, query: str, max_hits: u64) -> Vec<u64> {
 pub fn Session.save_flx(mut s: Session, path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let database = db.FlxDb.open_or_create(path)?
     let res = try {
+        let _ = database.conn_exec("BEGIN IMMEDIATE")?
         database.set_meta("binary_path", s.path)?
         database.set_meta("format", s.format_name)?
         database.set_meta("arch", arch_display_name(s.arch))?
@@ -1769,6 +1963,11 @@ pub fn Session.save_flx(mut s: Session, path: str) needs { std.sys.Fs } fails { 
                 database.put_name(db.NameRow { va: f.entry_va, name: f.name.clone(), demangled: f.demangled.clone(), is_user: true, scope_fn: f.id })?
             }
         }
+        s.user_names.for_each({ va, nm =>
+            if s.va_to_func.get_or_none(va) == core.NONE {
+                let _ = try database.put_name(db.NameRow { va, name: nm.clone(), demangled: nm.clone(), is_user: true, scope_fn: core.NONE })
+            }
+        })
         s.comments.for_each({ va, txt =>
             let _ = try database.put_comment(db.CommentRow { va, kind: db.CMT_REGULAR, text: txt.clone() })
         })
@@ -1807,6 +2006,10 @@ pub fn Session.save_flx(mut s: Session, path: str) needs { std.sys.Fs } fails { 
         for entry in s.undo.entries {
             database.append_undo(entry)?
         }
+        let _ = database.conn_exec("COMMIT")?
+    }
+    if res is .Err(_) {
+        let _ = try database.conn_exec("ROLLBACK")
     }
     database.close()
     match res {

@@ -1,0 +1,219 @@
+namespace mcp
+
+// Multi-session live MCP server state owning linear `session.Session` instances,
+// attached `.flxm` binary remap databases, FLIRT signature DBs, and live GDB RSP debuggers.
+
+pub linear struct McpSessionSlot {
+    pub id: str,
+    pub sess: session.Session,
+    pub fmap: db.FlexMapDb,
+    pub flirt_db: sig.FlirtDb,
+    pub dbg_local: Option<dbg.LocalDebugSession>,
+    pub dbg_tcp: Option<dbg.TcpGdbClient>,
+    pub dbg_trace: dbg.TraceOverlay,
+}
+
+pub fn McpSessionSlot.new(id: str, move sess: session.Session, move fmap: db.FlexMapDb) -> McpSessionSlot {
+    McpSessionSlot {
+        id: id.clone(),
+        sess: move sess,
+        fmap: move fmap,
+        flirt_db: sig.FlirtDb.new(),
+        dbg_local: .None,
+        dbg_tcp: .None,
+        dbg_trace: dbg.TraceOverlay.new(),
+    }
+}
+
+pub fn McpSessionSlot.close(move sl: McpSessionSlot) needs { std.sys.Process, std.sys.Net } {
+    let McpSessionSlot { sess, dbg_local, dbg_tcp, .. } = move sl
+    match move dbg_local {
+        .Some(ld) => ld.stop()
+        .None => {}
+    }
+    match move dbg_tcp {
+        .Some(tc) => {
+            let _ = (try tc.detach()).ok()
+            tc.close()
+        }
+        .None => {}
+    }
+    sess.close()
+}
+
+// Synchronizes Session functions/metadata into FlexMapDb (preserving any existing remaps!)
+// and applies any persisted FlexMapDb renames/comments/patches/types back into Session.
+pub fn sync_session_and_flxm(mut sl: McpSessionSlot) {
+    sl.fmap.arch = sl.sess.arch
+    sl.fmap.is_64 = sl.sess.is_64
+    sl.fmap.is_be = sl.sess.is_be
+    sl.fmap.image_base = sl.sess.image_base
+    sl.fmap.entry_va = sl.sess.entry_va
+    sl.fmap.binary_hash = compute_binary_hash(sl.sess)
+    sl.fmap.set_meta_mem("binary_path", sl.sess.path)
+    sl.fmap.set_meta_mem("format", sl.sess.format_name)
+    sl.fmap.set_meta_mem("arch", session.arch_display_name(sl.sess.arch))
+
+    // 1. Apply existing FlexMapDb remaps -> live Session
+    for f in sl.fmap.funcs {
+        if f.mapped_name.len() > 0u64 && f.mapped_name != f.orig_name {
+            sl.sess.rename_at(f.entry_va, f.mapped_name.clone())
+        }
+        if f.proto.len() > 0u64 {
+            let fid = sl.sess.va_to_func.get_or_none(f.entry_va)
+            if fid != core.NONE {
+                let _ = sl.sess.set_func_proto(fid, f.proto.clone())
+            }
+        }
+    }
+    for sym in sl.fmap.syms {
+        if sym.name.len() > 0u64 {
+            sl.sess.rename_at(sym.va, sym.name.clone())
+        }
+    }
+    for t in sl.fmap.types {
+        if t.c_decl.len() > 0u64 {
+            let _ = sl.sess.add_types_from_c(t.c_decl.clone())
+        }
+    }
+    for c in sl.fmap.comments {
+        sl.sess.set_comment(c.va, c.kind, c.text.clone())
+    }
+    for p in sl.fmap.patches {
+        sl.sess.patches.patch_byte(p.va, p.orig, p.patched, p.note.clone())
+    }
+    for xr in sl.fmap.user_xrefs {
+        sl.sess.add_user_xref(xr.from_va, xr.to_va, xr.kind)
+    }
+    for bm in sl.fmap.bookmarks {
+        sl.sess.add_bookmark(bm.va, bm.slot, bm.label.clone())
+    }
+
+    // 2. Seed any discovered Session functions missing from FlexMapDb
+    for sf in sl.sess.funcs {
+        if sl.fmap.func_idx.get_or_none(sf.entry_va) == core.NONE {
+            let orig = if sf.demangled.len() > 0u64 { sf.demangled.clone() } else { sf.name.clone() }
+            sl.fmap.upsert_func_mem(db.FuncMapRec {
+                entry_va: sf.entry_va,
+                end_va: sf.end_va,
+                flags: sf.flags,
+                status: db.STATUS_UNMAPPED,
+                lang: db.LANG_NONE,
+                confidence: 0u8,
+                scc_id: sf.scc_id,
+                wave: sf.wave,
+                orig_name: orig,
+                mapped_name: "",
+                proto: "",
+                module: "",
+                clean_code: "",
+                notes: "",
+            })
+        }
+    }
+}
+
+// Resolves a flexible target argument (hex VA, decimal VA, symbol name, or remapped name) -> VA.
+pub fn resolve_slot_va(sl: McpSessionSlot, raw: std.json.Value) -> Option<u64> {
+    if parse_u64_val(raw) is .Some(n) {
+        return .Some(n)
+    }
+    if raw.as_str() is .Some(s) {
+        let name = s.trim()
+        if sl.fmap.find_func_va_by_name(name) is .Some(va) {
+            return .Some(va)
+        }
+        for sym in sl.fmap.syms {
+            if sym.name == name { return .Some(sym.va) }
+        }
+        if sl.sess.resolve_symbol_va(name) is .Some(va) {
+            return .Some(va)
+        }
+        // Try matching with or without leading underscore (macOS Mach-O `_main` vs `main`)
+        let alt = if name.starts_with("_") { name[1u64..name.len()] } else { "_${name}" }
+        if sl.sess.resolve_symbol_va(alt) is .Some(va) {
+            return .Some(va)
+        }
+    }
+    .None
+}
+
+// Resolves a target argument (`target`, `va`, `name`, or `func_id`) -> function ID in `sl.sess`.
+pub fn resolve_slot_func_id(sl: McpSessionSlot, args: std.json.Value) -> Option<u32> {
+    if args.get_view("func_id") is .Some(fv) {
+        if fv.as_u64() is .Some(id) {
+            if id < sl.sess.funcs.len() { return .Some(id.to_u32()) }
+        }
+    }
+    let candidate_keys = ["target", "va", "function", "name", "address"]
+    for k in candidate_keys {
+        if args.get_view(k) is .Some(v) {
+            let owned_v = std.json.Value.parse(v.encode()) catch { _ => continue }
+            if resolve_slot_va(sl, owned_v) is .Some(va) {
+                let fid = sl.sess.find_func_containing(va)
+                if fid != core.NONE { return .Some(fid) }
+            }
+        }
+    }
+    .None
+}
+
+pub linear struct McpServerState {
+    pub slots: Vec<McpSessionSlot>,
+    pub active_id: str,
+    pub next_sid: u32,
+    pub protocol_version: str,
+    pub notifications: Vec<str>,
+}
+
+pub fn McpServerState.new() -> McpServerState {
+    McpServerState {
+        slots: Vec.new_linear<McpSessionSlot>(),
+        active_id: "",
+        next_sid: 1u32,
+        protocol_version: "2024-11-05",
+        notifications: [],
+    }
+}
+
+pub fn McpServerState.close(move st: McpServerState) needs { std.sys.Process, std.sys.Net } {
+    let McpServerState { slots, .. } = move st
+    slots.drain_with({ move sl => sl.close() })
+}
+
+pub fn McpServerState.find_slot_idx(st: McpServerState, requested_id: str) -> Option<u64> {
+    let want = if requested_id.len() > 0u64 { requested_id } else { st.active_id }
+    let n = st.slots.len_linear()
+    if want.len() == 0u64 {
+        return if n > 0u64 { .Some(0u64) } else { .None }
+    }
+    for i in 0u64..n {
+        if st.slots[i].id == want {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn McpServerState.resolve_idx_from_args(st: McpServerState, args: std.json.Value) -> Result<u64, str> {
+    let sid = opt_str(args, "session_id", "")
+    match st.find_slot_idx(sid) {
+        .Some(idx) => .Ok(idx)
+        .None => {
+            if st.slots.len_linear() == 0u64 {
+                .Err("no binary session open — call flex_open(path) or flex_open_raw(...) first")
+            } else {
+                .Err("session_id not found: ${sid} (call flex_sessions to list active sessions)")
+            }
+        }
+    }
+}
+
+pub fn McpServerState.alloc_session_id(mut st: McpServerState, requested: str) -> str {
+    if requested.len() > 0u64 && st.find_slot_idx(requested) is .None {
+        return requested.clone()
+    }
+    let id = "s${st.next_sid}"
+    st.next_sid += 1u32
+    id
+}

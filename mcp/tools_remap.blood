@@ -1,0 +1,1337 @@
+namespace mcp
+
+// Group 4 (Remapping, Bounds, Types, Comments, Wave Plan, .flxm / .flx DB),
+// Group 5 (Emit C/Blood Project, Fear Mode Workspace, Compiler & Differential Verification Oracle).
+
+fn apply_one_func_remap(mut sl: McpSessionSlot, obj: std.json.Value) -> Result<u64, str> needs { std.sys.Fs } {
+    let .Some(fid) = resolve_slot_func_id(sl, obj) else {
+        return .Err("could not resolve function target for remap")
+    }
+    let fi = fid.to_u64()
+    let f = sl.sess.funcs[fi]
+    let va = f.entry_va
+
+    let rec = if sl.fmap.get_func_by_va(va) is .Some(prev) {
+        db.FuncMapRec.clone_rec(prev)
+    } else {
+        db.FuncMapRec {
+            entry_va: va, end_va: f.end_va, flags: f.flags, status: db.STATUS_UNMAPPED,
+            lang: db.LANG_NONE, confidence: 0u8, scc_id: f.scc_id, wave: f.wave,
+            orig_name: f.name.clone(), mapped_name: "", proto: "", module: "", clean_code: "", notes: "",
+        }
+    }
+
+    let new_name_a = opt_str(obj, "name", "")
+    let new_name = if new_name_a.len() > 0u64 { new_name_a } else { opt_str(obj, "mapped_name", "") }
+    if new_name.len() > 0u64 {
+        sl.sess.rename_at(va, new_name.clone())
+        rec.mapped_name = new_name.clone()
+        // Invalidate callers so their decompiled output immediately shows the new function name!
+        let callers: Vec<u32> = []
+        sl.sess.xrefs.callers_of(fid, mut callers)
+        for cid in callers { let _ = sl.sess.dirty_funcs.insert(cid) }
+    }
+    let proto = opt_str(obj, "proto", "")
+    if proto.len() > 0u64 {
+        let _ = sl.sess.set_func_proto(fid, proto.clone())
+        rec.proto = proto
+    }
+    let module = opt_str(obj, "module", "")
+    if module.len() > 0u64 { rec.module = module }
+    let status_s = opt_str(obj, "status", "")
+    if status_s.len() > 0u64 { rec.status = db.parse_flxm_status(status_s) }
+    let lang_s = opt_str(obj, "lang", "")
+    if lang_s.len() > 0u64 { rec.lang = db.parse_flxm_lang(lang_s) }
+    let clean_code = opt_str(obj, "clean_code", "")
+    if clean_code.len() > 0u64 {
+        rec.clean_code = clean_code
+        if rec.status < db.STATUS_MAPPED { rec.status = db.STATUS_MAPPED }
+    }
+    if obj.get_view("confidence") is .Some(_) {
+        rec.confidence = opt_u64(obj, "confidence", 80u64).to_u8()
+    }
+    let notes = opt_str(obj, "notes", "")
+    if notes.len() > 0u64 { rec.notes = notes }
+
+    let _ = try sl.fmap.put_func(rec)
+
+    // Variable / parameter / register / stack slot remaps (accepts both 'var_maps' and 'vars')
+    let vm_key = if obj.get_view("var_maps") is .Some(_) { "var_maps" } else { "vars" }
+    if obj.get_view(vm_key) is .Some(vm_arr) {
+        for vi in 0u64..vm_arr.len() {
+            if vm_arr.at_view(vi) is .Some(vmo) {
+                let owned_vm = std.json.Value.parse(vmo.encode()) catch { _ => continue }
+                let orig_n = opt_str(owned_vm, "orig_name", "")
+                let new_n = opt_str(owned_vm, "new_name", "")
+                if orig_n.len() == 0u64 && new_n.len() == 0u64 { continue }
+                let vm_rec = db.VarMapRec {
+                    func_va: va,
+                    slot_kind: db.parse_flxm_slot_kind(opt_str(owned_vm, "slot_kind", "local")),
+                    stack_off: opt_i64(owned_vm, "stack_off", 0i64).to_i32(),
+                    orig_name: orig_n,
+                    new_name: new_n,
+                    var_type: opt_str(owned_vm, "var_type", ""),
+                    comment: opt_str(owned_vm, "comment", ""),
+                }
+                let _ = try sl.fmap.put_var(vm_rec)
+            }
+        }
+        let _ = sl.sess.dirty_funcs.insert(fid)
+    }
+
+    // Inline comments
+    if obj.get_view("comments") is .Some(c_arr) {
+        for ci in 0u64..c_arr.len() {
+            if c_arr.at_view(ci) is .Some(co) {
+                let owned_c = std.json.Value.parse(co.encode()) catch { _ => continue }
+                let cva = if owned_c.get_view("va") is .Some(cv) {
+                    let ov = std.json.Value.parse(cv.encode()) catch { _ => continue }
+                    resolve_slot_va(sl, ov) ?? va
+                } else { va }
+                let ckind = parse_cmt_kind(opt_str(owned_c, "kind", "regular"))
+                let ctext = opt_str(owned_c, "text", "")
+                sl.sess.set_comment(cva, ckind, ctext.clone())
+                let _ = try sl.fmap.put_comment(db.CommentRow { va: cva, kind: ckind, text: ctext })
+            }
+        }
+    }
+    .Ok(va)
+}
+
+fn apply_one_sym_remap(mut sl: McpSessionSlot, obj: std.json.Value) -> Result<u64, str> needs { std.sys.Fs } {
+    let raw_v = match obj.get_view("va") {
+        .Some(v) => std.json.Value.parse(v.encode()) catch { _ => return .Err("invalid va") }
+        .None => return .Err("missing 'va' in symbol remap")
+    }
+    let .Some(va) = resolve_slot_va(sl, raw_v) else { return .Err("unresolved symbol va") }
+    let prev = sl.fmap.get_sym_by_va(va)
+    let rec = match prev {
+        .Some(p) => db.SymMapRec.clone_rec(p)
+        .None => db.SymMapRec {
+            va, size: 0u32, kind: db.SYM_DATA, storage: 0u8,
+            name: "", c_type: "", blood_type: "", module: "", init_expr: "", notes: "",
+        }
+    }
+    let name = opt_str(obj, "name", "")
+    if name.len() > 0u64 {
+        sl.sess.rename_at(va, name.clone())
+        rec.name = name
+        sl.sess.func_cache.clear() // propagate global name into all decompilations
+    }
+    let c_type = opt_str(obj, "c_type", "")
+    if c_type.len() > 0u64 { rec.c_type = c_type }
+    let b_type = opt_str(obj, "blood_type", "")
+    if b_type.len() > 0u64 { rec.blood_type = b_type }
+    let module = opt_str(obj, "module", "")
+    if module.len() > 0u64 { rec.module = module }
+    let init_expr = opt_str(obj, "init_expr", "")
+    if init_expr.len() > 0u64 { rec.init_expr = init_expr }
+    let notes = opt_str(obj, "notes", "")
+    if notes.len() > 0u64 { rec.notes = notes }
+    let sz = opt_u64(obj, "size", rec.size.to_u64()).to_u32()
+    rec.size = sz
+
+    let kind_s = opt_str(obj, "kind", "")
+    if kind_s.len() > 0u64 {
+        if kind_s == "code" { sl.sess.define_code(va) }
+        else if kind_s == "string" { sl.sess.define_string(va) }
+        else if kind_s == "undefine" { sl.sess.undefine(va) }
+        else if kind_s == "data" || kind_s == "array" || kind_s == "struct" {
+            sl.sess.define_data(va, if sz > 0u32 { sz } else { 4u32 })
+        }
+        rec.kind = db.parse_flxm_sym_kind(kind_s)
+    }
+    let op_repr_s = opt_str(obj, "op_repr", "")
+    if op_repr_s.len() > 0u64 {
+        let op_idx = opt_u64(obj, "op_idx", 0u64).to_u8()
+        sl.sess.set_op_repr(va, op_idx, parse_op_repr(op_repr_s))
+    }
+    let stroff = opt_str(obj, "struct_offset", "")
+    if stroff.len() > 0u64 {
+        let _ = sl.sess.apply_struct_offset(va, stroff)
+    }
+    let _ = try sl.fmap.put_sym(rec)
+    .Ok(va)
+}
+
+pub fn tool_remap_function(mut st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> needs { std.sys.Fs } {
+    let idx = st.resolve_idx_from_args(args)?
+    let va = apply_one_func_remap(mut st.slots[idx], args)?
+    let fs = st.slots[idx].fmap.stats()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("va", format_hex_va(va))
+    w.field_str("name", st.slots[idx].sess.display_name_at(va))
+    w.field_u64("mapped", fs.mapped + fs.verified)
+    w.field_u64("total_funcs", fs.func_count)
+    w.end_object()
+    .Ok(())
+}
+
+pub fn tool_remap_symbol(mut st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> needs { std.sys.Fs } {
+    let idx = st.resolve_idx_from_args(args)?
+    let va = apply_one_sym_remap(mut st.slots[idx], args)?
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("va", format_hex_va(va))
+    w.field_str("name", st.slots[idx].sess.display_name_at(va))
+    w.end_object()
+    .Ok(())
+}
+
+pub fn tool_batch_remap(mut st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs } {
+    let idx = st.resolve_idx_from_args(args)?
+    let t0 = std.sys.Clock.now()
+    let funcs_ok: u64 = 0u64
+    let syms_ok: u64 = 0u64
+    let types_ok: u64 = 0u64
+    let mods_ok: u64 = 0u64
+    let errs: Vec<str> = []
+
+    let c_hdrs = opt_str(args, "c_headers", "")
+    if c_hdrs.len() > 0u64 {
+        let _ = try st.slots[idx].fmap.set_meta("c_headers", c_hdrs)
+    }
+
+    if args.get_view("types") is .Some(tarr) {
+        for i in 0u64..tarr.len() {
+            if tarr.at_view(i) is .Some(tv) {
+                let to = std.json.Value.parse(tv.encode()) catch { _ => continue }
+                let tname = opt_str(to, "name", "")
+                let c_decl = opt_str(to, "c_decl", "")
+                let b_decl = opt_str(to, "blood_decl", "")
+                if c_decl.len() > 0u64 {
+                    let _ = st.slots[idx].sess.add_types_from_c(c_decl.clone())
+                }
+                let trec = db.TypeMapRec {
+                    type_id: (st.slots[idx].fmap.types.len() + 1u64).to_u32(),
+                    kind: opt_u64(to, "kind", 7u64).to_u8(),
+                    size: opt_u64(to, "size", 0u64).to_u32(),
+                    align: opt_u64(to, "align", 4u64).to_u32(),
+                    name: if tname.len() > 0u64 { tname } else { "type_${i}" },
+                    c_decl,
+                    blood_decl: b_decl,
+                    module: opt_str(to, "module", "types"),
+                    notes: opt_str(to, "notes", ""),
+                }
+                let _ = try st.slots[idx].fmap.put_type(trec)
+                types_ok += 1u64
+            }
+        }
+    }
+
+    if args.get_view("modules") is .Some(marr) {
+        for i in 0u64..marr.len() {
+            if marr.at_view(i) is .Some(mv) {
+                let mo = std.json.Value.parse(mv.encode()) catch { _ => continue }
+                let mname = opt_str(mo, "name", "")
+                if mname.len() == 0u64 { continue }
+                let mrec = db.ModuleRec {
+                    mod_id: st.slots[idx].fmap.modules.len().to_u32(),
+                    lang: db.parse_flxm_lang(opt_str(mo, "lang", "c")),
+                    status: db.parse_flxm_status(opt_str(mo, "status", "mapped")),
+                    name: mname,
+                    path: opt_str(mo, "path", ""),
+                    header: opt_str(mo, "header", ""),
+                    footer: opt_str(mo, "footer", ""),
+                    notes: opt_str(mo, "notes", ""),
+                }
+                let _ = try st.slots[idx].fmap.put_module(mrec)
+                mods_ok += 1u64
+            }
+        }
+    }
+
+    if args.get_view("syms") is .Some(sarr) {
+        for i in 0u64..sarr.len() {
+            if sarr.at_view(i) is .Some(sv) {
+                let so = std.json.Value.parse(sv.encode()) catch { _ => continue }
+                match apply_one_sym_remap(mut st.slots[idx], so) {
+                    .Ok(_) => { syms_ok += 1u64 }
+                    .Err(e) => { errs.push("sym[${i}]: ${e}") }
+                }
+            }
+        }
+    }
+
+    if args.get_view("funcs") is .Some(farr) {
+        for i in 0u64..farr.len() {
+            if farr.at_view(i) is .Some(fv) {
+                let fo = std.json.Value.parse(fv.encode()) catch { _ => continue }
+                match apply_one_func_remap(mut st.slots[idx], fo) {
+                    .Ok(_) => { funcs_ok += 1u64 }
+                    .Err(e) => { errs.push("func[${i}]: ${e}") }
+                }
+            }
+        }
+    }
+
+    if opt_bool(args, "compact", false) && st.slots[idx].fmap.path.len() > 0u64 {
+        let _ = try st.slots[idx].fmap.save_snapshot_timed()
+    }
+    let elapsed_us = (std.sys.Clock.now() - t0) / 1000u64
+    let fs = st.slots[idx].fmap.stats()
+
+    w.begin_object()
+    w.field_bool("ok", errs.len() == 0u64)
+    w.field_u64("funcs_remapped", funcs_ok)
+    w.field_u64("syms_remapped", syms_ok)
+    w.field_u64("types_added", types_ok)
+    w.field_u64("modules_updated", mods_ok)
+    w.field_u64("elapsed_us", elapsed_us)
+    w.field_u64("mapped_total", fs.mapped + fs.verified)
+    w.field_u64("func_total", fs.func_count)
+    let pct = if fs.func_count > 0u64 { ((fs.mapped + fs.verified) * 100u64) / fs.func_count } else { 0u64 }
+    w.field_u64("coverage_pct", pct)
+    if errs.len() > 0u64 {
+        w.key("errors")
+        w.begin_array()
+        for e in errs { w.str(e) }
+        w.end_array()
+    }
+    w.end_object()
+    .Ok(())
+}
+
+pub fn tool_edit_function_bounds(mut st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> {
+    let idx = st.resolve_idx_from_args(args)?
+    let action = opt_str(args, "action", "")
+    let raw_va = match args.get_view("va") {
+        .Some(v) => std.json.Value.parse(v.encode()) catch { _ => return .Err("invalid va") }
+        .None => return .Err("missing 'va'")
+    }
+    let .Some(va) = resolve_slot_va(st.slots[idx], raw_va) else { return .Err("unresolved va") }
+
+    w.begin_object()
+    if action == "create" {
+        match st.slots[idx].sess.create_func(va) {
+            .Some(fid) => {
+                sync_session_and_flxm(mut st.slots[idx])
+                w.field_bool("ok", true)
+                w.field_u64("func_id", fid.to_u64())
+                w.field_str("va", format_hex_va(va))
+            }
+            .None => { return .Err("failed to create function") }
+        }
+    } else if action == "split" {
+        match st.slots[idx].sess.split_func(va) {
+            .Some(fid) => {
+                sync_session_and_flxm(mut st.slots[idx])
+                w.field_bool("ok", true)
+                w.field_u64("new_func_id", fid.to_u64())
+                w.field_str("split_va", format_hex_va(va))
+            }
+            .None => { return .Err("failed to split function") }
+        }
+    } else if action == "merge" {
+        let raw_end = match args.get_view("end_va") {
+            .Some(v) => std.json.Value.parse(v.encode()) catch { _ => return .Err("invalid end_va") }
+            .None => return .Err("missing 'end_va' (second function VA to absorb)")
+        }
+        let .Some(eva) = resolve_slot_va(st.slots[idx], raw_end) else { return .Err("unresolved end_va") }
+        let ok = st.slots[idx].sess.merge_func(va, eva)
+        w.field_bool("ok", ok)
+    } else if action == "set_end" {
+        let fid = st.slots[idx].sess.find_func_containing(va)
+        if fid == core.NONE { return .Err("no function at va") }
+        let eva = opt_u64(args, "end_va", 0u64)
+        let ok = st.slots[idx].sess.set_func_end(fid, eva)
+        w.field_bool("ok", ok)
+    } else if action == "delete" {
+        let ok = st.slots[idx].sess.delete_func(va)
+        w.field_bool("ok", ok)
+    } else if action == "toggle_noreturn" {
+        let fid = st.slots[idx].sess.find_func_containing(va)
+        if fid == core.NONE { return .Err("no function at va") }
+        let nr = st.slots[idx].sess.toggle_noreturn(fid)
+        w.field_bool("ok", true)
+        w.field_bool("noreturn", nr)
+    } else {
+        return .Err("unknown action '${action}'")
+    }
+    w.end_object()
+    .Ok(())
+}
+
+pub fn tool_types(mut st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> needs { std.sys.Fs } {
+    let idx = st.resolve_idx_from_args(args)?
+    let action = opt_str(args, "action", "list")
+
+    if action == "list" {
+        let filter = opt_str(args, "name", "")
+        let ts = st.slots[idx].sess.types
+        w.begin_object()
+        w.field_u64("total_entries", ts.entries.len())
+        w.key("structs")
+        w.begin_array()
+        for sd in ts.structs {
+            if filter.len() > 0u64 && !contains_ci(sd.name, filter) { continue }
+            w.begin_object()
+            w.field_str("name", sd.name)
+            w.field_bool("is_union", sd.is_union)
+            w.field_u64("size", sd.size.to_u64())
+            w.field_u64("align", sd.align.to_u64())
+            w.key("fields")
+            w.begin_array()
+            for fl in sd.fields {
+                w.begin_object()
+                w.field_u64("offset", fl.offset.to_u64())
+                w.field_str("name", fl.name)
+                w.field_str("type", ts.format_type(fl.type_id))
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+        }
+        w.end_array()
+        w.key("enums")
+        w.begin_array()
+        for ed in ts.enums {
+            if filter.len() > 0u64 && !contains_ci(ed.name, filter) { continue }
+            w.begin_object()
+            w.field_str("name", ed.name)
+            w.field_u64("size", ed.size.to_u64())
+            w.key("members")
+            w.begin_array()
+            for m in ed.members {
+                w.begin_object()
+                w.field_str("name", m.name)
+                w.field_i64("value", m.value)
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+        }
+        w.end_array()
+        w.key("protos")
+        w.begin_array()
+        for i in 0u64..ts.protos.len() {
+            let p = ts.protos[i]
+            if filter.len() > 0u64 && !contains_ci(p.name, filter) { continue }
+            w.str(ts.format_proto(i.to_u32()))
+        }
+        w.end_array()
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "add_c" || action == "define" {
+        let cs_a = opt_str(args, "c_src", "")
+        let c_src = if cs_a.len() > 0u64 { cs_a } else { opt_str(args, "c_decl", "") }
+        if c_src.len() == 0u64 { return .Err("missing 'c_src' (or 'c_decl')") }
+        let n = st.slots[idx].sess.add_types_from_c(c_src.clone())?
+        let tname = opt_str(args, "name", "custom_types_${st.slots[idx].fmap.types.len()}")
+        let b_decl = opt_str(args, "blood_decl", "")
+        let _ = try st.slots[idx].fmap.put_type(db.TypeMapRec {
+            type_id: (st.slots[idx].fmap.types.len() + 1u64).to_u32(),
+            kind: types.TY_STRUCT, size: 0u32, align: 4u32,
+            name: tname, c_decl: c_src, blood_decl: b_decl, module: "types", notes: "",
+        })
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_u64("decls_parsed", n.to_u64())
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "add_struct_field" {
+        let sname = opt_str(args, "name", "")
+        let fname = opt_str(args, "field_name", "")
+        let ftype_s = opt_str(args, "field_type", "uint64_t")
+        let off = opt_u64(args, "offset", 0u64).to_u32()
+        let tid = st.slots[idx].sess.types.find_by_name(ftype_s) ?? types.TID_U64
+        let ok = st.slots[idx].sess.types.add_struct_field(sname, types.StructField {
+            offset: off, name: fname, type_id: tid, comment: "",
+        })
+        w.begin_object()
+        w.field_bool("ok", ok)
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "add_enum_member" {
+        let ename = opt_str(args, "name", "")
+        let mname = opt_str(args, "field_name", "")
+        let val = opt_i64(args, "value", 0i64)
+        let ok = st.slots[idx].sess.types.add_enum_member(ename, types.EnumMember {
+            name: mname, value: val, comment: "",
+        })
+        w.begin_object()
+        w.field_bool("ok", ok)
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "remove" {
+        let tname = opt_str(args, "name", "")
+        let ok = st.slots[idx].sess.types.remove_type_by_name(tname.clone())
+        let _ = try st.slots[idx].fmap.delete_type(tname)
+        w.begin_object()
+        w.field_bool("ok", ok)
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "set_proto" {
+        let .Some(fid) = resolve_slot_func_id(st.slots[idx], args) else {
+            return .Err("missing or unresolved 'target'")
+        }
+        let c_src = opt_str(args, "c_src", "")
+        if c_src.len() == 0u64 { return .Err("missing 'c_src' prototype") }
+        st.slots[idx].sess.set_func_proto(fid, c_src.clone())?
+        let va = st.slots[idx].sess.funcs[fid.to_u64()].entry_va
+        if st.slots[idx].fmap.get_func_by_va(va) is .Some(prev) {
+            let rec = db.FuncMapRec.clone_rec(prev)
+            rec.proto = c_src.clone()
+            let _ = try st.slots[idx].fmap.put_func(rec)
+        }
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("va", format_hex_va(va))
+        w.field_str("proto", c_src)
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "get_stack_frame" {
+        let .Some(fid) = resolve_slot_func_id(st.slots[idx], args) else { return .Err("unresolved target") }
+        w.begin_object()
+        if st.slots[idx].sess.types.get_stack_frame(fid) is .Some(fr) {
+            w.field_bool("found", true)
+            w.field_u64("frame_size", fr.frame_size.to_u64())
+            w.key("vars")
+            w.begin_array()
+            for v in fr.vars {
+                w.begin_object()
+                w.field_i64("offset_from_fp", v.offset_from_fp.to_i64())
+                w.field_u64("size", v.size.to_u64())
+                w.field_str("name", v.name)
+                w.field_str("type", st.slots[idx].sess.types.format_type(v.type_id))
+                w.field_bool("is_arg", v.is_arg)
+                w.end_object()
+            }
+            w.end_array()
+        } else {
+            w.field_bool("found", false)
+        }
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "set_stack_frame" {
+        let .Some(fid) = resolve_slot_func_id(st.slots[idx], args) else { return .Err("unresolved target") }
+        let fsz = opt_u64(args, "frame_size", 0u64).to_u32()
+        let vars: Vec<types.FrameVar> = []
+        if args.get_view("vars") is .Some(varr) {
+            for i in 0u64..varr.len() {
+                if varr.at_view(i) is .Some(vv) {
+                    let vo = std.json.Value.parse(vv.encode()) catch { _ => continue }
+                    let tn = opt_str(vo, "type", "uint64_t")
+                    let tid = st.slots[idx].sess.types.find_by_name(tn) ?? types.TID_U64
+                    vars.push(types.FrameVar {
+                        offset_from_fp: opt_i64(vo, "offset_from_fp", 0i64).to_i32(),
+                        size: opt_u64(vo, "size", 8u64).to_u32(),
+                        name: opt_str(vo, "name", "var_${i}"),
+                        type_id: tid,
+                        is_arg: opt_bool(vo, "is_arg", false),
+                        comment: opt_str(vo, "comment", ""),
+                    })
+                }
+            }
+        }
+        st.slots[idx].sess.types.set_stack_frame(types.StackFrame { func_id: fid, frame_size: fsz, vars: move vars })
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "seed_lib" {
+        let pack = opt_str(args, "pack", "posix")
+        types.seed_builtin_libs(mut st.slots[idx].sess.types, pack)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("pack", pack)
+        w.field_u64("total_types", st.slots[idx].sess.types.len())
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "field_at" {
+        let sname = opt_str(args, "name", "")
+        let off = opt_u64(args, "offset", 0u64).to_u32()
+        w.begin_object()
+        if st.slots[idx].sess.types.find_by_name(sname) is .Some(tid) {
+            if st.slots[idx].sess.types.field_at_offset(tid, off) is .Some(fl) {
+                w.field_bool("found", true)
+                w.field_str("name", fl.name)
+                w.field_u64("offset", fl.offset.to_u64())
+                w.field_str("type", st.slots[idx].sess.types.format_type(fl.type_id))
+                w.end_object()
+                return .Ok(())
+            }
+        }
+        w.field_bool("found", false)
+        w.end_object()
+        return .Ok(())
+    }
+
+    .Err("unknown flex_types action '${action}'")
+}
+
+pub fn tool_comment(mut st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> needs { std.sys.Fs } {
+    let idx = st.resolve_idx_from_args(args)?
+    let action = opt_str(args, "action", "list")
+
+    if action == "set" {
+        let raw_v = match args.get_view("va") {
+            .Some(v) => std.json.Value.parse(v.encode()) catch { _ => return .Err("invalid va") }
+            .None => return .Err("missing 'va'")
+        }
+        let .Some(va) = resolve_slot_va(st.slots[idx], raw_v) else { return .Err("unresolved va") }
+        let kind = parse_cmt_kind(opt_str(args, "kind", "regular"))
+        let text = opt_str(args, "text", "")
+        st.slots[idx].sess.set_comment(va, kind, text.clone())
+        let _ = try st.slots[idx].fmap.put_comment(db.CommentRow { va, kind, text: text.clone() })
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("va", format_hex_va(va))
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "add_bookmark" {
+        let raw_v = match args.get_view("va") {
+            .Some(v) => std.json.Value.parse(v.encode()) catch { _ => return .Err("invalid va") }
+            .None => return .Err("missing 'va'")
+        }
+        let .Some(va) = resolve_slot_va(st.slots[idx], raw_v) else { return .Err("unresolved va") }
+        let slot = opt_u64(args, "slot", 0u64).to_u8()
+        let label = opt_str(args, "text", "bm")
+        st.slots[idx].sess.add_bookmark(va, slot, label.clone())
+        let bid = st.slots[idx].sess.bookmarks.len().to_i64()
+        let _ = try st.slots[idx].fmap.put_bookmark(db.BookmarkRow { id: bid, va, slot, label, created_ns: 0u64 })
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("va", format_hex_va(va))
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "list_bookmarks" {
+        w.begin_object()
+        w.key("bookmarks")
+        w.begin_array()
+        for bm in st.slots[idx].sess.bookmarks {
+            w.begin_object()
+            w.field_i64("id", bm.id)
+            w.field_str("va", format_hex_va(bm.va))
+            w.field_u64("slot", bm.slot.to_u64())
+            w.field_str("label", bm.label)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return .Ok(())
+    }
+
+    // list comments
+    w.begin_object()
+    w.key("comments")
+    w.begin_array()
+    st.slots[idx].sess.comments.for_each({ va, txt =>
+        w.begin_object()
+        w.field_str("va", format_hex_va(va))
+        w.field_str("kind", "regular")
+        w.field_str("text", txt)
+        w.end_object()
+    })
+    st.slots[idx].sess.repeatable_cmts.for_each({ va, txt =>
+        w.begin_object()
+        w.field_str("va", format_hex_va(va))
+        w.field_str("kind", "repeatable")
+        w.field_str("text", txt)
+        w.end_object()
+    })
+    st.slots[idx].sess.decompiler_cmts.for_each({ va, txt =>
+        w.begin_object()
+        w.field_str("va", format_hex_va(va))
+        w.field_str("kind", "decompiler")
+        w.field_str("text", txt)
+        w.end_object()
+    })
+    w.end_array()
+    w.end_object()
+    .Ok(())
+}
+
+pub fn write_wave_plan_json(sl: McpSessionSlot, next_limit: u64, mut w: std.json.Writer) needs { std.sys.Fs } {
+    let s = sl.sess
+    let fs = sl.fmap.stats()
+    let max_wave: u32 = 0u32
+    for f in s.funcs {
+        if f.wave > max_wave { max_wave = f.wave }
+    }
+    let nw = if s.funcs.len() == 0u64 { 0u64 } else { max_wave.to_u64() + 1u64 }
+    let wave_tot: Vec<u32> = Vec.with_capacity(nw)
+    let wave_done: Vec<u32> = Vec.with_capacity(nw)
+    for _ in 0u64..nw { wave_tot.push(0u32); wave_done.push(0u32) }
+
+    let unmapped_ids: Vec<u32> = []
+    for fi in 0u64..s.funcs.len() {
+        let f = s.funcs[fi]
+        if (f.flags & 0x8000u16) != 0u16 { continue }
+        let wi = f.wave.to_u64()
+        if wi < nw { wave_tot[wi] += 1u32 }
+        let is_done = false
+        if sl.fmap.get_func_by_va(f.entry_va) is .Some(fm) {
+            if fm.status >= db.STATUS_MAPPED { is_done = true }
+        }
+        if is_done {
+            if wi < nw { wave_done[wi] += 1u32 }
+        } else {
+            unmapped_ids.push(f.id)
+        }
+    }
+    if unmapped_ids.len() > 1u64 {
+        std.slice.sort_by(mut unmapped_ids.items.slice_mut(0u64, unmapped_ids.len())) { a, b =>
+            let fa = s.funcs[a.to_u64()]
+            let fb = s.funcs[b.to_u64()]
+            match fa.wave.cmp(fb.wave) {
+                .Equal => fa.entry_va.cmp(fb.entry_va)
+                o => o
+            }
+        }
+    }
+
+    w.begin_object()
+    w.field_u64("total_funcs", fs.func_count)
+    w.field_u64("mapped_or_verified", fs.mapped + fs.verified)
+    w.field_u64("remaining_unmapped", unmapped_ids.len())
+    let pct = if fs.func_count > 0u64 { ((fs.mapped + fs.verified) * 100u64) / fs.func_count } else { 0u64 }
+    w.field_u64("coverage_pct", pct)
+    w.key("waves")
+    w.begin_array()
+    for wi in 0u64..nw {
+        if wave_tot[wi] == 0u32 { continue }
+        w.begin_object()
+        w.field_u64("wave", wi)
+        w.field_u64("total", wave_tot[wi].to_u64())
+        w.field_u64("done", wave_done[wi].to_u64())
+        w.end_object()
+    }
+    w.end_array()
+    w.key("next_queue")
+    w.begin_array()
+    let take = if unmapped_ids.len() < next_limit { unmapped_ids.len() } else { next_limit }
+    for i in 0u64..take {
+        let f = s.funcs[unmapped_ids[i].to_u64()]
+        w.begin_object()
+        w.field_str("va", format_hex_va(f.entry_va))
+        w.field_str("name", s.display_name_at(f.entry_va))
+        w.field_u64("wave", f.wave.to_u64())
+        w.field_u64("scc_id", f.scc_id.to_u64())
+        w.field_u64("size", f.size.to_u64())
+        w.field_u64("insns", f.insns.to_u64())
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn tool_wave_plan(st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> needs { std.sys.Fs } {
+    let idx = st.resolve_idx_from_args(args)?
+    let next_limit = opt_u64(args, "next_limit", 20u64)
+    write_wave_plan_json(st.slots[idx], next_limit, mut w)
+    .Ok(())
+}
+
+pub fn tool_db(mut st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs } {
+    let idx = st.resolve_idx_from_args(args)?
+    let action = opt_str(args, "action", "stats")
+    let path = opt_str(args, "path", "")
+
+    if action == "stats" {
+        let ds = st.slots[idx].fmap.stats()
+        w.begin_object()
+        w.field_str("flxm_path", ds.path)
+        w.field_str("flx_path", st.slots[idx].sess.flx_path)
+        w.field_u64("func_count", ds.func_count)
+        w.field_u64("unmapped", ds.unmapped)
+        w.field_u64("in_progress", ds.in_progress)
+        w.field_u64("analyzed", ds.analyzed)
+        w.field_u64("mapped", ds.mapped)
+        w.field_u64("verified", ds.verified)
+        w.field_u64("sym_count", ds.sym_count)
+        w.field_u64("var_count", ds.var_count)
+        w.field_u64("type_count", ds.type_count)
+        w.field_u64("module_count", ds.module_count)
+        w.field_u64("comment_count", ds.comment_count)
+        w.field_u64("patch_count", ds.patch_count)
+        w.field_u64("wal_ops", ds.wal_ops.to_u64())
+        w.field_u64("seq_no", ds.seq_no.to_u64())
+        w.field_u64("snapshot_bytes", ds.snapshot_bytes)
+        w.field_u64("wal_bytes", ds.wal_bytes)
+        w.field_u64("last_save_us", ds.last_save_us)
+        w.field_u64("last_load_us", ds.last_load_us)
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "attach" || action == "save" || action == "compact" {
+        if path.len() > 0u64 {
+            st.slots[idx].fmap.path = path.clone()
+        }
+        if st.slots[idx].fmap.path.len() == 0u64 {
+            return .Err("provide 'path' for .flxm database")
+        }
+        let us = st.slots[idx].fmap.save_snapshot_timed() catch { _ => return .Err("failed to save .flxm snapshot") }
+        let ds = st.slots[idx].fmap.stats()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("path", ds.path)
+        w.field_u64("save_us", us)
+        w.field_u64("snapshot_bytes", ds.snapshot_bytes)
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "load" {
+        if path.len() == 0u64 { return .Err("missing 'path' for .flxm load") }
+        let loaded = db.FlexMapDb.open_or_load(path) catch { _ => return .Err("failed to load .flxm DB") }
+        let load_us = loaded.last_load_us
+        st.slots[idx].fmap = move loaded
+        sync_session_and_flxm(mut st.slots[idx])
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_u64("load_us", load_us)
+        w.field_u64("funcs", st.slots[idx].fmap.funcs.len())
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "save_flx" {
+        let p = if path.len() > 0u64 { path } else { st.slots[idx].sess.flx_path.clone() }
+        if p.len() == 0u64 { return .Err("missing 'path' for .flx save") }
+        st.slots[idx].sess.save_flx(p.clone()) catch { _ => return .Err("failed to save .flx SQLite DB") }
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("path", p)
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "load_flx" {
+        if path.len() == 0u64 { return .Err("missing 'path' for .flx load") }
+        st.slots[idx].sess.load_flx(path.clone()) catch { _ => return .Err("failed to load .flx SQLite DB") }
+        sync_session_and_flxm(mut st.slots[idx])
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("path", path)
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "snapshot_save" {
+        let label = opt_str(args, "label", "snap")
+        let sid = st.slots[idx].sess.save_db_snapshot(label, std.sys.Clock.now())?
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_i64("snapshot_id", sid)
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "snapshot_list" {
+        let rows = st.slots[idx].sess.list_db_snapshots()
+        w.begin_object()
+        w.key("snapshots")
+        w.begin_array()
+        for r in rows {
+            w.begin_object()
+            w.field_i64("id", r.id)
+            w.field_str("label", r.label)
+            w.field_i64("undo_seq", r.undo_seq)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "snapshot_restore" {
+        let sid = opt_i64(args, "snapshot_id", 0i64)
+        let ok = st.slots[idx].sess.restore_db_snapshot(sid)
+        w.begin_object()
+        w.field_bool("ok", ok)
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "export_symbols_tsv" {
+        if path.len() == 0u64 { return .Err("missing 'path' for TSV export") }
+        let out = std.bytes.Bytes.with_capacity(4096u64)
+        for f in st.slots[idx].sess.funcs {
+            core.push_hex_0x(mut out, f.entry_va)
+            out.push_byte(9u8)
+            out.push_str(st.slots[idx].sess.display_name_at(f.entry_va))
+            out.push_byte(10u8)
+        }
+        st.slots[idx].sess.user_names.for_each({ va, nm =>
+            if st.slots[idx].sess.va_to_func.get_or_none(va) == core.NONE {
+                core.push_hex_0x(mut out, va)
+                out.push_byte(9u8)
+                out.push_str(nm)
+                out.push_byte(10u8)
+            }
+        })
+        std.sys.Fs.write_atomic(path, out.view_of()) catch { _ => return .Err("failed to write TSV") }
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("path", path)
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "import_symbols_tsv" {
+        if path.len() == 0u64 { return .Err("missing 'path' for TSV import") }
+        let txt = std.sys.Fs.read_text(path) catch { _ => return .Err("failed to read TSV") }
+        let applied: u64 = 0u64
+        for line in txt.lines() {
+            let trimmed = line.trim()
+            if trimmed.len() == 0u64 || trimmed.starts_with("#") { continue }
+            let parts = trimmed.split("\t")
+            if parts.len() >= 2u64 {
+                if parse_u64_str(parts[0u64]) is .Some(va) {
+                    let nm = parts[1u64].trim()
+                    if nm.len() > 0u64 {
+                        st.slots[idx].sess.rename_at(va, nm.clone())
+                        applied += 1u64
+                    }
+                }
+            }
+        }
+        sync_session_and_flxm(mut st.slots[idx])
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_u64("imported", applied)
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "undo" {
+        let ok = st.slots[idx].sess.undo()
+        w.begin_object()
+        w.field_bool("ok", ok)
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "redo" {
+        let ok = st.slots[idx].sess.redo()
+        w.begin_object()
+        w.field_bool("ok", ok)
+        w.end_object()
+        return .Ok(())
+    }
+
+    .Err("unknown flex_db action '${action}'")
+}
+
+// ---- Group 5: Code Emission, Fear Mode & Compiler/Differential Verification Oracle ----
+
+pub fn tool_emit_project(mut st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> needs { std.sys.Fs } {
+    let idx = st.resolve_idx_from_args(args)?
+    let out_dir = opt_str(args, "out_dir", "")
+    let lang = opt_str(args, "lang", "c")
+    let single_file = opt_bool(args, "single_file", true)
+    let proj_name = opt_str(args, "project_name", "reconstructed")
+    if out_dir.len() == 0u64 { return .Err("missing 'out_dir'") }
+
+    if lang == "raw_c" {
+        let cnt = st.slots[idx].sess.export_all_c(out_dir.clone()) catch { e => return .Err(e.message) }
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("lang", "raw_c")
+        w.field_str("out_path", out_dir)
+        w.field_u64("functions_emitted", cnt)
+        w.end_object()
+        return .Ok(())
+    }
+
+    let rep = if lang == "blood" {
+        st.slots[idx].fmap.emit_blood_project(out_dir, proj_name) catch { _ => return .Err("failed to emit Blood project") }
+    } else {
+        st.slots[idx].fmap.emit_c_project(out_dir, single_file, proj_name) catch { _ => return .Err("failed to emit C project") }
+    }
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("lang", rep.lang)
+    w.field_str("out_dir", rep.out_dir)
+    w.field_u64("mapped_funcs", rep.mapped_funcs)
+    w.field_u64("stub_funcs", rep.stub_funcs)
+    w.field_u64("types_emitted", rep.types_emitted)
+    w.field_u64("syms_emitted", rep.syms_emitted)
+    w.key("files")
+    w.begin_array()
+    for f in rep.files_written { w.str(f) }
+    w.end_array()
+    w.end_object()
+    .Ok(())
+}
+
+fn find_blood_executable() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let cand = "${home}/.blood/bin/blood"
+        if (try std.sys.Fs.exists(cand)) is .Ok(true) {
+            return cand
+        }
+    }
+    "blood"
+}
+
+pub fn tool_fear_workspace(mut st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let idx = st.resolve_idx_from_args(args)?
+    let action = opt_str(args, "action", "list_modules")
+    let out_dir = opt_str(args, "out_dir", "")
+
+    if action == "export" {
+        if out_dir.len() == 0u64 { return .Err("missing 'out_dir' for Fear export") }
+        let nmods = st.slots[idx].sess.export_fear_workspace(out_dir.clone()) catch { e => return .Err(e.message) }
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("workspace_dir", out_dir)
+        w.field_u64("modules", nmods)
+        w.end_object()
+        return .Ok(())
+    }
+
+    if out_dir.len() > 0u64 {
+        st.slots[idx].sess.fear.workspace_dir = out_dir.clone()
+    }
+
+    if action == "list_modules" {
+        w.begin_object()
+        w.field_str("workspace_dir", st.slots[idx].sess.fear.workspace_dir)
+        w.key("modules")
+        w.begin_array()
+        for m in st.slots[idx].sess.fear.modules {
+            w.begin_object()
+            w.field_u64("mod_id", m.mod_id.to_u64())
+            w.field_str("filename", m.filename)
+            w.field_u64("func_count", m.func_ids.len())
+            w.field_u64("source_bytes", m.source.len())
+            w.field_bool("dirty", m.dirty)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "read_module" {
+        let mid = opt_u64(args, "mod_id", 0u64)
+        if mid >= st.slots[idx].sess.fear.modules.len() { return .Err("mod_id out of range") }
+        let m = st.slots[idx].sess.fear.modules[mid]
+        w.begin_object()
+        w.field_u64("mod_id", m.mod_id.to_u64())
+        w.field_str("filename", m.filename)
+        w.field_str("source", m.source)
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "write_module" {
+        let mid = opt_u64(args, "mod_id", 0u64).to_u32()
+        let src = opt_str(args, "source", "")
+        st.slots[idx].sess.fear.add_or_update_module(mid, src)
+        let _ = try st.slots[idx].sess.fear.flush_dirty_modules()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_u64("mod_id", mid.to_u64())
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "check" || action == "test" || action == "build" {
+        let wdir = st.slots[idx].sess.fear.workspace_dir.clone()
+        if wdir.len() == 0u64 { return .Err("Fear workspace_dir not set — pass out_dir or run action='export' first") }
+        let _ = try st.slots[idx].sess.fear.write_workspace_files()
+        let blood_bin = find_blood_executable()
+        let cmd = std.sys.command(blood_bin)
+        cmd.args.push(action.clone())
+        if action == "build" {
+            let obin = opt_str(args, "out_bin", "${wdir}/fear_bin")
+            cmd.args.push("-o")
+            cmd.args.push(obin)
+        }
+        cmd.cwd = wdir
+        let bo = std.sys.run_bytes(cmd, 262144u64) catch { _ => return .Err("failed to spawn blood ${action}") }
+        let out_s = std.text.from_utf8_slice(bo.stdout.view_of()) ?? ""
+        let err_s = std.text.from_utf8_slice(bo.stderr.view_of()) ?? ""
+        let combined = "${out_s}\n${err_s}"
+        let diags = session.parse_compiler_diags(combined)
+        let ok = bo.status is .Code { code: 0u8 }
+        w.begin_object()
+        w.field_bool("ok", ok)
+        w.field_str("action", action)
+        w.field_str("output", combined.trim())
+        w.key("diagnostics")
+        w.begin_array()
+        for d in diags {
+            w.begin_object()
+            w.field_str("file", d.file)
+            w.field_u64("line", d.line.to_u64())
+            w.field_u64("col", d.col.to_u64())
+            w.field_str("message", d.message)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return .Ok(())
+    }
+
+    .Err("unknown flex_fear_workspace action '${action}'")
+}
+
+struct RunResult {
+    ok: bool,
+    exit_code: i64,
+    stdout: str,
+    stderr: str,
+    elapsed_ms: u64,
+    err_msg: str,
+}
+
+fn run_binary_with_stdin(
+    bin_path: str,
+    run_args: [str],
+    stdin_text: str,
+    timeout_ms: u64,
+) -> RunResult needs { std.sys.Clock, std.sys.Process } {
+    let cmd = std.sys.command(bin_path)
+    for a in run_args { cmd.args.push(a.clone()) }
+    cmd.timeout_ns = timeout_ms * 1_000_000u64
+    let t0 = std.sys.Clock.now()
+    if stdin_text.len() == 0u64 {
+        match (try std.sys.run_bytes(cmd, 262144u64)) {
+            .Ok(bo) => {
+                let code: i64 = match bo.status {
+                    .Code { code } => code.to_i64()
+                    .Signal { number } => 0i64 - number.to_i64()
+                    .Unknown => -1i64
+                }
+                let dt = (std.sys.Clock.now() - t0) / 1_000_000u64
+                RunResult {
+                    ok: true,
+                    exit_code: code,
+                    stdout: std.text.from_utf8_slice(bo.stdout.view_of()) ?? "",
+                    stderr: std.text.from_utf8_slice(bo.stderr.view_of()) ?? "",
+                    elapsed_ms: dt,
+                    err_msg: "",
+                }
+            }
+            .Err(_) => RunResult { ok: false, exit_code: -1i64, stdout: "", stderr: "", elapsed_ms: 0u64, err_msg: "failed to execute ${bin_path}" }
+        }
+    } else {
+        match (try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())) {
+            .Ok(child) => {
+                let _ = try child.write_all(std.bytes.of_str(stdin_text).view_of())
+                child.close_stdin()
+                match (try child.close()) {
+                    .Ok(out) => {
+                        let code: i64 = match out.status {
+                            .Code { code } => code.to_i64()
+                            .Signal { number } => 0i64 - number.to_i64()
+                            .Unknown => -1i64
+                        }
+                        let dt = (std.sys.Clock.now() - t0) / 1_000_000u64
+                        RunResult { ok: true, exit_code: code, stdout: out.stdout, stderr: out.stderr, elapsed_ms: dt, err_msg: "" }
+                    }
+                    .Err(_) => RunResult { ok: false, exit_code: -1i64, stdout: "", stderr: "", elapsed_ms: 0u64, err_msg: "execution timed out or failed" }
+                }
+            }
+            .Err(_) => RunResult { ok: false, exit_code: -1i64, stdout: "", stderr: "", elapsed_ms: 0u64, err_msg: "failed to spawn ${bin_path}" }
+        }
+    }
+}
+
+pub fn tool_verify_code(st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let lang = opt_str(args, "lang", "c")
+    let src_path = opt_str(args, "source_path", "")
+    if src_path.len() == 0u64 { return .Err("missing 'source_path'") }
+    let out_bin = opt_str(args, "out_bin", "")
+    let run_diff = opt_bool(args, "run_diff", false)
+    let stdin_text = opt_str(args, "stdin_text", "")
+    let timeout_ms = opt_u64(args, "timeout_ms", 5000u64)
+
+    let extra_flags: Vec<str> = []
+    if args.get_view("extra_flags") is .Some(ef) {
+        for i in 0u64..ef.len() {
+            if ef.at_view(i) is .Some(v) {
+                if v.as_str() is .Some(s) { extra_flags.push(s) }
+            }
+        }
+    }
+    let run_args: Vec<str> = []
+    if args.get_view("run_args") is .Some(ra) {
+        for i in 0u64..ra.len() {
+            if ra.at_view(i) is .Some(v) {
+                if v.as_str() is .Some(s) { run_args.push(s) }
+            }
+        }
+    }
+
+    let t0 = std.sys.Clock.now()
+    let compiled_bin = ""
+    let compile_ok = false
+    let compile_out = ""
+
+    if lang == "c" {
+        let bin = if out_bin.len() > 0u64 { out_bin.clone() } else { "${src_path}.out" }
+        let cmd = std.sys.command("cc")
+        cmd.args.push("-O2")
+        cmd.args.push("-Wall")
+        cmd.args.push("-Wextra")
+        for fl in extra_flags { cmd.args.push(fl.clone()) }
+        // Support directory with multiple .c files OR single .c file
+        let is_dir = match (try std.sys.Fs.stat(src_path)) {
+            .Ok(si) => si.kind is .Dir
+            .Err(_) => false
+        }
+        if is_dir {
+            bin = if out_bin.len() > 0u64 { out_bin.clone() } else { "${src_path}/reconstructed_bin" }
+            let entries = std.sys.Fs.list(src_path) catch { _ => return .Err("failed to list C source dir: ${src_path}") }
+            for ent in entries {
+                if ent.name.ends_with(".c") {
+                    cmd.args.push("${src_path}/${ent.name}")
+                }
+            }
+        } else {
+            cmd.args.push(src_path.clone())
+        }
+        cmd.args.push("-o")
+        cmd.args.push(bin.clone())
+        let bo = std.sys.run_bytes(cmd, 262144u64) catch { _ => return .Err("failed to run C compiler `cc`") }
+        compile_ok = bo.status is .Code { code: 0u8 }
+        let so = std.text.from_utf8_slice(bo.stdout.view_of()) ?? ""
+        let se = std.text.from_utf8_slice(bo.stderr.view_of()) ?? ""
+        compile_out = "${so}\n${se}".trim()
+        compiled_bin = bin
+    } else if lang == "blood" {
+        let blood_bin = find_blood_executable()
+        let bin = if out_bin.len() > 0u64 { out_bin.clone() } else { "${src_path}/reconstructed_blood_bin" }
+        let cmd = std.sys.command(blood_bin)
+        if run_diff || out_bin.len() > 0u64 {
+            cmd.args.push("build")
+            cmd.args.push("--release")
+            cmd.args.push("-o")
+            cmd.args.push(bin.clone())
+        } else {
+            cmd.args.push("check")
+        }
+        for fl in extra_flags { cmd.args.push(fl.clone()) }
+        cmd.cwd = src_path.clone()
+        let bo = std.sys.run_bytes(cmd, 262144u64) catch { _ => return .Err("failed to run `blood` compiler") }
+        compile_ok = bo.status is .Code { code: 0u8 }
+        let so = std.text.from_utf8_slice(bo.stdout.view_of()) ?? ""
+        let se = std.text.from_utf8_slice(bo.stderr.view_of()) ?? ""
+        compile_out = "${so}\n${se}".trim()
+        compiled_bin = bin
+    } else {
+        return .Err("unsupported lang '${lang}' (expected c|blood)")
+    }
+    let compile_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+
+    w.begin_object()
+    w.field_bool("compile_ok", compile_ok)
+    w.field_u64("compile_ms", compile_ms)
+    w.field_str("compiler_output", compile_out)
+    if compile_ok { w.field_str("binary_path", compiled_bin) }
+
+    let has_tests = args.get_view("tests") is .Some(_)
+    if (run_diff || has_tests) && compile_ok {
+        let idx = st.resolve_idx_from_args(args)?
+        let orig_path = st.slots[idx].sess.path.clone()
+        if has_tests {
+            if args.get_view("tests") is .Some(tarr) {
+                let all_passed = true
+                let passed_cnt: u64 = 0u64
+                w.key("tests")
+                w.begin_array()
+                for ti in 0u64..tarr.len() {
+                    if tarr.at_view(ti) is .Some(tv) {
+                        let to = std.json.Value.parse(tv.encode()) catch { _ => continue }
+                        let t_args: Vec<str> = []
+                        if to.get_view("args") is .Some(ta) {
+                            for ai in 0u64..ta.len() {
+                                if ta.at_view(ai) is .Some(av) {
+                                    if av.as_str() is .Some(s) { t_args.push(s) }
+                                }
+                            }
+                        }
+                        let t_in_a = opt_str(to, "stdin", "")
+                        let t_in = if t_in_a.len() > 0u64 { t_in_a } else { opt_str(to, "stdin_text", "") }
+                        let r_orig = run_binary_with_stdin(orig_path, t_args.view_of(), t_in, timeout_ms)
+                        let r_new = run_binary_with_stdin(compiled_bin, t_args.view_of(), t_in, timeout_ms)
+                        let eq_exit = r_orig.exit_code == r_new.exit_code
+                        let eq_out = r_orig.stdout == r_new.stdout
+                        let eq_err = r_orig.stderr == r_new.stderr
+                        let ok_case = r_orig.ok && r_new.ok && eq_exit && eq_out && eq_err
+                        if ok_case { passed_cnt += 1u64 } else { all_passed = false }
+                        w.begin_object()
+                        w.field_u64("case", ti)
+                        w.field_bool("exact_match", ok_case)
+                        w.field_bool("exit_code_match", eq_exit)
+                        w.field_bool("stdout_match", eq_out)
+                        w.field_bool("stderr_match", eq_err)
+                        if !ok_case {
+                            w.field_i64("orig_exit", r_orig.exit_code)
+                            w.field_i64("new_exit", r_new.exit_code)
+                            w.field_str("orig_stdout", r_orig.stdout)
+                            w.field_str("new_stdout", r_new.stdout)
+                            w.field_str("orig_stderr", r_orig.stderr)
+                            w.field_str("new_stderr", r_new.stderr)
+                        }
+                        w.end_object()
+                    }
+                }
+                w.end_array()
+                w.field_bool("all_passed", all_passed)
+                w.field_u64("passed", passed_cnt)
+                w.field_u64("total_tests", tarr.len())
+            }
+        } else {
+            let r_orig = run_binary_with_stdin(orig_path, run_args.view_of(), stdin_text, timeout_ms)
+            let r_new = run_binary_with_stdin(compiled_bin, run_args.view_of(), stdin_text, timeout_ms)
+            let eq_exit = r_orig.exit_code == r_new.exit_code
+            let eq_out = r_orig.stdout == r_new.stdout
+            let eq_err = r_orig.stderr == r_new.stderr
+            w.key("differential")
+            w.begin_object()
+            w.field_bool("exact_match", r_orig.ok && r_new.ok && eq_exit && eq_out && eq_err)
+            w.field_bool("exit_code_match", eq_exit)
+            w.field_bool("stdout_match", eq_out)
+            w.field_bool("stderr_match", eq_err)
+            w.key("original")
+            w.begin_object()
+            w.field_bool("ran", r_orig.ok)
+            w.field_i64("exit_code", r_orig.exit_code)
+            w.field_u64("elapsed_ms", r_orig.elapsed_ms)
+            w.field_str("stdout", r_orig.stdout)
+            w.field_str("stderr", r_orig.stderr)
+            w.end_object()
+            w.key("reconstructed")
+            w.begin_object()
+            w.field_bool("ran", r_new.ok)
+            w.field_i64("exit_code", r_new.exit_code)
+            w.field_u64("elapsed_ms", r_new.elapsed_ms)
+            w.field_str("stdout", r_new.stdout)
+            w.field_str("stderr", r_new.stderr)
+            w.end_object()
+            w.end_object()
+        }
+    }
+    w.end_object()
+    .Ok(())
+}

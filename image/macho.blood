@@ -688,10 +688,90 @@ pub fn load_macho(data: [u8]) -> Builder fails { LoadError } {
         macho_read_data_in_code(mut b, data, slice_off, doff, dsz, text_vmaddr)
     }
 
+    // Resolve __stubs / __auth_stubs thunks back to bound GOT/lazy-pointer import slots.
+    macho_resolve_stubs(mut b, data)
+
     // Automatically recover Objective-C classes, metaclasses, categories, and method IMP names.
     macho_load_objc_symbols(mut b, data)
 
     let _ = FAT_CIGAM_LE
     let _ = FAT_CIGAM_64_LE
     b
+}
+
+@overflow(wrap)
+fn macho_sext(val: u64, bits: u32) -> i64 {
+    let sh = 64u32 - bits
+    ((val << sh).cast_signed()) >> sh.to_i64()
+}
+
+@overflow(wrap)
+fn macho_resolve_stubs(mut b: Builder, data: [u8]) {
+    if b.t.imports.len() == 0u64 { return }
+    b.index_import_slots()
+    let is_arm64 = b.t.arch is .Aarch64
+    let is_x64 = b.t.arch is .X86_64
+    let nsec = b.t.sections.len()
+    for si in 0u64..nsec {
+        let sec = b.t.sections[si]
+        let sname = b.name_bytes(data, sec.name)
+        let is_stub_sec = bytes_eq(sname, b"__stubs") || bytes_eq(sname, b"__auth_stubs")
+        if !is_stub_sec || sec.size == 0u64 || sec.file_size == 0u64 { continue }
+        let .Some(bytes) = rd_slice(data, sec.file_off, min_u64(sec.size, sec.file_size)) else { continue }
+        let n = bytes.len()
+        if is_arm64 {
+            let off: u64 = 0u64
+            while off + 12u64 <= n {
+                let stub_va = sec.va + off
+                let w0 = le32(bytes, off)
+                let w1 = le32(bytes, off + 4u64)
+                let w2 = le32(bytes, off + 8u64)
+                // Pattern 1 (standard 12-byte arm64 stub): ADRP x16, page; LDR x16, [x16, #off]; BR x16
+                if (w0 & 0x9f000000u32) == 0x90000000u32 {
+                    let immlo = ((w0 >> 29u32) & 0x3u32).to_u64()
+                    let immhi = ((w0 >> 5u32) & 0x7ffffu32).to_u64()
+                    let page_off = macho_sext((immhi << 2u64) | immlo, 21u32) << 12i64
+                    let page_va = (stub_va & 0xfffffffffffff000u64) + page_off.cast_unsigned()
+                    if (w1 & 0xffc00000u32) == 0xf9400000u32 && (w2 & 0xfffffc1fu32) == 0xd61f0000u32 {
+                        let imm12 = ((w1 >> 10u32) & 0xfffu32).to_u64()
+                        let slot_va = page_va + imm12 * 8u64
+                        if b.t.import_index_by_slot(slot_va) is .Some(imp_idx) {
+                            b.stub(stub_va, imp_idx)
+                        }
+                        off += 12u64
+                        continue
+                    }
+                    // Pattern 2 (16-byte arm64e __auth_stubs): ADRP x17, page; ADD x17, x17, #off; LDR x16, [x17]; BRAA x16, x17
+                    if off + 16u64 <= n && (w1 & 0xff800000u32) == 0x91000000u32 {
+                        let imm12 = ((w1 >> 10u32) & 0xfffu32).to_u64()
+                        let sh = ((w1 >> 22u32) & 1u32) != 0u32
+                        let add_off = if sh { imm12 << 12u64 } else { imm12 }
+                        let slot_va = page_va + add_off
+                        if b.t.import_index_by_slot(slot_va) is .Some(imp_idx) {
+                            b.stub(stub_va, imp_idx)
+                        }
+                        off += 16u64
+                        continue
+                    }
+                }
+                off += 4u64
+            }
+        } else if is_x64 {
+            let off: u64 = 0u64
+            while off + 6u64 <= n {
+                if bytes[off] == 0xffu8 && bytes[off + 1u64] == 0x25u8 {
+                    let disp = le32(bytes, off + 2u64)
+                    let sdisp = macho_sext(disp.to_u64(), 32u32)
+                    let stub_va = sec.va + off
+                    let slot_va = stub_va + 6u64 + sdisp.cast_unsigned()
+                    if b.t.import_index_by_slot(slot_va) is .Some(imp_idx) {
+                        b.stub(stub_va, imp_idx)
+                    }
+                    off += 6u64
+                    continue
+                }
+                off += 1u64
+            }
+        }
+    }
 }

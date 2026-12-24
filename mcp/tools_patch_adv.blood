@@ -1,0 +1,683 @@
+namespace mcp
+
+// Group 6 (6-Arch Smart Patching & Binary Export),
+// Group 7 (FLIRT Signatures, BinDiff, Live GDB RSP Debugger, Interactive REPL).
+
+fn parse_smart_patch_kind(args: std.json.Value) -> Result<session.SmartPatchKind, str> {
+    let ka = opt_str(args, "kind", "")
+    let k = to_lower(if ka.len() > 0u64 { ka } else { opt_str(args, "op", "") })
+    if k == "nop" { return .Ok(session.SmartPatchKind.Nop) }
+    if k == "invert_branch" { return .Ok(session.SmartPatchKind.InvertBranch) }
+    if k == "force_jump" { return .Ok(session.SmartPatchKind.ForceJump) }
+    if k == "force_fallthrough" { return .Ok(session.SmartPatchKind.ForceFallthrough) }
+    if k == "ret_zero" { return .Ok(session.SmartPatchKind.RetZero) }
+    if k == "ret_one" { return .Ok(session.SmartPatchKind.RetOne) }
+    if k == "ret_neg_one" { return .Ok(session.SmartPatchKind.RetNegOne) }
+    if k == "ret_imm" {
+        return .Ok(session.SmartPatchKind.RetImm { value: opt_i64(args, "value", 0i64) })
+    }
+    if k == "breakpoint" { return .Ok(session.SmartPatchKind.Breakpoint) }
+    if k == "assemble" {
+        let asm = opt_str(args, "asm_text", "")
+        if asm.len() == 0u64 { return .Err("missing 'asm_text' for kind='assemble'") }
+        return .Ok(session.SmartPatchKind.Assemble { asm_text: asm })
+    }
+    if k == "raw_hex" {
+        let hx = opt_str(args, "hex_text", "")
+        if hx.len() == 0u64 { return .Err("missing 'hex_text' for kind='raw_hex'") }
+        return .Ok(session.SmartPatchKind.RawHex { hex_text: hx })
+    }
+    if k == "revert" {
+        let rlen = opt_u64(args, "len", 4u64).to_u32()
+        return .Ok(session.SmartPatchKind.Revert { len: rlen })
+    }
+    .Err("invalid patch kind '${k}'")
+}
+
+fn write_patch_preview_json(p: session.PatchPreview, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_bool("ok", p.ok)
+    w.field_str("va", format_hex_va(p.va))
+    w.field_str("arch", session.arch_display_name(p.arch))
+    w.field_str("fit_mode", fit_mode_name(p.fit_mode))
+    w.field_str("orig_hex", format_hex_bytes(p.orig_bytes.view_of(), true))
+    w.field_str("raw_assembled_hex", format_hex_bytes(p.raw_assembled.view_of(), true))
+    w.field_str("adapted_hex", format_hex_bytes(p.adapted_bytes.view_of(), true))
+    w.field_u64("pad_nops", p.pad_nops.to_u64())
+    w.field_bool("crosses_block_boundary", p.crosses_block_boundary)
+    w.field_bool("has_delay_slot_warn", p.has_delay_slot_warn)
+    w.field_str("decoded_preview", p.decoded_preview)
+    w.field_str("note", p.note)
+    if p.error.len() > 0u64 { w.field_str("error", p.error) }
+    w.end_object()
+}
+
+pub fn tool_patch_inspect(st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> {
+    let idx = st.resolve_idx_from_args(args)?
+    let raw_v = match args.get_view("va") {
+        .Some(v) => std.json.Value.parse(v.encode()) catch { _ => return .Err("invalid va") }
+        .None => return .Err("missing 'va'")
+    }
+    let .Some(va) = resolve_slot_va(st.slots[idx], raw_v) else { return .Err("unresolved va") }
+    let s = st.slots[idx].sess
+    let avail = s.inspect_patch_capabilities(va)
+    let buf: Vec<u8> = []
+    let read_n = if avail.insn_len > 0u8 { avail.insn_len.to_u64() } else { 16u64 }
+    s.read_bytes(va, read_n, mut buf)
+    let lines = session.decode_multiarch_lines(s.arch, s.is_be, va, buf.view_of())
+
+    w.begin_object()
+    w.field_str("va", format_hex_va(va))
+    w.field_str("arch", session.arch_display_name(s.arch))
+    w.field_bool("valid", avail.valid)
+    w.field_u64("insn_len", avail.insn_len.to_u64())
+    w.field_str("current_hex", format_hex_bytes(buf.view_of(), true))
+    if lines.len() > 0u64 { w.field_str("current_disasm", lines[0u64].text) }
+    w.field_bool("can_invert_branch", avail.can_invert_branch)
+    w.field_bool("can_force_jump", avail.can_force_jump)
+    w.field_bool("can_force_fallthrough", avail.can_force_fallthrough)
+    w.field_bool("is_call", avail.is_call)
+    w.field_bool("is_ret", avail.is_ret)
+    w.field_bool("is_patched", avail.is_patched)
+    if avail.branch_target != 0u64 { w.field_str("branch_target", format_hex_va(avail.branch_target)) }
+    w.field_bool("has_delay_slot", avail.has_delay_slot)
+    w.end_object()
+    .Ok(())
+}
+
+pub fn tool_patch_preview(st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> {
+    let idx = st.resolve_idx_from_args(args)?
+    let raw_v = match args.get_view("va") {
+        .Some(v) => std.json.Value.parse(v.encode()) catch { _ => return .Err("invalid va") }
+        .None => return .Err("missing 'va'")
+    }
+    let .Some(va) = resolve_slot_va(st.slots[idx], raw_v) else { return .Err("unresolved va") }
+    let kind = parse_smart_patch_kind(args)?
+    let preview = st.slots[idx].sess.preview_smart_patch(va, kind)
+    write_patch_preview_json(preview, mut w)
+    .Ok(())
+}
+
+pub fn tool_patch_apply(mut st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> needs { std.sys.Fs } {
+    let idx = st.resolve_idx_from_args(args)?
+    let raw_v = match args.get_view("va") {
+        .Some(v) => std.json.Value.parse(v.encode()) catch { _ => return .Err("invalid va") }
+        .None => return .Err("missing 'va'")
+    }
+    let .Some(va) = resolve_slot_va(st.slots[idx], raw_v) else { return .Err("unresolved va") }
+    let kind = parse_smart_patch_kind(args)?
+    let plan = st.slots[idx].sess.apply_smart_patch(va, kind)?
+    // Persist patch bytes into .flxm WAL
+    if plan.fit_mode == session.PATCH_FIT_REVERT {
+        for i in 0u64..plan.orig_bytes.len() {
+            let _ = try st.slots[idx].fmap.delete_patch(plan.va + i)
+        }
+    } else {
+        for i in 0u64..plan.adapted_bytes.len() {
+            let orig_b = if i < plan.orig_bytes.len() { plan.orig_bytes[i] } else { 0u8 }
+            let _ = try st.slots[idx].fmap.put_patch(db.PatchByte {
+                va: plan.va + i, orig: orig_b, patched: plan.adapted_bytes[i], note: plan.note.clone(),
+            })
+        }
+    }
+    write_patch_preview_json(plan, mut w)
+    .Ok(())
+}
+
+pub fn tool_patch_list_revert(mut st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> needs { std.sys.Fs } {
+    let idx = st.resolve_idx_from_args(args)?
+    let action = opt_str(args, "action", "list")
+
+    if action == "revert_all" {
+        let entries = st.slots[idx].sess.patches.sorted_entries()
+        let n = st.slots[idx].sess.revert_all_patches()
+        for p in entries { let _ = try st.slots[idx].fmap.delete_patch(p.va) }
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_u64("reverted_bytes", n)
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "revert" {
+        let raw_v = match args.get_view("va") {
+            .Some(v) => std.json.Value.parse(v.encode()) catch { _ => return .Err("invalid va") }
+            .None => return .Err("missing 'va'")
+        }
+        let .Some(va) = resolve_slot_va(st.slots[idx], raw_v) else { return .Err("unresolved va") }
+        let len = opt_u64(args, "len", 1u64)
+        let n = st.slots[idx].sess.revert_patch_at(va, len)
+        for i in 0u64..len { let _ = try st.slots[idx].fmap.delete_patch(va + i) }
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_u64("reverted_bytes", n)
+        w.end_object()
+        return .Ok(())
+    }
+
+    let entries = st.slots[idx].sess.patches.sorted_entries()
+    w.begin_object()
+    w.field_u64("count", entries.len())
+    w.key("patches")
+    w.begin_array()
+    for p in entries {
+        w.begin_object()
+        w.field_str("va", format_hex_va(p.va))
+        w.field_str("orig", format_hex_bytes([p.orig], false))
+        w.field_str("patched", format_hex_bytes([p.patched], false))
+        w.field_str("note", p.note)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    .Ok(())
+}
+
+pub fn tool_patch_export(st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let idx = st.resolve_idx_from_args(args)?
+    let out_path = opt_str(args, "out_path", "")
+    if out_path.len() == 0u64 { return .Err("missing 'out_path'") }
+    let chmod_exec = opt_bool(args, "chmod_exec", true)
+    let codesign_adhoc = opt_bool(args, "codesign_adhoc", true)
+
+    let rep = st.slots[idx].sess.apply_patches_to_file(out_path.clone()) catch { e => return .Err(e.message) }
+    let chmod_ok = false
+    if chmod_exec {
+        let cmd = std.sys.command("chmod")
+        cmd.args.push("+x")
+        cmd.args.push(out_path.clone())
+        if (try std.sys.run_bytes(cmd, 4096u64)) is .Ok(bo) {
+            chmod_ok = bo.status is .Code { code: 0u8 }
+        }
+    }
+    let signed_ok = false
+    if codesign_adhoc && rep.needs_codesign_hint {
+        let cmd = std.sys.command("codesign")
+        cmd.args.push("-f")
+        cmd.args.push("-s")
+        cmd.args.push("-")
+        cmd.args.push(out_path.clone())
+        if (try std.sys.run_bytes(cmd, 4096u64)) is .Ok(bo) {
+            signed_ok = bo.status is .Code { code: 0u8 }
+        }
+    }
+
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("out_path", rep.out_path)
+    w.field_u64("total_patches", rep.total_patches)
+    w.field_u64("applied_bytes", rep.applied_bytes)
+    w.field_u64("skipped_bytes", rep.skipped_bytes)
+    w.field_u64("file_size", rep.file_size)
+    w.field_bool("chmod_exec_ok", chmod_ok)
+    w.field_bool("codesign_adhoc_ok", signed_ok)
+    w.end_object()
+    .Ok(())
+}
+
+// ---- Group 7: FLIRT, BinDiff, GDB RSP Debugger & REPL ----
+
+pub fn tool_flirt(mut st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> needs { std.sys.Fs } {
+    let idx = st.resolve_idx_from_args(args)?
+    let action = opt_str(args, "action", "stats")
+
+    if action == "stats" {
+        w.begin_object()
+        w.field_u64("signatures_loaded", st.slots[idx].flirt_db.len())
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "scan" {
+        let min_conf = match args.get_view("min_conf") {
+            .Some(v) => (v.as_f64() ?? 0.5).to_f32()
+            .None => 0.5f32
+        }
+        let fdb = std.mem.replace(mut st.slots[idx].flirt_db, sig.FlirtDb.new())
+        let applied = sig.apply_flirt_to_session_min_conf(mut st.slots[idx].sess, fdb, min_conf)
+        let n_sigs = fdb.len()
+        st.slots[idx].flirt_db = move fdb
+        sync_session_and_flxm(mut st.slots[idx])
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_u64("matched_and_renamed", applied.to_u64())
+        w.field_u64("signatures_checked", n_sigs)
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "load_fsig" {
+        let path = opt_str(args, "path", "")
+        if path.len() == 0u64 { return .Err("missing 'path'") }
+        let loaded = sig.FlirtDb.load_text_file(path.clone()) catch { _ => return .Err("failed to load .fsig file: ${path}") }
+        let cnt = loaded.len()
+        st.slots[idx].flirt_db = move loaded
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_u64("signatures_loaded", cnt)
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "save_fsig" {
+        let path = opt_str(args, "path", "")
+        if path.len() == 0u64 { return .Err("missing 'path'") }
+        st.slots[idx].flirt_db.save_text_file(path.clone()) catch { _ => return .Err("failed to save .fsig file") }
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("path", path)
+        w.field_u64("signatures_saved", st.slots[idx].flirt_db.len())
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "add_sig" {
+        let .Some(fid) = resolve_slot_func_id(st.slots[idx], args) else { return .Err("unresolved target function") }
+        let f = st.slots[idx].sess.funcs[fid.to_u64()]
+        let nm = opt_str(args, "name", st.slots[idx].sess.display_name_at(f.entry_va))
+        let lib = opt_str(args, "library", "user")
+        let buf: Vec<u8> = []
+        st.slots[idx].sess.read_bytes(f.entry_va, 128u64, mut buf)
+        let fg = st.slots[idx].sess.func_graph(fid)
+        let cfg_h = sig.CfgSig.from_func_graph(fg).compute_hash()
+        let mask_arr = sig.infer_x86_mask(buf.view_of())
+        let mask_v: Vec<u8> = []
+        for m in mask_arr { mask_v.push(m) }
+        let fsig = sig.generate_signature_lib(nm.clone(), lib.clone(), buf.view_of(), mask_v.view_of(), cfg_h)
+        let sid = st.slots[idx].flirt_db.add(move fsig)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_u64("sig_id", sid.to_u64())
+        w.field_str("name", nm)
+        w.field_str("library", lib)
+        w.end_object()
+        return .Ok(())
+    }
+
+    .Err("unknown flex_flirt action '${action}'")
+}
+
+pub fn tool_bindiff(mut st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> {
+    let sa_id = opt_str(args, "session_a", "")
+    let sb_id = opt_str(args, "session_b", "")
+    let .Some(ia) = st.find_slot_idx(sa_id) else { return .Err("session_a not found: ${sa_id}") }
+    let .Some(ib) = st.find_slot_idx(sb_id) else { return .Err("session_b not found: ${sb_id}") }
+    let port_names = opt_bool(args, "port_names", false)
+    let min_sim = match args.get_view("min_similarity") {
+        .Some(v) => (v.as_f64() ?? 0.85).to_f32()
+        .None => 0.85f32
+    }
+
+    // Sequential immutable reads avoid aliasing `st.slots[ia]` and `st.slots[ib]`
+    let sums_a = sig.func_summaries_from_session(st.slots[ia].sess)
+    let sums_b = sig.func_summaries_from_session(st.slots[ib].sess)
+    let report = sig.bindiff_functions(sums_a.view_of(), sums_b.view_of())
+
+    let ported: u64 = 0u64
+    if port_names {
+        for m in report.matched {
+            if m.similarity >= min_sim {
+                let fa = sums_a[m.func_a.to_u64()]
+                let fb = sums_b[m.func_b.to_u64()]
+                if fa.name.len() > 0u64 && !fa.name.starts_with("sub_") {
+                    st.slots[ib].sess.rename_at(fb.va, fa.name.clone())
+                    ported += 1u64
+                }
+            }
+        }
+        if ported > 0u64 {
+            sync_session_and_flxm(mut st.slots[ib])
+        }
+    }
+
+    w.begin_object()
+    w.field_str("session_a", sa_id)
+    w.field_str("session_b", sb_id)
+    w.field_u64("matched", report.matched.len())
+    w.field_u64("unmatched_a", report.unmatched_a.len())
+    w.field_u64("unmatched_b", report.unmatched_b.len())
+    w.field_f64("overall_similarity", report.overall_similarity.to_f64())
+    w.field_u64("names_ported", ported)
+    w.key("matches")
+    w.begin_array()
+    let cap = if report.matched.len() < 200u64 { report.matched.len() } else { 200u64 }
+    for i in 0u64..cap {
+        let m = report.matched[i]
+        let fa = sums_a[m.func_a.to_u64()]
+        let fb = sums_b[m.func_b.to_u64()]
+        w.begin_object()
+        w.field_str("va_a", format_hex_va(fa.va))
+        w.field_str("name_a", fa.name)
+        w.field_str("va_b", format_hex_va(fb.va))
+        w.field_str("name_b", fb.name)
+        w.field_f64("similarity", m.similarity.to_f64())
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    .Ok(())
+}
+
+fn write_stop_reply(sr: dbg.StopReply, mut w: std.json.Writer) {
+    w.begin_object()
+    match sr {
+        .Signal { sig, thread_id, has_thread, reason, .. } => {
+            w.field_str("event", "signal")
+            w.field_u64("signal", sig.to_u64())
+            if has_thread { w.field_i64("thread_id", thread_id) }
+            w.field_str("reason", reason)
+        }
+        .Exited { code } => {
+            w.field_str("event", "exited")
+            w.field_u64("exit_code", code.to_u64())
+        }
+        .Terminated { sig } => {
+            w.field_str("event", "terminated")
+            w.field_u64("signal", sig.to_u64())
+        }
+        .Output { text } => {
+            w.field_str("event", "output")
+            w.field_str("text", text)
+        }
+        .Error { code } => {
+            w.field_str("event", "error")
+            w.field_u64("code", code.to_u64())
+        }
+        .Empty => {
+            w.field_str("event", "empty")
+        }
+    }
+    w.end_object()
+}
+
+fn put_local_dbg(mut slot: McpSessionSlot, move ld: dbg.LocalDebugSession) needs { std.sys.Net, std.sys.Process } {
+    let old = std.mem.replace(mut slot.dbg_local, .Some(move ld))
+    match old { .Some(o) => o.stop(), .None => {} }
+}
+
+fn put_tcp_dbg(mut slot: McpSessionSlot, move tc: dbg.TcpGdbClient) needs { std.sys.Net } {
+    let old = std.mem.replace(mut slot.dbg_tcp, .Some(move tc))
+    match old { .Some(o) => o.close(), .None => {} }
+}
+
+pub fn tool_dbg(mut st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+    let idx = st.resolve_idx_from_args(args)?
+    let action = opt_str(args, "action", "status")
+
+    if action == "status" {
+        w.begin_object()
+        w.field_bool("local_connected", st.slots[idx].dbg_local is .Some(_))
+        w.field_bool("remote_connected", st.slots[idx].dbg_tcp is .Some(_))
+        w.field_u64("trace_hits", st.slots[idx].dbg_trace.total_hits)
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "launch" {
+        let host = opt_str(args, "host", "127.0.0.1")
+        let port = opt_u64(args, "port", 12345u64).to_u16()
+        let is_a64 = st.slots[idx].sess.arch == session.ARCH_ARM64
+        let backend = opt_str(args, "backend", if is_a64 { "lldb-server" } else { "gdbserver" })
+        let darch = if is_a64 { dbg.ARCH_AARCH64 } else { dbg.ARCH_X86_64 }
+        let cfg = dbg.LocalServerCfg { backend, host, port, arch: darch }
+        let targs: Vec<str> = []
+        if args.get_view("args") is .Some(arr) {
+            for i in 0u64..arr.len() {
+                if arr.at_view(i) is .Some(v) {
+                    if v.as_str() is .Some(s) { targs.push(s) }
+                }
+            }
+        }
+        let target_path = st.slots[idx].sess.path.clone()
+        let ld = dbg.launch_and_connect(cfg, target_path, targs.view_of()) catch { _ => return .Err("failed to launch local debugger server") }
+        let old = std.mem.replace(mut st.slots[idx].dbg_local, .Some(move ld))
+        match old { .Some(o) => o.stop(), .None => {} }
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("mode", "local")
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "attach" {
+        let pid = opt_u64(args, "pid", 0u64).to_u32()
+        if pid == 0u32 { return .Err("missing 'pid'") }
+        let host = opt_str(args, "host", "127.0.0.1")
+        let port = opt_u64(args, "port", 12346u64).to_u16()
+        let is_a64 = st.slots[idx].sess.arch == session.ARCH_ARM64
+        let backend = opt_str(args, "backend", if is_a64 { "lldb-server" } else { "gdbserver" })
+        let darch = if is_a64 { dbg.ARCH_AARCH64 } else { dbg.ARCH_X86_64 }
+        let cfg = dbg.LocalServerCfg { backend, host, port, arch: darch }
+        let ld = dbg.attach_pid_and_connect(cfg, pid) catch { _ => return .Err("failed to attach to PID ${pid}") }
+        let old = std.mem.replace(mut st.slots[idx].dbg_local, .Some(move ld))
+        match old { .Some(o) => o.stop(), .None => {} }
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_u64("attached_pid", pid.to_u64())
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "connect" {
+        let host = opt_str(args, "host", "127.0.0.1")
+        let port = opt_u64(args, "port", 1234u64).to_u16()
+        let darch = if st.slots[idx].sess.arch == session.ARCH_ARM64 { dbg.ARCH_AARCH64 } else { dbg.ARCH_X86_64 }
+        let c = dbg.TcpGdbClient.connect(host.clone(), port, darch) catch { _ => return .Err("failed to connect GDB RSP ${host}:${port}") }
+        let _ = (try c.handshake()).ok()
+        let old = std.mem.replace(mut st.slots[idx].dbg_tcp, .Some(move c))
+        match old { .Some(o) => o.close(), .None => {} }
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("endpoint", "${host}:${port}")
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "detach" {
+        let old_l = std.mem.replace(mut st.slots[idx].dbg_local, .None)
+        match old_l { .Some(o) => o.stop(), .None => {} }
+        let old_t = std.mem.replace(mut st.slots[idx].dbg_tcp, .None)
+        match old_t {
+            .Some(o) => {
+                let _ = (try o.detach()).ok()
+                o.close()
+            }
+            .None => {}
+        }
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "apply_trace" {
+        let n = dbg.apply_trace_to_session(mut st.slots[idx].sess, st.slots[idx].dbg_trace)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_u64("annotated_blocks", n.to_u64())
+        w.end_object()
+        return .Ok(())
+    }
+
+    // Operations requiring an active client (prefer dbg_local, fallback dbg_tcp)
+    let is_local = st.slots[idx].dbg_local is .Some(_)
+    let is_tcp = st.slots[idx].dbg_tcp is .Some(_)
+    if !is_local && !is_tcp {
+        return .Err("no active debugger session — call flex_dbg(action='launch'|'connect'|'attach') first")
+    }
+
+    if action == "registers" {
+        let regs = if is_local {
+            let ld_opt = std.mem.replace(mut st.slots[idx].dbg_local, .None)
+            let .Some(ld) = move ld_opt else { return .Err("no local dbg") }
+            let r = try ld.client.read_all_regs()
+            put_local_dbg(mut st.slots[idx], move ld)
+            match r { .Ok(v) => v, .Err(_) => return .Err("failed to read registers") }
+        } else {
+            let tc_opt = std.mem.replace(mut st.slots[idx].dbg_tcp, .None)
+            let .Some(tc) = move tc_opt else { return .Err("no tcp dbg") }
+            let r = try tc.read_all_regs()
+            put_tcp_dbg(mut st.slots[idx], move tc)
+            match r { .Ok(v) => v, .Err(_) => return .Err("failed to read registers") }
+        }
+        w.begin_object()
+        w.key("registers")
+        w.begin_array()
+        for reg in regs {
+            let (rid, lo, hi) = reg
+            w.begin_object()
+            w.field_u64("id", rid.to_u64())
+            w.field_str("lo", format_hex_va(lo))
+            if hi != 0u64 { w.field_str("hi", format_hex_va(hi)) }
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "read_mem" {
+        let va = opt_u64(args, "va", 0u64)
+        let len = opt_u64(args, "len", 64u64)
+        let bytes = if is_local {
+            let ld_opt = std.mem.replace(mut st.slots[idx].dbg_local, .None)
+            let .Some(ld) = move ld_opt else { return .Err("no local dbg") }
+            let r = try ld.client.read_memory(va, len)
+            put_local_dbg(mut st.slots[idx], move ld)
+            match r { .Ok(v) => v, .Err(_) => return .Err("read_memory failed") }
+        } else {
+            let tc_opt = std.mem.replace(mut st.slots[idx].dbg_tcp, .None)
+            let .Some(tc) = move tc_opt else { return .Err("no tcp dbg") }
+            let r = try tc.read_memory(va, len)
+            put_tcp_dbg(mut st.slots[idx], move tc)
+            match r { .Ok(v) => v, .Err(_) => return .Err("read_memory failed") }
+        }
+        w.begin_object()
+        w.field_str("va", format_hex_va(va))
+        w.field_str("hex", format_hex_bytes(bytes.view_of(), true))
+        w.field_str("ascii", format_ascii_preview(bytes.view_of()))
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "write_mem" {
+        let va = opt_u64(args, "va", 0u64)
+        let bs = parse_hex_bytes_flex(opt_str(args, "hex_bytes", ""))?
+        if is_local {
+            let ld_opt = std.mem.replace(mut st.slots[idx].dbg_local, .None)
+            let .Some(ld) = move ld_opt else { return .Err("no local dbg") }
+            let r = try ld.client.write_memory(va, bs.view_of())
+            put_local_dbg(mut st.slots[idx], move ld)
+            match r { .Ok(_) => {}, .Err(_) => return .Err("write_memory failed") }
+        } else {
+            let tc_opt = std.mem.replace(mut st.slots[idx].dbg_tcp, .None)
+            let .Some(tc) = move tc_opt else { return .Err("no tcp dbg") }
+            let r = try tc.write_memory(va, bs.view_of())
+            put_tcp_dbg(mut st.slots[idx], move tc)
+            match r { .Ok(_) => {}, .Err(_) => return .Err("write_memory failed") }
+        }
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_u64("written", bs.len())
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "bp_set" || action == "bp_clear" {
+        let va = opt_u64(args, "va", 0u64)
+        let bp_kind = opt_u64(args, "bp_kind", 0u64).to_u8()
+        let len = opt_u64(args, "len", 4u64)
+        let is_set = action == "bp_set"
+        if is_local {
+            let ld_opt = std.mem.replace(mut st.slots[idx].dbg_local, .None)
+            let .Some(ld) = move ld_opt else { return .Err("no local dbg") }
+            let r = if is_set { try ld.client.set_breakpoint(bp_kind, va, len) } else { try ld.client.remove_breakpoint(bp_kind, va, len) }
+            put_local_dbg(mut st.slots[idx], move ld)
+            match r { .Ok(_) => {}, .Err(_) => return .Err("breakpoint command failed") }
+        } else {
+            let tc_opt = std.mem.replace(mut st.slots[idx].dbg_tcp, .None)
+            let .Some(tc) = move tc_opt else { return .Err("no tcp dbg") }
+            let r = if is_set { try tc.set_breakpoint(bp_kind, va, len) } else { try tc.remove_breakpoint(bp_kind, va, len) }
+            put_tcp_dbg(mut st.slots[idx], move tc)
+            match r { .Ok(_) => {}, .Err(_) => return .Err("breakpoint command failed") }
+        }
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("va", format_hex_va(va))
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "step" || action == "continue" {
+        let is_step = action == "step"
+        let sr = if is_local {
+            let ld_opt = std.mem.replace(mut st.slots[idx].dbg_local, .None)
+            let .Some(ld) = move ld_opt else { return .Err("no local dbg") }
+            let r = if is_step { try ld.client.step(.None) } else { try ld.client.cont(.None) }
+            put_local_dbg(mut st.slots[idx], move ld)
+            match r { .Ok(v) => v, .Err(_) => return .Err("execution command failed") }
+        } else {
+            let tc_opt = std.mem.replace(mut st.slots[idx].dbg_tcp, .None)
+            let .Some(tc) = move tc_opt else { return .Err("no tcp dbg") }
+            let r = if is_step { try tc.step(.None) } else { try tc.cont(.None) }
+            put_tcp_dbg(mut st.slots[idx], move tc)
+            match r { .Ok(v) => v, .Err(_) => return .Err("execution command failed") }
+        }
+        write_stop_reply(sr, mut w)
+        return .Ok(())
+    }
+
+    if action == "snapshot_elf" || action == "snapshot_flx" {
+        let out_path = opt_str(args, "out_path", "")
+        if out_path.len() == 0u64 { return .Err("missing 'out_path'") }
+        let va = opt_u64(args, "va", st.slots[idx].sess.entry_va)
+        let len = opt_u64(args, "len", 4096u64)
+        let bytes = if is_local {
+            let ld_opt = std.mem.replace(mut st.slots[idx].dbg_local, .None)
+            let .Some(ld) = move ld_opt else { return .Err("no local dbg") }
+            let r = try ld.client.read_memory(va, len)
+            put_local_dbg(mut st.slots[idx], move ld)
+            match r { .Ok(v) => v, .Err(_) => return .Err("snapshot read_memory failed") }
+        } else {
+            let tc_opt = std.mem.replace(mut st.slots[idx].dbg_tcp, .None)
+            let .Some(tc) = move tc_opt else { return .Err("no tcp dbg") }
+            let r = try tc.read_memory(va, len)
+            put_tcp_dbg(mut st.slots[idx], move tc)
+            match r { .Ok(v) => v, .Err(_) => return .Err("snapshot read_memory failed") }
+        }
+        let darch = if st.slots[idx].sess.arch == session.ARCH_ARM64 { dbg.ARCH_AARCH64 } else { dbg.ARCH_X86_64 }
+        let snap = dbg.MemorySnapshot.new(darch, va)
+        snap.add_region(va, dbg.PERM_R | dbg.PERM_X, ".text", bytes.view_of())
+        let written = if action == "snapshot_elf" {
+            dbg.snapshot_to_elf_file(snap, out_path.clone()) catch { _ => return .Err("snapshot_to_elf_file failed") }
+        } else {
+            dbg.snapshot_to_flx(snap, out_path.clone()) catch { _ => return .Err("snapshot_to_flx failed") }
+        }
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("out_path", out_path)
+        w.field_u64("bytes", written)
+        w.end_object()
+        return .Ok(())
+    }
+
+    .Err("unknown flex_dbg action '${action}'")
+}
+
+pub fn tool_repl(mut st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> {
+    let idx = st.resolve_idx_from_args(args)?
+    let cmd_str = opt_str(args, "command", "")
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let line_n: u64 = 0u64
+    for line in cmd_str.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() == 0u64 { continue }
+        if line_n > 0u64 { out.push_byte('\n') }
+        out.push_str(script.eval_repl_line(mut st.slots[idx].sess, trimmed))
+        line_n += 1u64
+    }
+    w.begin_object()
+    w.field_str("output", out.to_str() ?? "")
+    w.end_object()
+    .Ok(())
+}

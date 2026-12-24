@@ -1,0 +1,104 @@
+namespace db
+
+test "flxm_binary_snapshot_wal_replay_and_compaction" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("flex-flxm-")?
+        defer { let _ = try tmp.close() }
+        let base = tmp.path()
+        let path = "${base}/game.flxm"
+
+        let db1 = FlexMapDb.new(path)
+        db1.set_header(1u8, true, false, 0xdeadbeefcafe1234u64, 0x100000000u64, 0x100001000u64)?
+        db1.set_meta("binary_path", "/tmp/game")?
+        db1.put_func(FuncMapRec {
+            entry_va: 0x100001000u64, end_va: 0x100001080u64, flags: 0u16,
+            status: STATUS_MAPPED, lang: LANG_C, confidence: 95u8, scc_id: 0u32, wave: 1u32,
+            orig_name: "sub_100001000", mapped_name: "update_player",
+            proto: "int update_player(int x, int y)", module: "player",
+            clean_code: "int update_player(int x, int y) { return x + y; }",
+            notes: "moves player",
+        })?
+        db1.put_sym(SymMapRec {
+            va: 0x100008000u64, size: 4u32, kind: SYM_DATA, storage: 0u8,
+            name: "g_score", c_type: "int", blood_type: "i32",
+            module: "player", init_expr: "0", notes: "global score",
+        })?
+        db1.put_var(VarMapRec {
+            func_va: 0x100001000u64, slot_kind: SLOT_LOCAL, stack_off: -16i32,
+            orig_name: "local_10", new_name: "dx", var_type: "int", comment: "delta x",
+        })?
+        db1.put_type(TypeMapRec {
+            type_id: 1u32, kind: 7u8, size: 8u32, align: 4u32, name: "Vec2",
+            c_decl: "typedef struct Vec2 { int x; int y; } Vec2;",
+            blood_decl: "pub struct Vec2 { pub x: i32, pub y: i32 }",
+            module: "types", notes: "2d point",
+        })?
+        db1.put_comment(CommentRow { va: 0x100001004u64, kind: CMT_REGULAR, text: "check bounds" })?
+        db1.put_patch(PatchByte { va: 0x100001010u64, orig: 0x14u8, patched: 0x1fu8, note: "nop" })?
+        db1.put_xref(xrefs.XrefRec { from_va: 0x100001020u64, to_va: 0x100008000u64, from_func: 0u32, kind: xrefs.XREF_DATA_WRITE, is_user: true })?
+        db1.put_bookmark(BookmarkRow { id: 1i64, va: 0x100001000u64, slot: 1u8, label: "entry", created_ns: 10u64 })?
+
+        // Before snapshot compaction, everything is in WAL only — reload must replay all 10 WAL records!
+        assert db1.wal_ops == 10u32
+        let db2 = FlexMapDb.open_or_load(path)?
+        assert db2.funcs.len() == 1u64
+        assert db2.funcs[0u64].mapped_name == "update_player"
+        assert db2.find_func_va_by_name("update_player") is .Some(0x100001000u64)
+        assert db2.syms.len() == 1u64 && db2.syms[0u64].name == "g_score"
+        assert db2.vars_for_func(0x100001000u64).len() == 1u64
+        assert db2.types.len() == 1u64 && db2.types[0u64].name == "Vec2"
+        assert db2.comments.len() == 1u64
+        assert db2.patches.len() == 1u64
+        assert db2.user_xrefs.len() == 1u64
+        assert db2.bookmarks.len() == 1u64
+
+        // Compact to columnar binary snapshot, append one more WAL delta, and verify reload!
+        let _save_us = db2.save_snapshot_timed()?
+        assert db2.wal_ops == 0u32
+        db2.put_func(FuncMapRec {
+            entry_va: 0x100001000u64, end_va: 0x100001080u64, flags: 0u16,
+            status: STATUS_VERIFIED, lang: LANG_C, confidence: 100u8, scc_id: 0u32, wave: 1u32,
+            orig_name: "sub_100001000", mapped_name: "move_player",
+            proto: "int move_player(int x, int y)", module: "player",
+            clean_code: "int move_player(int x, int y) { return x + y + 1; }",
+            notes: "verified",
+        })?
+
+        let db3 = FlexMapDb.open_or_load(path)?
+        assert db3.funcs.len() == 1u64
+        assert db3.funcs[0u64].mapped_name == "move_player"
+        assert db3.funcs[0u64].status == STATUS_VERIFIED
+        assert db3.find_func_va_by_name("move_player") is .Some(0x100001000u64)
+        assert db3.find_func_va_by_name("update_player") is .None
+        assert db3.binary_hash == 0xdeadbeefcafe1234u64
+        assert db3.meta.get_view("binary_path") is .Some(bp) && bp == "/tmp/game"
+
+        // Emit both C and Blood projects
+        let c_rep = db3.emit_c_project("${base}/out_c", true, "mini_game")?
+        assert c_rep.mapped_funcs == 1u64 && c_rep.types_emitted == 1u64 && c_rep.files_written.len() == 1u64
+        let c_txt = std.sys.Fs.read_text("${base}/out_c/mini_game.c")?
+        assert c_txt.contains("int move_player(int x, int y)")
+        assert c_txt.contains("typedef struct Vec2")
+
+        let b_rep = db3.emit_blood_project("${base}/out_blood", "mini_game")?
+        assert b_rep.files_written.len() >= 3u64
+        assert (try std.sys.Fs.exists("${base}/out_blood/package.blood")) is .Ok(true)
+    }
+}
+
+test "flxm_checksum_detects_corruption" {
+    let db1 = FlexMapDb.new("")
+    db1.upsert_func_mem(FuncMapRec {
+        entry_va: 0x401000u64, end_va: 0x401020u64, flags: 0u16,
+        status: STATUS_ANALYZED, lang: LANG_NONE, confidence: 50u8, scc_id: 0u32, wave: 0u32,
+        orig_name: "sub_401000", mapped_name: "helper", proto: "", module: "", clean_code: "", notes: "",
+    })
+    let bytes = db1.encode_snapshot()
+    let raw = std.bytes.Bytes.into_vec(move bytes)
+    let ok_dec = try FlexMapDb.decode_snapshot(raw.view_of(), "")
+    assert ok_dec is .Ok(_)
+    // Flip a payload byte -> must fail BadChecksum
+    raw[raw.len() - 1u64] = raw[raw.len() - 1u64] ^ 0xffu8
+    let bad_dec = try FlexMapDb.decode_snapshot(raw.view_of(), "")
+    assert bad_dec is .Err(.BadChecksum)
+}

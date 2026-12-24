@@ -1367,7 +1367,17 @@ pub fn fear_init_mem(mut mem: Mem) {
    * 14. Band 6 — CLI Quickstart Recipes (incl. Round-Trip Verification)
    * ------------------------------------------------------------------------ */
   const CLI_SNIPPETS = {
-    build: `# Build flex with peak LLVM optimizations (Blood 0.0.19+)
+    gui: `# macOS: build release flex-gui & package signed /Applications/flex.app
+packaging/macos/build_app.sh
+
+# Or build flex-gui directly (Metal on macOS, Vulkan/wgpu on Linux)
+blood build gui.main --release -o ./flex-gui
+./flex-gui target_binary
+
+# Zero-GPU terminal workbench (shares the full interactive session engine)
+blood build tui_app.main --release -o ./flex-tui
+./flex-tui target_binary`,
+    build: `# Build standalone zero-GUI CLI with peak LLVM optimizations (Blood 0.0.19+)
 blood build cli.main --release --opt 3 --lto full -o ./flex
 
 # Inspect container headers, sections, demangled symbols & RTTI
@@ -1407,7 +1417,71 @@ python3 tools/roundtrip.py --flex ./flex`,
 ./flex export stripped.elf --symbols symbols.tsv --out out_fear --fear`,
   };
 
-  let activeCli = "build";
+  /* ------------------------------------------------------------------------
+   * 13b. Band 0.5 — Native Desktop GUI Screenshot Switcher
+   * ------------------------------------------------------------------------ */
+  const GUI_SHOTS = {
+    workbench: {
+      src: "assets/gui-workbench-dark.jpg",
+      alt: "flex-gui native desktop workbench showing synchronized disassembly, Pseudo-C decompilation, xrefs inspector, and problems dock",
+      badge: "SURGICAL CARBON · METAL 2× RETINA",
+      caption: "Synchronized Disassembly, Pseudo-C / Fear Blood / SSA IR, Xrefs, navigation band, and Problems dock with zero-alloc virtualized scrolling and native macOS titlebar integration.",
+      keys: `<kbd class="kbd-cap">Space</kbd> graph <kbd class="kbd-cap">F5</kbd> decompile <kbd class="kbd-cap">X</kbd> xrefs <kbd class="kbd-cap">N</kbd> rename`,
+    },
+    cfg: {
+      src: "assets/gui-cfg-dark.jpg",
+      alt: "flex-gui control flow graph view showing Sugiyama layout, orthogonal back-edges, floating zoom HUD, and interactive minimap",
+      badge: "SUGIYAMA CFG · LIQUID GLASS HUD",
+      caption: "Interactive Control Flow Graph with collision-free orthogonal back-edges, block drag, floating zoom HUD, trackpad pinch-to-zoom, and draggable minimap overview.",
+      keys: `<kbd class="kbd-cap">Space</kbd> toggle <kbd class="kbd-cap">⌘+</kbd> zoom <kbd class="kbd-cap">Fit</kbd> frame graph`,
+    },
+    patch: {
+      src: "assets/gui-patch-dark.jpg",
+      alt: "flex-gui Smart Patch Instruction modal showing one-click NOP/Invert/Force Jump actions, inline assembly, auto-adapt byte preview, and NOP padding",
+      badge: "6-ARCH PATCHER · LIVE BYTE PREVIEW",
+      caption: "Smart Patch Instruction modal with pure-Blood mini-assembler, Raw Hex mode, one-click NOP / Invert Branch / Force Jump / Ret imm actions, auto-adapt byte diff, and patched binary export.",
+      keys: `<kbd class="kbd-cap">Alt+P</kbd> patch <kbd class="kbd-cap">↵</kbd> apply <kbd class="kbd-cap">⌘Z</kbd> undo`,
+    },
+    panels: {
+      src: "assets/gui-panels-dark.jpg",
+      alt: "flex-gui showing Segments, Structures, and live Script/IDC REPL console panels alongside disassembly and Pseudo-C",
+      badge: "IDA PRO PANELS · SCRIPT / IDC REPL",
+      caption: "Complete IDA inspector suite — Functions, Strings, Imports, Segments, Xrefs, Local Types, Structs, Enums, Stack Frame, Call Graph, BinDiff, Debugger, and live Script / IDC REPL console.",
+      keys: `<kbd class="kbd-cap">Shift+F9</kbd> structs <kbd class="kbd-cap">Shift+F10</kbd> enums <kbd class="kbd-cap">Ctrl+K</kbd> stack`,
+    },
+    light: {
+      src: "assets/gui-workbench-light.jpg",
+      alt: "flex-gui native desktop workbench rendered in Clinical Alabaster light mode",
+      badge: "CLINICAL ALABASTER · LIGHT POLARITY",
+      caption: "Calibrated dual-polarity design system — Surgical Carbon & Vermilion (Dark) and Clinical Alabaster & Surgical Crimson (Light) — with crisp hairlines and APCA-checked contrast.",
+      keys: `<kbd class="kbd-cap">⌘,</kbd> preferences <kbd class="kbd-cap">⌘K</kbd> command palette`,
+    },
+  };
+
+  const guiShotImg = document.getElementById("gui-shot-img");
+  const guiShotBadge = document.getElementById("gui-shot-badge");
+  const guiShotCaption = document.getElementById("gui-shot-caption");
+  const guiShotKeys = document.getElementById("gui-shot-keys");
+
+  function setGuiShot(key, instantTabs) {
+    const s = GUI_SHOTS[key];
+    if (!s || !guiShotImg) return;
+    document.querySelectorAll("[data-gui-shot]").forEach((b) => {
+      b.setAttribute("aria-selected", String(b.dataset.guiShot === key));
+    });
+    guiShotImg.src = s.src;
+    guiShotImg.alt = s.alt;
+    if (guiShotBadge) guiShotBadge.textContent = s.badge;
+    if (guiShotCaption) guiShotCaption.textContent = s.caption;
+    if (guiShotKeys) guiShotKeys.innerHTML = s.keys;
+    syncAllClipTabs(Boolean(instantTabs));
+  }
+  document.querySelectorAll("[data-gui-shot]").forEach((b) => {
+    b.addEventListener("click", () => setGuiShot(b.dataset.guiShot, false));
+  });
+  setGuiShot("workbench", true);
+
+  let activeCli = "gui";
   const cliCodeEl = document.getElementById("cli-code");
   const cliCopyBtn = document.getElementById("copy-cli");
 
@@ -1429,7 +1503,7 @@ python3 tools/roundtrip.py --flex ./flex`,
   cliCopyBtn?.addEventListener("click", () => {
     copyTextWithFeedback(cliCopyBtn, CLI_SNIPPETS[activeCli], cliCodeEl);
   });
-  setCliTab("build", true);
+  setCliTab("gui", true);
 
   /* ------------------------------------------------------------------------
    * 15. Global 0ms ⌘K Command Palette (+ 1.5pt pointer-park slop guard)
@@ -1441,13 +1515,18 @@ python3 tools/roundtrip.py --flex ./flex`,
   const cmdkList = document.getElementById("cmdk-list");
 
   const COMMANDS = [
+    { id: "sec-gui",  label: "Jump to Native Desktop GUI (IDA Drop-In)", group: "Section",    run: () => jumpTo("#desktop-gui") },
+    { id: "gui-cfg",  label: "GUI View: CFG Graph & Minimap",            group: "GUI",        run: () => { setGuiShot("cfg", false); jumpTo("#desktop-gui"); } },
+    { id: "gui-pat",  label: "GUI View: 6-Arch Smart Patcher",           group: "GUI",        run: () => { setGuiShot("patch", false); jumpTo("#desktop-gui"); } },
+    { id: "gui-pnl",  label: "GUI View: IDA Panels & Script REPL",       group: "GUI",        run: () => { setGuiShot("panels", false); jumpTo("#desktop-gui"); } },
+    { id: "gui-lgt",  label: "GUI View: Clinical Alabaster Light Mode",  group: "GUI",        run: () => { setGuiShot("light", false); jumpTo("#desktop-gui"); } },
     { id: "sec-brk",  label: "Jump to Verified Breakthroughs",           group: "Section",    run: () => jumpTo("#breakthroughs") },
     { id: "sec-wb",   label: "Jump to Interactive Workbench",            group: "Section",    run: () => jumpTo("#workbench") },
     { id: "sec-fear", label: "Jump to Fear Mode Explorer",               group: "Section",    run: () => jumpTo("#fear-mode") },
     { id: "sec-bmk",  label: "Jump to M1 Max Benchmarks",                group: "Section",    run: () => jumpTo("#benchmarks") },
-    { id: "sec-dag",  label: "Jump to 15-Package Architecture DAG",      group: "Section",    run: () => jumpTo("#architecture") },
+    { id: "sec-dag",  label: "Jump to 25-Package Architecture DAG",      group: "Section",    run: () => jumpTo("#architecture") },
     { id: "sec-tgt",  label: "Jump to Targets, Formats & Metadata",      group: "Section",    run: () => jumpTo("#targets") },
-    { id: "sec-cli",  label: "Jump to CLI & Round-Trip Quickstart",      group: "Section",    run: () => jumpTo("#quickstart") },
+    { id: "sec-cli",  label: "Jump to Install, GUI & CLI Quickstart",    group: "Section",    run: () => jumpTo("#quickstart") },
     { id: "wb-arm",   label: "Workbench: ARM64 ObjC (-[Greeter greet:])", group: "Specimen",  run: () => { wbState.specimen = "arm64"; renderWorkbench(true); jumpTo("#workbench"); } },
     { id: "wb-x86",   label: "Workbench: x86-64 Struct Loop (list_sum)",  group: "Specimen",  run: () => { wbState.specimen = "x86_loop"; renderWorkbench(true); jumpTo("#workbench"); } },
     { id: "wb-avx",   label: "Workbench: AVX2 / FMA SIMD (vec_dot4)",     group: "Specimen",  run: () => { wbState.specimen = "avx2"; renderWorkbench(true); jumpTo("#workbench"); } },
@@ -1458,7 +1537,7 @@ python3 tools/roundtrip.py --flex ./flex`,
     { id: "thm-auto", label: "Appearance: Follow OS (Auto)",             group: "Theme",      run: () => { applyThemePref("auto", true, true); announce("Appearance set to Auto"); } },
     { id: "thm-dark", label: "Appearance: Matte Carbon Dark",            group: "Theme",      run: () => { applyThemePref("dark", true, true); announce("Switched to dark mode"); } },
     { id: "thm-lgt",  label: "Appearance: Machined Mineral Light",       group: "Theme",      run: () => { applyThemePref("light", true, true); announce("Switched to light mode"); } },
-    { id: "act-copy", label: "Copy blood build Release Command",         group: "Action",     run: () => { if (heroBuildCode) copyTextWithFeedback(heroBuildBtn, heroBuildCode.textContent, heroBuildCode); } },
+    { id: "act-copy", label: "Copy flex-gui macOS Build Command",        group: "Action",     run: () => { if (heroBuildCode) copyTextWithFeedback(heroBuildBtn, heroBuildCode.textContent, heroBuildCode); } },
   ];
 
   function jumpTo(hash) {

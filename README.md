@@ -5,12 +5,14 @@
 <h1 align="center">flex</h1>
 
 <p align="center">
-  <strong>Multi-architecture static decompiler written in pure Blood.</strong><br>
-  Zero external libraries · Direct-SSA lifting · Packed SIMD lanes · Compiler-checked Fear Mode workspaces
+  <strong>Full drop-in replacement for IDA Pro with a native desktop GUI, written in pure Blood.</strong><br>
+  Native Metal/Vulkan IDE (<code>flex-gui</code>) · Zero-GPU TUI (<code>flex-tui</code>) · Standalone CLI (<code>flex</code>) · ACID <code>.flx</code> DB · Fear Mode workspaces
 </p>
 
 <p align="center">
   <a href="https://azgdo.github.io/flex/"><strong>Website &amp; Interactive Workbench »</strong></a>
+  &nbsp;·&nbsp;
+  <a href="#desktop-gui-flex-gui">Desktop GUI</a>
   &nbsp;·&nbsp;
   <a href="#quick-start">Quick Start</a>
   &nbsp;·&nbsp;
@@ -25,36 +27,80 @@
 
 ---
 
-`flex` is a self-contained static disassembler, analyzer, and decompiler written in **Blood (`0.0.19`)**. Every binary loader, decoder, SSA lifter, region structurer, and code emitter lives inside a **15-package acyclic Blood workspace** that compiles to a single **~2.0 MiB** native executable with zero runtime dependencies.
+`flex` is a self-contained **full drop-in replacement for IDA Pro** written in **Blood (`0.0.19`)** — combining a native 120Hz desktop IDE (`flex-gui`), a zero-GPU terminal workbench (`flex-tui`), and a standalone zero-dependency CLI decompiler (`flex`). Every binary loader, decoder, SSA lifter, region structurer, ACID database, smart patcher, debugger, and GUI renderer lives inside a **25-package acyclic Blood workspace** (`231` `.blood` files, `116,575` lines) with zero Electron or JVM overhead.
+
+<p align="center">
+  <img src="docs/assets/gui-workbench-dark.jpg" alt="flex-gui native desktop workbench showing synchronized disassembly, Pseudo-C decompilation, xrefs inspector, and problems dock" width="960">
+</p>
 
 ### Why `flex`
 
-- **Built for throughput** — Zero-copy `mmap` loading, flat L1D table-driven x86-64 decoding (`2,204` encodings), direct-SSA SoA IR, reusable scratch arenas, and wave-parallel execution.
+- **Full IDA Pro drop-in GUI (`flex-gui`)** — Native `blood-ui` app (Metal on macOS, Vulkan/wgpu on Linux) with Hex-Rays keybindings, synchronized Disasm / Sugiyama CFG / Pseudo-C / Fear Blood / Hex, ACID `.flx` databases, 6-arch smart patching, live GDB RSP debugging, FLIRT, BinDiff, and Script/IDC/MCP console.
+- **Built for throughput** — Zero-copy `mmap` loading, flat L1D table-driven x86-64 decoding (`2,204` encodings), direct-SSA SoA IR, reusable scratch arenas, and wave-parallel execution (`635×` faster than IDA Pro 9.4 on `sqlite-musl-O2`).
 - **Honest semantics** — Unmodeled instructions (`OP_UNKNOWN` / `fear_unknown_mem`), unresolved indirect jumps (`OP_INDIRECT_JUMP`), and traps remain explicit. Nothing fabricates missing logic.
 - **Byte-deterministic** — Single-threaded and multi-threaded runs produce byte-identical output (`--jobs 1 == --jobs 10` verified via `cmp`).
 - **Compiler-checked refactoring (`--fear`)** — Exports SCC-clustered `.blood` workspaces so humans and automated tooling can refactor real binaries with `blood check` acting as a live type oracle.
 
 ---
 
+## Desktop GUI (`flex-gui`)
+
+`flex-gui` replaces IDA Pro + Hex-Rays with a calibrated dual-polarity design system (**Surgical Carbon & Vermilion** dark + **Clinical Alabaster & Surgical Crimson** light) and zero-allocation virtualized rendering:
+
+| Capability | Included in `flex-gui` |
+| :--- | :--- |
+| **IDA Pro Keymap & Sync** | `G`, `X`, `N`, `Y`, `T`, `Space`, `F5`, `Tab`, `;`, `Alt+P`, `Ctrl+K`, fuzzy command palette, and `O(1)` bidirectional `VA ↔ IR ↔ C / Fear ↔ Hex` source-map highlighting. |
+| **Interactive CFG Graph** | Sugiyama layout with orthogonal back-edges, block drag, floating zoom HUD, native trackpad pinch-to-zoom, and draggable minimap overview. |
+| **6-Arch Smart Patcher** | Pure-Blood mini-assembler & Raw Hex modal for x86-64, x86-32, ARM64, ARM32, RISC-V 64, and MIPS (LE/BE) with one-click NOP / Invert Branch / Force Jump / Force Fallthrough / Ret imm, auto-adapt NOP padding, revert & binary export. |
+| **ACID `.flx` Database** | Single-file pure-Blood SQLite 3 (`bsqlite`, WAL mode) persisting renames, comments, structs, enums, operand formats, bookmarks, patches, snapshots, and transactional undo/redo history. |
+| **Inspector Suite** | Functions, Strings, Imports, Segments, Xrefs, Local Types, Structures, Enumerations, Stack Frame, Call Graph, Search Results, and Problems dock. |
+| **Signatures, Diff & Debug** | FLIRT library signatures, structural BinDiff, GDB RSP remote & local attach debugger (registers, threads, breakpoints), Script / IDC REPL console, TOML config, and JSON-RPC / MCP server. |
+| **Terminal Companion** | Zero-GPU `flex-tui` sharing the exact same interactive `session` engine for SSH and headless workflows. |
+
+<p align="center">
+  <img src="docs/assets/gui-cfg-dark.jpg" alt="flex-gui interactive Sugiyama CFG graph with floating zoom HUD and minimap" width="48%">
+  &nbsp;
+  <img src="docs/assets/gui-patch-dark.jpg" alt="flex-gui Smart Patch Instruction modal with live auto-adapt byte preview" width="48%">
+</p>
+<p align="center">
+  <img src="docs/assets/gui-panels-dark.jpg" alt="flex-gui IDA Pro inspector panels with Segments, Structures, and Script/IDC REPL console" width="48%">
+  &nbsp;
+  <img src="docs/assets/gui-workbench-light.jpg" alt="flex-gui in Clinical Alabaster light mode" width="48%">
+</p>
+
+---
+
 ## Quick Start
 
-Requires **Blood `0.0.19+`**.
+Requires **Blood `0.0.19+`** (macOS 14+ for `.app` packaging).
 
 ```sh
-# 1. Build a single release binary (~2.0 MiB, all 6 architectures + Fear Mode)
+# 1. Build & bundle the native desktop GUI on macOS (outputs dist/flex.app)
+packaging/macos/build_app.sh
+
+# Or build flex-gui / flex-tui directly (Metal on macOS, Vulkan/wgpu on Linux)
+blood build gui.main --release -o ./flex-gui
+./flex-gui target_binary
+
+blood build tui_app.main --release -o ./flex-tui
+./flex-tui target_binary
+
+# 2. Build the standalone zero-GUI CLI (~2.0–3.5 MiB, all 6 architectures + Fear Mode)
 blood build cli.main --release --opt 3 --lto full -o ./flex
 
-# 2. Inspect headers, sections, demangled symbols, ObjC, DWARF, and PDB metadata
+# 3. Inspect headers, sections, demangled symbols, ObjC, DWARF, and PDB metadata
 ./flex info target_binary
 
-# 3. Decompile a single function to structured C or Fear Mode Blood
+# 4. Decompile a single function to structured C or Fear Mode Blood
 ./flex decompile target_binary --function main
 ./flex decompile target_binary --function main --fear
 
-# 4. Export an entire binary to C or an SCC-clustered Blood workspace
+# 5. Export an entire binary to C or an SCC-clustered Blood workspace
 ./flex export target_binary --out out.c --single-file --jobs 10
 ./flex export target_binary --out out_fear --fear --jobs 10 && (cd out_fear && blood check)
 ```
+
+See [`packaging/README.md`](packaging/README.md) for Linux `.desktop` entry and icon installation.
 
 ---
 
@@ -183,7 +229,7 @@ All parsers and lifters are implemented in pure Blood with zero external tooling
 
 ## Architecture
 
-`flex` is organized as a **15-package acyclic Blood workspace** (see [`ARCHITECTURE.md`](ARCHITECTURE.md) for frozen IR, ABI, and contract details):
+`flex` is organized as a **25-package acyclic Blood workspace** (`231` `.blood` files, `116,575` lines) split cleanly into a **15-package zero-GUI decompiler core** (see [`ARCHITECTURE.md`](ARCHITECTURE.md)) and a **10-package interactive IDE & GUI stack** (see [`docs/GUI_ARCHITECTURE_PLAN.md`](docs/GUI_ARCHITECTURE_PLAN.md)):
 
 ```text
 core ─────────┬──► ir ─────────┬──► lift ──► opt ──┐
@@ -196,10 +242,36 @@ core ─────────┬──► ir ─────────┬�
               ├──► mips ───────┤                    │
               │                ├──► structure ──► emit
 image ────────┴────────────────┴──► discover ───────┘
+                                        │
+        types · xrefs · db (.flx) ──────┴──► session (+ patch_asm)
+                                                │
+                  sig (FLIRT/BinDiff) · dbg · script (REPL/MCP)
+                                                │
+                                           workbench
+                                         ┌──────┴──────┐
+                                   gui (flex-gui)  tui_app (flex-tui)
 ```
 
 <details>
-<summary>Package breakdown (15 packages)</summary>
+<summary>Interactive IDE stack breakdown (10 packages · 86 files · 42,224 lines)</summary>
+
+| Package | Files / Lines | Responsibility |
+| :--- | ---: | :--- |
+| [`types`](types/) | 5 · 1,514 | Mutable local types, C parser, structs, enums, and DWARF/PDB hydration |
+| [`xrefs`](xrefs/) | 3 · 517 | Code, data, string, and vtable cross-reference graph index |
+| [`db`](db/) | 5 · 1,123 | ACID `.flx` database on pure-Blood SQLite 3 (WAL) with undo/redo journals |
+| [`session`](session/) | 10 · 7,732 | Interactive engine, Fear oracle, raw loader, and 6-arch smart patch assembler |
+| [`sig`](sig/) | 7 · 2,088 | FLIRT signature matching and structural function BinDiff engine |
+| [`dbg`](dbg/) | 8 · 2,120 | GDB RSP remote debugger, local attach, registers, threads, and breakpoints |
+| [`script`](script/) | 8 · 1,831 | REPL SDK, TOML config, JSON-RPC, and MCP automation bridge |
+| [`workbench`](workbench/) | 11 · 6,510 | Dock layout, Sugiyama CFG router, nav history, and IDA Pro keymap |
+| [`gui`](gui/) | 25 · 17,701 | Native `flex-gui` (`blood-ui`, Metal/Vulkan), menus, patch modal, and macOS bridge |
+| [`tui_app`](tui_app/) | 4 · 1,088 | Zero-GPU `flex-tui` terminal workbench sharing the full `session` engine |
+
+</details>
+
+<details>
+<summary>Decompiler core breakdown (15 packages)</summary>
 
 | Package | Dependencies | Responsibility |
 | :--- | :--- | :--- |

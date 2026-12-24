@@ -39,6 +39,7 @@ typedef uint16_t __attribute__((aligned(1))) uint16_u;
 typedef uint32_t __attribute__((aligned(1))) uint32_u;
 typedef uint64_t __attribute__((aligned(1))) uint64_u;
 typedef uint128_t __attribute__((aligned(1))) uint128_u;
+typedef v256_t __attribute__((aligned(1))) v256_u;
 typedef int16_t __attribute__((aligned(1))) int16_u;
 typedef int32_t __attribute__((aligned(1))) int32_u;
 typedef int64_t __attribute__((aligned(1))) int64_u;
@@ -78,7 +79,7 @@ _Noreturn void __fdp_trap(const char *kind);
 #define FD_CLOBBERED_GPRS(X) X(uint64_t, rax) X(uint64_t, rcx) X(uint64_t, rdx) X(uint64_t, rbx) \
     X(uint64_t, rsp) X(uint64_t, rbp) X(uint64_t, rsi) X(uint64_t, rdi) X(uint64_t, r8) X(uint64_t, r9) \
     X(uint64_t, r10) X(uint64_t, r11) X(uint64_t, r12) X(uint64_t, r13) X(uint64_t, r14) X(uint64_t, r15) \
-    X(bool, cf) X(bool, pf) X(bool, af) X(bool, zf) X(bool, sf) X(bool, of)
+    X(bool, cf) X(bool, pf) X(bool, af) X(bool, zf) X(bool, sf) X(bool, of) X(bool, df)
 FD_CLOBBERED_GPRS(FD_CLOBBERED)
 #define FD_CLOBBERED_XMM(X) X(uint128_t, xmm0) X(uint128_t, xmm1) X(uint128_t, xmm2) X(uint128_t, xmm3) \
     X(uint128_t, xmm4) X(uint128_t, xmm5) X(uint128_t, xmm6) X(uint128_t, xmm7) X(uint128_t, xmm8) \
@@ -657,6 +658,655 @@ FD_INLINE uint128_t v_fconvert32to64x2(uint64_t a_) {
 }
 FD_INLINE uint64_t v_fconvert64to32x2(uint128_t a_) {
     return (uint64_t)as_u32((float)as_f64((uint64_t)a_)) | (uint64_t)as_u32((float)as_f64((uint64_t)(a_ >> 64))) << 32;
+}
+
+/* ---- Exact 128-bit / 256-bit SIMD intrinsic engine (matches fear_prelude.blood) ---- */
+
+FD_INLINE v256_t fd_v_zero(void) { v256_t r = { { 0, 0, 0, 0 } }; return r; }
+FD_INLINE v256_t fd_v_u64(uint64_t x) { v256_t r = { { x, 0, 0, 0 } }; return r; }
+FD_INLINE v256_t fd_v_u128(uint128_t x) { v256_t r = { { (uint64_t)x, (uint64_t)(x >> 64), 0, 0 } }; return r; }
+FD_INLINE v256_t fd_v_u256(v256_t x) { return x; }
+FD_INLINE uint128_t fd_v_to_u128(v256_t x) { return (uint128_t)x.limb[0] | ((uint128_t)x.limb[1] << 64); }
+FD_INLINE uint64_t fd_v_ec_bits(unsigned ec) { return ec == 1 ? 8 : ec == 2 ? 16 : ec == 3 ? 32 : 64; }
+FD_INLINE uint64_t fd_v_mask(unsigned bits) { return bits >= 64 ? ~0ULL : (1ULL << bits) - 1ULL; }
+FD_INLINE int64_t fd_v_sext(uint64_t v, unsigned bits) {
+    if (bits >= 64) return (int64_t)v;
+    unsigned sh = 64 - bits;
+    return ((int64_t)(v << sh)) >> sh;
+}
+FD_INLINE uint64_t fd_v_get(v256_t v, unsigned idx, unsigned ec) {
+    unsigned eb = (unsigned)fd_v_ec_bits(ec);
+    unsigned per = 64 / eb;
+    unsigned wi = idx / per, li = idx % per;
+    if (wi >= 4) return 0;
+    return (v.limb[wi] >> (li * eb)) & fd_v_mask(eb);
+}
+FD_INLINE v256_t fd_v_set(v256_t v, unsigned idx, unsigned ec, uint64_t val) {
+    unsigned eb = (unsigned)fd_v_ec_bits(ec);
+    unsigned per = 64 / eb;
+    unsigned wi = idx / per, li = idx % per;
+    if (wi >= 4) return v;
+    unsigned sh = li * eb;
+    uint64_t m = fd_v_mask(eb);
+    v.limb[wi] = (v.limb[wi] & ~(m << sh)) | ((val & m) << sh);
+    return v;
+}
+FD_INLINE uint64_t fd_v_clamp_u(int64_t x, int64_t hi) { return x < 0 ? 0ULL : x > hi ? (uint64_t)hi : (uint64_t)x; }
+FD_INLINE uint64_t fd_v_clamp_s(int64_t x, int64_t lo, int64_t hi) { return (uint64_t)(x < lo ? lo : x > hi ? hi : x); }
+FD_INLINE bool fd_v_fpred(unsigned imm, double a, double b) {
+    bool uno = (a != a) || (b != b);
+    unsigned p = imm & 31u;
+    if (p < 8u) {
+        switch (p) {
+            case 0: return !uno && a == b;
+            case 1: return !uno && a < b;
+            case 2: return !uno && a <= b;
+            case 3: return uno;
+            case 4: return uno || a != b;
+            case 5: return uno || !(a < b);
+            case 6: return uno || !(a <= b);
+            default: return !uno;
+        }
+    }
+    switch (p) {
+        case 8: case 24: return uno || a == b;
+        case 9: case 21: return uno || !(a < b);
+        case 10: case 22: return uno || !(a <= b);
+        case 11: case 23: return !uno;
+        case 12: case 20: return uno || a != b;
+        case 13: return !uno && !(a < b);
+        case 14: return !uno && !(a <= b);
+        case 16: return !uno && a == b;
+        case 17: return !uno && a < b;
+        case 18: return !uno && a <= b;
+        case 19: return uno;
+        case 25: return !uno && !(a >= b);
+        case 26: return !uno && !(a > b);
+        case 27: return false;
+        case 28: return !uno && a != b;
+        case 29: return !uno && a >= b;
+        case 30: return !uno && a > b;
+        default: return true;
+    }
+}
+FD_INLINE v256_t fd_v_bin(unsigned intr, unsigned sub, unsigned bits, v256_t a, v256_t b) {
+    v256_t out = fd_v_zero();
+    unsigned nw = bits >= 256 ? 4 : 2;
+    if (intr == 16) { for (unsigned i = 0; i < nw; i++) out.limb[i] = a.limb[i] & b.limb[i]; return out; }
+    if (intr == 17) { for (unsigned i = 0; i < nw; i++) out.limb[i] = a.limb[i] | b.limb[i]; return out; }
+    if (intr == 18) { for (unsigned i = 0; i < nw; i++) out.limb[i] = a.limb[i] ^ b.limb[i]; return out; }
+    if (intr == 19) { for (unsigned i = 0; i < nw; i++) out.limb[i] = (~a.limb[i]) & b.limb[i]; return out; }
+    unsigned ec = sub == 0 ? 3 : sub;
+    unsigned eb = (unsigned)fd_v_ec_bits(ec);
+    unsigned ne = bits / eb;
+    if (intr <= 6 || intr == 8) {
+        for (unsigned i = 0; i < ne; i++) {
+            uint64_t av = fd_v_get(a, i, ec), bv = fd_v_get(b, i, ec), r;
+            if (eb == 32) {
+                float fa = as_f32((uint32_t)av), fb = as_f32((uint32_t)bv);
+                float rf = intr == 1 ? fa + fb : intr == 2 ? fa - fb : intr == 3 ? fa * fb
+                    : intr == 4 ? fa / fb : intr == 5 ? (fa < fb ? fa : fb)
+                    : intr == 6 ? (fa > fb ? fa : fb) : ((i & 1) == 0 ? fa - fb : fa + fb);
+                r = as_u32(rf);
+            } else {
+                double fa = as_f64(av), fb = as_f64(bv);
+                double rf = intr == 1 ? fa + fb : intr == 2 ? fa - fb : intr == 3 ? fa * fb
+                    : intr == 4 ? fa / fb : intr == 5 ? (fa < fb ? fa : fb)
+                    : intr == 6 ? (fa > fb ? fa : fb) : ((i & 1) == 0 ? fa - fb : fa + fb);
+                r = as_u64(rf);
+            }
+            out = fd_v_set(out, i, ec, r);
+        }
+        return out;
+    }
+    if (intr == 9 || intr == 10) {
+        unsigned per = 128 / eb, half = per / 2, n128 = bits >= 256 ? 2 : 1;
+        for (unsigned l = 0; l < n128; l++) {
+            unsigned base = l * per;
+            for (unsigned k = 0; k < half; k++) {
+                uint64_t x = fd_v_get(a, base + k * 2, ec), y = fd_v_get(a, base + k * 2 + 1, ec);
+                uint64_t r = eb == 32 ? as_u32(intr == 9 ? as_f32((uint32_t)x) + as_f32((uint32_t)y) : as_f32((uint32_t)x) - as_f32((uint32_t)y))
+                                      : as_u64(intr == 9 ? as_f64(x) + as_f64(y) : as_f64(x) - as_f64(y));
+                out = fd_v_set(out, base + k, ec, r);
+                uint64_t x2 = fd_v_get(b, base + k * 2, ec), y2 = fd_v_get(b, base + k * 2 + 1, ec);
+                uint64_t r2 = eb == 32 ? as_u32(intr == 9 ? as_f32((uint32_t)x2) + as_f32((uint32_t)y2) : as_f32((uint32_t)x2) - as_f32((uint32_t)y2))
+                                       : as_u64(intr == 9 ? as_f64(x2) + as_f64(y2) : as_f64(x2) - as_f64(y2));
+                out = fd_v_set(out, base + half + k, ec, r2);
+            }
+        }
+        return out;
+    }
+    if ((intr >= 24 && intr <= 34) || (intr >= 37 && intr <= 43)) {
+        int64_t max_u = eb == 8 ? 255 : eb == 16 ? 65535 : 0;
+        int64_t max_s = eb == 8 ? 127 : eb == 16 ? 32767 : 0;
+        int64_t min_s = eb == 8 ? -128 : eb == 16 ? -32768 : 0;
+        for (unsigned i = 0; i < ne; i++) {
+            uint64_t au = fd_v_get(a, i, ec), bu = fd_v_get(b, i, ec), r = 0;
+            int64_t as = fd_v_sext(au, eb), bs = fd_v_sext(bu, eb);
+            switch (intr) {
+                case 24: r = au + bu; break;
+                case 25: r = au - bu; break;
+                case 26: r = fd_v_clamp_u((int64_t)au + (int64_t)bu, max_u); break;
+                case 27: r = au > bu ? au - bu : 0; break;
+                case 28: r = fd_v_clamp_s(as + bs, min_s, max_s); break;
+                case 29: r = fd_v_clamp_s(as - bs, min_s, max_s); break;
+                case 30: r = au * bu; break;
+                case 31: r = (uint64_t)((fd_v_sext(au, 16) * fd_v_sext(bu, 16)) >> 16); break;
+                case 32: r = (au * bu) >> 16; break;
+                case 33: r = fd_v_get(a, i * 2, 3) * fd_v_get(b, i * 2, 3); break;
+                case 34: r = (uint64_t)(fd_v_sext(fd_v_get(a, i * 2, 3), 32) * fd_v_sext(fd_v_get(b, i * 2, 3), 32)); break;
+                case 37: r = au < bu ? au : bu; break;
+                case 38: r = au > bu ? au : bu; break;
+                case 39: r = (uint64_t)(as < bs ? as : bs); break;
+                case 40: r = (uint64_t)(as > bs ? as : bs); break;
+                case 41: r = (au + bu + 1) >> 1; break;
+                case 42: r = au == bu ? fd_v_mask(eb) : 0; break;
+                default: r = as > bs ? fd_v_mask(eb) : 0; break;
+            }
+            out = fd_v_set(out, i, ec, r);
+        }
+        return out;
+    }
+    if (intr == 35) {
+        for (unsigned i = 0; i < bits / 32; i++) {
+            int64_t s = fd_v_sext(fd_v_get(a, i * 2, 2), 16) * fd_v_sext(fd_v_get(b, i * 2, 2), 16)
+                      + fd_v_sext(fd_v_get(a, i * 2 + 1, 2), 16) * fd_v_sext(fd_v_get(b, i * 2 + 1, 2), 16);
+            out = fd_v_set(out, i, 3, (uint64_t)s);
+        }
+        return out;
+    }
+    if (intr == 36) {
+        for (unsigned i = 0; i < bits / 16; i++) {
+            int64_t s = (int64_t)fd_v_get(a, i * 2, 1) * fd_v_sext(fd_v_get(b, i * 2, 1), 8)
+                      + (int64_t)fd_v_get(a, i * 2 + 1, 1) * fd_v_sext(fd_v_get(b, i * 2 + 1, 1), 8);
+            out = fd_v_set(out, i, 2, fd_v_clamp_s(s, -32768, 32767));
+        }
+        return out;
+    }
+    if (intr == 48 || intr == 49 || intr == 50) {
+        uint64_t cnt = b.limb[0];
+        for (unsigned i = 0; i < ne; i++) {
+            uint64_t av = fd_v_get(a, i, ec), r;
+            if (cnt >= eb) r = intr == 50 ? (uint64_t)(fd_v_sext(av, eb) >> (eb - 1)) : 0;
+            else if (intr == 48) r = av << cnt;
+            else if (intr == 49) r = av >> cnt;
+            else r = (uint64_t)(fd_v_sext(av, eb) >> cnt);
+            out = fd_v_set(out, i, ec, r);
+        }
+        return out;
+    }
+    if (intr == 61) {
+        unsigned n128 = bits >= 256 ? 2 : 1;
+        for (unsigned l = 0; l < n128; l++) {
+            for (unsigned k = 0; k < 16; k++) {
+                uint64_t ctrl = fd_v_get(b, l * 16 + k, 1);
+                out = fd_v_set(out, l * 16 + k, 1, (ctrl & 0x80) ? 0 : fd_v_get(a, l * 16 + (unsigned)(ctrl & 15), 1));
+            }
+        }
+        return out;
+    }
+    if (intr == 62 || intr == 63) {
+        unsigned per = 128 / eb, half = per / 2, off = intr == 63 ? half : 0, n128 = bits >= 256 ? 2 : 1;
+        for (unsigned l = 0; l < n128; l++) {
+            unsigned base = l * per;
+            for (unsigned k = 0; k < half; k++) {
+                out = fd_v_set(out, base + k * 2, ec, fd_v_get(a, base + off + k, ec));
+                out = fd_v_set(out, base + k * 2 + 1, ec, fd_v_get(b, base + off + k, ec));
+            }
+        }
+        return out;
+    }
+    if (intr == 67) { v256_t r = { { a.limb[0], b.limb[0], a.limb[2], b.limb[2] } }; return r; }
+    if (intr == 68) { v256_t r = { { b.limb[1], a.limb[1], b.limb[3], a.limb[3] } }; return r; }
+    if (intr == 69) { v256_t r = { { b.limb[0], a.limb[1], 0, 0 } }; return r; }
+    if (intr == 70) { v256_t r = { { a.limb[0], b.limb[0], 0, 0 } }; return r; }
+    if (intr == 74 || intr == 75) {
+        unsigned sec = ec + 1, seb = (unsigned)fd_v_ec_bits(sec), per = 128 / seb, n128 = bits >= 256 ? 2 : 1;
+        int64_t lo_s = ec == 1 ? -128 : -32768, hi_s = ec == 1 ? 127 : 32767, hi_u = ec == 1 ? 255 : 65535;
+        for (unsigned l = 0; l < n128; l++) {
+            unsigned sb = l * per, db = l * per * 2;
+            for (unsigned k = 0; k < per; k++) {
+                int64_t sa = fd_v_sext(fd_v_get(a, sb + k, sec), seb);
+                int64_t sbm = fd_v_sext(fd_v_get(b, sb + k, sec), seb);
+                out = fd_v_set(out, db + k, ec, intr == 74 ? fd_v_clamp_s(sa, lo_s, hi_s) : fd_v_clamp_u(sa, hi_u));
+                out = fd_v_set(out, db + per + k, ec, intr == 74 ? fd_v_clamp_s(sbm, lo_s, hi_s) : fd_v_clamp_u(sbm, hi_u));
+            }
+        }
+        return out;
+    }
+    if (intr == 89) {
+        for (unsigned i = 0; i < ne; i++) {
+            int64_t av = fd_v_sext(fd_v_get(a, i, ec), eb), bv = fd_v_sext(fd_v_get(b, i, ec), eb);
+            out = fd_v_set(out, i, ec, (uint64_t)(bv < 0 ? -av : bv == 0 ? 0 : av));
+        }
+        return out;
+    }
+    if (intr == 90) {
+        for (unsigned q = 0; q < bits / 64; q++) {
+            uint64_t sum = 0;
+            for (unsigned k = 0; k < 8; k++) {
+                uint64_t av = fd_v_get(a, q * 8 + k, 1), bv = fd_v_get(b, q * 8 + k, 1);
+                sum += av > bv ? av - bv : bv - av;
+            }
+            out.limb[q] = sum;
+        }
+        return out;
+    }
+    return out;
+}
+FD_INLINE v256_t fd_v_bin_imm(unsigned intr, unsigned sub, unsigned bits, v256_t a, v256_t b, uint64_t imm) {
+    v256_t out = fd_v_zero();
+    unsigned n128 = bits >= 256 ? 2 : 1;
+    if (intr == 56) {
+        for (unsigned l = 0; l < n128; l++) {
+            unsigned base = l * 4;
+            out = fd_v_set(out, base + 0, 3, fd_v_get(a, base + (unsigned)(imm & 3), 3));
+            out = fd_v_set(out, base + 1, 3, fd_v_get(a, base + (unsigned)((imm >> 2) & 3), 3));
+            out = fd_v_set(out, base + 2, 3, fd_v_get(b, base + (unsigned)((imm >> 4) & 3), 3));
+            out = fd_v_set(out, base + 3, 3, fd_v_get(b, base + (unsigned)((imm >> 6) & 3), 3));
+        }
+        return out;
+    }
+    if (intr == 57) {
+        for (unsigned l = 0; l < n128; l++) {
+            unsigned base = l * 2;
+            out.limb[base] = a.limb[base + ((imm >> (l * 2)) & 1)];
+            out.limb[base + 1] = b.limb[base + ((imm >> (l * 2 + 1)) & 1)];
+        }
+        return out;
+    }
+    if (intr == 71) {
+        unsigned lo = (unsigned)(imm & 15), hi = (unsigned)((imm >> 4) & 15);
+        v256_t r = fd_v_zero();
+        if (!(lo & 8)) { r.limb[0] = (lo & 2) ? b.limb[(lo & 1) * 2] : a.limb[(lo & 1) * 2]; r.limb[1] = (lo & 2) ? b.limb[(lo & 1) * 2 + 1] : a.limb[(lo & 1) * 2 + 1]; }
+        if (!(hi & 8)) { r.limb[2] = (hi & 2) ? b.limb[(hi & 1) * 2] : a.limb[(hi & 1) * 2]; r.limb[3] = (hi & 2) ? b.limb[(hi & 1) * 2 + 1] : a.limb[(hi & 1) * 2 + 1]; }
+        return r;
+    }
+    if (intr == 73) {
+        if ((imm & 1) == 0) { v256_t r = { { b.limb[0], b.limb[1], a.limb[2], a.limb[3] } }; return r; }
+        { v256_t r = { { a.limb[0], a.limb[1], b.limb[0], b.limb[1] } }; return r; }
+    }
+    if (intr == 13 || intr == 88) {
+        unsigned ec = sub == 0 ? 3 : sub, eb = (unsigned)fd_v_ec_bits(ec), ne = intr == 88 ? 1 : bits / eb;
+        if (intr == 88) out = a;
+        for (unsigned i = 0; i < ne; i++) {
+            uint64_t av = fd_v_get(a, i, ec), bv = fd_v_get(b, i, ec);
+            double fa = eb == 32 ? (double)as_f32((uint32_t)av) : as_f64(av);
+            double fb = eb == 32 ? (double)as_f32((uint32_t)bv) : as_f64(bv);
+            out = fd_v_set(out, i, ec, fd_v_fpred((unsigned)imm, fa, fb) ? fd_v_mask(eb) : 0);
+        }
+        return out;
+    }
+    if (intr == 84) {
+        unsigned ec = sub == 0 ? 3 : sub, eb = (unsigned)fd_v_ec_bits(ec), per = 128 / eb, ne = bits / eb;
+        for (unsigned i = 0; i < ne; i++) {
+            unsigned bit = ec == 2 ? i % per : i;
+            out = fd_v_set(out, i, ec, ((imm >> bit) & 1) ? fd_v_get(b, i, ec) : fd_v_get(a, i, ec));
+        }
+        return out;
+    }
+    if (intr == 86) {
+        unsigned ec = sub == 0 ? 3 : sub, nl = 128 / (unsigned)fd_v_ec_bits(ec);
+        return fd_v_set(a, (unsigned)imm & (nl - 1), ec, b.limb[0]);
+    }
+    return a;
+}
+FD_INLINE v256_t fd_v_un(unsigned intr, unsigned sub, unsigned bits, v256_t a) {
+    v256_t out = fd_v_zero();
+    unsigned ec = sub == 0 ? 3 : sub, eb = (unsigned)fd_v_ec_bits(ec), ne = bits / eb;
+    if (intr == 7) {
+        for (unsigned i = 0; i < ne; i++) {
+            uint64_t av = fd_v_get(a, i, ec);
+            out = fd_v_set(out, i, ec, eb == 32 ? as_u32(f32_sqrt(as_f32((uint32_t)av))) : as_u64(f64_sqrt(as_f64(av))));
+        }
+        return out;
+    }
+    if (intr == 44) {
+        for (unsigned i = 0; i < ne; i++) {
+            int64_t s = fd_v_sext(fd_v_get(a, i, ec), eb);
+            out = fd_v_set(out, i, ec, (uint64_t)(s < 0 ? -s : s));
+        }
+        return out;
+    }
+    if (intr == 64) {
+        uint64_t v = fd_v_get(a, 0, ec);
+        for (unsigned i = 0; i < ne; i++) out = fd_v_set(out, i, ec, v);
+        return out;
+    }
+    if (intr == 65 || intr == 66) {
+        unsigned off = intr == 65 ? 1 : 0;
+        for (unsigned i = 0; i + 1 < bits / 32; i += 2) {
+            uint64_t v = fd_v_get(a, i + off, 3);
+            out = fd_v_set(out, i, 3, v);
+            out = fd_v_set(out, i + 1, 3, v);
+        }
+        return out;
+    }
+    if (intr == 76 || intr == 77) {
+        unsigned sec = sub & 7, dec = (sub >> 3) & 7, seb = (unsigned)fd_v_ec_bits(sec), deb = (unsigned)fd_v_ec_bits(dec);
+        for (unsigned i = 0; i < bits / deb; i++) {
+            uint64_t sv = fd_v_get(a, i, sec);
+            out = fd_v_set(out, i, dec, intr == 77 ? (uint64_t)fd_v_sext(sv, seb) : (sv & fd_v_mask(seb)));
+        }
+        return out;
+    }
+    if (intr == 78) {
+        for (unsigned i = 0; i < bits / 32; i++) out = fd_v_set(out, i, 3, as_u32((float)(int32_t)fd_v_get(a, i, 3)));
+        return out;
+    }
+    if (intr == 79 || intr == 80) {
+        for (unsigned i = 0; i < bits / 32; i++) {
+            float fv = as_f32((uint32_t)fd_v_get(a, i, 3));
+            out = fd_v_set(out, i, 3, (uint64_t)(intr == 80 ? f32_to_i32_nearest(fv) : f32_to_i32_trunc(fv)));
+        }
+        return out;
+    }
+    if (intr == 81) {
+        for (unsigned i = 0; i < bits / 64; i++) out.limb[i] = as_u64((double)(int32_t)fd_v_get(a, i, 3));
+        return out;
+    }
+    if (intr == 82) {
+        for (unsigned i = 0; i < bits / 64; i++) out = fd_v_set(out, i, 3, (uint64_t)f64_to_i32_trunc(as_f64(a.limb[i])));
+        return out;
+    }
+    return out;
+}
+FD_INLINE v256_t fd_v_un_imm(unsigned intr, unsigned sub, unsigned bits, v256_t a, uint64_t imm) {
+    (void)sub;
+    v256_t out = fd_v_zero();
+    unsigned n128 = bits >= 256 ? 2 : 1;
+    if (intr == 58) {
+        for (unsigned l = 0; l < n128; l++)
+            for (unsigned k = 0; k < 4; k++)
+                out = fd_v_set(out, l * 4 + k, 3, fd_v_get(a, l * 4 + (unsigned)((imm >> (k * 2)) & 3), 3));
+        return out;
+    }
+    if (intr == 59) {
+        for (unsigned l = 0; l < n128; l++) {
+            for (unsigned k = 0; k < 4; k++) out = fd_v_set(out, l * 8 + k, 2, fd_v_get(a, l * 8 + (unsigned)((imm >> (k * 2)) & 3), 2));
+            for (unsigned k = 4; k < 8; k++) out = fd_v_set(out, l * 8 + k, 2, fd_v_get(a, l * 8 + k, 2));
+        }
+        return out;
+    }
+    if (intr == 60) {
+        for (unsigned l = 0; l < n128; l++) {
+            for (unsigned k = 0; k < 4; k++) out = fd_v_set(out, l * 8 + k, 2, fd_v_get(a, l * 8 + k, 2));
+            for (unsigned k = 0; k < 4; k++) out = fd_v_set(out, l * 8 + 4 + k, 2, fd_v_get(a, l * 8 + 4 + (unsigned)((imm >> (k * 2)) & 3), 2));
+        }
+        return out;
+    }
+    if (intr == 51 || intr == 52) {
+        unsigned sh = (unsigned)(imm & 255);
+        if (sh >= 16) return out;
+        for (unsigned l = 0; l < n128; l++)
+            for (unsigned k = 0; k < 16; k++)
+                if (intr == 51 && k >= sh) out = fd_v_set(out, l * 16 + k, 1, fd_v_get(a, l * 16 + k - sh, 1));
+                else if (intr == 52 && k + sh < 16) out = fd_v_set(out, l * 16 + k, 1, fd_v_get(a, l * 16 + k + sh, 1));
+        return out;
+    }
+    if (intr == 72) {
+        if ((imm & 1) == 0) { v256_t r = { { a.limb[0], a.limb[1], 0, 0 } }; return r; }
+        { v256_t r = { { a.limb[2], a.limb[3], 0, 0 } }; return r; }
+    }
+    if (intr == 91) {
+        v256_t r = { { a.limb[imm & 3], a.limb[(imm >> 2) & 3], a.limb[(imm >> 4) & 3], a.limb[(imm >> 6) & 3] } };
+        return r;
+    }
+    return a;
+}
+FD_INLINE v256_t fd_v_tern(unsigned intr, unsigned sub, unsigned bits, v256_t a, v256_t b, v256_t c) {
+    v256_t out = fd_v_zero();
+    if (intr == 11 || intr == 12) {
+        bool is64 = (sub & 1) != 0, nm = (sub & 2) != 0, na = (sub & 4) != 0, ias = (sub & 8) != 0, isa = (sub & 16) != 0;
+        unsigned ec = is64 ? 4 : 3, eb = is64 ? 64 : 32;
+        for (unsigned i = 0; i < bits / eb; i++) {
+            uint64_t av = fd_v_get(a, i, ec), bv = fd_v_get(b, i, ec), cv = fd_v_get(c, i, ec);
+            bool nc = ias ? ((i & 1) == 0) : isa ? ((i & 1) != 0) : na;
+            if (is64) {
+                double fa = nm ? -as_f64(av) : as_f64(av), fb = as_f64(bv), fc = nc ? -as_f64(cv) : as_f64(cv);
+                out = fd_v_set(out, i, ec, as_u64(fa * fb + fc));
+            } else {
+                float fa = nm ? -as_f32((uint32_t)av) : as_f32((uint32_t)av), fb = as_f32((uint32_t)bv), fc = nc ? -as_f32((uint32_t)cv) : as_f32((uint32_t)cv);
+                out = fd_v_set(out, i, ec, as_u32(fa * fb + fc));
+            }
+        }
+        return out;
+    }
+    if (intr == 85) {
+        unsigned ec = sub == 0 ? 3 : sub, eb = (unsigned)fd_v_ec_bits(ec);
+        uint64_t sbit = 1ULL << (eb - 1);
+        for (unsigned i = 0; i < bits / eb; i++)
+            out = fd_v_set(out, i, ec, (fd_v_get(c, i, ec) & sbit) ? fd_v_get(b, i, ec) : fd_v_get(a, i, ec));
+        return out;
+    }
+    return out;
+}
+FD_INLINE uint32_t fd_v_movmsk(unsigned sub, unsigned bits, v256_t a) {
+    unsigned ec = sub == 0 ? 1 : sub, eb = (unsigned)fd_v_ec_bits(ec);
+    uint64_t sbit = 1ULL << (eb - 1);
+    uint32_t r = 0;
+    for (unsigned i = 0; i < bits / eb; i++)
+        if (fd_v_get(a, i, ec) & sbit) r |= (1u << i);
+    return r;
+}
+FD_INLINE uint64_t fd_v_pextr(unsigned sub, v256_t a, uint64_t imm) {
+    unsigned ec = sub == 0 ? 3 : sub, nl = 128 / (unsigned)fd_v_ec_bits(ec);
+    return fd_v_get(a, (unsigned)imm & (nl - 1), ec);
+}
+
+/* ---- Cross-OS syscall runtime (Linux x64/i386, Darwin, Windows NT, FreeBSD) ---- */
+/* Define FD_HOST_SYSCALLS on Linux x86-64 to execute raw host syscalls directly. */
+/* Default mode is deterministic sandboxed emulation matching fear_prelude.blood. */
+
+#define FD_OS_LINUX_X64   0u
+#define FD_OS_LINUX_I386  1u
+#define FD_OS_DARWIN_X64  2u
+#define FD_OS_WINDOWS_NT  3u
+#define FD_OS_FREEBSD_X64 4u
+
+typedef struct {
+    unsigned os_kind;
+    bool halted;
+    uint64_t exit_code;
+    uint64_t last_syscall;
+    uint64_t fs_base;
+    uint64_t gs_base;
+    uint64_t brk_ptr;
+    uint64_t rng_state;
+    uint64_t clock_ns;
+    uint64_t pid;
+    uint64_t uid;
+    uint64_t gid;
+    uint64_t umask_val;
+    uint8_t fd_valid[64];
+    uint64_t fd_pos[64];
+    uint64_t fd_size[64];
+    uint8_t stdout_buf[65536];
+    size_t stdout_len;
+    uint8_t stderr_buf[65536];
+    size_t stderr_len;
+} fd_sys_state_t;
+
+FD_INLINE fd_sys_state_t *fd_sys_state(void) {
+    static fd_sys_state_t st;
+    static bool inited = false;
+    if (!inited) {
+        st.os_kind = FD_OS_LINUX_X64;
+        st.rng_state = 0x9e3779b97f4a7c15ULL;
+        st.clock_ns = 1700000000000000000ULL;
+        st.pid = 1000; st.uid = 1000; st.gid = 1000;
+        st.umask_val = 022;
+        st.fd_valid[0] = st.fd_valid[1] = st.fd_valid[2] = 1;
+        inited = true;
+    }
+    return &st;
+}
+
+FD_INLINE uint64_t fd_sys_rand(fd_sys_state_t *st) {
+    uint64_t x = st->rng_state;
+    x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+    st->rng_state = x;
+    return x * 0x2545f4914f6cdd1dULL;
+}
+
+FD_INLINE uint64_t fd_sys_write_fd(fd_sys_state_t *st, uint64_t fd, uint64_t buf, uint64_t len) {
+    if (fd >= 64 || !st->fd_valid[fd]) return (uint64_t)(-9LL); /* -EBADF */
+    if (fd == 1) {
+        for (uint64_t i = 0; i < len && st->stdout_len < sizeof(st->stdout_buf); i++)
+            st->stdout_buf[st->stdout_len++] = *(const uint8_t *)(uintptr_t)(buf + i);
+        return len;
+    }
+    if (fd == 2) {
+        for (uint64_t i = 0; i < len && st->stderr_len < sizeof(st->stderr_buf); i++)
+            st->stderr_buf[st->stderr_len++] = *(const uint8_t *)(uintptr_t)(buf + i);
+        return len;
+    }
+    st->fd_pos[fd] += len;
+    if (st->fd_pos[fd] > st->fd_size[fd]) st->fd_size[fd] = st->fd_pos[fd];
+    return len;
+}
+
+FD_INLINE uint64_t fd_sys_open_fd(fd_sys_state_t *st) {
+    for (uint64_t fd = 3; fd < 64; fd++) {
+        if (!st->fd_valid[fd]) {
+            st->fd_valid[fd] = 1; st->fd_pos[fd] = 0; st->fd_size[fd] = 0;
+            return fd;
+        }
+    }
+    return (uint64_t)(-24LL); /* -EMFILE */
+}
+
+FD_INLINE uint64_t fd_sys_close_fd(fd_sys_state_t *st, uint64_t fd) {
+    if (fd >= 64 || !st->fd_valid[fd]) return (uint64_t)(-9LL);
+    st->fd_valid[fd] = 0; st->fd_pos[fd] = 0; st->fd_size[fd] = 0;
+    return 0;
+}
+
+FD_INLINE uint64_t fd_sys_uname(uint64_t buf, const char *sysname) {
+    if (!buf) return (uint64_t)(-22LL);
+    __builtin_memset((void *)(uintptr_t)buf, 0, 390);
+    __builtin_memcpy((void *)(uintptr_t)buf, sysname, __builtin_strlen(sysname));
+    __builtin_memcpy((void *)(uintptr_t)(buf + 65), "flex", 4);
+    __builtin_memcpy((void *)(uintptr_t)(buf + 130), "6.0.0", 5);
+    __builtin_memcpy((void *)(uintptr_t)(buf + 195), "#1 flex-emu", 11);
+    __builtin_memcpy((void *)(uintptr_t)(buf + 260), "x86_64", 6);
+    return 0;
+}
+
+FD_INLINE uint64_t fd_syscall(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
+                              uint64_t a3, uint64_t a4, uint64_t a5) {
+#if defined(FD_HOST_SYSCALLS) && defined(__linux__) && defined(__x86_64__)
+    register uint64_t r10 __asm__("r10") = a3;
+    register uint64_t r8 __asm__("r8") = a4;
+    register uint64_t r9 __asm__("r9") = a5;
+    uint64_t ret;
+    __asm__ volatile("syscall"
+        : "=a"(ret)
+        : "0"(nr), "D"(a0), "S"(a1), "d"(a2), "r"(r10), "r"(r8), "r"(r9)
+        : "rcx", "r11", "memory");
+    return ret;
+#else
+    (void)a4; (void)a5;
+    fd_sys_state_t *st = fd_sys_state();
+    st->last_syscall = nr;
+    if (st->os_kind == FD_OS_WINDOWS_NT) {
+        switch (nr) {
+            case 0x06: case 0x0f: case 0x1e: case 0x23: case 0x34: case 0x36: case 0x46: case 0x50:
+                if (nr == 0x0f) fd_sys_close_fd(st, a0);
+                return 0;
+            case 0x2c: st->halted = true; st->exit_code = a1 & 0xffffffffULL; return 0;
+            default: return 0xc0000002ULL; /* STATUS_NOT_IMPLEMENTED */
+        }
+    }
+    if (st->os_kind == FD_OS_DARWIN_X64) {
+        if ((nr & 0xff000000ULL) == 0x01000000ULL) {
+            uint64_t trap = nr & 0x00ffffffULL;
+            if (trap == 3) { uint64_t ns = st->clock_ns; st->clock_ns += 1000; return ns; }
+            if (trap == 27) return st->pid;
+            if (trap == 28) return 1;
+            return (uint64_t)(-38LL);
+        }
+        nr &= 0x00ffffffULL;
+        switch (nr) {
+            case 1: st->halted = true; st->exit_code = a0 & 0xffULL; return 0;
+            case 3: return 0;
+            case 4: return fd_sys_write_fd(st, a0, a1, a2);
+            case 5: case 463: return fd_sys_open_fd(st);
+            case 6: return fd_sys_close_fd(st, a0);
+            case 20: case 286: return st->pid;
+            case 24: case 25: return st->uid;
+            case 39: return 1;
+            case 43: case 47: return st->gid;
+            case 500: for (uint64_t i = 0; i < a1; i++) *(uint8_t *)(uintptr_t)(a0 + i) = (uint8_t)fd_sys_rand(st); return 0;
+            default: return (uint64_t)(-38LL);
+        }
+    }
+    if (st->os_kind == FD_OS_FREEBSD_X64) {
+        switch (nr) {
+            case 1: st->halted = true; st->exit_code = a0 & 0xffULL; return 0;
+            case 3: return 0;
+            case 4: return fd_sys_write_fd(st, a0, a1, a2);
+            case 5: case 499: return fd_sys_open_fd(st);
+            case 6: return fd_sys_close_fd(st, a0);
+            case 20: return st->pid;
+            case 24: case 25: return st->uid;
+            case 39: return 1;
+            case 43: case 47: return st->gid;
+            case 571: for (uint64_t i = 0; i < a1; i++) *(uint8_t *)(uintptr_t)(a0 + i) = (uint8_t)fd_sys_rand(st); return a1;
+            default: return (uint64_t)(-38LL);
+        }
+    }
+    /* Linux x86-64 */
+    switch (nr) {
+        case 0: return 0; /* read (EOF) */
+        case 1: return fd_sys_write_fd(st, a0, a1, a2); /* write */
+        case 2: case 257: return fd_sys_open_fd(st); /* open / openat */
+        case 3: return fd_sys_close_fd(st, a0); /* close */
+        case 8: { /* lseek */
+            if (a0 >= 64 || !st->fd_valid[a0]) return (uint64_t)(-9LL);
+            uint64_t base = a2 == 0 ? 0 : a2 == 1 ? st->fd_pos[a0] : a2 == 2 ? st->fd_size[a0] : 0;
+            if (a2 > 2) return (uint64_t)(-22LL);
+            st->fd_pos[a0] = base + a1;
+            return st->fd_pos[a0];
+        }
+        case 10: case 11: case 13: case 14: case 24: case 28: case 35: case 72: case 74: case 75: case 157: case 273:
+            return 0;
+        case 12: if (a0) st->brk_ptr = a0; return st->brk_ptr; /* brk */
+        case 20: { /* writev */
+            uint64_t tot = 0;
+            for (uint64_t i = 0; i < a2 && i < 1024; i++) {
+                uint64_t b = *(uint64_u *)(uintptr_t)(a1 + i * 16);
+                uint64_t l = *(uint64_u *)(uintptr_t)(a1 + i * 16 + 8);
+                uint64_t r = fd_sys_write_fd(st, a0, b, l);
+                if (r >= 0xfffffffffffff000ULL) return r;
+                tot += r;
+            }
+            return tot;
+        }
+        case 39: case 186: case 218: return st->pid; /* getpid / gettid / set_tid_address */
+        case 60: case 231: st->halted = true; st->exit_code = a0 & 0xffULL; return 0; /* exit / exit_group */
+        case 63: return fd_sys_uname(a0, "Linux"); /* uname */
+        case 79: if (a0 && a1 >= 2) { __builtin_memcpy((void *)(uintptr_t)a0, "/", 2); return a0; } return (uint64_t)(-22LL);
+        case 95: { uint64_t p = st->umask_val; st->umask_val = a0 & 0777ULL; return p; }
+        case 96: if (a0) { uint64_t ns = st->clock_ns; st->clock_ns += 1000; *(uint64_u *)(uintptr_t)a0 = ns / 1000000000ULL; *(uint64_u *)(uintptr_t)(a0 + 8) = (ns % 1000000000ULL) / 1000ULL; } return 0;
+        case 102: case 107: return st->uid;
+        case 104: case 108: return st->gid;
+        case 105: st->uid = a0; return 0;
+        case 106: st->gid = a0; return 0;
+        case 110: return 1;
+        case 158: /* arch_prctl */
+            if (a0 == 0x1002) { st->fs_base = a1; return 0; }
+            if (a0 == 0x1003) { *(uint64_u *)(uintptr_t)a1 = st->fs_base; return 0; }
+            if (a0 == 0x1001) { st->gs_base = a1; return 0; }
+            if (a0 == 0x1004) { *(uint64_u *)(uintptr_t)a1 = st->gs_base; return 0; }
+            return (uint64_t)(-22LL);
+        case 201: { uint64_t s = st->clock_ns / 1000000000ULL; if (a0) *(uint64_u *)(uintptr_t)a0 = s; return s; }
+        case 202: { if ((a1 & 0x7fULL) == 0 && *(uint32_u *)(uintptr_t)a0 != (uint32_t)a2) return (uint64_t)(-11LL); return 0; }
+        case 228: if (a1) { uint64_t ns = st->clock_ns; st->clock_ns += 1000; *(uint64_u *)(uintptr_t)a1 = ns / 1000000000ULL; *(uint64_u *)(uintptr_t)(a1 + 8) = ns % 1000000000ULL; } return 0;
+        case 318: for (uint64_t i = 0; i < a1 && i < 65536; i++) *(uint8_t *)(uintptr_t)(a0 + i) = (uint8_t)fd_sys_rand(st); return a1 > 65536 ? 65536 : a1;
+        default: return (uint64_t)(-38LL); /* -ENOSYS */
+    }
+#endif
 }
 
 #endif

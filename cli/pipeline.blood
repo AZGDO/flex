@@ -571,9 +571,9 @@ fn emit_import_thunk(prog: discover.Program, abi_id: u8, id: u64, va: u64, sz: u
     out.push_u64(sz)
     out.push_str(" bytes, 1 blocks, ")
     out.push_u64(insns)
-    out.push_str(" instructions; state ok\n * flags: import-thunk\n */\nvoid ")
+    out.push_str(" instructions; state ok\n * flags: import-thunk\n */\nextern uint64_t ")
     out.push_bytes(nv)
-    out.push_str("(void);\n\n")
+    out.push_str("();\n\n")
     ir.Summary.unknown(abi_id)
 }
 
@@ -621,8 +621,33 @@ pub fn decompile_func_raw(
     push_func_name(prog, id, mut w.name_buf)
     push_func_header_bytes(mut out, w.name_buf.view_of(), va, sz, w.graph.blocks.len(), f.insns.to_u64())
     let _es = emit.structure_and_emit(w.func, sz, names, opts, mut out, mut w.emit_s)
+    // Sync published `summary.reads` ABI argument registers to the exact set emitted
+    // in `emit_header` so callers in higher waves match the C prototype 1-to-1.
+    let synced_reads = core.RegSet.empty()
+    let ef = w.emit_s.emit_func
+    let es = w.emit_s.emit_scratch
+    for r in ef.int_args {
+        for vid in es.inputs {
+            let v = es.vars[vid.to_u64()]
+            if v.reg == r && es.var_num[vid.to_u64()] != 0u32 {
+                synced_reads.add(r.to_u32())
+                break
+            }
+        }
+    }
+    for r in ef.vec_args {
+        for vid in es.inputs {
+            let v = es.vars[vid.to_u64()]
+            if v.reg == r && es.var_num[vid.to_u64()] != 0u32 {
+                synced_reads.add(r.to_u32())
+                break
+            }
+        }
+    }
+    let out_summary = summary
+    out_summary.reads = synced_reads
     out.push_byte(10u8)
-    summary
+    out_summary
 }
 
 // Timed variant for `bench` — breaks out graph/decode/lift/opt/emit nanoseconds.
@@ -703,6 +728,61 @@ pub struct TextLoc {
     pub chunk_idx: u32,
     pub off: u32,
     pub len: u32,
+}
+
+// Extracts the C function signature line from an emitted function block and writes
+// `<signature>;\n` (skipping leading comments, blank lines, and `extern` thunk decls).
+fn push_c_forward_decl(src: [u8], mut out: std.bytes.Bytes) {
+    let n = src.len()
+    let pos: u64 = 0u64
+    let in_block_comment = false
+    while pos < n {
+        let ls = pos
+        while pos < n && src[pos] != 10u8 { pos = pos + 1u64 }
+        let le = pos
+        if pos < n { pos = pos + 1u64 }
+        while ls < le && (src[ls] == 32u8 || src[ls] == 9u8) { ls = ls + 1u64 }
+        if in_block_comment {
+            let p = ls
+            while p + 1u64 < le {
+                if src[p] == 42u8 && src[p + 1u64] == 47u8 {
+                    in_block_comment = false
+                    break
+                }
+                p = p + 1u64
+            }
+            continue
+        }
+        if ls >= le { continue }
+        if ls + 1u64 < le && src[ls] == 47u8 && src[ls + 1u64] == 47u8 { continue }
+        if ls + 1u64 < le && src[ls] == 47u8 && src[ls + 1u64] == 42u8 {
+            let closed = false
+            let p = ls + 2u64
+            while p + 1u64 < le {
+                if src[p] == 42u8 && src[p + 1u64] == 47u8 {
+                    closed = true
+                    break
+                }
+                p = p + 1u64
+            }
+            if !closed { in_block_comment = true }
+            continue
+        }
+        // Skip `extern ...` thunk declarations (already prototypes).
+        if le - ls >= 7u64 && src[ls] == 101u8 && src[ls + 1u64] == 120u8 && src[ls + 2u64] == 116u8
+            && src[ls + 3u64] == 101u8 && src[ls + 4u64] == 114u8 && src[ls + 5u64] == 110u8 && src[ls + 6u64] == 32u8 {
+            return
+        }
+        // Trim trailing whitespace and optional `{`.
+        while le > ls && (src[le - 1u64] == 32u8 || src[le - 1u64] == 9u8 || src[le - 1u64] == 13u8 || src[le - 1u64] == 123u8) {
+            le = le - 1u64
+        }
+        if le > ls && src[le - 1u64] == 41u8 {
+            out.push_bytes(src[ls..le])
+            out.push_str(";\n")
+        }
+        return
+    }
 }
 
 pub fn run_all_functions(
@@ -877,6 +957,19 @@ pub fn run_all_functions(
     }
 
     if write_text {
+        // Emit forward declarations for all defined C functions so callers compiled
+        // with clang -std=gnu11 never hit implicit-declaration or type-mismatch errors.
+        out.push_str("/* Forward declarations */\n")
+        for id in 0u64..nf {
+            let loc = locs[id]
+            if loc.len > 0u32 {
+                let bv = blobs[loc.chunk_idx.to_u64()].view_of()
+                let s = loc.off.to_u64()
+                let e = s + loc.len.to_u64()
+                push_c_forward_decl(bv[s..e], mut out)
+            }
+        }
+        out.push_byte(10u8)
         for id in 0u64..nf {
             let loc = locs[id]
             if loc.len > 0u32 {
@@ -970,6 +1063,24 @@ pub fn build_fear_name_table(img: image.Image, prog: discover.Program, bnames: B
         nt.add_bytes(va, emit.ADDR_CODE, bnames.name_bytes(id))
     }
 
+    // Record raw dynamic import names under ADDR_IMPORT (without clobbering ADDR_CODE `f_*` names)
+    // so `emit_fear_import_stub` can wire standard C/C++ libc shims even when stripped.
+    let stubs = img.import_stubs_raw()
+    let nimp = img.import_count()
+    for st in stubs {
+        if st.import_idx.to_u64() < nimp {
+            match img.import_by_index(st.import_idx) {
+                .Some(imp) => {
+                    let nb: [u8] = imp.name
+                    if nb.len() > 0u64 {
+                        nt.add_bytes(st.stub, emit.ADDR_IMPORT, nb)
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+
     let syms = img.symbol_rows()
     for row in syms {
         let nb = img.symbol_name_bytes(row)
@@ -1055,7 +1166,11 @@ pub fn decompile_func_fear_raw(
     let is_thunk = (f.thunk != core.NONE && f.source == discover.SRC_IMPORT_STUB)
         || (f.thunk != core.NONE && f.insns == 1u32 && (f.flags & discover.FFLAG_NORETURN) == 0u16)
     if is_thunk {
-        let st = emit.emit_fear_import_stub(blood_nv, raw_nv, va, sz, f.insns, mut out)
+        let imp_nv = match names.lookup_kind(va, emit.ADDR_IMPORT) {
+            .Some(e) => names.bytes_of(e),
+            .None => raw_nv,
+        }
+        let st = emit.emit_fear_import_stub(blood_nv, imp_nv, va, sz, f.insns, mut out)
         out.push_byte(10u8)
         let meta = FearFuncMeta {
             unknowns: st.unknowns,
@@ -1070,6 +1185,17 @@ pub fn decompile_func_fear_raw(
 
     prog.build_func_graph(id, mut w.graph)
     fill_graph_insns_raw(maps, data, mut w.graph)
+    // Collect direct RIP-relative string xrefs from ALL decoded instructions (even if folded/dead/unlifted)
+    // so fear_strings.tsv never misses zero-ref source strings.
+    for ins in w.graph.insns {
+        if (ins.flags & core.IF_RIP_REL) != 0u16 && ins.target != 0u64 {
+            if names.lookup(ins.target) is .Some(e) {
+                if e.kind == emit.ADDR_STRING || e.kind == emit.ADDR_WIDE_STRING {
+                    str_refs_out.push(ins.target)
+                }
+            }
+        }
+    }
     w.callees.clear()
     let cs = prog.callee_start[id].to_u64()
     let ce = prog.callee_start[id + 1u64].to_u64()
@@ -1365,8 +1491,19 @@ pub fn write_fear_export(
 
     // fear_rodata.blood
     buf.clear()
-    emit_fear_rodata_stub(names, mut buf)
+    emit_fear_rodata_init(img, names, mut buf)
+    emit_fear_dispatch(img, prog, bnames, mut buf)
     std.sys.Fs.write(join_path(out_path, "fear_rodata.blood"), buf.view_of().to_vec())?
+
+    // fear_image_sections.tsv (full section map for unbounded binary loaders)
+    buf.clear()
+    emit_fear_image_sections_tsv(img, mut buf)
+    std.sys.Fs.write(join_path(out_path, "fear_image_sections.tsv"), buf.view_of().to_vec())?
+
+    // fear_classes.tsv (recovered C++ RTTI class hierarchy & vtable slot map)
+    buf.clear()
+    emit_fear_classes_tsv(img, prog, bnames, mut buf)
+    std.sys.Fs.write(join_path(out_path, "fear_classes.tsv"), buf.view_of().to_vec())?
 
     // main.blood
     buf.clear()

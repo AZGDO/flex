@@ -408,6 +408,8 @@ pub fn emit_unknown_insn(mut f: ir.Function, mut s: LiftScratch, ins: core.Insn)
     } else {
         ir.MEM_NONE
     }
+    let is_int80 = ins.op == x86.OP_INT && ins.op_count > 0u8 && ins.ops[0].kind == core.OP_IMM && ins.ops[0].disp == 0x80i64
+    let is_int2e = ins.op == x86.OP_INT && ins.op_count > 0u8 && ins.ops[0].kind == core.OP_IMM && ins.ops[0].disp == 0x2ei64
     let reason: u8 = if ins.flow == core.FLOW_SYSCALL || ins.op == x86.OP_SYSCALL || ins.op == x86.OP_SYSENTER {
         // Exact syscall state matching fd-x86/src/cx.rs:754-759.
         reads.add(core.RREG_RAX); reads.add(core.RREG_RDI); reads.add(core.RREG_RSI)
@@ -416,6 +418,21 @@ pub fn emit_unknown_insn(mut f: ir.Function, mut s: LiftScratch, ins: core.Insn)
         writes.add(core.RREG_RAX); writes.add(core.RREG_RCX); writes.add(core.RREG_R11)
         mem = ir.MEM_RW
         ir.UNK_SYSCALL
+    } else if is_int80 {
+        // Linux i386 legacy int 0x80 syscall ABI: nr=eax, args=(ebx, ecx, edx, esi, edi, ebp)
+        reads.add(core.RREG_RAX); reads.add(core.RREG_RBX); reads.add(core.RREG_RCX)
+        reads.add(core.RREG_RDX); reads.add(core.RREG_RSI); reads.add(core.RREG_RDI)
+        reads.add(core.RREG_RBP); reads.add(core.RREG_RSP)
+        writes.add(core.RREG_RAX)
+        mem = ir.MEM_RW
+        ir.UNK_SYSCALL_INT80
+    } else if is_int2e {
+        // Windows NT legacy int 0x2e syscall ABI: nr=eax, args=(r10/rdx/r8/r9)
+        reads.add(core.RREG_RAX); reads.add(core.RREG_R10); reads.add(core.RREG_RDX)
+        reads.add(core.RREG_R8); reads.add(core.RREG_R9); reads.add(core.RREG_RSP)
+        writes.add(core.RREG_RAX)
+        mem = ir.MEM_RW
+        ir.UNK_SYSCALL_INT2E
     } else {
         ir.UNK_UNLIFTED
     }
@@ -618,6 +635,43 @@ fn lift_plain_kind(mut f: ir.Function, mut s: LiftScratch, ins: core.Insn, k: u8
         let _ = write_op(mut f, mut s, ins.ops[0], r)
         emit_zsp_flags(mut f, mut s, r)
         undef_flags(mut f, mut s, ins.flag_undef)
+        return true
+    }
+    if (k == K_SHLD || k == K_SHRD) && ins.op_count >= 3u8 {
+        let dst = read_op(mut f, mut s, ins.ops[0])
+        let src = read_op(mut f, mut s, ins.ops[1])
+        let c = read_op(mut f, mut s, ins.ops[2])
+        if dst == core.NONE || src == core.NONE || c == core.NONE { return false }
+        let ty = f.inst_ty[dst.to_u64()]
+        if ty != 16u16 && ty != 32u16 && ty != 64u16 { return false }
+        let sx = emit_zext_or_trunc(mut f, mut s.gvn, blk, ty, src, va)
+        let mask_v: u64 = if ty == 64u16 { 63u64 } else { 31u64 }
+        let mask_c = emit_const(mut f, mut s.gvn, blk, ir.TY_I8, mask_v, va)
+        let c8 = emit_zext_or_trunc(mut f, mut s.gvn, blk, ir.TY_I8, c, va)
+        let cnt = emit_binary(mut f, mut s.gvn, blk, ir.OP_AND, ir.TY_I8, c8, mask_c, va)
+        let mod_cnt = if ty == 16u16 {
+            let m16 = emit_const(mut f, mut s.gvn, blk, ir.TY_I8, 16u64, va)
+            emit_binary(mut f, mut s.gvn, blk, ir.OP_UREM, ir.TY_I8, cnt, m16, va)
+        } else { cnt }
+        let w = emit_const(mut f, mut s.gvn, blk, ir.TY_I8, ty.to_u64(), va)
+        let inv = emit_binary(mut f, mut s.gvn, blk, ir.OP_SUB, ir.TY_I8, w, mod_cnt, va)
+        let z = emit_const(mut f, mut s.gvn, blk, ir.TY_I8, 0u64, va)
+        let is_z = emit_icmp(mut f, mut s.gvn, blk, ir.ICC_EQ, mod_cnt, z, va)
+        let p1 = if k == K_SHLD {
+            emit_binary(mut f, mut s.gvn, blk, ir.OP_SHL, ty, dst, mod_cnt, va)
+        } else {
+            emit_binary(mut f, mut s.gvn, blk, ir.OP_LSHR, ty, dst, mod_cnt, va)
+        }
+        let p2 = if k == K_SHLD {
+            emit_binary(mut f, mut s.gvn, blk, ir.OP_LSHR, ty, sx, inv, va)
+        } else {
+            emit_binary(mut f, mut s.gvn, blk, ir.OP_SHL, ty, sx, inv, va)
+        }
+        let combined = emit_binary(mut f, mut s.gvn, blk, ir.OP_OR, ty, p1, p2, va)
+        let r = emit_select(mut f, mut s.gvn, blk, ty, is_z, dst, combined, va)
+        let _ = write_op(mut f, mut s, ins.ops[0], r)
+        emit_zsp_flags(mut f, mut s, r)
+        undef_flags(mut f, mut s, ins.flag_undef | core.FL_CF | core.FL_OF)
         return true
     }
     if k == K_IMUL && ins.op_count >= 2u8 {
@@ -948,9 +1002,77 @@ fn lift_plain_kind(mut f: ir.Function, mut s: LiftScratch, ins: core.Insn, k: u8
         let b = if is_vex { read_op(mut f, mut s, ins.ops[2]) } else { read_op(mut f, mut s, ins.ops[1]) }
         if a == core.NONE || b == core.NONE { return false }
         let vty = f.inst_ty[a.to_u64()]
+        if vty >= 128u16 && a != b {
+            let intr = if k == K_VXOR { ir.INTR_VEC_XOR } else if k == K_VAND { ir.INTR_VEC_AND } else { ir.INTR_VEC_OR }
+            let r = push_vec_intr2(mut f, mut s, intr, 0u8, vty, a, b, va)
+            return write_op(mut f, mut s, ins.ops[0], r)
+        }
         let irop = if k == K_VXOR { ir.OP_XOR } else if k == K_VAND { ir.OP_AND } else { ir.OP_OR }
         let r = emit_binary(mut f, mut s.gvn, blk, irop, vty, a, b, va)
         return write_op(mut f, mut s, ins.ops[0], r)
+    }
+    if k == K_VANDN {
+        let is_vex = ins.has_flag(core.IF_VEX) && ins.op_count >= 3u8
+        let a = if is_vex { read_op(mut f, mut s, ins.ops[1]) } else { read_op(mut f, mut s, ins.ops[0]) }
+        let b = if is_vex { read_op(mut f, mut s, ins.ops[2]) } else { read_op(mut f, mut s, ins.ops[1]) }
+        if a == core.NONE || b == core.NONE { return false }
+        let vty = f.inst_ty[a.to_u64()]
+        if vty >= 128u16 {
+            let r = push_vec_intr2(mut f, mut s, ir.INTR_VEC_ANDN, 0u8, vty, a, b, va)
+            return write_op(mut f, mut s, ins.ops[0], r)
+        }
+        let na = emit_unary(mut f, mut s.gvn, blk, ir.OP_NOT, vty, a, va)
+        let r = emit_binary(mut f, mut s.gvn, blk, ir.OP_AND, vty, na, b, va)
+        return write_op(mut f, mut s, ins.ops[0], r)
+    }
+    if k == K_VFMA && ins.op_count >= 3u8 {
+        let o0 = read_op(mut f, mut s, ins.ops[0])
+        let o1 = read_op(mut f, mut s, ins.ops[1])
+        let o2 = read_op(mut f, mut s, ins.ops[2])
+        if o0 == core.NONE || o1 == core.NONE || o2 == core.NONE { return false }
+        let op = ins.op
+        let is_64 = op == x86.OP_VFMADD132SD || op == x86.OP_VFMADD213SD || op == x86.OP_VFMADD231SD
+            || op == x86.OP_VFMSUB132SD || op == x86.OP_VFMSUB213SD || op == x86.OP_VFMSUB231SD
+            || op == x86.OP_VFNMADD213SD || op == x86.OP_VFNMADD231SD
+        let fbits: u16 = if is_64 { 64u16 } else { 32u16 }
+        let v0 = emit_trunc(mut f, mut s.gvn, blk, fbits, o0, va)
+        let v1 = emit_trunc(mut f, mut s.gvn, blk, fbits, o1, va)
+        let v2 = emit_trunc(mut f, mut s.gvn, blk, fbits, o2, va)
+        // Operand order per Intel SDM:
+        //   132: v0 * v2 + v1
+        //   213: v1 * v0 + v2
+        //   231: v1 * v2 + v0
+        let is_132 = op == x86.OP_VFMADD132SD || op == x86.OP_VFMADD132SS || op == x86.OP_VFMSUB132SD || op == x86.OP_VFMSUB132SS
+        let is_213 = op == x86.OP_VFMADD213SD || op == x86.OP_VFMADD213SS || op == x86.OP_VFMSUB213SD || op == x86.OP_VFMSUB213SS
+            || op == x86.OP_VFNMADD213SD || op == x86.OP_VFNMADD213SS
+        let m1 = if is_132 { v0 } else { v1 }
+        let m2 = if is_213 { v0 } else { v2 }
+        let add = if is_132 { v1 } else if is_213 { v2 } else { v0 }
+        let is_neg_add = op == x86.OP_VFMSUB132SD || op == x86.OP_VFMSUB132SS || op == x86.OP_VFMSUB213SD
+            || op == x86.OP_VFMSUB213SS || op == x86.OP_VFMSUB231SD || op == x86.OP_VFMSUB231SS
+        let is_neg_mul = op == x86.OP_VFNMADD213SD || op == x86.OP_VFNMADD213SS
+            || op == x86.OP_VFNMADD231SD || op == x86.OP_VFNMADD231SS
+        let eff_m1 = if is_neg_mul { emit_pure(mut f, mut s.gvn, blk, ir.OP_FNEG, 0u8, fbits, m1, 0u32, 0u32, va) } else { m1 }
+        let eff_add = if is_neg_add { emit_pure(mut f, mut s.gvn, blk, ir.OP_FNEG, 0u8, fbits, add, 0u32, 0u32, va) } else { add }
+        let r = emit_pure(mut f, mut s.gvn, blk, ir.OP_FMULADD, 0u8, fbits, eff_m1, m2, eff_add, va)
+        let dst = emit_insert(mut f, mut s.gvn, blk, o0, r, 0u32, va)
+        return write_op(mut f, mut s, ins.ops[0], dst)
+    }
+    if k == K_VROUND && ins.op_count >= 3u8 {
+        let is_vex = ins.has_flag(core.IF_VEX) && ins.op_count >= 4u8
+        let a = if is_vex { read_op(mut f, mut s, ins.ops[1]) } else { read_op(mut f, mut s, ins.ops[0]) }
+        let b = if is_vex { read_op(mut f, mut s, ins.ops[2]) } else { read_op(mut f, mut s, ins.ops[1]) }
+        let imm_op = if is_vex { ins.ops[3] } else { ins.ops[2] }
+        if a == core.NONE || b == core.NONE || imm_op.kind != core.OP_IMM { return false }
+        let is_64 = ins.op == x86.OP_ROUNDSD || ins.op == x86.OP_VROUNDSD
+        let fbits: u16 = if is_64 { 64u16 } else { 32u16 }
+        let rc = (imm_op.disp & 3i64).to_u8()
+        // x86 ROUND imm8[1:0]: 0=nearest, 1=floor, 2=ceil, 3=trunc
+        let rm = if rc == 0u8 { ir.RM_RNE } else if rc == 1u8 { ir.RM_RDN } else if rc == 2u8 { ir.RM_RUP } else { ir.RM_RTZ }
+        let bf = emit_trunc(mut f, mut s.gvn, blk, fbits, b, va)
+        let r = emit_pure(mut f, mut s.gvn, blk, ir.OP_FROUND, ir.pack_sub(rm, ir.LANE_SCALAR), fbits, bf, 0u32, 0u32, va)
+        let dst = emit_insert(mut f, mut s.gvn, blk, a, r, 0u32, va)
+        return write_op(mut f, mut s, ins.ops[0], dst)
     }
     if k == K_VCVT_F2F {
         let is_vex = ins.has_flag(core.IF_VEX) && ins.op_count >= 3u8
@@ -1143,6 +1265,29 @@ fn lift_plain_kind(mut f: ir.Function, mut s: LiftScratch, ins: core.Insn, k: u8
     }
     if k == K_VMOV {
         let v = read_op(mut f, mut s, ins.ops[1])
+        if v == core.NONE { return false }
+        let op = ins.op
+        if op == x86.OP_MOVD || op == x86.OP_VMOVD {
+            let db = op_bits(ins.ops[0])
+            let sb = op_bits(ins.ops[1])
+            let mv = if db > 0u16 && db <= 64u16 {
+                emit_zext_or_trunc(mut f, mut s.gvn, blk, db, v, va)
+            } else if sb > 0u16 && sb <= 32u16 {
+                emit_zext_or_trunc(mut f, mut s.gvn, blk, 32u16, v, va)
+            } else {
+                emit_trunc(mut f, mut s.gvn, blk, 32u16, v, va)
+            }
+            return write_op(mut f, mut s, ins.ops[0], mv)
+        }
+        if op == x86.OP_MOVQ || op == x86.OP_VMOVQ {
+            let db = op_bits(ins.ops[0])
+            let mv = if db > 0u16 && db <= 64u16 {
+                emit_trunc(mut f, mut s.gvn, blk, 64u16, v, va)
+            } else {
+                emit_trunc(mut f, mut s.gvn, blk, 64u16, v, va)
+            }
+            return write_op(mut f, mut s, ins.ops[0], mv)
+        }
         return write_op(mut f, mut s, ins.ops[0], v)
     }
     if k == K_VCOMI_F {
@@ -1568,6 +1713,8 @@ pub fn lift_graph(
 
             let kind = classify_x86_op(ins.op)
             if lift_plain_kind(mut out, mut s, ins, kind) {
+                s.stats.exact = s.stats.exact + 1u32
+            } else if lift_vec_insn(mut out, mut s, ins) {
                 s.stats.exact = s.stats.exact + 1u32
             } else {
                 emit_unknown_insn(mut out, mut s, ins)

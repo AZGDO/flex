@@ -1,0 +1,493 @@
+namespace dbg
+
+// Live Debugger State, register delta tracking, CFG execution trace overlay,
+// and MemorySnapshot builder (raw .flx snapshot + minimal ELF64 image buffer).
+
+pub const PERM_X: u8 = 1u8
+pub const PERM_W: u8 = 2u8
+pub const PERM_R: u8 = 4u8
+
+pub const SNAP_RAW_MAGIC: str = "FLXSNAP1"
+
+pub enum DebugRunState {
+    Detached,
+    Running,
+    Paused,
+    Exited { code: u8 },
+}
+
+pub struct RegEntry {
+    pub id: u32,
+    pub name: str,
+    pub width_bits: u16,
+    pub value_lo: u64,
+    pub value_hi: u64,
+    pub prev_lo: u64,
+    pub prev_hi: u64,
+    pub changed: bool,
+    pub is_vec: bool,
+    pub is_pc: bool,
+    pub is_sp: bool,
+}
+
+pub struct StackFrame {
+    pub index: u32,
+    pub pc: u64,
+    pub sp: u64,
+    pub fp: u64,
+    pub symbol: str,
+    pub module: str,
+}
+
+pub struct MemWatch {
+    pub id: u32,
+    pub addr: u64,
+    pub len: u32,
+    pub label: str,
+    pub bytes: Vec<u8>,
+}
+
+pub struct ThreadInfo {
+    pub id: i64,
+    pub name: str,
+    pub pc: u64,
+    pub is_current: bool,
+    pub state: str,
+}
+
+pub struct ModuleInfo {
+    pub name: str,
+    pub base_va: u64,
+    pub size: u64,
+    pub path: str,
+}
+
+pub struct Breakpoint {
+    pub id: u32,
+    pub addr: u64,
+    pub kind: u8, // BP_SW..WP_ACCESS
+    pub len: u8,
+    pub enabled: bool,
+    pub condition: str,
+    pub hit_count: u32,
+    pub temporary: bool,
+}
+
+// ---- CFG Execution Trace Overlay ----
+
+pub struct TraceOverlay {
+    pub block_hits: core.U64Map,
+    pub hot_path: Vec<u64>,
+    pub total_hits: u64,
+    pub max_hits: u32,
+}
+
+pub fn TraceOverlay.new() -> TraceOverlay {
+    TraceOverlay {
+        block_hits: core.U64Map.with_capacity(64u64),
+        hot_path: Vec.new<u64>(),
+        total_hits: 0u64,
+        max_hits: 0u32,
+    }
+}
+
+pub fn TraceOverlay.clear(mut t: TraceOverlay) {
+    t.block_hits.clear()
+    t.hot_path.clear()
+    t.total_hits = 0u64
+    t.max_hits = 0u32
+}
+
+pub fn TraceOverlay.record_block(mut t: TraceOverlay, va: u64) {
+    let prev = t.block_hits.get_or_none(va)
+    let next: u32 = if prev == core.NONE { 1u32 } else { prev + 1u32 }
+    let _ = t.block_hits.insert(va, next)
+    t.total_hits = t.total_hits + 1u64
+    if next > t.max_hits {
+        t.max_hits = next
+    }
+    if t.hot_path.len() < 4096u64 {
+        t.hot_path.push(va)
+    }
+}
+
+pub fn TraceOverlay.hit_count(t: TraceOverlay, va: u64) -> u32 {
+    let c = t.block_hits.get_or_none(va)
+    if c == core.NONE { 0u32 } else { c }
+}
+
+pub fn TraceOverlay.heat_01(t: TraceOverlay, va: u64) -> f32 {
+    if t.max_hits == 0u32 { return 0.0f32 }
+    let c = t.hit_count(va)
+    if c == 0u32 { return 0.0f32 }
+    c.to_f32() / t.max_hits.to_f32()
+}
+
+// ---- Memory Snapshot Builder (Raw + ELF64) ----
+
+pub struct MemRegion {
+    pub base_va: u64,
+    pub perm: u8,
+    pub name: str,
+    pub bytes: Vec<u8>,
+}
+
+pub struct MemorySnapshot {
+    pub arch: u8,
+    pub entry_va: u64,
+    pub regions: Vec<MemRegion>,
+}
+
+pub fn MemorySnapshot.new(arch: u8, entry_va: u64) -> MemorySnapshot {
+    MemorySnapshot { arch, entry_va, regions: Vec.new<MemRegion>() }
+}
+
+pub fn MemorySnapshot.add_region(mut s: MemorySnapshot, base_va: u64, perm: u8, name: str, bytes: [u8]) {
+    let copy = Vec.with_capacity<u8>(bytes.len())
+    for b in bytes {
+        copy.push(b)
+    }
+    s.regions.push(MemRegion { base_va, perm, name: name.clone(), bytes: copy })
+}
+
+pub fn MemorySnapshot.total_bytes(s: MemorySnapshot) -> u64 {
+    let sum: u64 = 0u64
+    for r in s.regions {
+        sum = sum + r.bytes.len()
+    }
+    sum
+}
+
+// Serialize regions into a framed raw snapshot ready to embed in `.flx`.
+pub fn MemorySnapshot.build_raw_snapshot(s: MemorySnapshot) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(64u64 + s.total_bytes())
+    out.push_str(SNAP_RAW_MAGIC)
+    out.push_byte(s.arch)
+    out.push_byte(0u8)
+    out.push_u16_le(0u16)
+    out.push_u32_le(s.regions.len().to_u32())
+    out.push_u64_le(s.entry_va)
+    for r in s.regions {
+        let nb: [u8] = r.name
+        out.push_u64_le(r.base_va)
+        out.push_u64_le(r.bytes.len())
+        out.push_byte(r.perm)
+        out.push_u16_le(nb.len().to_u16())
+        out.push_bytes(nb)
+        out.push_bytes(r.bytes.view_of())
+    }
+    out
+}
+
+priv fn align_up(v: u64, align: u64) -> u64 {
+    let rem = v % align
+    if rem == 0u64 { v } else { v + (align - rem) }
+}
+
+// Build a minimal valid ELF64 little-endian executable buffer with PT_LOAD segments
+// for every captured memory region, suitable for static loading & decompilation.
+pub fn MemorySnapshot.build_elf64_snapshot(s: MemorySnapshot) -> std.bytes.Bytes {
+    let nr = s.regions.len()
+    let ehdr_size: u64 = 64u64
+    let phdr_size: u64 = 56u64
+    let phdrs_end = ehdr_size + phdr_size * nr
+    let first_off = align_up(phdrs_end, 4096u64)
+
+    let offsets = Vec.with_capacity<u64>(nr)
+    let cur_off = first_off
+    for r in s.regions {
+        offsets.push(cur_off)
+        cur_off = align_up(cur_off + r.bytes.len(), 4096u64)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(cur_off)
+    // e_ident[16]
+    out.push_byte(0x7fu8)
+    out.push_byte(69u8) // 'E'
+    out.push_byte(76u8) // 'L'
+    out.push_byte(70u8) // 'F'
+    out.push_byte(2u8)  // ELFCLASS64
+    out.push_byte(1u8)  // ELFDATA2LSB
+    out.push_byte(1u8)  // EV_CURRENT
+    for _i in 0u64..9u64 {
+        out.push_byte(0u8)
+    }
+    out.push_u16_le(2u16) // ET_EXEC
+    let em: u16 = if s.arch == ARCH_AARCH64 { 183u16 } else { 62u16 }
+    out.push_u16_le(em)
+    out.push_u32_le(1u32) // e_version
+    out.push_u64_le(s.entry_va)
+    out.push_u64_le(ehdr_size) // e_phoff
+    out.push_u64_le(0u64)      // e_shoff
+    out.push_u32_le(0u32)      // e_flags
+    out.push_u16_le(ehdr_size.to_u16())
+    out.push_u16_le(phdr_size.to_u16())
+    out.push_u16_le(nr.to_u16())
+    out.push_u16_le(0u16) // e_shentsize
+    out.push_u16_le(0u16) // e_shnum
+    out.push_u16_le(0u16) // e_shstrndx
+
+    // PT_LOAD program headers
+    for i in 0u64..nr {
+        let r = s.regions[i]
+        out.push_u32_le(1u32) // PT_LOAD
+        out.push_u32_le(r.perm.to_u32())
+        out.push_u64_le(offsets[i])
+        out.push_u64_le(r.base_va)
+        out.push_u64_le(r.base_va)
+        out.push_u64_le(r.bytes.len())
+        out.push_u64_le(r.bytes.len())
+        out.push_u64_le(4096u64)
+    }
+
+    // Pad to each region offset and emit payload.
+    for i in 0u64..nr {
+        while out.len() < offsets[i] {
+            out.push_byte(0u8)
+        }
+        out.push_bytes(s.regions[i].bytes.view_of())
+    }
+    out
+}
+
+// ---- Central Live Debugger State ----
+
+pub struct DebugState {
+    pub run_state: DebugRunState,
+    pub arch: u8,
+    pub current_thread: i64,
+    pub current_pc: u64,
+    pub stop_signal: u8,
+    pub stop_reason: str,
+    pub regs: Vec<RegEntry>,
+    pub frames: Vec<StackFrame>,
+    pub watches: Vec<MemWatch>,
+    pub threads: Vec<ThreadInfo>,
+    pub modules: Vec<ModuleInfo>,
+    pub breakpoints: Vec<Breakpoint>,
+    pub trace: TraceOverlay,
+    pub rev: u64,
+    priv has_reg_baseline: bool,
+    priv next_bp_id: u32,
+    priv next_watch_id: u32,
+}
+
+pub fn DebugState.new(arch: u8) -> DebugState {
+    let s = DebugState {
+        run_state: .Detached,
+        arch,
+        current_thread: 0i64,
+        current_pc: 0u64,
+        stop_signal: 0u8,
+        stop_reason: "",
+        regs: Vec.new<RegEntry>(),
+        frames: Vec.new<StackFrame>(),
+        watches: Vec.new<MemWatch>(),
+        threads: Vec.new<ThreadInfo>(),
+        modules: Vec.new<ModuleInfo>(),
+        breakpoints: Vec.new<Breakpoint>(),
+        trace: TraceOverlay.new(),
+        rev: 0u64,
+        has_reg_baseline: false,
+        next_bp_id: 1u32,
+        next_watch_id: 1u32,
+    }
+    s.init_arch_regs(arch)
+    s
+}
+
+pub fn DebugState.init_arch_regs(mut s: DebugState, arch: u8) {
+    s.arch = arch
+    s.regs.clear()
+    s.has_reg_baseline = false
+    let layout = if arch == ARCH_AARCH64 {
+        aarch64_reg_layout()
+    } else {
+        x86_64_reg_layout()
+    }
+    for spec in layout {
+        s.regs.push(RegEntry {
+            id: spec.id,
+            name: spec.name.clone(),
+            width_bits: spec.size_bytes * 8u16,
+            value_lo: 0u64,
+            value_hi: 0u64,
+            prev_lo: 0u64,
+            prev_hi: 0u64,
+            changed: false,
+            is_vec: spec.is_vec,
+            is_pc: spec.is_pc,
+            is_sp: spec.is_sp,
+        })
+    }
+    s.rev = s.rev + 1u64
+}
+
+pub fn DebugState.apply_regs(mut s: DebugState, values: [(u32, u64, u64)]) {
+    let baseline = s.has_reg_baseline
+    for entry in values {
+        let (rid, lo, hi) = entry
+        for r in mut s.regs {
+            if r.id == rid {
+                if baseline {
+                    r.prev_lo = r.value_lo
+                    r.prev_hi = r.value_hi
+                    r.changed = (r.value_lo != lo) || (r.value_hi != hi)
+                } else {
+                    r.prev_lo = lo
+                    r.prev_hi = hi
+                    r.changed = false
+                }
+                r.value_lo = lo
+                r.value_hi = hi
+                if r.is_pc {
+                    s.current_pc = lo
+                }
+                break
+            }
+        }
+    }
+    s.has_reg_baseline = true
+    s.rev = s.rev + 1u64
+}
+
+pub fn DebugState.changed_reg_count(s: DebugState) -> u64 {
+    let cnt: u64 = 0u64
+    for r in s.regs {
+        if r.changed {
+            cnt = cnt + 1u64
+        }
+    }
+    cnt
+}
+
+pub fn DebugState.set_paused(mut s: DebugState, sig: u8, thread_id: i64, reason: str) {
+    s.run_state = .Paused
+    s.stop_signal = sig
+    if thread_id != 0i64 {
+        s.current_thread = thread_id
+    }
+    s.stop_reason = reason.clone()
+    s.rev = s.rev + 1u64
+}
+
+pub fn DebugState.set_running(mut s: DebugState) {
+    s.run_state = .Running
+    s.rev = s.rev + 1u64
+}
+
+pub fn DebugState.set_exited(mut s: DebugState, code: u8) {
+    s.run_state = .Exited { code }
+    s.rev = s.rev + 1u64
+}
+
+pub fn DebugState.set_detached(mut s: DebugState) {
+    s.run_state = .Detached
+    s.stop_signal = 0u8
+    s.stop_reason = ""
+    s.rev = s.rev + 1u64
+}
+
+pub fn DebugState.add_breakpoint(
+    mut s: DebugState,
+    addr: u64,
+    kind: u8,
+    len: u8,
+    condition: str,
+    temporary: bool,
+) -> u32 {
+    let id = s.next_bp_id
+    s.next_bp_id = s.next_bp_id + 1u32
+    s.breakpoints.push(Breakpoint {
+        id,
+        addr,
+        kind,
+        len,
+        enabled: true,
+        condition: condition.clone(),
+        hit_count: 0u32,
+        temporary,
+    })
+    s.rev = s.rev + 1u64
+    id
+}
+
+pub fn DebugState.toggle_breakpoint(mut s: DebugState, id: u32) -> bool {
+    for bp in mut s.breakpoints {
+        if bp.id == id {
+            bp.enabled = !bp.enabled
+            s.rev = s.rev + 1u64
+            return bp.enabled
+        }
+    }
+    false
+}
+
+pub fn DebugState.record_bp_hit(mut s: DebugState, addr: u64) -> bool {
+    for bp in mut s.breakpoints {
+        if bp.addr == addr && bp.enabled {
+            bp.hit_count = bp.hit_count + 1u32
+            s.rev = s.rev + 1u64
+            return true
+        }
+    }
+    false
+}
+
+pub fn DebugState.remove_breakpoint(mut s: DebugState, id: u32) -> bool {
+    for i in 0u64..s.breakpoints.len() {
+        if s.breakpoints[i].id == id {
+            let _ = (try s.breakpoints.swap_remove(i)).ok()
+            s.rev = s.rev + 1u64
+            return true
+        }
+    }
+    false
+}
+
+pub fn DebugState.add_watch(mut s: DebugState, addr: u64, len: u32, label: str) -> u32 {
+    let id = s.next_watch_id
+    s.next_watch_id = s.next_watch_id + 1u32
+    s.watches.push(MemWatch {
+        id,
+        addr,
+        len,
+        label: label.clone(),
+        bytes: Vec.new<u8>(),
+    })
+    s.rev = s.rev + 1u64
+    id
+}
+
+pub fn DebugState.update_watch_bytes(mut s: DebugState, addr: u64, data: [u8]) {
+    for w in mut s.watches {
+        if w.addr == addr {
+            w.bytes.clear()
+            for b in data {
+                w.bytes.push(b)
+            }
+            w.len = data.len().to_u32()
+            s.rev = s.rev + 1u64
+        }
+    }
+}
+
+pub fn DebugState.set_threads(mut s: DebugState, move threads: Vec<ThreadInfo>) {
+    s.threads = move threads
+    s.rev = s.rev + 1u64
+}
+
+pub fn DebugState.set_frames(mut s: DebugState, move frames: Vec<StackFrame>) {
+    s.frames = move frames
+    s.rev = s.rev + 1u64
+}
+
+pub fn DebugState.add_module(mut s: DebugState, move mod_info: ModuleInfo) {
+    s.modules.push(move mod_info)
+    s.rev = s.rev + 1u64
+}
+
+pub fn DebugState.record_trace_block(mut s: DebugState, va: u64) {
+    s.trace.record_block(va)
+    s.rev = s.rev + 1u64
+}

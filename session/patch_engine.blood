@@ -1,0 +1,217 @@
+namespace session
+
+// Connects the pure multi-arch codec & mini-assembler (`session/patch_asm.blood`)
+// to live `Session` symbol tables, patch overlays, xrefs, CFG boundaries, and undo stack.
+
+fn parse_hex_u64_strict(s: str) -> Option<u64> {
+    let bs = std.bytes.of_str(s)
+    if bs.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    let digits: u64 = 0u64
+    for b in bs {
+        if b == 95u8 { continue } // allow '_' separator
+        let v: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 97u8 + 10u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 65u8 + 10u8).to_u64()
+        } else {
+            return .None
+        }
+        if digits >= 16u64 { return .None }
+        acc = (acc << 4u64) | v
+        digits += 1u64
+    }
+    if digits == 0u64 { .None } else { .Some(acc) }
+}
+
+pub fn Session.resolve_symbol_va(s: Session, name: str) -> Option<u64> {
+    if name.len() == 0u64 { return .None }
+    // 1. User-assigned names (reverse lookup)
+    let found_user: Option<u64> = .None
+    s.user_names.for_each({ va, nm =>
+        if found_user is .None && nm == name {
+            found_user = .Some(va)
+        }
+    })
+    if found_user is .Some(va) {
+        return .Some(va)
+    }
+    // 2. Discovered / symbol functions (raw or demangled)
+    for f in s.funcs {
+        if f.name == name || f.demangled == name {
+            return .Some(f.entry_va)
+        }
+    }
+    // 3. Imports & exports
+    for imp in s.imports {
+        if imp.name == name {
+            return .Some(imp.va)
+        }
+    }
+    for exp in s.exports {
+        if exp.name == name {
+            return .Some(exp.va)
+        }
+    }
+    // 4. Synthetic labels: loc_<hex>, sub_<hex>, 0x<hex>
+    if name.len() > 4u64 && name.starts_with("loc_") {
+        return parse_hex_u64_strict(name[4u64..name.len()])
+    }
+    if name.len() > 4u64 && name.starts_with("sub_") {
+        return parse_hex_u64_strict(name[4u64..name.len()])
+    }
+    if name.len() > 2u64 && (name.starts_with("0x") || name.starts_with("0X")) {
+        return parse_hex_u64_strict(name[2u64..name.len()])
+    }
+    .None
+}
+
+pub fn Session.inspect_patch_capabilities(s: Session, va: u64) -> SmartActionAvail {
+    let buf: Vec<u8> = []
+    s.read_bytes(va, 16u64, mut buf)
+    let is_p = s.patches.is_patched(va)
+    let avail = inspect_insn_patch_avail(s.arch, s.is_be, va, buf.view_of(), is_p)
+    if !avail.is_patched && avail.insn_len > 0u8 {
+        if s.patches.has_in_range(va, va + avail.insn_len.to_u64()) {
+            avail.is_patched = true
+        }
+    }
+    avail
+}
+
+pub fn Session.preview_smart_patch(s: Session, va: u64, kind: SmartPatchKind) -> PatchPreview {
+    match kind {
+        .Revert { len } => {
+            let rlen = len.to_u64()
+            if rlen == 0u64 {
+                return PatchPreview.err(va, s.arch, s.is_be, "revert length must be greater than zero")
+            }
+            let entries = s.patches.sorted_entries()
+            let cur_bytes: Vec<u8> = []
+            s.read_bytes(va, rlen, mut cur_bytes)
+            let restored: Vec<u8> = []
+            for b in cur_bytes { restored.push(b) }
+            let any_hit = false
+            for p in entries {
+                if p.va >= va && (p.va - va) < rlen {
+                    any_hit = true
+                    let off = p.va - va
+                    if off < restored.len() {
+                        restored[off] = p.orig
+                    }
+                }
+            }
+            if !any_hit {
+                return PatchPreview.err(va, s.arch, s.is_be, "no patched bytes in selected range")
+            }
+            let (decoded_preview, has_ds) = format_preview_lines(s.arch, s.is_be, va, restored.view_of())
+            let raw_copy: Vec<u8> = []
+            for b in restored { raw_copy.push(b) }
+            PatchPreview {
+                ok: true,
+                va,
+                arch: s.arch,
+                is_be: s.is_be,
+                fit_mode: PATCH_FIT_REVERT,
+                orig_bytes: move cur_bytes,
+                orig_insns: [],
+                raw_assembled: move raw_copy,
+                adapted_bytes: move restored,
+                pad_nops: 0u32,
+                crosses_block_boundary: false,
+                has_delay_slot_warn: has_ds,
+                decoded_preview,
+                note: "revert",
+                error: "",
+            }
+        }
+        other_kind => {
+            let win: Vec<u8> = []
+            s.read_bytes(va, 64u64, mut win)
+            if win.len() == 0u64 {
+                return PatchPreview.err(va, s.arch, s.is_be, "address is unmapped or unreadable")
+            }
+            let built = build_semantic_patch_bytes(
+                s.arch,
+                s.is_be,
+                va,
+                win.view_of(),
+                other_kind,
+                { sym => s.resolve_symbol_va(sym) },
+            )
+            let (raw_bs, note) = match built {
+                .Ok(pair) => pair
+                .Err(msg) => { return PatchPreview.err(va, s.arch, s.is_be, msg) }
+            }
+            let containing_fn = s.find_func_containing(va)
+            let block_starts: Vec<u64> = []
+            if containing_fn != core.NONE {
+                if s.func_cache.get_view(containing_fn) is .Some(cached) {
+                    for blk in cached.cfg_blocks {
+                        block_starts.push(blk.start_va)
+                    }
+                } else {
+                    let fg = s.func_graph(containing_fn)
+                    for blk in fg.blocks {
+                        block_starts.push(blk.start)
+                    }
+                }
+            }
+            let xr_tmp: Vec<xrefs.XrefRec> = []
+            adapt_patch_bytes(
+                s.arch,
+                s.is_be,
+                va,
+                win.view_of(),
+                raw_bs.view_of(),
+                note,
+                { target_va =>
+                    if s.va_to_func.get_or_none(target_va) != core.NONE {
+                        true
+                    } else {
+                        xr_tmp.clear()
+                        s.xrefs.xrefs_to(target_va, mut xr_tmp)
+                        if xr_tmp.len() > 0u64 {
+                            true
+                        } else {
+                            let is_start = false
+                            for bsa in block_starts {
+                                if bsa == target_va {
+                                    is_start = true
+                                    break
+                                }
+                            }
+                            is_start
+                        }
+                    }
+                },
+            )
+        }
+    }
+}
+
+pub fn Session.apply_patch_plan(mut s: Session, plan: PatchPreview) -> Result<u64, str> {
+    if !plan.ok {
+        return .Err(plan.error.clone())
+    }
+    if plan.fit_mode == PATCH_FIT_REVERT {
+        .Ok(s.revert_patch_at(plan.va, plan.orig_bytes.len()))
+    } else {
+        .Ok(s.patch_bytes(plan.va, plan.adapted_bytes.view_of(), plan.note))
+    }
+}
+
+pub fn Session.apply_smart_patch(mut s: Session, va: u64, kind: SmartPatchKind) -> Result<PatchPreview, str> {
+    let plan = s.preview_smart_patch(va, kind)
+    if !plan.ok {
+        return .Err(plan.error.clone())
+    }
+    if plan.fit_mode == PATCH_FIT_REVERT {
+        let _ = s.revert_patch_at(plan.va, plan.orig_bytes.len())
+    } else {
+        let _ = s.patch_bytes(plan.va, plan.adapted_bytes.view_of(), plan.note)
+    }
+    .Ok(move plan)
+}

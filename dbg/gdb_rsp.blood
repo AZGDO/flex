@@ -1,0 +1,1150 @@
+namespace dbg
+
+// Pure-Blood GDB Remote Serial Protocol (RSP) framing, codecs, command builders,
+// stop-reply parser, x86-64/AArch64 register layouts, TCP transport, and mock loopback client.
+
+pub const ARCH_X86_64: u8 = 0u8
+pub const ARCH_AARCH64: u8 = 1u8
+
+pub const BP_SW: u8 = 0u8
+pub const BP_HW: u8 = 1u8
+pub const WP_WRITE: u8 = 2u8
+pub const WP_READ: u8 = 3u8
+pub const WP_ACCESS: u8 = 4u8
+
+pub const RSP_ACK: u8 = 43u8   // '+'
+pub const RSP_NACK: u8 = 45u8  // '-'
+pub const RSP_START: u8 = 36u8 // '$'
+pub const RSP_END: u8 = 35u8   // '#'
+pub const RSP_ESC: u8 = 125u8  // '}'
+pub const RSP_RLE: u8 = 42u8   // '*'
+
+pub enum DbgError {
+    BadChecksum,
+    MalformedPacket,
+    RemoteError { code: u8 },
+    Disconnected,
+    Io { msg: str },
+    InvalidHex,
+    UnsupportedArch,
+    UnexpectedReply { reply: str },
+}
+
+pub enum StopReply {
+    Signal {
+        sig: u8,
+        thread_id: i64,
+        has_thread: bool,
+        reason: str,
+        watch_addr: u64,
+        has_watch: bool,
+        regs: Vec<(u32, u64)>,
+    },
+    Exited { code: u8 },
+    Terminated { sig: u8 },
+    Output { text: str },
+    Error { code: u8 },
+    Empty,
+}
+
+// ---- Hex & Framing Codecs ----
+
+priv fn hex_nibble(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8 + 10u8).to_i32() }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8 + 10u8).to_i32() }
+    -1i32
+}
+
+pub fn bytes_to_hex(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for b in data {
+        core.push_hex_byte(mut out, b)
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+pub fn hex_to_bytes(hex: [u8]) -> Vec<u8> fails { DbgError } {
+    if (hex.len() & 1u64) != 0u64 {
+        fail DbgError.InvalidHex
+    }
+    let out = Vec.with_capacity<u8>(hex.len() >> 1u64)
+    let i: u64 = 0u64
+    while i < hex.len() {
+        let hi = hex_nibble(hex[i])
+        let lo = hex_nibble(hex[i + 1u64])
+        if hi < 0i32 || lo < 0i32 {
+            fail DbgError.InvalidHex
+        }
+        out.push(((hi << 4i32) | lo).to_u8())
+        i = i + 2u64
+    }
+    out
+}
+
+pub fn parse_hex_u64_be(hex: [u8]) -> u64 fails { DbgError } {
+    if hex.len() == 0u64 || hex.len() > 16u64 {
+        fail DbgError.InvalidHex
+    }
+    let acc: u64 = 0u64
+    for b in hex {
+        let d = hex_nibble(b)
+        if d < 0i32 { fail DbgError.InvalidHex }
+        acc = (acc << 4u64) | d.to_u64()
+    }
+    acc
+}
+
+pub fn le_hex_to_u64(hex: [u8]) -> u64 fails { DbgError } {
+    let bytes = hex_to_bytes(hex)?
+    let acc: u64 = 0u64
+    let lim = if bytes.len() < 8u64 { bytes.len() } else { 8u64 }
+    for i in 0u64..lim {
+        acc = acc | (bytes[i].to_u64() << (i * 8u64))
+    }
+    acc
+}
+
+pub fn le_hex_to_u128_pair(hex: [u8]) -> (u64, u64) fails { DbgError } {
+    let bytes = hex_to_bytes(hex)?
+    let lo: u64 = 0u64
+    let hi: u64 = 0u64
+    let lim_lo = if bytes.len() < 8u64 { bytes.len() } else { 8u64 }
+    for i in 0u64..lim_lo {
+        lo = lo | (bytes[i].to_u64() << (i * 8u64))
+    }
+    if bytes.len() > 8u64 {
+        let lim_hi = if bytes.len() < 16u64 { bytes.len() } else { 16u64 }
+        for i in 8u64..lim_hi {
+            hi = hi | (bytes[i].to_u64() << ((i - 8u64) * 8u64))
+        }
+    }
+    (lo, hi)
+}
+
+pub fn u64_to_le_hex(val: u64, byte_width: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(byte_width * 2u64)
+    let cur = val
+    for _i in 0u64..byte_width {
+        core.push_hex_byte(mut out, (cur & 0xffu64).to_u8())
+        cur = cur >> 8u64
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+@overflow(wrap)
+pub fn rsp_checksum(payload: [u8]) -> u8 {
+    let sum: u8 = 0u8
+    for b in payload {
+        sum = sum + b
+    }
+    sum
+}
+
+pub fn rsp_escape(payload: [u8], mut out: std.bytes.Bytes) {
+    for b in payload {
+        if b == RSP_START || b == RSP_END || b == RSP_ESC || b == RSP_RLE {
+            out.push_byte(RSP_ESC)
+            out.push_byte(b ^ 0x20u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+pub fn rsp_unescape(payload: [u8], mut out: std.bytes.Bytes) fails { DbgError } {
+    let i: u64 = 0u64
+    let n = payload.len()
+    while i < n {
+        let b = payload[i]
+        if b == RSP_ESC {
+            if i + 1u64 >= n {
+                fail DbgError.MalformedPacket
+            }
+            out.push_byte(payload[i + 1u64] ^ 0x20u8)
+            i = i + 2u64
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+}
+
+// Run-length decode per GDB RSP spec: `c*N` repeats previous byte `c` (N - 29) times.
+pub fn rsp_rle_decode(payload: [u8], mut out: std.bytes.Bytes) fails { DbgError } {
+    let i: u64 = 0u64
+    let n = payload.len()
+    while i < n {
+        let b = payload[i]
+        if b == RSP_RLE {
+            if i == 0u64 || i + 1u64 >= n || out.len() == 0u64 {
+                fail DbgError.MalformedPacket
+            }
+            let count_byte = payload[i + 1u64]
+            if count_byte < 32u8 || count_byte > 126u8 {
+                fail DbgError.MalformedPacket
+            }
+            let prev = out.view_of()[out.len() - 1u64]
+            let reps = (count_byte - 29u8).to_u64()
+            for _r in 0u64..reps {
+                out.push_byte(prev)
+            }
+            i = i + 2u64
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+}
+
+pub fn rsp_frame(payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 4u64)
+    out.push_byte(RSP_START)
+    out.push_bytes(payload)
+    out.push_byte(RSP_END)
+    core.push_hex_byte(mut out, rsp_checksum(payload))
+    out
+}
+
+pub fn rsp_frame_escaped(payload: [u8]) -> std.bytes.Bytes {
+    let esc = std.bytes.Bytes.with_capacity(payload.len() + 4u64)
+    rsp_escape(payload, mut esc)
+    rsp_frame(esc.view_of())
+}
+
+// Parse one `$data#XX` frame from `raw`, returning (decoded_payload, bytes_consumed).
+pub fn rsp_parse_frame(raw: [u8]) -> (std.bytes.Bytes, u64) fails { DbgError } {
+    let n = raw.len()
+    let start: u64 = 0u64
+    while start < n && (raw[start] == RSP_ACK || raw[start] == RSP_NACK) {
+        start = start + 1u64
+    }
+    if start >= n {
+        fail DbgError.MalformedPacket
+    }
+    if raw[start] != RSP_START {
+        fail DbgError.MalformedPacket
+    }
+    let body_start = start + 1u64
+    let end = body_start
+    while end < n && raw[end] != RSP_END {
+        end = end + 1u64
+    }
+    if end + 2u64 >= n {
+        fail DbgError.MalformedPacket
+    }
+    let wire_body = raw[body_start..end]
+    let hi = hex_nibble(raw[end + 1u64])
+    let lo = hex_nibble(raw[end + 2u64])
+    if hi < 0i32 || lo < 0i32 {
+        fail DbgError.BadChecksum
+    }
+    let expected = ((hi << 4i32) | lo).to_u8()
+    let actual = rsp_checksum(wire_body)
+    if expected != actual {
+        fail DbgError.BadChecksum
+    }
+    let rle_out = std.bytes.Bytes.with_capacity(wire_body.len())
+    rsp_rle_decode(wire_body, mut rle_out)?
+    let final_out = std.bytes.Bytes.with_capacity(rle_out.len())
+    rsp_unescape(rle_out.view_of(), mut final_out)?
+    (final_out, end + 3u64)
+}
+
+// ---- Packet Builders ----
+
+priv fn buf_to_str(b: std.bytes.Bytes) -> str {
+    (try b.to_str()).ok() ?? ""
+}
+
+pub fn pkt_qsupported(features: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_str("qSupported:")
+    b.push_str(features)
+    buf_to_str(b)
+}
+
+pub fn pkt_start_no_ack() -> str { "QStartNoAckMode" }
+pub fn pkt_read_regs() -> str { "g" }
+
+pub fn pkt_write_regs(hex: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(hex.len() + 1u64)
+    b.push_byte(71u8) // 'G'
+    b.push_str(hex)
+    buf_to_str(b)
+}
+
+pub fn pkt_read_reg(reg_idx: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    b.push_byte(112u8) // 'p'
+    core.push_hex_u64(mut b, reg_idx.to_u64())
+    buf_to_str(b)
+}
+
+pub fn pkt_write_reg(reg_idx: u32, val: u64, byte_width: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(16u64 + byte_width * 2u64)
+    b.push_byte(80u8) // 'P'
+    core.push_hex_u64(mut b, reg_idx.to_u64())
+    b.push_byte(61u8) // '='
+    b.push_str(u64_to_le_hex(val, byte_width))
+    buf_to_str(b)
+}
+
+pub fn pkt_read_mem(addr: u64, len: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(40u64)
+    b.push_byte(109u8) // 'm'
+    core.push_hex_u64(mut b, addr)
+    b.push_byte(44u8) // ','
+    core.push_hex_u64(mut b, len)
+    buf_to_str(b)
+}
+
+pub fn pkt_write_mem(addr: u64, data: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(40u64 + data.len() * 2u64)
+    b.push_byte(77u8) // 'M'
+    core.push_hex_u64(mut b, addr)
+    b.push_byte(44u8) // ','
+    core.push_hex_u64(mut b, data.len())
+    b.push_byte(58u8) // ':'
+    for x in data {
+        core.push_hex_byte(mut b, x)
+    }
+    buf_to_str(b)
+}
+
+pub fn pkt_continue(addr: Option<u64>) -> str {
+    let b = std.bytes.Bytes.with_capacity(20u64)
+    b.push_byte(99u8) // 'c'
+    if addr is .Some(a) {
+        core.push_hex_u64(mut b, a)
+    }
+    buf_to_str(b)
+}
+
+pub fn pkt_step(addr: Option<u64>) -> str {
+    let b = std.bytes.Bytes.with_capacity(20u64)
+    b.push_byte(115u8) // 's'
+    if addr is .Some(a) {
+        core.push_hex_u64(mut b, a)
+    }
+    buf_to_str(b)
+}
+
+priv fn pkt_bp(prefix: u8, kind: u8, addr: u64, len: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(40u64)
+    b.push_byte(prefix)
+    b.push_byte(48u8 + kind)
+    b.push_byte(44u8)
+    core.push_hex_u64(mut b, addr)
+    b.push_byte(44u8)
+    core.push_hex_u64(mut b, len)
+    buf_to_str(b)
+}
+
+pub fn pkt_insert_bp(kind: u8, addr: u64, len: u64) -> str { pkt_bp(90u8, kind, addr, len) } // 'Z'
+pub fn pkt_remove_bp(kind: u8, addr: u64, len: u64) -> str { pkt_bp(122u8, kind, addr, len) } // 'z'
+
+pub fn pkt_qf_thread_info() -> str { "qfThreadInfo" }
+pub fn pkt_qs_thread_info() -> str { "qsThreadInfo" }
+
+pub fn pkt_set_thread(op: u8, thread_id: i64) -> str {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    b.push_byte(72u8) // 'H'
+    b.push_byte(op)   // 'g' or 'c'
+    if thread_id < 0i64 {
+        b.push_byte(45u8) // '-'
+        core.push_hex_u64(mut b, (0i64 - thread_id).to_u64())
+    } else {
+        core.push_hex_u64(mut b, thread_id.to_u64())
+    }
+    buf_to_str(b)
+}
+
+pub fn pkt_detach() -> str { "D" }
+pub fn pkt_kill() -> str { "k" }
+
+// ---- Reply Parsers ----
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn parse_thread_id_token(tok: [u8]) -> i64 fails { DbgError } {
+    if tok.len() == 0u64 {
+        fail DbgError.MalformedPacket
+    }
+    // Handle multiprocess `p<pid>.<tid>` format by taking `<tid>` after '.'
+    let start: u64 = 0u64
+    if tok[0] == 112u8 { // 'p'
+        let dot: u64 = 0u64
+        let found = false
+        for i in 1u64..tok.len() {
+            if tok[i] == 46u8 {
+                dot = i
+                found = true
+                break
+            }
+        }
+        start = if found { dot + 1u64 } else { 1u64 }
+    }
+    if start < tok.len() && tok[start] == 45u8 {
+        let mag = parse_hex_u64_be(tok[(start + 1u64)..tok.len()])?
+        return 0i64 - mag.to_i64()
+    }
+    parse_hex_u64_be(tok[start..tok.len()])?.to_i64()
+}
+
+pub fn parse_error_code(payload: [u8]) -> Option<u8> {
+    if payload.len() >= 3u64 && payload[0] == 69u8 { // 'E'
+        let hi = hex_nibble(payload[1])
+        let lo = hex_nibble(payload[2])
+        if hi >= 0i32 && lo >= 0i32 {
+            return .Some(((hi << 4i32) | lo).to_u8())
+        }
+    }
+    .None
+}
+
+pub fn parse_supported_no_ack(payload: [u8]) -> bool {
+    let needle: [u8] = "QStartNoAckMode+"
+    if payload.len() < needle.len() { return false }
+    let lim = payload.len() - needle.len() + 1u64
+    for i in 0u64..lim {
+        if bytes_eq(payload[i..(i + needle.len())], needle) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn parse_thread_info(payload: [u8]) -> (Vec<i64>, bool) fails { DbgError } {
+    let ids = Vec.new<i64>()
+    if payload.len() == 0u64 || (payload.len() == 1u64 && payload[0] == 108u8) { // 'l'
+        return (ids, true)
+    }
+    if payload[0] != 109u8 { // 'm'
+        fail DbgError.MalformedPacket
+    }
+    let pos: u64 = 1u64
+    let n = payload.len()
+    while pos < n {
+        let end = pos
+        while end < n && payload[end] != 44u8 { // ','
+            end = end + 1u64
+        }
+        if end > pos {
+            ids.push(parse_thread_id_token(payload[pos..end])?)
+        }
+        pos = if end < n { end + 1u64 } else { n }
+    }
+    (ids, false)
+}
+
+pub fn parse_stop_reply(payload: [u8]) -> StopReply fails { DbgError } {
+    if payload.len() == 0u64 {
+        return .Empty
+    }
+    let tag = payload[0]
+    if tag == 69u8 { // 'E'
+        let code = parse_error_code(payload) ?? 0u8
+        return .Error { code }
+    }
+    if tag == 79u8 { // 'O'<hex>
+        let raw = hex_to_bytes(payload[1..payload.len()])?
+        let txt = (try std.bytes.to_str(raw.view_of())).ok() ?? ""
+        return .Output { text: txt }
+    }
+    if tag == 87u8 { // 'W'<xx>
+        if payload.len() < 3u64 { fail DbgError.MalformedPacket }
+        let code = parse_hex_u64_be(payload[1..3])?.to_u8()
+        return .Exited { code }
+    }
+    if tag == 88u8 { // 'X'<xx>
+        if payload.len() < 3u64 { fail DbgError.MalformedPacket }
+        let sig = parse_hex_u64_be(payload[1..3])?.to_u8()
+        return .Terminated { sig }
+    }
+    if tag == 83u8 { // 'S'<xx>
+        if payload.len() < 3u64 { fail DbgError.MalformedPacket }
+        let sig = parse_hex_u64_be(payload[1..3])?.to_u8()
+        return .Signal {
+            sig,
+            thread_id: 0i64,
+            has_thread: false,
+            reason: "",
+            watch_addr: 0u64,
+            has_watch: false,
+            regs: Vec.new<(u32, u64)>(),
+        }
+    }
+    if tag == 84u8 { // 'T'<xx>key:val;...
+        if payload.len() < 3u64 { fail DbgError.MalformedPacket }
+        let sig = parse_hex_u64_be(payload[1..3])?.to_u8()
+        let tid: i64 = 0i64
+        let has_tid = false
+        let reason = ""
+        let watch_addr: u64 = 0u64
+        let has_watch = false
+        let regs = Vec.new<(u32, u64)>()
+
+        let pos: u64 = 3u64
+        let n = payload.len()
+        while pos < n {
+            let semi = pos
+            while semi < n && payload[semi] != 59u8 { // ';'
+                semi = semi + 1u64
+            }
+            let pair = payload[pos..semi]
+            pos = if semi < n { semi + 1u64 } else { n }
+            if pair.len() == 0u64 { continue }
+
+            let colon: u64 = 0u64
+            let found_c = false
+            for i in 0u64..pair.len() {
+                if pair[i] == 58u8 {
+                    colon = i
+                    found_c = true
+                    break
+                }
+            }
+            if !found_c { continue }
+            let k = pair[0..colon]
+            let v = pair[(colon + 1u64)..pair.len()]
+            if bytes_eq(k, "thread") {
+                tid = parse_thread_id_token(v)?
+                has_tid = true
+            } else if bytes_eq(k, "hwbreak") {
+                reason = "hwbreak"
+            } else if bytes_eq(k, "swbreak") {
+                reason = "swbreak"
+            } else if bytes_eq(k, "watch") || bytes_eq(k, "rwatch") || bytes_eq(k, "awatch") {
+                reason = (try std.bytes.to_str(k)).ok() ?? "watch"
+                watch_addr = parse_hex_u64_be(v)?
+                has_watch = true
+            } else if k.len() > 0u64 && hex_nibble(k[0]) >= 0i32 {
+                let maybe_reg = (try parse_hex_u64_be(k)).ok()
+                let maybe_val = (try le_hex_to_u64(v)).ok()
+                if maybe_reg is .Some(rid) && maybe_val is .Some(rval) {
+                    regs.push((rid.to_u32(), rval))
+                }
+            }
+        }
+        return .Signal {
+            sig,
+            thread_id: tid,
+            has_thread: has_tid,
+            reason,
+            watch_addr,
+            has_watch,
+            regs,
+        }
+    }
+    fail DbgError.MalformedPacket
+}
+
+// ---- Architecture Register Layouts ----
+
+pub struct RegSpec {
+    pub id: u32,
+    pub name: str,
+    pub offset: u32,
+    pub size_bytes: u16,
+    pub is_vec: bool,
+    pub is_pc: bool,
+    pub is_sp: bool,
+}
+
+priv fn push_reg(
+    mut out: Vec<RegSpec>,
+    mut off: u32,
+    id: u32,
+    name: str,
+    size_bytes: u16,
+    is_vec: bool,
+    is_pc: bool,
+    is_sp: bool,
+) {
+    out.push(RegSpec { id, name: name.clone(), offset: off, size_bytes, is_vec, is_pc, is_sp })
+    off = off + size_bytes.to_u32()
+}
+
+pub fn x86_64_reg_layout() -> Vec<RegSpec> {
+    let out = Vec.with_capacity<RegSpec>(40u64)
+    let off: u32 = 0u32
+    let names_gpr: [str; 16] = [
+        "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
+        "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+    ]
+    for i in 0u64..16u64 {
+        push_reg(mut out, mut off, i.to_u32(), names_gpr[i], 8u16, false, false, i == 7u64)
+    }
+    push_reg(mut out, mut off, 16u32, "rip", 8u16, false, true, false)
+    push_reg(mut out, mut off, 17u32, "eflags", 4u16, false, false, false)
+    let segs: [str; 6] = ["cs", "ss", "ds", "es", "fs", "gs"]
+    for i in 0u64..6u64 {
+        push_reg(mut out, mut off, (18u64 + i).to_u32(), segs[i], 4u16, false, false, false)
+    }
+    let xmms: [str; 16] = [
+        "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+        "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+    ]
+    for i in 0u64..16u64 {
+        push_reg(mut out, mut off, (24u64 + i).to_u32(), xmms[i], 16u16, true, false, false)
+    }
+    out
+}
+
+pub fn aarch64_reg_layout() -> Vec<RegSpec> {
+    let out = Vec.with_capacity<RegSpec>(66u64)
+    let off: u32 = 0u32
+    let xs: [str; 31] = [
+        "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+        "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+        "x16", "x17", "x18", "x19", "x20", "x21", "x22", "x23",
+        "x24", "x25", "x26", "x27", "x28", "x29", "x30",
+    ]
+    for i in 0u64..31u64 {
+        push_reg(mut out, mut off, i.to_u32(), xs[i], 8u16, false, false, false)
+    }
+    push_reg(mut out, mut off, 31u32, "sp", 8u16, false, false, true)
+    push_reg(mut out, mut off, 32u32, "pc", 8u16, false, true, false)
+    push_reg(mut out, mut off, 33u32, "cpsr", 4u16, false, false, false)
+    let vs: [str; 32] = [
+        "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+        "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+        "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+        "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+    ]
+    for i in 0u64..32u64 {
+        push_reg(mut out, mut off, (34u64 + i).to_u32(), vs[i], 16u16, true, false, false)
+    }
+    out
+}
+
+pub fn reg_layout_for_arch(arch: u8) -> Vec<RegSpec> fails { DbgError } {
+    if arch == ARCH_X86_64 {
+        return x86_64_reg_layout()
+    }
+    if arch == ARCH_AARCH64 {
+        return aarch64_reg_layout()
+    }
+    fail DbgError.UnsupportedArch
+}
+
+pub fn decode_g_regs(arch: u8, hex_payload: [u8]) -> Vec<(u32, u64, u64)> fails { DbgError } {
+    let layout = reg_layout_for_arch(arch)?
+    let out = Vec.with_capacity<(u32, u64, u64)>(layout.len())
+    let n = hex_payload.len()
+    for spec in layout {
+        let hex_off = spec.offset.to_u64() * 2u64
+        let hex_len = spec.size_bytes.to_u64() * 2u64
+        if hex_off + hex_len > n {
+            break
+        }
+        let (lo, hi) = le_hex_to_u128_pair(hex_payload[hex_off..(hex_off + hex_len)])?
+        out.push((spec.id, lo, hi))
+    }
+    out
+}
+
+pub fn encode_g_regs(arch: u8, values: [(u64, u64)]) -> str fails { DbgError } {
+    let layout = reg_layout_for_arch(arch)?
+    let out = std.bytes.Bytes.with_capacity(layout.len() * 16u64)
+    for i in 0u64..layout.len() {
+        let spec = layout[i]
+        let (lo, hi) = if i < values.len() { values[i] } else { (0u64, 0u64) }
+        if spec.size_bytes <= 8u16 {
+            out.push_str(u64_to_le_hex(lo, spec.size_bytes.to_u64()))
+        } else {
+            out.push_str(u64_to_le_hex(lo, 8u64))
+            out.push_str(u64_to_le_hex(hi, (spec.size_bytes - 8u16).to_u64()))
+        }
+    }
+    buf_to_str(out)
+}
+
+// ---- Transport Abstraction, Mock Loopback & Live TCP Client ----
+
+pub trait RspTransport {
+    fn send_raw(mut t: Self, data: [u8]) fails { DbgError }
+    fn recv_raw(mut t: Self, mut out: std.bytes.Bytes, max_bytes: u64) -> u64 fails { DbgError }
+}
+
+pub struct MockTransport {
+    pub tx_log: Vec<std.bytes.Bytes>,
+    pub rx_queue: Vec<std.bytes.Bytes>,
+    priv rx_pos: u64,
+    priv rx_off: u64,
+    pub closed: bool,
+}
+
+pub fn MockTransport.new() -> MockTransport {
+    MockTransport {
+        tx_log: Vec.new<std.bytes.Bytes>(),
+        rx_queue: Vec.new<std.bytes.Bytes>(),
+        rx_pos: 0u64,
+        rx_off: 0u64,
+        closed: false,
+    }
+}
+
+pub fn MockTransport.queue_raw(mut t: MockTransport, data: [u8]) {
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    b.push_bytes(data)
+    t.rx_queue.push(move b)
+}
+
+pub fn MockTransport.queue_packet(mut t: MockTransport, payload: str) {
+    let pb: [u8] = payload
+    t.rx_queue.push(rsp_frame(pb))
+}
+
+pub fn MockTransport.queue_ack_and_packet(mut t: MockTransport, payload: str) {
+    let pb: [u8] = payload
+    let f = rsp_frame(pb)
+    let buf = std.bytes.Bytes.with_capacity(f.len() + 1u64)
+    buf.push_byte(RSP_ACK)
+    buf.push_bytes(f.view_of())
+    t.rx_queue.push(move buf)
+}
+
+pub fn MockTransport.last_tx_str(t: MockTransport) -> str {
+    if t.tx_log.len() == 0u64 { return "" }
+    buf_to_str(t.tx_log[t.tx_log.len() - 1u64])
+}
+
+impl RspTransport for MockTransport {
+    fn send_raw(mut t: Self, data: [u8]) fails { DbgError } {
+        if t.closed { fail DbgError.Disconnected }
+        let b = std.bytes.Bytes.with_capacity(data.len())
+        b.push_bytes(data)
+        t.tx_log.push(move b)
+    }
+
+    fn recv_raw(mut t: Self, mut out: std.bytes.Bytes, max_bytes: u64) -> u64 fails { DbgError } {
+        if t.closed { fail DbgError.Disconnected }
+        if t.rx_pos >= t.rx_queue.len() {
+            return 0u64
+        }
+        let chunk = t.rx_queue[t.rx_pos].view_of()
+        let avail = chunk.len() - t.rx_off
+        let take = if avail < max_bytes { avail } else { max_bytes }
+        out.push_bytes(chunk[t.rx_off..(t.rx_off + take)])
+        t.rx_off = t.rx_off + take
+        if t.rx_off >= chunk.len() {
+            t.rx_pos = t.rx_pos + 1u64
+            t.rx_off = 0u64
+        }
+        take
+    }
+}
+
+pub struct GdbClient<T: RspTransport> {
+    pub transport: T,
+    pub no_ack: bool,
+    pub arch: u8,
+    priv rx_buf: std.bytes.Bytes,
+}
+
+pub fn GdbClient.new<T: RspTransport>(move transport: T, arch: u8) -> GdbClient<T> {
+    GdbClient {
+        transport,
+        no_ack: false,
+        arch,
+        rx_buf: std.bytes.Bytes.with_capacity(4096u64),
+    }
+}
+
+priv fn consume_prefix(mut buf: std.bytes.Bytes, n: u64) {
+    let view = buf.view_of()
+    if n >= view.len() {
+        buf.clear()
+        return
+    }
+    let rem = view.len() - n
+    let tmp = std.bytes.Bytes.with_capacity(rem)
+    tmp.push_bytes(view[n..view.len()])
+    buf = move tmp
+}
+
+pub fn GdbClient.exchange<T: RspTransport>(mut c: GdbClient<T>, payload: [u8]) -> std.bytes.Bytes fails { DbgError } {
+    let frame = rsp_frame(payload)
+    let retries: u64 = 0u64
+    loop {
+        c.transport.send_raw(frame.view_of())?
+        let got_nack = false
+        loop {
+            // Try to find a complete `$...#XX` frame in rx_buf.
+            let v = c.rx_buf.view_of()
+            let skip: u64 = 0u64
+            while skip < v.len() && (v[skip] == RSP_ACK || v[skip] == RSP_NACK) {
+                if v[skip] == RSP_NACK && !c.no_ack {
+                    got_nack = true
+                }
+                skip = skip + 1u64
+            }
+            if skip > 0u64 {
+                consume_prefix(mut c.rx_buf, skip)
+            }
+            if got_nack {
+                break
+            }
+            let cur = c.rx_buf.view_of()
+            let parsed = (try rsp_parse_frame(cur)).ok()
+            if parsed is .Some((body, consumed)) {
+                consume_prefix(mut c.rx_buf, consumed)
+                if !c.no_ack {
+                    let ack: [u8; 1] = [RSP_ACK]
+                    c.transport.send_raw(ack)?
+                }
+                return move body
+            }
+            let n = c.transport.recv_raw(mut c.rx_buf, 4096u64)?
+            if n == 0u64 {
+                fail DbgError.Disconnected
+            }
+        }
+        retries = retries + 1u64
+        if retries >= 3u64 {
+            fail DbgError.BadChecksum
+        }
+    }
+}
+
+pub fn GdbClient.handshake<T: RspTransport>(mut c: GdbClient<T>) -> bool fails { DbgError } {
+    let q = pkt_qsupported("multiprocess+;swbreak+;hwbreak+;qRelocInsn+;xmlRegisters=i386")
+    let qb: [u8] = q
+    let resp = c.exchange(qb)?
+    if parse_supported_no_ack(resp.view_of()) {
+        let cmd = pkt_start_no_ack()
+        let cb: [u8] = cmd
+        let ack_resp = c.exchange(cb)?
+        if bytes_eq(ack_resp.view_of(), "OK") {
+            c.no_ack = true
+        }
+    }
+    c.no_ack
+}
+
+pub fn GdbClient.read_all_regs<T: RspTransport>(mut c: GdbClient<T>) -> Vec<(u32, u64, u64)> fails { DbgError } {
+    let resp = c.exchange("g")?
+    if parse_error_code(resp.view_of()) is .Some(code) {
+        fail DbgError.RemoteError { code }
+    }
+    decode_g_regs(c.arch, resp.view_of())?
+}
+
+pub fn GdbClient.write_all_regs<T: RspTransport>(mut c: GdbClient<T>, values: [(u64, u64)]) fails { DbgError } {
+    let hex = encode_g_regs(c.arch, values)?
+    let cmd = pkt_write_regs(hex)
+    let cb: [u8] = cmd
+    let resp = c.exchange(cb)?
+    if parse_error_code(resp.view_of()) is .Some(code) {
+        fail DbgError.RemoteError { code }
+    }
+    if !bytes_eq(resp.view_of(), "OK") {
+        fail DbgError.UnexpectedReply { reply: buf_to_str(resp) }
+    }
+}
+
+pub fn GdbClient.read_reg<T: RspTransport>(mut c: GdbClient<T>, reg_id: u32) -> u64 fails { DbgError } {
+    let cmd = pkt_read_reg(reg_id)
+    let cb: [u8] = cmd
+    let resp = c.exchange(cb)?
+    if parse_error_code(resp.view_of()) is .Some(code) {
+        fail DbgError.RemoteError { code }
+    }
+    le_hex_to_u64(resp.view_of())?
+}
+
+pub fn GdbClient.write_reg<T: RspTransport>(mut c: GdbClient<T>, reg_id: u32, val: u64, byte_width: u64) fails { DbgError } {
+    let cmd = pkt_write_reg(reg_id, val, byte_width)
+    let cb: [u8] = cmd
+    let resp = c.exchange(cb)?
+    if parse_error_code(resp.view_of()) is .Some(code) {
+        fail DbgError.RemoteError { code }
+    }
+    if !bytes_eq(resp.view_of(), "OK") {
+        fail DbgError.UnexpectedReply { reply: buf_to_str(resp) }
+    }
+}
+
+pub fn GdbClient.read_memory<T: RspTransport>(mut c: GdbClient<T>, addr: u64, len: u64) -> Vec<u8> fails { DbgError } {
+    let cmd = pkt_read_mem(addr, len)
+    let cb: [u8] = cmd
+    let resp = c.exchange(cb)?
+    if parse_error_code(resp.view_of()) is .Some(code) {
+        fail DbgError.RemoteError { code }
+    }
+    hex_to_bytes(resp.view_of())?
+}
+
+pub fn GdbClient.write_memory<T: RspTransport>(mut c: GdbClient<T>, addr: u64, data: [u8]) fails { DbgError } {
+    let cmd = pkt_write_mem(addr, data)
+    let cb: [u8] = cmd
+    let resp = c.exchange(cb)?
+    if parse_error_code(resp.view_of()) is .Some(code) {
+        fail DbgError.RemoteError { code }
+    }
+    if !bytes_eq(resp.view_of(), "OK") {
+        fail DbgError.UnexpectedReply { reply: buf_to_str(resp) }
+    }
+}
+
+pub fn GdbClient.set_breakpoint<T: RspTransport>(mut c: GdbClient<T>, kind: u8, addr: u64, len: u64) fails { DbgError } {
+    let cmd = pkt_insert_bp(kind, addr, len)
+    let cb: [u8] = cmd
+    let resp = c.exchange(cb)?
+    if parse_error_code(resp.view_of()) is .Some(code) {
+        fail DbgError.RemoteError { code }
+    }
+    if !bytes_eq(resp.view_of(), "OK") {
+        fail DbgError.UnexpectedReply { reply: buf_to_str(resp) }
+    }
+}
+
+pub fn GdbClient.remove_breakpoint<T: RspTransport>(mut c: GdbClient<T>, kind: u8, addr: u64, len: u64) fails { DbgError } {
+    let cmd = pkt_remove_bp(kind, addr, len)
+    let cb: [u8] = cmd
+    let resp = c.exchange(cb)?
+    if parse_error_code(resp.view_of()) is .Some(code) {
+        fail DbgError.RemoteError { code }
+    }
+    if !bytes_eq(resp.view_of(), "OK") {
+        fail DbgError.UnexpectedReply { reply: buf_to_str(resp) }
+    }
+}
+
+pub fn GdbClient.list_threads<T: RspTransport>(mut c: GdbClient<T>) -> Vec<i64> fails { DbgError } {
+    let all = Vec.new<i64>()
+    let first = c.exchange("qfThreadInfo")?
+    let (batch, done) = parse_thread_info(first.view_of())?
+    for id in batch { all.push(id) }
+    let guard: u64 = 0u64
+    while !done && guard < 256u64 {
+        let next = c.exchange("qsThreadInfo")?
+        let (more, is_done) = parse_thread_info(next.view_of())?
+        for id in more { all.push(id) }
+        done = is_done
+        guard = guard + 1u64
+    }
+    all
+}
+
+pub fn GdbClient.select_thread<T: RspTransport>(mut c: GdbClient<T>, op: u8, thread_id: i64) fails { DbgError } {
+    let cmd = pkt_set_thread(op, thread_id)
+    let cb: [u8] = cmd
+    let resp = c.exchange(cb)?
+    if parse_error_code(resp.view_of()) is .Some(code) {
+        fail DbgError.RemoteError { code }
+    }
+    if !bytes_eq(resp.view_of(), "OK") {
+        fail DbgError.UnexpectedReply { reply: buf_to_str(resp) }
+    }
+}
+
+pub fn GdbClient.cont<T: RspTransport>(mut c: GdbClient<T>, addr: Option<u64>) -> StopReply fails { DbgError } {
+    let cmd = pkt_continue(addr)
+    let cb: [u8] = cmd
+    let resp = c.exchange(cb)?
+    parse_stop_reply(resp.view_of())?
+}
+
+pub fn GdbClient.step<T: RspTransport>(mut c: GdbClient<T>, addr: Option<u64>) -> StopReply fails { DbgError } {
+    let cmd = pkt_step(addr)
+    let cb: [u8] = cmd
+    let resp = c.exchange(cb)?
+    parse_stop_reply(resp.view_of())?
+}
+
+pub fn GdbClient.detach<T: RspTransport>(mut c: GdbClient<T>) fails { DbgError } {
+    let resp = c.exchange("D")?
+    if parse_error_code(resp.view_of()) is .Some(code) {
+        fail DbgError.RemoteError { code }
+    }
+}
+
+pub fn GdbClient.kill<T: RspTransport>(mut c: GdbClient<T>) fails { DbgError } {
+    c.transport.send_raw(rsp_frame("k").view_of())?
+}
+
+// Live TCP GDB RSP client backed by std.sys.Net.
+pub linear struct TcpGdbClient {
+    priv fd: std.os.Fd,
+    pub no_ack: bool,
+    pub arch: u8,
+    priv rx_buf: std.bytes.Bytes,
+}
+
+pub fn TcpGdbClient.connect(host: str, port: u16, arch: u8) -> TcpGdbClient needs { std.sys.Net, std.sys.Dns } fails { DbgError } {
+    let ip_res = (try std.sys.IpAddr.parse(host)).ok()
+    let addr = match ip_res {
+        .Some(ip) => std.sys.SocketAddr.from_ip(ip, port)
+        .None => {
+            let resolved = std.sys.Dns.resolve(host) catch { _ => fail DbgError.Io { msg: "dns lookup failed" } }
+            if resolved.len() == 0u64 {
+                fail DbgError.Io { msg: "host resolved to no addresses" }
+            }
+            let ip2 = std.sys.IpAddr.parse(resolved[0]) catch { _ => fail DbgError.Io { msg: "bad resolved ip" } }
+            std.sys.SocketAddr.from_ip(ip2, port)
+        }
+    }
+    let fd = std.sys.Net.connect(addr, .None) catch { _ => fail DbgError.Io { msg: "tcp connect failed" } }
+    TcpGdbClient {
+        fd,
+        no_ack: false,
+        arch,
+        rx_buf: std.bytes.Bytes.with_capacity(4096u64),
+    }
+}
+
+pub fn TcpGdbClient.exchange(mut c: TcpGdbClient, payload: [u8]) -> std.bytes.Bytes needs { std.sys.Net } fails { DbgError } {
+    let frame = rsp_frame(payload)
+    std.sys.Net.send(c.fd, frame.view_of()) catch { _ => fail DbgError.Io { msg: "tcp send failed" } }
+    loop {
+        let v = c.rx_buf.view_of()
+        let skip: u64 = 0u64
+        while skip < v.len() && (v[skip] == RSP_ACK || v[skip] == RSP_NACK) {
+            skip = skip + 1u64
+        }
+        if skip > 0u64 {
+            consume_prefix(mut c.rx_buf, skip)
+        }
+        let parsed = (try rsp_parse_frame(c.rx_buf.view_of())).ok()
+        if parsed is .Some((body, consumed)) {
+            consume_prefix(mut c.rx_buf, consumed)
+            if !c.no_ack {
+                let ack: [u8; 1] = [RSP_ACK]
+                std.sys.Net.send(c.fd, ack) catch { _ => fail DbgError.Io { msg: "tcp ack failed" } }
+            }
+            return move body
+        }
+        let n = std.sys.Net.recv_upto(c.fd, mut c.rx_buf, 4096u64) catch { _ => fail DbgError.Io { msg: "tcp recv failed" } }
+        if n == 0u64 {
+            fail DbgError.Disconnected
+        }
+    }
+}
+
+pub fn TcpGdbClient.handshake(mut c: TcpGdbClient) -> bool needs { std.sys.Net } fails { DbgError } {
+    let q = pkt_qsupported("multiprocess+;swbreak+;hwbreak+;qRelocInsn+;xmlRegisters=i386")
+    let qb: [u8] = q
+    let resp = c.exchange(qb)?
+    if parse_supported_no_ack(resp.view_of()) {
+        let cmd = pkt_start_no_ack()
+        let cb: [u8] = cmd
+        let ack_resp = c.exchange(cb)?
+        if bytes_eq(ack_resp.view_of(), "OK") {
+            c.no_ack = true
+        }
+    }
+    c.no_ack
+}
+
+pub fn TcpGdbClient.read_all_regs(mut c: TcpGdbClient) -> Vec<(u32, u64, u64)> needs { std.sys.Net } fails { DbgError } {
+    let resp = c.exchange("g")?
+    if parse_error_code(resp.view_of()) is .Some(code) { fail DbgError.RemoteError { code } }
+    decode_g_regs(c.arch, resp.view_of())?
+}
+
+pub fn TcpGdbClient.write_all_regs(mut c: TcpGdbClient, values: [(u64, u64)]) needs { std.sys.Net } fails { DbgError } {
+    let cmd = pkt_write_regs(encode_g_regs(c.arch, values)?)
+    let cb: [u8] = cmd
+    let resp = c.exchange(cb)?
+    if parse_error_code(resp.view_of()) is .Some(code) { fail DbgError.RemoteError { code } }
+    if !bytes_eq(resp.view_of(), "OK") { fail DbgError.UnexpectedReply { reply: buf_to_str(resp) } }
+}
+
+pub fn TcpGdbClient.read_reg(mut c: TcpGdbClient, reg_id: u32) -> u64 needs { std.sys.Net } fails { DbgError } {
+    let cmd = pkt_read_reg(reg_id)
+    let cb: [u8] = cmd
+    let resp = c.exchange(cb)?
+    if parse_error_code(resp.view_of()) is .Some(code) { fail DbgError.RemoteError { code } }
+    le_hex_to_u64(resp.view_of())?
+}
+
+pub fn TcpGdbClient.write_reg(mut c: TcpGdbClient, reg_id: u32, val: u64, byte_width: u64) needs { std.sys.Net } fails { DbgError } {
+    let cmd = pkt_write_reg(reg_id, val, byte_width)
+    let cb: [u8] = cmd
+    let resp = c.exchange(cb)?
+    if parse_error_code(resp.view_of()) is .Some(code) { fail DbgError.RemoteError { code } }
+    if !bytes_eq(resp.view_of(), "OK") { fail DbgError.UnexpectedReply { reply: buf_to_str(resp) } }
+}
+
+pub fn TcpGdbClient.read_memory(mut c: TcpGdbClient, addr: u64, len: u64) -> Vec<u8> needs { std.sys.Net } fails { DbgError } {
+    let cmd = pkt_read_mem(addr, len)
+    let cb: [u8] = cmd
+    let resp = c.exchange(cb)?
+    if parse_error_code(resp.view_of()) is .Some(code) { fail DbgError.RemoteError { code } }
+    hex_to_bytes(resp.view_of())?
+}
+
+pub fn TcpGdbClient.write_memory(mut c: TcpGdbClient, addr: u64, data: [u8]) needs { std.sys.Net } fails { DbgError } {
+    let cmd = pkt_write_mem(addr, data)
+    let cb: [u8] = cmd
+    let resp = c.exchange(cb)?
+    if parse_error_code(resp.view_of()) is .Some(code) { fail DbgError.RemoteError { code } }
+    if !bytes_eq(resp.view_of(), "OK") { fail DbgError.UnexpectedReply { reply: buf_to_str(resp) } }
+}
+
+pub fn TcpGdbClient.set_breakpoint(mut c: TcpGdbClient, kind: u8, addr: u64, len: u64) needs { std.sys.Net } fails { DbgError } {
+    let cmd = pkt_insert_bp(kind, addr, len)
+    let cb: [u8] = cmd
+    let resp = c.exchange(cb)?
+    if parse_error_code(resp.view_of()) is .Some(code) { fail DbgError.RemoteError { code } }
+    if !bytes_eq(resp.view_of(), "OK") { fail DbgError.UnexpectedReply { reply: buf_to_str(resp) } }
+}
+
+pub fn TcpGdbClient.remove_breakpoint(mut c: TcpGdbClient, kind: u8, addr: u64, len: u64) needs { std.sys.Net } fails { DbgError } {
+    let cmd = pkt_remove_bp(kind, addr, len)
+    let cb: [u8] = cmd
+    let resp = c.exchange(cb)?
+    if parse_error_code(resp.view_of()) is .Some(code) { fail DbgError.RemoteError { code } }
+    if !bytes_eq(resp.view_of(), "OK") { fail DbgError.UnexpectedReply { reply: buf_to_str(resp) } }
+}
+
+pub fn TcpGdbClient.list_threads(mut c: TcpGdbClient) -> Vec<i64> needs { std.sys.Net } fails { DbgError } {
+    let all = Vec.new<i64>()
+    let first = c.exchange("qfThreadInfo")?
+    let (batch, done) = parse_thread_info(first.view_of())?
+    for id in batch { all.push(id) }
+    let guard: u64 = 0u64
+    while !done && guard < 256u64 {
+        let next = c.exchange("qsThreadInfo")?
+        let (more, is_done) = parse_thread_info(next.view_of())?
+        for id in more { all.push(id) }
+        done = is_done
+        guard = guard + 1u64
+    }
+    all
+}
+
+pub fn TcpGdbClient.cont(mut c: TcpGdbClient, addr: Option<u64>) -> StopReply needs { std.sys.Net } fails { DbgError } {
+    let cmd = pkt_continue(addr)
+    let cb: [u8] = cmd
+    parse_stop_reply(c.exchange(cb)?.view_of())?
+}
+
+pub fn TcpGdbClient.step(mut c: TcpGdbClient, addr: Option<u64>) -> StopReply needs { std.sys.Net } fails { DbgError } {
+    let cmd = pkt_step(addr)
+    let cb: [u8] = cmd
+    parse_stop_reply(c.exchange(cb)?.view_of())?
+}
+
+pub fn TcpGdbClient.detach(mut c: TcpGdbClient) needs { std.sys.Net } fails { DbgError } {
+    let resp = c.exchange("D")?
+    if parse_error_code(resp.view_of()) is .Some(code) { fail DbgError.RemoteError { code } }
+}
+
+pub fn TcpGdbClient.kill(mut c: TcpGdbClient) needs { std.sys.Net } fails { DbgError } {
+    std.sys.Net.send(c.fd, rsp_frame("k").view_of()) catch { _ => fail DbgError.Io { msg: "tcp kill failed" } }
+}
+
+pub fn TcpGdbClient.close(move c: TcpGdbClient) needs { std.sys.Net } {
+    let TcpGdbClient { fd, no_ack: _, arch: _, rx_buf: _ } = move c
+    std.sys.Net.close_quiet(move fd)
+}

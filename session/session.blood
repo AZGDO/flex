@@ -1,0 +1,1885 @@
+namespace session
+
+// Central interactive `Session` owning loaded binary state (native 64-bit, multi-arch,
+// or raw firmware), hot in-memory SoA caches (zero SQLite queries on UI draw),
+// incremental single-function decompilation with SourceMaps, undo/redo, patches,
+// search APIs, and `.flx` ACID persistence.
+
+pub const MODE_NONE: u8 = 0u8
+pub const MODE_NATIVE64: u8 = 1u8
+pub const MODE_MULTIARCH: u8 = 2u8
+pub const MODE_RAW: u8 = 3u8
+
+pub struct SessionError {
+    pub message: str,
+}
+
+pub struct FuncView {
+    pub func_id: u32,
+    pub entry_va: u64,
+    pub rev: u64,
+    pub disasm_lines: Vec<DisasmLine>,
+    pub cfg_blocks: Vec<CfgBlockInfo>,
+    pub c_text: str,
+    pub c_map: emit.SourceMap,
+    pub fear_text: str,
+    pub fear_map: emit.SourceMap,
+    pub ir_text: str,
+    pub problems: Vec<ProblemItem>,
+}
+
+pub fn FuncView.empty(func_id: u32, entry_va: u64) -> FuncView {
+    FuncView {
+        func_id,
+        entry_va,
+        rev: 0u64,
+        disasm_lines: [],
+        cfg_blocks: [],
+        c_text: "",
+        c_map: emit.SourceMap.new(),
+        fear_text: "",
+        fear_map: emit.SourceMap.new(),
+        ir_text: "",
+        problems: [],
+    }
+}
+
+pub linear struct Session {
+    pub mode: u8,
+    pub path: str,
+    pub flx_path: str,
+    pub format_name: str,
+    pub arch: u8,
+    pub is_64: bool,
+    pub is_be: bool,
+    pub image_base: u64,
+    pub entry_va: u64,
+
+    priv img: Option<image.Image>,
+    pub multi: Option<image.MultiImage>,
+    pub raw_img: Option<RawImage>,
+    pub prog: Option<discover.Program>,
+    pub multi_bytes: Vec<u8>,
+
+    pub funcs: Vec<SessionFunc>,
+    pub va_to_func: core.U64Map,
+    pub segments: Vec<SessionSegment>,
+    pub imports: Vec<SymbolItem>,
+    pub exports: Vec<SymbolItem>,
+    pub strings: Vec<StringItem>,
+    pub problems: Vec<ProblemItem>,
+    pub name_pool: FuzzyNamePool,
+    pub xrefs: xrefs.XrefIndex,
+    pub types: types.TypeStore,
+    pub patches: db.PatchOverlay,
+    pub undo: db.UndoStack,
+
+    pub user_names: Map<u64, str>,
+    pub comments: Map<u64, str>,
+    pub repeatable_cmts: Map<u64, str>,
+    pub decompiler_cmts: Map<u64, str>,
+    pub items: Map<u64, db.ItemRow>,
+    pub op_reprs: Map<u64, u8>,
+    pub bookmarks: Vec<db.BookmarkRow>,
+    pub nav_band: NavBandData,
+
+    pub func_cache: Map<u32, FuncView>,
+    pub dirty_funcs: Set<u32>,
+    pub progress: AnalysisProgress,
+    pub data_rev: u64,
+    pub cursor_rev: u64,
+    pub fear: FearOracle,
+}
+
+pub fn Session.new() -> Session {
+    Session {
+        mode: MODE_NONE,
+        path: "",
+        flx_path: "",
+        format_name: "",
+        arch: ARCH_X86_64,
+        is_64: true,
+        is_be: false,
+        image_base: 0u64,
+        entry_va: 0u64,
+        img: .None,
+        multi: .None,
+        raw_img: .None,
+        prog: .None,
+        multi_bytes: [],
+        funcs: [],
+        va_to_func: core.U64Map.with_capacity(64u64),
+        segments: [],
+        imports: [],
+        exports: [],
+        strings: [],
+        problems: [],
+        name_pool: FuzzyNamePool.new(),
+        xrefs: xrefs.XrefIndex.empty(),
+        types: types.TypeStore.default(),
+        patches: db.PatchOverlay.new(),
+        undo: db.UndoStack.new(),
+        user_names: Map.new<u64, str>(),
+        comments: Map.new<u64, str>(),
+        repeatable_cmts: Map.new<u64, str>(),
+        decompiler_cmts: Map.new<u64, str>(),
+        items: Map.new<u64, db.ItemRow>(),
+        op_reprs: Map.new<u64, u8>(),
+        bookmarks: [],
+        nav_band: NavBandData.empty(),
+        func_cache: Map.new<u32, FuncView>(),
+        dirty_funcs: Set.new<u32>(),
+        progress: AnalysisProgress.idle(),
+        data_rev: 1u64,
+        cursor_rev: 0u64,
+        fear: FearOracle.new(""),
+    }
+}
+
+pub fn Session.close(move s: Session) {
+    let Session { img, .. } = move s
+    match move img {
+        .Some(i) => i.close_quiet()
+        .None => {}
+    }
+}
+
+fn format_str_of_image(img: image.Image) -> str {
+    match img.format() {
+        .Pe => "PE32+"
+        .Elf => "ELF64"
+        .MachO => "Mach-O 64"
+    }
+}
+
+fn populate_from_native_image(mut s: Session) needs { std.tasks.Tasks } {
+    let .Some(ref_img) = s.img else { return }
+    let img_arch = match ref_img.arch() {
+        .X86_64 => ARCH_X86_64
+        .Aarch64 => ARCH_ARM64
+    }
+    s.mode = MODE_NATIVE64
+    s.format_name = format_str_of_image(ref_img)
+    s.arch = img_arch
+    s.is_64 = true
+    s.is_be = false
+    s.image_base = ref_img.image_base()
+    s.entry_va = ref_img.entry() ?? ref_img.image_base()
+    s.progress.phase = PHASE_PARSE
+    s.progress.progress_01 = 0.25
+
+    s.segments.clear()
+    for sec in ref_img.sections() {
+        let sc = match sec.kind {
+            .Code => "CODE"
+            .ReadOnlyData => "RODATA"
+            .Data => "DATA"
+            .Bss => "BSS"
+            .Other => "OTHER"
+        }
+        s.segments.push(SessionSegment {
+            name: sec.name.clone(),
+            start_va: sec.va,
+            end_va: sec.va + sec.size,
+            file_off: sec.file_off,
+            file_size: sec.file_size,
+            perm: sec.perm.bits,
+            seg_class: sc,
+        })
+    }
+
+    s.imports.clear()
+    for imp in ref_img.imports() {
+        s.imports.push(SymbolItem { va: imp.stub ?? imp.slot, name: imp.name.clone(), library: imp.library.clone(), is_export: false })
+    }
+    s.exports.clear()
+    for exp in ref_img.exports() {
+        s.exports.push(SymbolItem { va: exp.va ?? 0u64, name: exp.name.clone(), library: "", is_export: true })
+    }
+
+    s.strings = extract_strings(ref_img.data(), s.segments.view_of(), 4u64, 16384u64)
+    s.progress.strings_count = s.strings.len().to_u32()
+
+    // Stage: Type hydration from DWARF/ObjC/ABI packs
+    s.progress.phase = PHASE_TYPES
+    s.types = types.TypeStore.new(8u32)
+    let _ = types.hydrate_from_image(ref_img, mut s.types)
+
+    // Stage: Function discovery (full discover for x86-64, symbol/hint table for AArch64)
+    s.progress.phase = PHASE_DISCOVER
+    s.progress.progress_01 = 0.55
+    s.funcs.clear()
+    s.va_to_func = core.U64Map.with_capacity(128u64)
+    s.problems.clear()
+
+    if img_arch == ARCH_X86_64 {
+        let dopts = discover.Options.default()
+        if discover.discover(ref_img, dopts) is .Some(prog) {
+            let nf = prog.num_functions()
+            s.va_to_func = core.U64Map.with_capacity(nf + 16u64)
+            let entry_c: u32 = 0u32
+            let call_c: u32 = 0u32
+            let table_c: u32 = 0u32
+            let gap_c: u32 = 0u32
+            for fi in 0u64..nf {
+                let f = prog.funcs[fi]
+                let va = prog.image_base + f.entry.to_u64()
+                let sz = prog.func_code_size(fi).to_u32()
+                let nb = prog.func_name_bytes(fi)
+                let raw_name = if nb.len() > 0u64 {
+                    std.text.from_utf8_slice(nb) ?? "sub"
+                } else {
+                    let hb = std.bytes.Bytes.with_capacity(24u64)
+                    hb.push_str("sub_")
+                    core.push_hex_u64(mut hb, va)
+                    hb.to_str() ?? "sub"
+                }
+                let dm = image.demangle(raw_name)
+                if f.source == discover.SRC_ENTRY_POINT || f.source == discover.SRC_SYMBOL || f.source == discover.SRC_EXPORT {
+                    entry_c += 1u32
+                } else if f.source == discover.SRC_CALL_TARGET || f.source == discover.SRC_TAIL_TARGET {
+                    call_c += 1u32
+                } else if f.source == discover.SRC_POINTER {
+                    table_c += 1u32
+                } else {
+                    gap_c += 1u32
+                }
+                if (f.flags & discover.FFLAG_UNKNOWN) != 0u16 {
+                    s.problems.push(ProblemItem { va, func_id: fi.to_u32(), kind: PROB_UNKNOWN_INSN, detail: "unknown instruction/flow" })
+                }
+                if (f.flags & discover.FFLAG_UNRESOLVED) != 0u16 {
+                    s.problems.push(ProblemItem { va, func_id: fi.to_u32(), kind: PROB_INDIRECT_JUMP, detail: "unresolved indirect jump" })
+                }
+                if (f.flags & discover.FFLAG_TRUNCATED_TABLE) != 0u16 {
+                    s.problems.push(ProblemItem { va, func_id: fi.to_u32(), kind: PROB_UNPROVEN_TABLE, detail: "unproven jump table" })
+                }
+                let _ = s.va_to_func.insert(va, fi.to_u32())
+                s.funcs.push(SessionFunc {
+                    id: fi.to_u32(),
+                    entry_va: va,
+                    end_va: va + sz.to_u64(),
+                    size: sz,
+                    insns: f.insns,
+                    name: raw_name,
+                    demangled: dm,
+                    source: f.source,
+                    flags: f.flags,
+                    scc_id: 0u32,
+                    wave: 0u32,
+                    proto_id: types.NONE_ID,
+                    is_user_named: false,
+                })
+            }
+            s.progress.entry_funcs = entry_c
+            s.progress.call_funcs = call_c
+            s.progress.table_funcs = table_c
+            s.progress.gap_funcs = gap_c
+            s.progress.total_funcs = nf.to_u32()
+
+            // Stage: Xrefs + Fear SCC Wave Plan
+            s.progress.phase = PHASE_XREFS
+            s.progress.progress_01 = 0.85
+            s.xrefs = xrefs.build_xrefs(ref_img, prog)
+            s.progress.xrefs_count = s.xrefs.len().to_u32()
+
+            let callee_flat: Vec<u32> = Vec.with_capacity(prog.callees.len())
+            for ce in prog.callees { callee_flat.push(ce.function_id()) }
+            s.fear.build_plan(nf, prog.callee_start.view_of(), callee_flat.view_of())
+            for fi in 0u64..nf {
+                if fi < s.fear.plan.scc_of.len() {
+                    s.funcs[fi].scc_id = s.fear.plan.scc_of[fi]
+                    s.funcs[fi].wave = s.fear.plan.wave_of[fi]
+                }
+            }
+            s.prog = .Some(move prog)
+        }
+    } else {
+        // AArch64 Mach-O / ELF native image: seed functions from symbols + function hints
+        let seen = Set.new<u64>()
+        let syms = ref_img.symbols()
+        for sym in syms {
+            if sym.kind is .Function && sym.va != 0u64 && !seen.contains(sym.va) {
+                let _ = seen.insert(sym.va)
+                let id = s.funcs.len().to_u32()
+                let _ = s.va_to_func.insert(sym.va, id)
+                let dm = image.demangle(sym.name)
+                s.funcs.push(SessionFunc {
+                    id, entry_va: sym.va, end_va: sym.va + sym.size, size: sym.size.to_u32(),
+                    insns: (sym.size / 4u64).to_u32(), name: sym.name.clone(), demangled: dm,
+                    source: discover.SRC_SYMBOL, flags: 0u16, scc_id: id, wave: 0u32,
+                    proto_id: types.NONE_ID, is_user_named: false,
+                })
+            }
+        }
+        for h in ref_img.function_hints() {
+            if h.is_function_start() && !seen.contains(h.start) {
+                let _ = seen.insert(h.start)
+                let id = s.funcs.len().to_u32()
+                let _ = s.va_to_func.insert(h.start, id)
+                let hb = std.bytes.Bytes.with_capacity(24u64)
+                hb.push_str("sub_")
+                core.push_hex_u64(mut hb, h.start)
+                let nm = hb.to_str() ?? "sub"
+                let sz = if h.end > h.start { h.end - h.start } else { 0u64 }
+                s.funcs.push(SessionFunc {
+                    id, entry_va: h.start, end_va: h.end, size: sz.to_u32(),
+                    insns: (sz / 4u64).to_u32(), name: nm.clone(), demangled: nm,
+                    source: discover.SRC_UNWIND_HINT, flags: 0u16, scc_id: id, wave: 0u32,
+                    proto_id: types.NONE_ID, is_user_named: false,
+                })
+            }
+        }
+        s.progress.entry_funcs = s.funcs.len().to_u32()
+        s.progress.total_funcs = s.funcs.len().to_u32()
+        // Populate real AArch64 call/branch/ADRP+ADD/LDR/STR + pointer/vtable xrefs
+        let xr = xrefs.XrefIndex.empty()
+        let nf_a64 = s.funcs.len()
+        for fi in 0u64..nf_a64 {
+            let f = s.funcs[fi]
+            let span: u64 = if f.size > 0u32 && f.size <= 16384u32 { f.size.to_u64() } else { 256u64 }
+            if ref_img.bytes_at(f.entry_va, span) is .Mapped(bbytes) {
+                scan_arm64_xrefs(ref_img, f.entry_va, bbytes, fi.to_u32(), s.va_to_func, mut xr)
+            }
+        }
+        for ps in ref_img.pointer_slots() {
+            xr.add(xrefs.XrefRec {
+                from_va: ps.slot, to_va: ps.target, from_func: core.NONE,
+                kind: xrefs.XREF_POINTER_VTABLE, is_user: false,
+            })
+        }
+        xr.finalize(nf_a64, s.va_to_func)
+        s.xrefs = move xr
+        s.progress.xrefs_count = s.xrefs.len().to_u32()
+    }
+
+    s.rebuild_name_pool()
+    s.rebuild_nav_band(512u64)
+    s.progress.phase = PHASE_READY
+    s.progress.progress_01 = 1.0
+    s.data_rev += 1u64
+}
+
+fn populate_from_multi(mut s: Session, move m: image.MultiImage) {
+    s.mode = MODE_MULTIARCH
+    s.format_name = m.format.clone()
+    s.arch = multi_arch_to_session(m.arch)
+    s.is_64 = m.is_64
+    s.is_be = m.is_be
+    s.entry_va = m.entry
+    s.image_base = if m.sections.len() > 0u64 { m.sections[0u64].va } else { 0u64 }
+    s.segments.clear()
+    for sec in m.sections {
+        let perm: u8 = if sec.is_exec { 5u8 } else { 1u8 }
+        s.segments.push(SessionSegment {
+            name: sec.name.clone(),
+            start_va: sec.va,
+            end_va: sec.va + sec.size,
+            file_off: sec.file_off,
+            file_size: sec.size,
+            perm,
+            seg_class: if sec.is_exec { "CODE" } else { "DATA" },
+        })
+    }
+    s.funcs.clear()
+    s.va_to_func = core.U64Map.with_capacity(m.symbols.len() + 16u64)
+    for sym in m.symbols {
+        if !sym.is_func { continue }
+        let id = s.funcs.len().to_u32()
+        let _ = s.va_to_func.insert(sym.va, id)
+        let dm = image.demangle(sym.name)
+        s.funcs.push(SessionFunc {
+            id, entry_va: sym.va, end_va: sym.va + sym.size, size: sym.size.to_u32(),
+            insns: 0u32, name: sym.name.clone(), demangled: dm,
+            source: discover.SRC_SYMBOL, flags: 0u16, scc_id: id, wave: 0u32,
+            proto_id: types.NONE_ID, is_user_named: false,
+        })
+    }
+    s.strings = extract_strings(s.multi_bytes.view_of(), s.segments.view_of(), 4u64, 16384u64)
+    s.types = types.TypeStore.new(if s.is_64 { 8u32 } else { 4u32 })
+    types.seed_builtin_libs(mut s.types, "posix")
+    s.progress.total_funcs = s.funcs.len().to_u32()
+    s.progress.entry_funcs = s.funcs.len().to_u32()
+    s.progress.strings_count = s.strings.len().to_u32()
+    s.progress.phase = PHASE_READY
+    s.progress.progress_01 = 1.0
+    s.multi = .Some(move m)
+    s.rebuild_name_pool()
+    s.rebuild_nav_band(512u64)
+    s.data_rev += 1u64
+}
+
+fn Session.with_image(path: str, move img: image.Image) -> Session {
+    let s = Session {
+        mode: MODE_NATIVE64,
+        path: path.clone(),
+        flx_path: "",
+        format_name: "",
+        arch: ARCH_X86_64,
+        is_64: true,
+        is_be: false,
+        image_base: 0u64,
+        entry_va: 0u64,
+        img: .Some(move img),
+        multi: .None,
+        raw_img: .None,
+        prog: .None,
+        multi_bytes: [],
+        funcs: [],
+        va_to_func: core.U64Map.with_capacity(64u64),
+        segments: [],
+        imports: [],
+        exports: [],
+        strings: [],
+        problems: [],
+        name_pool: FuzzyNamePool.new(),
+        xrefs: xrefs.XrefIndex.empty(),
+        types: types.TypeStore.default(),
+        patches: db.PatchOverlay.new(),
+        undo: db.UndoStack.new(),
+        user_names: Map.new<u64, str>(),
+        comments: Map.new<u64, str>(),
+        repeatable_cmts: Map.new<u64, str>(),
+        decompiler_cmts: Map.new<u64, str>(),
+        items: Map.new<u64, db.ItemRow>(),
+        op_reprs: Map.new<u64, u8>(),
+        bookmarks: [],
+        nav_band: NavBandData.empty(),
+        func_cache: Map.new<u32, FuncView>(),
+        dirty_funcs: Set.new<u32>(),
+        progress: AnalysisProgress.idle(),
+        data_rev: 1u64,
+        cursor_rev: 0u64,
+        fear: FearOracle.new(""),
+    }
+    s
+}
+
+pub fn Session.open_file_streaming_cancel(
+    path: str,
+    sink: std.sync.Sink<AnalysisEvent>,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Session needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { SessionError } {
+    let t0 = std.sys.Clock.now()
+    let p = AnalysisProgress.idle()
+    if is_flag_cancelled(cancel) {
+        let _ = sink.try_send(AnalysisEvent.Cancelled)
+        fail SessionError { message: "analysis cancelled" }
+    }
+    p.phase = PHASE_MMAP
+    p.progress_01 = 0.08
+    let _ = sink.try_send(AnalysisEvent.PhaseChanged { phase: PHASE_MMAP, progress: p })
+
+    match (try image.Image.open(path)) {
+        .Ok(img) => {
+            if is_flag_cancelled(cancel) {
+                img.close_quiet()
+                let _ = sink.try_send(AnalysisEvent.Cancelled)
+                fail SessionError { message: "analysis cancelled" }
+            }
+            let file_bytes = img.data().len()
+            p.phase = PHASE_PARSE
+            p.progress_01 = 0.22
+            p.mb_per_sec = compute_mb_per_sec(file_bytes, std.sys.Clock.now() - t0)
+            let _ = sink.try_send(AnalysisEvent.PhaseChanged { phase: PHASE_PARSE, progress: p })
+
+            let s = Session.with_image(path, move img)
+            s.progress = p
+            if is_flag_cancelled(cancel) {
+                s.close()
+                let _ = sink.try_send(AnalysisEvent.Cancelled)
+                fail SessionError { message: "analysis cancelled" }
+            }
+            p.phase = PHASE_DISCOVER
+            p.progress_01 = 0.45
+            let _ = sink.try_send(AnalysisEvent.PhaseChanged { phase: PHASE_DISCOVER, progress: p })
+            populate_from_native_image(mut s)
+            if is_flag_cancelled(cancel) {
+                s.close()
+                let _ = sink.try_send(AnalysisEvent.Cancelled)
+                fail SessionError { message: "analysis cancelled" }
+            }
+
+            // Emit progressive wave counts across entry/call/table/gap discovery stages (0..3)
+            let c0 = s.progress.entry_funcs
+            let c1 = c0 + s.progress.call_funcs
+            let c2 = c1 + s.progress.table_funcs
+            let c3 = s.progress.total_funcs
+            let _ = sink.try_send(AnalysisEvent.FunctionsDiscovered { wave: 0u32, count: c0 })
+            let _ = sink.try_send(AnalysisEvent.FunctionsDiscovered { wave: 1u32, count: c1 })
+            let _ = sink.try_send(AnalysisEvent.FunctionsDiscovered { wave: 2u32, count: c2 })
+            let _ = sink.try_send(AnalysisEvent.FunctionsDiscovered { wave: 3u32, count: c3 })
+
+            let elapsed = std.sys.Clock.now() - t0
+            let total_insns: u64 = 0u64
+            for f in s.funcs { total_insns += f.insns.to_u64() }
+            s.progress.insns_per_sec = compute_rate_u64(total_insns, elapsed)
+            s.progress.mb_per_sec = compute_mb_per_sec(file_bytes, elapsed)
+
+            p = s.progress
+            p.phase = PHASE_XREFS
+            p.progress_01 = 0.80
+            let _ = sink.try_send(AnalysisEvent.PhaseChanged { phase: PHASE_XREFS, progress: p })
+
+            p.phase = PHASE_TYPES
+            p.progress_01 = 0.92
+            let _ = sink.try_send(AnalysisEvent.PhaseChanged { phase: PHASE_TYPES, progress: p })
+
+            s.progress.phase = PHASE_READY
+            s.progress.progress_01 = 1.0
+            let _ = sink.try_send(AnalysisEvent.PhaseChanged { phase: PHASE_READY, progress: s.progress })
+            let _ = sink.try_send(AnalysisEvent.Ready { progress: s.progress })
+            s
+        }
+        .Err(_) => {
+            if is_flag_cancelled(cancel) {
+                let _ = sink.try_send(AnalysisEvent.Cancelled)
+                fail SessionError { message: "analysis cancelled" }
+            }
+            let bytes = std.sys.Fs.read(path) catch { _ => {
+                let msg = "failed to read file: ${path}"
+                let _ = sink.try_send(AnalysisEvent.Failed { message: msg.clone() })
+                fail SessionError { message: msg }
+            } }
+            let file_bytes = bytes.len()
+            let m = image.parse_multi_image(bytes.view_of())
+            if !m.valid {
+                let msg = "unsupported or malformed binary: ${path}"
+                let _ = sink.try_send(AnalysisEvent.Failed { message: msg.clone() })
+                fail SessionError { message: msg }
+            }
+            p.phase = PHASE_DISCOVER
+            p.progress_01 = 0.60
+            let _ = sink.try_send(AnalysisEvent.PhaseChanged { phase: PHASE_DISCOVER, progress: p })
+            let s = Session.new()
+            s.path = path.clone()
+            s.progress = p
+            s.multi_bytes = move bytes
+            populate_from_multi(mut s, move m)
+            let elapsed = std.sys.Clock.now() - t0
+            s.progress.mb_per_sec = compute_mb_per_sec(file_bytes, elapsed)
+            let _ = sink.try_send(AnalysisEvent.FunctionsDiscovered { wave: 0u32, count: s.progress.total_funcs })
+            let _ = sink.try_send(AnalysisEvent.PhaseChanged { phase: PHASE_XREFS, progress: s.progress })
+            let _ = sink.try_send(AnalysisEvent.PhaseChanged { phase: PHASE_TYPES, progress: s.progress })
+            let _ = sink.try_send(AnalysisEvent.Ready { progress: s.progress })
+            s
+        }
+    }
+}
+
+pub fn Session.open_file_streaming(
+    path: str,
+    sink: std.sync.Sink<AnalysisEvent>,
+) -> Session needs { std.sys.Fs, std.tasks.Tasks } fails { SessionError } {
+    let p = AnalysisProgress.idle()
+    p.phase = PHASE_MMAP
+    p.progress_01 = 0.05
+    let _ = sink.try_send(AnalysisEvent.PhaseChanged { phase: PHASE_MMAP, progress: p })
+    match (try image.Image.open(path)) {
+        .Ok(img) => {
+            p.phase = PHASE_PARSE
+            p.progress_01 = 0.25
+            let _ = sink.try_send(AnalysisEvent.PhaseChanged { phase: PHASE_PARSE, progress: p })
+            let s = Session.with_image(path, move img)
+            s.progress = p
+            populate_from_native_image(mut s)
+            let _ = sink.try_send(AnalysisEvent.FunctionsDiscovered { wave: 0u32, count: s.progress.total_funcs })
+            let _ = sink.try_send(AnalysisEvent.Ready { progress: s.progress })
+            s
+        }
+        .Err(_) => {
+            let bytes = std.sys.Fs.read(path) catch { _ => {
+                let msg = "failed to read file: ${path}"
+                let _ = sink.try_send(AnalysisEvent.Failed { message: msg.clone() })
+                fail SessionError { message: msg }
+            } }
+            let m = image.parse_multi_image(bytes.view_of())
+            if !m.valid {
+                let msg = "unsupported or malformed binary: ${path}"
+                let _ = sink.try_send(AnalysisEvent.Failed { message: msg.clone() })
+                fail SessionError { message: msg }
+            }
+            p.phase = PHASE_DISCOVER
+            p.progress_01 = 0.6
+            let _ = sink.try_send(AnalysisEvent.PhaseChanged { phase: PHASE_DISCOVER, progress: p })
+            let s = Session.new()
+            s.path = path.clone()
+            s.progress = p
+            s.multi_bytes = move bytes
+            populate_from_multi(mut s, move m)
+            let _ = sink.try_send(AnalysisEvent.FunctionsDiscovered { wave: 0u32, count: s.progress.total_funcs })
+            let _ = sink.try_send(AnalysisEvent.Ready { progress: s.progress })
+            s
+        }
+    }
+}
+
+pub fn Session.open_file(path: str) -> Session needs { std.sys.Fs, std.tasks.Tasks } fails { SessionError } {
+    match (try image.Image.open(path)) {
+        .Ok(img) => {
+            let s = Session.with_image(path, move img)
+            populate_from_native_image(mut s)
+            s
+        }
+        .Err(_) => {
+            let bytes = std.sys.Fs.read(path) catch { _ => fail SessionError { message: "failed to read file: ${path}" } }
+            let m = image.parse_multi_image(bytes.view_of())
+            if !m.valid {
+                fail SessionError { message: "unsupported or malformed binary: ${path}" }
+            }
+            let s = Session.new()
+            s.path = path.clone()
+            s.multi_bytes = move bytes
+            populate_from_multi(mut s, move m)
+            s
+        }
+    }
+}
+
+pub fn Session.open_bytes(move bytes: Vec<u8>, label: str) -> Session needs { std.tasks.Tasks } fails { SessionError } {
+    let m = image.parse_multi_image(bytes.view_of())
+    let try_native = try image.Image.parse(bytes.clone())
+    match try_native {
+        .Ok(img) => {
+            let s = Session.with_image(label, move img)
+            populate_from_native_image(mut s)
+            s
+        }
+        .Err(_) => {
+            if !m.valid {
+                fail SessionError { message: "unsupported or malformed binary bytes: ${label}" }
+            }
+            let s = Session.new()
+            s.path = label.clone()
+            s.multi_bytes = move bytes
+            populate_from_multi(mut s, move m)
+            s
+        }
+    }
+}
+
+pub fn Session.open_raw(
+    move bytes: Vec<u8>,
+    arch: u8,
+    is_64: bool,
+    is_be: bool,
+    base_va: u64,
+    entry_va: u64,
+    label: str,
+) -> Session {
+    let s = Session.new()
+    s.mode = MODE_RAW
+    s.path = label.clone()
+    s.format_name = "Raw"
+    s.arch = arch
+    s.is_64 = is_64
+    s.is_be = is_be
+    s.image_base = base_va
+    s.entry_va = entry_va
+    let sz = bytes.len()
+    let r = RawImage.from_bytes(move bytes, arch, is_64, is_be, base_va, entry_va)
+    s.segments.push(SessionSegment {
+        name: ".raw",
+        start_va: base_va,
+        end_va: base_va + sz,
+        file_off: 0u64,
+        file_size: sz,
+        perm: 5u8,
+        seg_class: "CODE",
+    })
+    s.funcs.push(SessionFunc {
+        id: 0u32,
+        entry_va,
+        end_va: base_va + sz,
+        size: sz.to_u32(),
+        insns: 0u32,
+        name: "entry",
+        demangled: "entry",
+        source: discover.SRC_ENTRY_POINT,
+        flags: 0u16,
+        scc_id: 0u32,
+        wave: 0u32,
+        proto_id: types.NONE_ID,
+        is_user_named: false,
+    })
+    let _ = s.va_to_func.insert(entry_va, 0u32)
+    s.types = types.TypeStore.new(if is_64 { 8u32 } else { 4u32 })
+    s.raw_img = .Some(move r)
+    s.progress.phase = PHASE_READY
+    s.progress.entry_funcs = 1u32
+    s.progress.total_funcs = 1u32
+    s.progress.progress_01 = 1.0
+    s.rebuild_name_pool()
+    s.rebuild_nav_band(512u64)
+    s.data_rev += 1u64
+    s
+}
+
+// Reads a single byte overlaid with PatchOverlay (zero-copy over mmap).
+pub fn Session.read_byte(s: Session, va: u64) -> Option<u8> {
+    let base: Option<u8> = if s.img is .Some(img) {
+        img.read_u8(va)
+    } else if s.multi is .Some(m) {
+        match m.bytes_at(s.multi_bytes.view_of(), va, 1u64) {
+            .Some(bs) => if bs.len() > 0u64 { .Some(bs[0u64]) } else { .None }
+            .None => .None
+        }
+    } else if s.raw_img is .Some(r) {
+        match r.bytes_at(va, 1u64) {
+            .Some(bs) => if bs.len() > 0u64 { .Some(bs[0u64]) } else { .None }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    s.patches.read_byte(base, va)
+}
+
+pub fn Session.va_to_file_offset(s: Session, va: u64) -> Option<u64> {
+    if s.mode == MODE_NATIVE64 {
+        if s.img is .Some(img) {
+            return img.va_to_file_offset(va)
+        }
+    } else if s.mode == MODE_MULTIARCH {
+        if s.multi is .Some(m) {
+            return m.va_to_file_offset(va)
+        }
+    } else if s.mode == MODE_RAW {
+        if s.raw_img is .Some(r) {
+            return r.va_to_file_off(va)
+        }
+    }
+    .None
+}
+
+pub fn Session.find_func_containing(s: Session, va: u64) -> u32 {
+    let direct = s.va_to_func.get_or_none(va)
+    if direct != core.NONE { return direct }
+    for fi in 0u64..s.funcs.len() {
+        let f = s.funcs[fi]
+        if va >= f.entry_va && va < f.end_va {
+            return f.id
+        }
+    }
+    core.NONE
+}
+
+pub fn Session.read_bytes(s: Session, va: u64, len: u64, mut out: Vec<u8>) {
+    out.clear()
+    for i in 0u64..len {
+        if s.read_byte(va + i) is .Some(b) {
+            out.push(b)
+        } else {
+            break
+        }
+    }
+}
+
+pub fn Session.rebuild_name_pool(mut s: Session) {
+    s.name_pool.rebuild_from_funcs(s.funcs.view_of(), s.data_rev)
+}
+
+pub fn Session.rebuild_nav_band(mut s: Session, width: u64) {
+    s.nav_band = build_nav_band(s.segments.view_of(), s.funcs.view_of(), s.problems.view_of(), width, s.data_rev)
+}
+
+pub fn Session.fuzzy_search_funcs(s: Session, query: str, max_hits: u64, mut out: Vec<u32>) {
+    s.name_pool.search(query, max_hits, mut out)
+}
+
+pub fn Session.display_name_at(s: Session, va: u64) -> str {
+    if s.user_names.get_view(va) is .Some(n) {
+        return n.to_owned()
+    }
+    let fid = s.va_to_func.get_or_none(va)
+    if fid != core.NONE && fid.to_u64() < s.funcs.len() {
+        let f = s.funcs[fid.to_u64()]
+        return if f.demangled.len() > 0u64 { f.demangled.clone() } else { f.name.clone() }
+    }
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    out.push_str("sub_")
+    core.push_hex_u64(mut out, va)
+    out.to_str() ?? "sub_0"
+}
+
+fn format_ir_text(func: ir.Function) -> str {
+    let out = std.bytes.Bytes.with_capacity(func.num_insts() * 32u64 + 64u64)
+    let nb = func.num_blocks()
+    for bi in 0u64..nb {
+        out.push_str("b${bi} (")
+        core.push_hex_0x(mut out, func.blk_va[bi])
+        out.push_str("):\n")
+        let cur = func.blk_first[bi]
+        let guard: u64 = 0u64
+        while cur != core.NONE && guard < 4096u64 {
+            let iu = cur.to_u64()
+            if iu >= func.num_insts() { break }
+            out.push_str("  v${cur} = ")
+            out.push_str(ir.op_name(func.inst_op[iu]))
+            let a = func.inst_a[iu]
+            let b = func.inst_b[iu]
+            if a != core.NONE { out.push_str(" v${a}") }
+            if b != core.NONE { out.push_str(", v${b}") }
+            out.push_byte('\n')
+            cur = func.inst_next[iu]
+            guard += 1u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn build_name_table(s: Session) -> emit.NameTable {
+    let nt = emit.NameTable.new()
+    for f in s.funcs {
+        let nm = if s.user_names.get_view(f.entry_va) is .Some(un) {
+            un.to_owned()
+        } else if f.name.len() > 0u64 {
+            f.name.clone()
+        } else {
+            s.display_name_at(f.entry_va)
+        }
+        nt.add_str(f.entry_va, emit.ADDR_CODE, nm)
+    }
+    for st in s.strings {
+        nt.add_str(st.va, if st.is_wide { emit.ADDR_WIDE_STRING } else { emit.ADDR_STRING }, st.text)
+    }
+    nt.finalize()
+    nt
+}
+
+fn build_multi_syms(s: Session) -> Vec<MultiSymLite> {
+    let out: Vec<MultiSymLite> = []
+    for f in s.funcs {
+        out.push(MultiSymLite {
+            va: f.entry_va,
+            blood_name: sanitize_blood_name(f.name, f.entry_va),
+            raw_name: f.name.clone(),
+        })
+    }
+    out
+}
+
+fn fill_graph_insns_session(s: Session, mut g: core.FuncGraph) {
+    g.insns.clear()
+    let nb = g.blocks.len()
+    let ins = core.Insn.invalid(0u64)
+    let buf: Vec<u8> = []
+    for bi in 0u64..nb {
+        let blk = g.blocks[bi]
+        let start_idx = g.insns.len().to_u32()
+        let blen = if blk.end > blk.start { blk.end - blk.start } else { 0u64 }
+        if blen > 0u64 {
+            s.read_bytes(blk.start, blen, mut buf)
+            let bytes = buf.view_of()
+            let b_len = bytes.len()
+            let pos: u64 = 0u64
+            while pos < b_len {
+                x86.decode_into(bytes, pos, blk.start + pos, mut ins)
+                let ilen = ins.len.to_u64()
+                g.insns.push(ins)
+                if ilen == 0u64 { break }
+                pos += ilen
+            }
+        }
+        let count = g.insns.len().to_u32() - start_idx
+        g.blocks[bi].insns = core.ListRef.new(start_idx, count)
+    }
+}
+
+fn repair_patched_func_graph(s: Session, mut g: core.FuncGraph) {
+    if s.patches.len() == 0u64 { return }
+    let nb = g.blocks.len()
+    if nb == 0u64 { return }
+    let any_patched = false
+    for bi in 0u64..nb {
+        let blk = g.blocks[bi]
+        if s.patches.has_in_range(blk.start, blk.end) {
+            any_patched = true
+            break
+        }
+    }
+    if !any_patched { return }
+
+    let new_edges: Vec<core.FgEdge> = Vec.with_capacity(g.edges.len() + 4u64)
+    for bi in 0u64..nb {
+        let blk = g.blocks[bi]
+        let is_blk_patched = s.patches.has_in_range(blk.start, blk.end)
+        let old_es = blk.edges.start.to_u64()
+        let old_el = blk.edges.len.to_u64()
+        let new_es = new_edges.len().to_u32()
+
+        if !is_blk_patched {
+            for k in 0u64..old_el {
+                let ei = old_es + k
+                if ei < g.edges.len() {
+                    new_edges.push(g.edges[ei])
+                }
+            }
+            let copied = new_edges.len().to_u32() - new_es
+            g.blocks[bi].edges = core.ListRef.new(new_es, copied)
+            continue
+        }
+
+        let is_start = blk.insns.start.to_u64()
+        let is_len = blk.insns.len.to_u64()
+        let term_found = false
+        let new_ins_len: u32 = blk.insns.len
+        let new_end_va = blk.end
+        let new_end_kind = core.END_FALLTHROUGH
+        let new_end_target = 0u64
+        let new_has_target = false
+
+        for k in 0u64..is_len {
+            let idx = is_start + k
+            if idx >= g.insns.len() { break }
+            let ins = g.insns[idx]
+            let fl = ins.flow
+            if fl == core.FLOW_RET {
+                term_found = true
+                new_ins_len = (k + 1u64).to_u32()
+                new_end_va = ins.va + ins.len.to_u64()
+                new_end_kind = core.END_RETURN
+                break
+            } else if fl == core.FLOW_TRAP {
+                term_found = true
+                new_ins_len = (k + 1u64).to_u32()
+                new_end_va = ins.va + ins.len.to_u64()
+                new_end_kind = core.END_TRAP
+                break
+            } else if fl == core.FLOW_IJMP {
+                term_found = true
+                new_ins_len = (k + 1u64).to_u32()
+                new_end_va = ins.va + ins.len.to_u64()
+                if blk.end_kind == core.END_SWITCH && k + 1u64 == is_len && old_el > 0u64 {
+                    new_end_kind = core.END_SWITCH
+                    new_end_target = blk.end_target
+                    new_has_target = blk.has_end_target
+                    for ek in 0u64..old_el {
+                        let ei = old_es + ek
+                        if ei < g.edges.len() {
+                            new_edges.push(g.edges[ei])
+                        }
+                    }
+                } else {
+                    new_end_kind = core.END_INDIRECT_JUMP
+                }
+                break
+            } else if fl == core.FLOW_JMP {
+                term_found = true
+                new_ins_len = (k + 1u64).to_u32()
+                new_end_va = ins.va + ins.len.to_u64()
+                let ti = g.block_starting_at(ins.target)
+                if ti != core.NONE {
+                    new_end_kind = core.END_JUMP
+                    new_edges.push(core.FgEdge { kind: core.EDGE_JUMP, case_index: 0u32, target: ti })
+                } else {
+                    new_end_kind = core.END_TAIL_CALL
+                    new_end_target = ins.target
+                    new_has_target = ins.target != 0u64
+                }
+                break
+            } else if fl == core.FLOW_JCC {
+                term_found = true
+                new_ins_len = (k + 1u64).to_u32()
+                new_end_va = ins.va + ins.len.to_u64()
+                let ft_va = new_end_va
+                let ti = g.block_starting_at(ins.target)
+                let fi = g.block_starting_at(ft_va)
+                if fi == core.NONE && blk.end != ft_va {
+                    fi = g.block_starting_at(blk.end)
+                }
+                if ti != core.NONE && fi != core.NONE {
+                    new_end_kind = core.END_COND_JUMP
+                    new_edges.push(core.FgEdge { kind: core.EDGE_COND_TAKEN, case_index: 0u32, target: ti })
+                    new_edges.push(core.FgEdge { kind: core.EDGE_COND_NOT_TAKEN, case_index: 0u32, target: fi })
+                } else if ti != core.NONE {
+                    new_end_kind = core.END_COND_FALL_OUT
+                    new_end_target = ft_va
+                    new_has_target = true
+                    new_edges.push(core.FgEdge { kind: core.EDGE_COND_TAKEN, case_index: 0u32, target: ti })
+                } else if fi != core.NONE {
+                    new_end_kind = core.END_COND_TAIL_CALL
+                    new_end_target = ins.target
+                    new_has_target = ins.target != 0u64
+                    new_edges.push(core.FgEdge { kind: core.EDGE_COND_NOT_TAKEN, case_index: 0u32, target: fi })
+                } else {
+                    new_end_kind = core.END_TAIL_CALL
+                    new_end_target = ins.target
+                    new_has_target = ins.target != 0u64
+                }
+                break
+            }
+        }
+
+        if !term_found {
+            if blk.end_kind == core.END_NORETURN_CALL && is_len > 0u64 {
+                let last_ins = g.insns[is_start + is_len - 1u64]
+                if last_ins.flow == core.FLOW_CALL || last_ins.flow == core.FLOW_ICALL {
+                    new_end_kind = core.END_NORETURN_CALL
+                    new_end_target = blk.end_target
+                    new_has_target = blk.has_end_target
+                }
+            }
+            if new_end_kind == core.END_FALLTHROUGH {
+                let fi = g.block_starting_at(blk.end)
+                if fi != core.NONE {
+                    new_end_kind = core.END_FALLTHROUGH
+                    new_edges.push(core.FgEdge { kind: core.EDGE_FALLTHROUGH, case_index: 0u32, target: fi })
+                } else {
+                    new_end_kind = core.END_FALL_OUT
+                    new_end_target = blk.end
+                    new_has_target = true
+                }
+            }
+        }
+
+        let added = new_edges.len().to_u32() - new_es
+        g.blocks[bi].insns = core.ListRef.new(blk.insns.start, new_ins_len)
+        g.blocks[bi].end = new_end_va
+        g.blocks[bi].end_kind = new_end_kind
+        g.blocks[bi].end_target = new_end_target
+        g.blocks[bi].has_end_target = new_has_target
+        g.blocks[bi].edges = core.ListRef.new(new_es, added)
+    }
+    g.edges = move new_edges
+}
+
+pub fn Session.func_graph(s: Session, func_id: u32) -> core.FuncGraph {
+    let fg = core.FuncGraph.new()
+    let fi = func_id.to_u64()
+    if fi >= s.funcs.len() { return fg }
+    if s.mode == MODE_NATIVE64 && s.arch == ARCH_X86_64 {
+        if s.prog is .Some(prog) {
+            if fi < prog.num_functions() {
+                prog.build_func_graph(fi, mut fg)
+                fill_graph_insns_session(s, mut fg)
+                repair_patched_func_graph(s, mut fg)
+                return fg
+            }
+        }
+    }
+    let f = s.funcs[fi]
+    let span: u64 = if f.size > 0u32 && f.size <= 8192u32 { f.size.to_u64() } else { 512u64 }
+    let bytes: Vec<u8> = []
+    s.read_bytes(f.entry_va, span, mut bytes)
+    let lines = decode_multiarch_lines(s.arch, s.is_be, f.entry_va, bytes.view_of())
+    let (_, g) = split_lines_to_cfg(f.entry_va, lines.view_of())
+    g
+}
+
+// Decompiles a single function on demand (caching in `func_cache` keyed by `(func_id, data_rev)`).
+pub fn Session.decompile_func(mut s: Session, func_id: u32) -> Option<view FuncView> {
+    let fi = func_id.to_u64()
+    if fi >= s.funcs.len() { return .None }
+    if s.func_cache.get_view(func_id) is .Some(cached) {
+        if cached.rev == s.data_rev && !s.dirty_funcs.contains(func_id) {
+            return .Some(cached)
+        }
+    }
+    let f = s.funcs[fi]
+    let fv = FuncView.empty(func_id, f.entry_va)
+    fv.rev = s.data_rev
+
+    if s.mode == MODE_NATIVE64 && s.arch == ARCH_X86_64 && s.prog is .Some(prog) && s.img is .Some(img) && fi < prog.num_functions() {
+        let fg = core.FuncGraph.new()
+        prog.build_func_graph(fi, mut fg)
+        fill_graph_insns_session(s, mut fg)
+        repair_patched_func_graph(s, mut fg)
+        let (bs, be) = prog.func_blocks_range(fi)
+        let buf = std.bytes.Bytes.with_capacity(96u64)
+        for bi in bs..be {
+            let local_bi = bi - bs
+            let blk = prog.blocks[bi]
+            let bva = prog.image_base + blk.start.to_u64()
+            let orig_blen = (blk.end() - blk.start).to_u64()
+            let repaired_end = if local_bi < fg.blocks.len() { fg.blocks[local_bi].end } else { bva + orig_blen }
+            let blen = if repaired_end > bva { repaired_end - bva } else { orig_blen }
+            let succs: Vec<u32> = []
+            if local_bi < fg.blocks.len() {
+                let er = fg.blocks[local_bi].edges
+                let es = er.start.to_u64()
+                let ee = es + er.len.to_u64()
+                for ei in es..ee {
+                    if ei < fg.edges.len() {
+                        succs.push(fg.edges[ei].target)
+                    }
+                }
+            }
+            let blk_info = CfgBlockInfo {
+                id: local_bi.to_u32(), start_va: bva, end_va: bva + blen, succs: move succs, lines: [],
+            }
+            let raw_b: Vec<u8> = []
+            s.read_bytes(bva, blen, mut raw_b)
+            let rv = raw_b.view_of()
+            let off: u64 = 0u64
+            while off < rv.len() {
+                let va = bva + off
+                buf.clear()
+                let insn = x86.format_bytes(rv, off, va, mut buf)
+                let step = if insn.len > 0u8 { insn.len.to_u64() } else { 1u64 }
+                let cmt = if s.comments.get_view(va) is .Some(c) {
+                    c.to_owned()
+                } else if s.repeatable_cmts.get_view(va) is .Some(r) {
+                    r.to_owned()
+                } else {
+                    ""
+                }
+                let ln = DisasmLine {
+                    va,
+                    bytes_len: step.to_u8(),
+                    flow: insn.flow,
+                    text: buf.to_str() ?? "",
+                    comment: cmt,
+                    is_branch: insn.flow == core.FLOW_JMP || insn.flow == core.FLOW_JCC,
+                    is_call: insn.flow == core.FLOW_CALL || insn.flow == core.FLOW_ICALL,
+                    is_ret: insn.flow == core.FLOW_RET,
+                    target: insn.target,
+                    has_target: insn.target != 0u64,
+                }
+                if insn.flow == core.FLOW_UNKNOWN || insn.flow == core.FLOW_INVALID {
+                    fv.problems.push(ProblemItem { va, func_id, kind: PROB_UNKNOWN_INSN, detail: ln.text.clone() })
+                }
+                blk_info.lines.push(DisasmLine {
+                    va: ln.va, bytes_len: ln.bytes_len, flow: ln.flow, text: ln.text.clone(), comment: ln.comment.clone(),
+                    is_branch: ln.is_branch, is_call: ln.is_call, is_ret: ln.is_ret,
+                    target: ln.target, has_target: ln.has_target,
+                })
+                fv.disasm_lines.push(move ln)
+                off += step
+            }
+            fv.cfg_blocks.push(move blk_info)
+        }
+
+        // Lift -> Optimize -> Emit C + SourceMap & Fear Blood + SourceMap
+        let abi_id = match img.abi() {
+            .Win64 => ir.ABI_WIN64
+            _ => ir.ABI_SYSV
+        }
+        let callees = lift.CalleeMap.new()
+        let lfunc = ir.Function.new()
+        let lscratch = lift.LiftScratch.new()
+        let _ = lift.lift_graph(fg, abi_id, callees, mut lfunc, mut lscratch)
+        let oscratch = opt.OptScratch.new()
+        let _ = opt.optimize(mut lfunc, mut oscratch)
+        fv.ir_text = format_ir_text(lfunc)
+
+        let nt = build_name_table(s)
+        let c_out = std.bytes.Bytes.with_capacity(2048u64)
+        let ws = emit.PipelineScratch.new()
+        let _ = emit.structure_and_emit_with_map(
+            lfunc, f.size.to_u64(), nt, emit.EmitOptions.default(), mut c_out, mut ws, mut fv.c_map,
+        )
+        fv.c_text = c_out.to_str() ?? ""
+
+        let f_out = std.bytes.Bytes.with_capacity(2048u64)
+        let ws2 = emit.PipelineScratch.new()
+        let refs: Vec<u64> = []
+        let disp_name = s.display_name_at(f.entry_va)
+        let bname = sanitize_blood_name(disp_name, f.entry_va)
+        let _ = emit.structure_and_emit_fear_with_map(
+            lfunc, f.size.to_u64(), nt, std.bytes.of_str(bname).view_of(), std.bytes.of_str(disp_name).view_of(),
+            f.insns, emit.FearOptions.default(), mut f_out, mut ws2, mut refs, mut fv.fear_map,
+        )
+        fv.fear_text = f_out.to_str() ?? ""
+    } else {
+        // Unified multi-arch / AArch64 / Raw binary path
+        let span: u64 = if f.size > 0u32 && f.size <= 8192u32 { f.size.to_u64() } else { 512u64 }
+        let bytes: Vec<u8> = []
+        s.read_bytes(f.entry_va, span, mut bytes)
+        let lines = decode_multiarch_lines(s.arch, s.is_be, f.entry_va, bytes.view_of())
+        let (blks, _) = split_lines_to_cfg(f.entry_va, lines.view_of())
+        collect_line_problems(lines.view_of(), func_id, mut fv.problems)
+        let msyms = build_multi_syms(s)
+        let disp_name = s.display_name_at(f.entry_va)
+        let (c_txt, f_txt) = build_multiarch_decompile(s.arch, s.is_be, f.entry_va, disp_name, bytes.view_of(), msyms.view_of())
+        fv.disasm_lines = move lines
+        fv.cfg_blocks = move blks
+        fv.c_text = c_txt
+        fv.c_map = build_line_source_map(fv.c_text, f.entry_va, func_id)
+        fv.fear_text = f_txt
+        fv.fear_map = build_line_source_map(fv.fear_text, f.entry_va, func_id)
+        fv.ir_text = "// Multi-arch structured lift (${arch_display_name(s.arch)}) @ 0x${f.entry_va}\n"
+    }
+
+    let _ = s.dirty_funcs.remove(func_id)
+    s.func_cache.insert(func_id, move fv)
+    s.func_cache.get_view(func_id)
+}
+
+// ---- Live interactive editing operations ----
+
+fn mark_dirty_at(mut s: Session, va: u64) {
+    let fid = s.find_func_containing(va)
+    if fid != core.NONE {
+        let _ = s.dirty_funcs.insert(fid)
+    }
+    s.data_rev += 1u64
+}
+
+fn apply_rename_raw(mut s: Session, va: u64, name: str) {
+    if name.len() == 0u64 {
+        let _ = s.user_names.remove(va)
+    } else {
+        s.user_names.insert(va, name.clone())
+    }
+    let fid = s.va_to_func.get_or_none(va)
+    if fid != core.NONE && fid.to_u64() < s.funcs.len() {
+        s.funcs[fid.to_u64()].name = name.clone()
+        s.funcs[fid.to_u64()].demangled = image.demangle(name)
+        s.funcs[fid.to_u64()].is_user_named = true
+        let _ = s.dirty_funcs.insert(fid)
+    }
+    s.rebuild_name_pool()
+    s.data_rev += 1u64
+}
+
+pub fn Session.rename_at(mut s: Session, va: u64, name: str) {
+    let old = s.display_name_at(va)
+    let _ = s.undo.push_tx(db.UndoOp.Rename { va, old_name: old, new_name: name.clone() }, s.data_rev)
+    apply_rename_raw(mut s, va, name)
+}
+
+fn apply_comment_raw(mut s: Session, va: u64, kind: u8, text: str) {
+    if kind == db.CMT_REPEATABLE {
+        if text.len() == 0u64 { let _ = s.repeatable_cmts.remove(va) } else { s.repeatable_cmts.insert(va, text.clone()) }
+    } else if kind == db.CMT_DECOMPILER {
+        if text.len() == 0u64 { let _ = s.decompiler_cmts.remove(va) } else { s.decompiler_cmts.insert(va, text.clone()) }
+    } else {
+        if text.len() == 0u64 { let _ = s.comments.remove(va) } else { s.comments.insert(va, text.clone()) }
+    }
+    mark_dirty_at(mut s, va)
+}
+
+pub fn Session.set_comment(mut s: Session, va: u64, kind: u8, text: str) {
+    let old = if kind == db.CMT_REPEATABLE {
+        if s.repeatable_cmts.get_view(va) is .Some(v) { v.to_owned() } else { "" }
+    } else if kind == db.CMT_DECOMPILER {
+        if s.decompiler_cmts.get_view(va) is .Some(v) { v.to_owned() } else { "" }
+    } else {
+        if s.comments.get_view(va) is .Some(v) { v.to_owned() } else { "" }
+    }
+    let _ = s.undo.push_tx(db.UndoOp.SetComment { va, kind, old_text: old, new_text: text.clone() }, s.data_rev)
+    apply_comment_raw(mut s, va, kind, text)
+}
+
+pub fn Session.set_func_proto(mut s: Session, func_id: u32, c_decl: str) -> Result<(), str> {
+    let fi = func_id.to_u64()
+    if fi >= s.funcs.len() { return .Err("invalid function id") }
+    let proto = types.parse_c_func_proto(c_decl, mut s.types)?
+    let pid = s.types.add_proto(move proto)
+    s.funcs[fi].proto_id = pid
+    let _ = s.undo.push_tx(db.UndoOp.SetType { target_id: func_id, old_decl: "", new_decl: c_decl.clone() }, s.data_rev)
+    let _ = s.dirty_funcs.insert(func_id)
+    s.data_rev += 1u64
+    .Ok(())
+}
+
+pub fn Session.set_op_repr(mut s: Session, va: u64, op_idx: u8, repr: u8) {
+    let key = va ^ (op_idx.to_u64() << 56u64)
+    let old = s.op_reprs.lookup(key) ?? db.REPR_DEFAULT
+    s.op_reprs.insert(key, repr)
+    let _ = s.undo.push_tx(db.UndoOp.SetOpRepr { va, op_idx, old_repr: old, new_repr: repr }, s.data_rev)
+    mark_dirty_at(mut s, va)
+}
+
+fn set_item_kind(mut s: Session, va: u64, len: u32, kind: u8) {
+    let old_k = match s.items.get_view(va) {
+        .Some(it) => it.kind
+        .None => db.ITEM_UNK
+    }
+    s.items.insert(va, db.ItemRow { va, len, kind, flags: 0u16, op_repr: db.REPR_DEFAULT })
+    let _ = s.undo.push_tx(db.UndoOp.SetItemKind { va, len, old_kind: old_k, new_kind: kind }, s.data_rev)
+    mark_dirty_at(mut s, va)
+}
+
+pub fn Session.define_code(mut s: Session, va: u64) { set_item_kind(mut s, va, 4u32, db.ITEM_CODE) }
+pub fn Session.define_data(mut s: Session, va: u64, len: u32) { set_item_kind(mut s, va, len, db.ITEM_DATA) }
+pub fn Session.define_string(mut s: Session, va: u64) { set_item_kind(mut s, va, 0u32, db.ITEM_STR) }
+pub fn Session.undefine(mut s: Session, va: u64) { set_item_kind(mut s, va, 1u32, db.ITEM_UNK) }
+
+pub fn Session.create_func(mut s: Session, va: u64) -> Option<u32> {
+    let existing = s.va_to_func.get_or_none(va)
+    if existing != core.NONE { return .Some(existing) }
+    let id = s.funcs.len().to_u32()
+    let hb = std.bytes.Bytes.with_capacity(24u64)
+    hb.push_str("sub_")
+    core.push_hex_u64(mut hb, va)
+    let nm = hb.to_str() ?? "sub"
+    s.funcs.push(SessionFunc {
+        id, entry_va: va, end_va: va + 16u64, size: 16u32, insns: 0u32,
+        name: nm.clone(), demangled: nm, source: discover.SRC_USER, flags: 0u16,
+        scc_id: id, wave: 0u32, proto_id: types.NONE_ID, is_user_named: true,
+    })
+    let _ = s.va_to_func.insert(va, id)
+    s.progress.total_funcs = s.funcs.len().to_u32()
+    s.rebuild_name_pool()
+    s.rebuild_nav_band(512u64)
+    s.data_rev += 1u64
+    .Some(id)
+}
+
+pub fn Session.set_func_end(mut s: Session, func_id: u32, end_va: u64) -> bool {
+    let fi = func_id.to_u64()
+    if fi >= s.funcs.len() || end_va <= s.funcs[fi].entry_va { return false }
+    s.funcs[fi].end_va = end_va
+    s.funcs[fi].size = (end_va - s.funcs[fi].entry_va).to_u32()
+    let _ = s.dirty_funcs.insert(func_id)
+    s.data_rev += 1u64
+    true
+}
+
+pub fn Session.toggle_noreturn(mut s: Session, func_id: u32) -> bool {
+    let fi = func_id.to_u64()
+    if fi >= s.funcs.len() { return false }
+    let old_fl = s.funcs[fi].flags
+    let new_fl = old_fl ^ discover.FFLAG_NORETURN
+    s.funcs[fi].flags = new_fl
+    let _ = s.undo.push_tx(db.UndoOp.SetFuncFlags { func_id, old_flags: old_fl, new_flags: new_fl }, s.data_rev)
+    let _ = s.dirty_funcs.insert(func_id)
+    s.data_rev += 1u64
+    (new_fl & discover.FFLAG_NORETURN) != 0u16
+}
+
+pub fn Session.patch_bytes(mut s: Session, va: u64, bytes: [u8], note: str) -> u64 {
+    let orig: Vec<u8> = []
+    let patched: Vec<u8> = []
+    for i in 0u64..bytes.len() {
+        let cur_b = s.read_byte(va + i) ?? 0u8
+        orig.push(cur_b)
+        patched.push(bytes[i])
+        s.patches.patch_byte(va + i, cur_b, bytes[i], note)
+    }
+    let _ = s.undo.push_tx(db.UndoOp.PatchBytes { va, orig: move orig, patched: move patched, note: note.clone() }, s.data_rev)
+    mark_dirty_at(mut s, va)
+    bytes.len()
+}
+
+pub fn Session.revert_patch_at(mut s: Session, va: u64, len: u64) -> u64 {
+    if len == 0u64 || s.patches.len() == 0u64 {
+        return 0u64
+    }
+    let entries = s.patches.sorted_entries()
+    let count: u64 = 0u64
+    let tx: u64 = 0u64
+    let started_tx = false
+    for p in entries {
+        if p.va >= va && (p.va - va) < len {
+            if !started_tx {
+                tx = s.undo.begin_tx()
+                started_tx = true
+            }
+            let cur = p.patched
+            let orig_b = p.orig
+            let orig_v: Vec<u8> = [cur]
+            let rest_v: Vec<u8> = [orig_b]
+            let _ = s.undo.push_in_tx(tx, db.UndoOp.PatchBytes { va: p.va, orig: move orig_v, patched: move rest_v, note: "revert" }, s.data_rev)
+            s.patches.patch_byte(p.va, cur, orig_b, "revert")
+            count += 1u64
+        }
+    }
+    if count > 0u64 {
+        mark_dirty_at(mut s, va)
+    }
+    count
+}
+
+pub fn Session.revert_all_patches(mut s: Session) -> u64 {
+    if s.patches.len() == 0u64 {
+        return 0u64
+    }
+    let entries = s.patches.sorted_entries()
+    let tx = s.undo.begin_tx()
+    let count: u64 = 0u64
+    for p in entries {
+        let cur = p.patched
+        let orig_b = p.orig
+        let orig_v: Vec<u8> = [cur]
+        let rest_v: Vec<u8> = [orig_b]
+        let _ = s.undo.push_in_tx(tx, db.UndoOp.PatchBytes { va: p.va, orig: move orig_v, patched: move rest_v, note: "revert" }, s.data_rev)
+        s.patches.patch_byte(p.va, cur, orig_b, "revert")
+        let fid = s.find_func_containing(p.va)
+        if fid != core.NONE {
+            let _ = s.dirty_funcs.insert(fid)
+        }
+        count += 1u64
+    }
+    if count > 0u64 {
+        s.data_rev += 1u64
+    }
+    count
+}
+
+pub struct PatchExportReport {
+    pub out_path: str,
+    pub total_patches: u64,
+    pub applied_bytes: u64,
+    pub skipped_bytes: u64,
+    pub file_size: u64,
+    pub needs_codesign_hint: bool,
+}
+
+pub fn Session.apply_patches_to_file(
+    s: Session,
+    out_path: str,
+) -> PatchExportReport needs { std.sys.Fs } fails { SessionError } {
+    if out_path.len() == 0u64 {
+        fail SessionError { message: "Output path cannot be empty" }
+    }
+    if s.mode == MODE_NATIVE64 && out_path == s.path {
+        fail SessionError { message: "Cannot overwrite active mmap binary in-place; choose a separate output path such as <name>.patched" }
+    }
+    let total_patches = s.patches.len()
+    let dst: Vec<u8> = []
+    let applied_bytes: u64 = 0u64
+    if s.img is .Some(img) {
+        applied_bytes = s.patches.apply_to_file(img.data(), mut dst, { va => s.va_to_file_offset(va) })
+    } else if s.multi is .Some(_) {
+        applied_bytes = s.patches.apply_to_file(s.multi_bytes.view_of(), mut dst, { va => s.va_to_file_offset(va) })
+    } else if s.raw_img is .Some(r) {
+        applied_bytes = s.patches.apply_to_file(r.data.view_of(), mut dst, { va => s.va_to_file_offset(va) })
+    } else {
+        fail SessionError { message: "No binary loaded" }
+    }
+    let file_size = dst.len()
+    std.sys.Fs.write(out_path, dst) catch { _ =>
+        fail SessionError { message: "Failed to write patched binary to: ${out_path}" }
+    }
+    let skipped_bytes = if total_patches >= applied_bytes { total_patches - applied_bytes } else { 0u64 }
+    PatchExportReport {
+        out_path: out_path.clone(),
+        total_patches,
+        applied_bytes,
+        skipped_bytes,
+        file_size,
+        needs_codesign_hint: s.format_name == "Mach-O 64",
+    }
+}
+
+@overflow(wrap)
+pub fn Session.rebase_image(mut s: Session, new_base: u64) -> bool {
+    if s.mode == MODE_NONE || new_base == s.image_base {
+        return false
+    }
+    let delta = new_base - s.image_base
+    s.image_base = new_base
+    s.entry_va = s.entry_va + delta
+    for i in 0u64..s.segments.len() {
+        s.segments[i].start_va = s.segments[i].start_va + delta
+        s.segments[i].end_va = s.segments[i].end_va + delta
+    }
+    s.va_to_func = core.U64Map.with_capacity(s.funcs.len() + 16u64)
+    for i in 0u64..s.funcs.len() {
+        s.funcs[i].entry_va = s.funcs[i].entry_va + delta
+        s.funcs[i].end_va = s.funcs[i].end_va + delta
+        let _ = s.va_to_func.insert(s.funcs[i].entry_va, s.funcs[i].id)
+    }
+    for i in 0u64..s.imports.len() {
+        s.imports[i].va = s.imports[i].va + delta
+    }
+    for i in 0u64..s.exports.len() {
+        s.exports[i].va = s.exports[i].va + delta
+    }
+    for i in 0u64..s.strings.len() {
+        s.strings[i].va = s.strings[i].va + delta
+    }
+    for i in 0u64..s.bookmarks.len() {
+        s.bookmarks[i].va = s.bookmarks[i].va + delta
+    }
+    if s.mode == MODE_RAW {
+        let raw_opt = std.mem.replace(mut s.raw_img, .None)
+        if raw_opt is .Some(r) {
+            r.rebase(new_base)
+            s.raw_img = .Some(move r)
+        }
+    }
+    s.rebuild_name_pool()
+    s.rebuild_nav_band(512u64)
+    s.func_cache.clear()
+    s.data_rev += 1u64
+    true
+}
+
+pub fn Session.add_types_from_c(mut s: Session, c_src: str) -> Result<u32, str> {
+    let count = types.parse_c_decls(c_src, mut s.types)?
+    s.data_rev += 1u64
+    .Ok(count)
+}
+
+pub fn Session.apply_struct_offset(mut s: Session, va: u64, expr: str) -> bool {
+    s.set_op_repr(va, 0u8, db.REPR_STROFF)
+    if expr.len() > 0u64 {
+        s.set_comment(va, db.CMT_REGULAR, "stroff: ${expr}")
+    }
+    true
+}
+
+pub fn Session.add_user_xref(mut s: Session, from_va: u64, to_va: u64, kind: u8) {
+    let from_fn = s.find_func_containing(from_va)
+    s.xrefs.add_user_xref(from_va, to_va, from_fn, kind)
+    s.xrefs.finalize(s.funcs.len(), s.va_to_func)
+    s.data_rev += 1u64
+}
+
+pub fn Session.compute_call_path(s: Session, from_func: u32, to_func: u32) -> Vec<u32> {
+    s.xrefs.shortest_call_path(from_func, to_func)
+}
+
+pub fn Session.export_all_c(mut s: Session, out_path: str) -> u64 needs { std.sys.Fs } fails { SessionError } {
+    if out_path.len() == 0u64 {
+        fail SessionError { message: "Output path cannot be empty" }
+    }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("// Generated by flex decompiler\n// Binary: ${s.path}\n// Arch: ${arch_display_name(s.arch)}\n\n")
+    let limit = if s.funcs.len() < 4096u64 { s.funcs.len() } else { 4096u64 }
+    let count: u64 = 0u64
+    for fi in 0u64..limit {
+        let fid = fi.to_u32()
+        let entry_va = s.funcs[fi].entry_va
+        if s.decompile_func(fid) is .Some(fv) {
+            out.push_str("// Function #${fid} @ 0x")
+            core.push_hex_u64(mut out, entry_va)
+            out.push_byte('\n')
+            out.push_str(fv.c_text)
+            out.push_str("\n\n")
+            count += 1u64
+        }
+    }
+    std.sys.Fs.write(out_path, std.bytes.Bytes.into_vec(move out)) catch { _ =>
+        fail SessionError { message: "Failed to write C export to: ${out_path}" }
+    }
+    count
+}
+
+pub fn Session.export_fear_workspace(mut s: Session, out_dir: str) -> u64 needs { std.sys.Fs } fails { SessionError } {
+    if out_dir.len() == 0u64 {
+        fail SessionError { message: "Output directory cannot be empty" }
+    }
+    s.fear.workspace_dir = out_dir.clone()
+    let has_source = false
+    for m in s.fear.modules {
+        if m.source.len() > 0u64 {
+            has_source = true
+            break
+        }
+    }
+    if !has_source {
+        let limit = if s.funcs.len() < 4096u64 { s.funcs.len() } else { 4096u64 }
+        let mod_bufs: Vec<std.bytes.Bytes> = []
+        let num_mods = if s.fear.plan.mod_count > 0u32 { s.fear.plan.mod_count.to_u64() } else { 1u64 }
+        for _ in 0u64..num_mods {
+            let b = std.bytes.Bytes.with_capacity(512u64)
+            b.push_str("namespace fear_out\n\n")
+            mod_bufs.push(move b)
+        }
+        for fi in 0u64..limit {
+            let fid = fi.to_u32()
+            if s.decompile_func(fid) is .Some(fv) {
+                let mid: u64 = if fi < s.fear.plan.mod_of.len() { s.fear.plan.mod_of[fi].to_u64() } else { 0u64 }
+                let target_m = if mid < mod_bufs.len() { mid } else { 0u64 }
+                mod_bufs[target_m].push_str(fv.fear_text)
+                mod_bufs[target_m].push_str("\n\n")
+            }
+        }
+        for mi in 0u64..mod_bufs.len() {
+            let src = mod_bufs[mi].to_str() ?? ""
+            s.fear.add_or_update_module(mi.to_u32(), src)
+        }
+    }
+    s.fear.write_workspace_files() catch { _ =>
+        fail SessionError { message: "Failed to write Fear workspace to: ${out_dir}" }
+    }
+    s.fear.modules.len()
+}
+
+pub fn Session.save_db_snapshot(s: Session, label: str, now_ns: u64) -> Result<i64, str> needs { std.sys.Fs } {
+    if s.flx_path.len() == 0u64 {
+        return .Err("No .flx database open; save project first")
+    }
+    let database = db.FlxDb.open_or_create(s.flx_path) catch { _ => return .Err("Failed to open .flx database") }
+    let r = try database.save_snapshot(label, s.undo.next_seq, now_ns)
+    database.close()
+    match r {
+        .Ok(id) => .Ok(id)
+        .Err(_) => .Err("Failed to save snapshot")
+    }
+}
+
+pub fn Session.list_db_snapshots(s: Session) -> Vec<db.SnapshotRow> needs { std.sys.Fs } {
+    if s.flx_path.len() == 0u64 {
+        return []
+    }
+    let database = db.FlxDb.open_or_create(s.flx_path) catch { _ => return [] }
+    let r = try database.list_snapshots()
+    database.close()
+    match r {
+        .Ok(rows) => rows
+        .Err(_) => []
+    }
+}
+
+pub fn Session.restore_db_snapshot(mut s: Session, snap_id: i64) -> bool needs { std.sys.Fs } {
+    if s.flx_path.len() == 0u64 {
+        return false
+    }
+    let database = db.FlxDb.open_or_create(s.flx_path) catch { _ => return false }
+    let r = try database.restore_snapshot(snap_id)
+    database.close()
+    let ok = match r {
+        .Ok(b) => b
+        .Err(_) => false
+    }
+    if !ok { return false }
+    s.user_names = Map.new<u64, str>()
+    s.comments = Map.new<u64, str>()
+    s.repeatable_cmts = Map.new<u64, str>()
+    s.decompiler_cmts = Map.new<u64, str>()
+    s.patches = db.PatchOverlay.new()
+    s.bookmarks.clear()
+    let flx = s.flx_path.clone()
+    let _ = try s.load_flx(flx)
+    s.func_cache.clear()
+    s.data_rev += 1u64
+    true
+}
+
+pub fn Session.add_bookmark(mut s: Session, va: u64, slot: u8, label: str) {
+    let bid = (s.bookmarks.len() + 1u64).to_i64()
+    s.bookmarks.push(db.BookmarkRow { id: bid, va, slot, label: label.clone(), created_ns: s.data_rev })
+    let _ = s.undo.push_tx(db.UndoOp.ToggleBookmark { va, slot, label: label.clone(), added: true }, s.data_rev)
+    s.data_rev += 1u64
+}
+
+fn apply_undo_op(mut s: Session, op: db.UndoOp) {
+    match op {
+        .Rename { va, new_name, .. } => apply_rename_raw(mut s, va, new_name)
+        .SetComment { va, kind, new_text, .. } => apply_comment_raw(mut s, va, kind, new_text)
+        .SetItemKind { va, len, new_kind, .. } => {
+            s.items.insert(va, db.ItemRow { va, len, kind: new_kind, flags: 0u16, op_repr: db.REPR_DEFAULT })
+            mark_dirty_at(mut s, va)
+        }
+        .SetOpRepr { va, op_idx, new_repr, .. } => {
+            let key = va ^ (op_idx.to_u64() << 56u64)
+            s.op_reprs.insert(key, new_repr)
+            mark_dirty_at(mut s, va)
+        }
+        .PatchBytes { va, orig, patched, note } => {
+            for i in 0u64..patched.len() {
+                let o = if i < orig.len() { orig[i] } else { 0u8 }
+                s.patches.patch_byte(va + i, o, patched[i], note)
+            }
+            mark_dirty_at(mut s, va)
+        }
+        .SetFuncFlags { func_id, new_flags, .. } => {
+            if func_id.to_u64() < s.funcs.len() {
+                s.funcs[func_id.to_u64()].flags = new_flags
+                let _ = s.dirty_funcs.insert(func_id)
+                s.data_rev += 1u64
+            }
+        }
+        .ToggleBookmark { va, slot, label, added } => {
+            if added {
+                let bid = (s.bookmarks.len() + 1u64).to_i64()
+                s.bookmarks.push(db.BookmarkRow { id: bid, va, slot, label: label.clone(), created_ns: s.data_rev })
+            } else {
+                let keep: Vec<db.BookmarkRow> = []
+                for b in s.bookmarks {
+                    if !(b.va == va && b.slot == slot) {
+                        keep.push(db.BookmarkRow { id: b.id, va: b.va, slot: b.slot, label: b.label.clone(), created_ns: b.created_ns })
+                    }
+                }
+                s.bookmarks = move keep
+            }
+            s.data_rev += 1u64
+        }
+        .SetType { .. } => { s.data_rev += 1u64 }
+    }
+}
+
+pub fn Session.undo(mut s: Session) -> bool {
+    let ops = s.undo.undo()
+    if ops.len() == 0u64 { return false }
+    for op in ops { apply_undo_op(mut s, op) }
+    true
+}
+
+pub fn Session.redo(mut s: Session) -> bool {
+    let ops = s.undo.redo()
+    if ops.len() == 0u64 { return false }
+    for op in ops { apply_undo_op(mut s, op) }
+    true
+}
+
+// ---- Search APIs ----
+
+pub fn Session.search_bytes(s: Session, pattern: str, max_hits: u64) -> Vec<u64> {
+    if s.img is .Some(img) {
+        search_masked_bytes(pattern, img.data(), s.segments.view_of(), max_hits)
+    } else if s.multi is .Some(_) {
+        search_masked_bytes(pattern, s.multi_bytes.view_of(), s.segments.view_of(), max_hits)
+    } else if s.raw_img is .Some(r) {
+        search_masked_bytes(pattern, r.data.view_of(), s.segments.view_of(), max_hits)
+    } else {
+        []
+    }
+}
+
+pub fn Session.search_immediate(s: Session, imm: u64, width: u8, max_hits: u64) -> Vec<u64> {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    let bytes = if width <= 1u8 { 1u64 } else if width <= 2u8 { 2u64 } else if width <= 4u8 { 4u64 } else { 8u64 }
+    for i in 0u64..bytes {
+        if i > 0u64 { b.push_byte(' ') }
+        let byte = ((imm >> (i * 8u64)) & 0xffu64).to_u8()
+        core.push_hex_byte(mut b, byte)
+    }
+    s.search_bytes(b.to_str() ?? "", max_hits)
+}
+
+pub fn Session.search_text(s: Session, query: str, max_hits: u64) -> Vec<u64> {
+    let hits: Vec<u64> = []
+    if query.len() == 0u64 { return hits }
+    for st in s.strings {
+        if st.text.contains(query) {
+            hits.push(st.va)
+            if hits.len() >= max_hits { break }
+        }
+    }
+    hits
+}
+
+// ---- `.flx` ACID Persistence ----
+
+pub fn Session.save_flx(mut s: Session, path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let database = db.FlxDb.open_or_create(path)?
+    let res = try {
+        database.set_meta("binary_path", s.path)?
+        database.set_meta("format", s.format_name)?
+        database.set_meta("arch", arch_display_name(s.arch))?
+        for i in 0u64..s.segments.len() {
+            let seg = s.segments[i]
+            database.put_segment(db.SegmentRow {
+                id: i.to_i64(), name: seg.name.clone(), start_va: seg.start_va, end_va: seg.end_va,
+                file_off: seg.file_off, perm: seg.perm, seg_class: seg.seg_class.clone(),
+            })?
+        }
+        for f in s.funcs {
+            database.put_function(db.FuncDbRow {
+                id: f.id, entry_va: f.entry_va, end_va: f.end_va, flags: f.flags, source: f.source,
+                scc_id: f.scc_id, wave: f.wave, proto_id: f.proto_id, frame_id: types.NONE_ID,
+            })?
+            if f.is_user_named {
+                database.put_name(db.NameRow { va: f.entry_va, name: f.name.clone(), demangled: f.demangled.clone(), is_user: true, scope_fn: f.id })?
+            }
+        }
+        s.comments.for_each({ va, txt =>
+            let _ = try database.put_comment(db.CommentRow { va, kind: db.CMT_REGULAR, text: txt.clone() })
+        })
+        s.repeatable_cmts.for_each({ va, txt =>
+            let _ = try database.put_comment(db.CommentRow { va, kind: db.CMT_REPEATABLE, text: txt.clone() })
+        })
+        s.decompiler_cmts.for_each({ va, txt =>
+            let _ = try database.put_comment(db.CommentRow { va, kind: db.CMT_DECOMPILER, text: txt.clone() })
+        })
+        s.patches.patches.for_each({ _, pb =>
+            let _ = try database.put_patch(db.PatchByte { va: pb.va, orig: pb.orig, patched: pb.patched, note: pb.note.clone() })
+        })
+        s.items.for_each({ _, it =>
+            let _ = try database.put_item(db.ItemRow {
+                va: it.va, len: it.len, kind: it.kind, flags: it.flags, op_repr: it.op_repr,
+            })
+        })
+        if s.op_reprs.len() > 0u64 {
+            let repr_buf = std.bytes.Bytes.with_capacity(s.op_reprs.len() * 24u64)
+            s.op_reprs.for_each({ k, v =>
+                repr_buf.push_u64(k)
+                repr_buf.push_byte('=')
+                repr_buf.push_u64(v.to_u64())
+                repr_buf.push_byte(';')
+            })
+            database.set_meta("op_reprs", repr_buf.to_str() ?? "")?
+        }
+        for xr in s.xrefs.recs {
+            if xr.is_user {
+                database.put_xref(xr)?
+            }
+        }
+        for bm in s.bookmarks {
+            database.put_bookmark(db.BookmarkRow { id: bm.id, va: bm.va, slot: bm.slot, label: bm.label.clone(), created_ns: bm.created_ns })?
+        }
+        for entry in s.undo.entries {
+            database.append_undo(entry)?
+        }
+    }
+    database.close()
+    match res {
+        .Ok(_) => { s.flx_path = path.clone() }
+        .Err(e) => { fail e }
+    }
+}
+
+pub fn Session.load_flx(mut s: Session, path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let database = db.FlxDb.open_or_create(path)?
+    let res = try {
+        let names = database.load_names()?
+        for n in names {
+            if n.is_user {
+                apply_rename_raw(mut s, n.va, n.name)
+            }
+        }
+        let cmts = database.load_comments()?
+        for c in cmts {
+            apply_comment_raw(mut s, c.va, c.kind, c.text)
+        }
+        let patches = database.load_patches()?
+        for p in patches {
+            s.patches.patch_byte(p.va, p.orig, p.patched, p.note)
+        }
+        let items = database.load_items()?
+        for it in items {
+            s.items.insert(it.va, db.ItemRow {
+                va: it.va, len: it.len, kind: it.kind, flags: it.flags, op_repr: it.op_repr,
+            })
+            if it.op_repr != db.REPR_DEFAULT {
+                s.op_reprs.insert(it.va, it.op_repr)
+            }
+        }
+        if database.get_meta("op_reprs")? is .Some(raw_reprs) {
+            for entry in raw_reprs.split(";") {
+                if entry.len() == 0u64 { continue }
+                let kv = entry.split("=")
+                if kv.len() == 2u64 {
+                    let k = std.num.parse_u64(kv[0u64]) catch { _ => 0u64 }
+                    let v = std.num.parse_u64(kv[1u64]) catch { _ => 0u64 }
+                    s.op_reprs.insert(k, v.to_u8())
+                }
+            }
+        }
+        let xrecs = database.load_xrefs()?
+        let loaded_user_xr = false
+        for xr in xrecs {
+            if xr.is_user {
+                let exists = false
+                for ex in s.xrefs.recs {
+                    if ex.is_user && ex.from_va == xr.from_va && ex.to_va == xr.to_va && ex.kind == xr.kind {
+                        exists = true
+                        break
+                    }
+                }
+                if !exists {
+                    s.xrefs.add_user_xref(xr.from_va, xr.to_va, s.find_func_containing(xr.from_va), xr.kind)
+                    loaded_user_xr = true
+                }
+            }
+        }
+        if loaded_user_xr {
+            s.xrefs.finalize(s.funcs.len(), s.va_to_func)
+        }
+        s.bookmarks = database.load_bookmarks()?
+    }
+    database.close()
+    match res {
+        .Ok(_) => {
+            s.flx_path = path.clone()
+            s.data_rev += 1u64
+        }
+        .Err(e) => { fail e }
+    }
+}

@@ -1,3 +1,461 @@
 namespace xrefs
 
-pub const XREFS_VERSION: u32 = 1u32
+// Code, data, jump-table, vtable/pointer, and string cross-reference engine
+// backed by `graph.CsrDiGraph` and O(log N) sorted VA indices.
+
+pub const XREF_CALL: u8 = 0u8
+pub const XREF_TAIL_CALL: u8 = 1u8
+pub const XREF_JUMP: u8 = 2u8
+pub const XREF_COND_JUMP: u8 = 3u8
+pub const XREF_SWITCH: u8 = 4u8
+pub const XREF_DATA_READ: u8 = 5u8
+pub const XREF_DATA_WRITE: u8 = 6u8
+pub const XREF_OFFSET: u8 = 7u8
+pub const XREF_POINTER_VTABLE: u8 = 8u8
+pub const XREF_STRING_REF: u8 = 9u8
+
+pub fn xref_kind_name(k: u8) -> str {
+    match k {
+        0u8 => "call"
+        1u8 => "tail-call"
+        2u8 => "jmp"
+        3u8 => "jcc"
+        4u8 => "switch"
+        5u8 => "read"
+        6u8 => "write"
+        7u8 => "offset"
+        8u8 => "ptr/vtable"
+        9u8 => "string"
+        _ => "unknown"
+    }
+}
+
+pub fn xref_is_code(k: u8) -> bool {
+    k <= XREF_SWITCH
+}
+
+@derive(Copy, Eq)
+pub struct XrefRec {
+    pub from_va: u64,
+    pub to_va: u64,
+    pub from_func: u32,
+    pub kind: u8,
+    pub is_user: bool,
+}
+
+pub struct XrefIndex {
+    pub recs: Vec<XrefRec>,
+    pub by_to: Vec<u32>,
+    pub by_from: Vec<u32>,
+    pub call_graph: Option<graph.CsrDiGraph<(), ()>>,
+    pub rev_call_graph: Option<graph.CsrDiGraph<(), ()>>,
+    pub num_funcs: u64,
+}
+
+pub fn XrefIndex.empty() -> XrefIndex {
+    XrefIndex {
+        recs: Vec.new<XrefRec>(),
+        by_to: Vec.new<u32>(),
+        by_from: Vec.new<u32>(),
+        call_graph: .None,
+        rev_call_graph: .None,
+        num_funcs: 0u64,
+    }
+}
+
+pub fn XrefIndex.len(idx: XrefIndex) -> u64 {
+    idx.recs.len()
+}
+
+pub fn XrefIndex.add(mut idx: XrefIndex, rec: XrefRec) {
+    idx.recs.push(rec)
+}
+
+pub fn XrefIndex.add_user_xref(mut idx: XrefIndex, from_va: u64, to_va: u64, from_func: u32, kind: u8) {
+    idx.recs.push(XrefRec { from_va, to_va, from_func, kind, is_user: true })
+}
+
+pub fn XrefIndex.remove_user_xref(mut idx: XrefIndex, from_va: u64, to_va: u64, kind: u8) -> bool {
+    let removed = false
+    let keep: Vec<XrefRec> = Vec.with_capacity(idx.recs.len())
+    for r in idx.recs {
+        if r.is_user && r.from_va == from_va && r.to_va == to_va && r.kind == kind {
+            removed = true
+        } else {
+            keep.push(r)
+        }
+    }
+    if removed {
+        idx.recs = move keep
+    }
+    removed
+}
+
+fn cmp_idx_by_to(recs: [XrefRec], a: u32, b: u32) -> Ordering {
+    let ra = recs[a.to_u64()]
+    let rb = recs[b.to_u64()]
+    if ra.to_va < rb.to_va { return .Less }
+    if ra.to_va > rb.to_va { return .Greater }
+    if ra.from_va < rb.from_va { return .Less }
+    if ra.from_va > rb.from_va { return .Greater }
+    if ra.kind < rb.kind { return .Less }
+    if ra.kind > rb.kind { return .Greater }
+    .Equal
+}
+
+fn cmp_idx_by_from(recs: [XrefRec], a: u32, b: u32) -> Ordering {
+    let ra = recs[a.to_u64()]
+    let rb = recs[b.to_u64()]
+    if ra.from_va < rb.from_va { return .Less }
+    if ra.from_va > rb.from_va { return .Greater }
+    if ra.to_va < rb.to_va { return .Less }
+    if ra.to_va > rb.to_va { return .Greater }
+    if ra.kind < rb.kind { return .Less }
+    if ra.kind > rb.kind { return .Greater }
+    .Equal
+}
+
+fn sort_indices(recs: [XrefRec], mut ids: Vec<u32>, by_to_key: bool) {
+    let n = ids.len()
+    if n <= 1u64 { return }
+    let tmp = Vec.with_capacity<u32>(n)
+    for _ in 0u64..n { tmp.push(0u32) }
+    let width: u64 = 1u64
+    while width < n {
+        let i: u64 = 0u64
+        while i < n {
+            let mid = if i + width < n { i + width } else { n }
+            let end = if i + width * 2u64 < n { i + width * 2u64 } else { n }
+            let l = i
+            let r = mid
+            let k = i
+            while l < mid && r < end {
+                let ord = if by_to_key {
+                    cmp_idx_by_to(recs, ids[l], ids[r])
+                } else {
+                    cmp_idx_by_from(recs, ids[l], ids[r])
+                }
+                if ord != .Greater {
+                    tmp[k] = ids[l]
+                    l += 1u64
+                } else {
+                    tmp[k] = ids[r]
+                    r += 1u64
+                }
+                k += 1u64
+            }
+            while l < mid { tmp[k] = ids[l]; l += 1u64; k += 1u64 }
+            while r < end { tmp[k] = ids[r]; r += 1u64; k += 1u64 }
+            i += width * 2u64
+        }
+        for j in 0u64..n { ids[j] = tmp[j] }
+        width = width << 1u64
+    }
+}
+
+// Rebuilds sorted `by_to` / `by_from` VA lookup indices and CSR call graphs.
+pub fn XrefIndex.finalize(mut idx: XrefIndex, num_funcs: u64, func_va_to_id: core.U64Map) {
+    let n = idx.recs.len()
+    idx.by_to.clear()
+    idx.by_from.clear()
+    for i in 0u64..n {
+        let id = i.to_u32()
+        idx.by_to.push(id)
+        idx.by_from.push(id)
+    }
+    let recs_v = idx.recs.view_of()
+    sort_indices(recs_v, mut idx.by_to, true)
+    sort_indices(recs_v, mut idx.by_from, false)
+
+    idx.num_funcs = num_funcs
+    if num_funcs > 0u64 {
+        let call_edges: Vec<(graph.NodeId, graph.NodeId)> = []
+        for r in idx.recs {
+            if (r.kind == XREF_CALL || r.kind == XREF_TAIL_CALL) && r.from_func != core.NONE {
+                let to_fid = func_va_to_id.get_or_none(r.to_va)
+                if to_fid != core.NONE && r.from_func.to_u64() < num_funcs && to_fid.to_u64() < num_funcs {
+                    call_edges.push((graph.NodeId.from_u32(r.from_func), graph.NodeId.from_u32(to_fid)))
+                }
+            }
+        }
+        match (try graph.CsrDiGraph.from_edges(num_funcs, call_edges.view_of())) {
+            .Ok(cg) => {
+                idx.rev_call_graph = .Some(cg.reversed())
+                idx.call_graph = .Some(move cg)
+            }
+            .Err(_) => {
+                idx.call_graph = .None
+                idx.rev_call_graph = .None
+            }
+        }
+    } else {
+        idx.call_graph = .None
+        idx.rev_call_graph = .None
+    }
+}
+
+// Fast O(log N) lookup of all xrefs targeting `va`.
+pub fn XrefIndex.xrefs_to(idx: XrefIndex, va: u64, mut out: Vec<XrefRec>) {
+    let n = idx.by_to.len()
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if idx.recs[idx.by_to[mid].to_u64()].to_va < va {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let i = lo
+    while i < n {
+        let r = idx.recs[idx.by_to[i].to_u64()]
+        if r.to_va != va { break }
+        out.push(r)
+        i += 1u64
+    }
+}
+
+// Fast O(log N) lookup of all xrefs originating at `va`.
+pub fn XrefIndex.xrefs_from(idx: XrefIndex, va: u64, mut out: Vec<XrefRec>) {
+    let n = idx.by_from.len()
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if idx.recs[idx.by_from[mid].to_u64()].from_va < va {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let i = lo
+    while i < n {
+        let r = idx.recs[idx.by_from[i].to_u64()]
+        if r.from_va != va { break }
+        out.push(r)
+        i += 1u64
+    }
+}
+
+pub fn XrefIndex.callers_of(idx: XrefIndex, func_id: u32, mut out: Vec<u32>) {
+    let .Some(rg) = idx.rev_call_graph else { return }
+    if func_id.to_u64() >= rg.node_count() { return }
+    let ids = rg.neighbor_ids_raw(graph.NodeId.from_u32(func_id)) catch { _ => { return } }
+    for nid in ids {
+        out.push(nid)
+    }
+}
+
+pub fn XrefIndex.callees_of(idx: XrefIndex, func_id: u32, mut out: Vec<u32>) {
+    let .Some(cg) = idx.call_graph else { return }
+    if func_id.to_u64() >= cg.node_count() { return }
+    let ids = cg.neighbor_ids_raw(graph.NodeId.from_u32(func_id)) catch { _ => { return } }
+    for nid in ids {
+        out.push(nid)
+    }
+}
+
+// Shortest call path (sequence of function IDs) using `pkg/graph` BFS.
+pub fn XrefIndex.shortest_call_path(idx: XrefIndex, from_func: u32, to_func: u32) -> Vec<u32> {
+    let res: Vec<u32> = []
+    let .Some(cg) = idx.call_graph else { return res }
+    if from_func.to_u64() >= cg.node_count() || to_func.to_u64() >= cg.node_count() {
+        return res
+    }
+    if from_func == to_func {
+        res.push(from_func)
+        return res
+    }
+    let src = graph.NodeId.from_u32(from_func)
+    let dst = graph.NodeId.from_u32(to_func)
+    let tree = cg.bfs_tree(src) catch { _ => { return res } }
+    if tree.path_to(dst) is .Some(nodes) {
+        for n in nodes {
+            res.push(n.index().to_u32())
+        }
+    }
+    res
+}
+
+fn looks_like_cstring(img: image.Image, va: u64) -> bool {
+    match img.bytes_at(va, 32u64) {
+        .Mapped(bs) => {
+            if bs.len() < 4u64 { return false }
+            let printable: u64 = 0u64
+            let saw_nul = false
+            for i in 0u64..bs.len() {
+                let b = bs[i]
+                if b == 0u8 {
+                    saw_nul = true
+                    break
+                }
+                if (b >= 32u8 && b < 127u8) || b == 9u8 || b == 10u8 || b == 13u8 {
+                    printable += 1u64
+                } else {
+                    return false
+                }
+            }
+            printable >= 3u64 && (saw_nul || printable >= 8u64)
+        }
+        _ => false
+    }
+}
+
+@overflow(wrap)
+fn scan_block_rip_rel_refs(
+    img: image.Image,
+    blk_va: u64,
+    blk_bytes: [u8],
+    func_id: u32,
+    mut idx: XrefIndex,
+) {
+    // Fast scan for x86-64 RIP-relative ModRM (mod=00, rm=101) in common LEA/MOV forms:
+    // REX (48/4C) + 8D/8B/89 + ModRM((x<<3)|5) + disp32.
+    let n = blk_bytes.len()
+    let i: u64 = 0u64
+    while i + 7u64 <= n {
+        let p = blk_bytes[i]
+        if p == 0x48u8 || p == 0x4cu8 || p == 0x44u8 || p == 0x40u8 {
+            let op = blk_bytes[i + 1u64]
+            if op == 0x8du8 || op == 0x8bu8 || op == 0x89u8 {
+                let modrm = blk_bytes[i + 2u64]
+                if (modrm & 0xc7u8) == 0x05u8 {
+                    let disp = std.bytes.load_u32_le(blk_bytes, i + 3u64)
+                    let sdisp = std.u32.cast_signed(disp).to_i64()
+                    let target = blk_va + i + 7u64 + std.i64.cast_unsigned(sdisp)
+                    if img.mapping_at(target) is .Some(_) {
+                        let kind = if op == 0x89u8 {
+                            XREF_DATA_WRITE
+                        } else if op == 0x8du8 && looks_like_cstring(img, target) {
+                            XREF_STRING_REF
+                        } else if op == 0x8du8 {
+                            XREF_OFFSET
+                        } else {
+                            XREF_DATA_READ
+                        }
+                        idx.add(XrefRec {
+                            from_va: blk_va + i,
+                            to_va: target,
+                            from_func: func_id,
+                            kind,
+                            is_user: false,
+                        })
+                    }
+                    i += 7u64
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+// Builds complete Code + Data + Switch + Pointer/Vtable + String XrefIndex.
+pub fn build_xrefs(img: image.Image, prog: discover.Program) -> XrefIndex {
+    let idx = XrefIndex.empty()
+    let base = prog.image_base
+    let nf = prog.num_functions()
+    let func_va_to_id = core.U64Map.with_capacity(nf + 16u64)
+    for fi in 0u64..nf {
+        let va = base + prog.funcs[fi].entry.to_u64()
+        let _ = func_va_to_id.insert(va, fi.to_u32())
+    }
+
+    for fi in 0u64..nf {
+        let fid = fi.to_u32()
+        let (cs, ce) = prog.func_calls_range(fi)
+        for ci in cs..ce {
+            let site = prog.calls[ci]
+            let d = site.direct()
+            if d != discover.NONE {
+                idx.add(XrefRec {
+                    from_va: base + site.va.to_u64(),
+                    to_va: base + d.to_u64(),
+                    from_func: fid,
+                    kind: XREF_CALL,
+                    is_user: false,
+                })
+            }
+        }
+
+        let (ts, te) = prog.func_tables_range(fi)
+        let frec = prog.funcs[fi]
+        let (bs, be) = prog.func_blocks_range(fi)
+        for bi in bs..be {
+            let blk = prog.blocks[bi]
+            let bva = base + blk.start.to_u64()
+            let bend = base + blk.end().to_u64()
+            let k = blk.kind()
+            let has_exit = blk.payload != discover.NONE && (blk.payload & discover.IMPORT_TAG) == 0u32
+            if k == discover.KIND_JUMP && has_exit {
+                idx.add(XrefRec {
+                    from_va: if bend > bva { bend - 1u64 } else { bva },
+                    to_va: base + blk.payload.to_u64(),
+                    from_func: fid,
+                    kind: XREF_JUMP,
+                    is_user: false,
+                })
+            } else if k == discover.KIND_COND_JUMP && has_exit {
+                idx.add(XrefRec {
+                    from_va: if bend > bva { bend - 1u64 } else { bva },
+                    to_va: base + blk.payload.to_u64(),
+                    from_func: fid,
+                    kind: XREF_COND_JUMP,
+                    is_user: false,
+                })
+            } else if (k == discover.KIND_TAIL_CALL || k == discover.KIND_COND_TAIL) && has_exit {
+                idx.add(XrefRec {
+                    from_va: if bend > bva { bend - 1u64 } else { bva },
+                    to_va: base + blk.payload.to_u64(),
+                    from_func: fid,
+                    kind: XREF_TAIL_CALL,
+                    is_user: false,
+                })
+            } else if k == discover.KIND_SWITCH {
+                let tidx = ts + blk.payload.to_u64()
+                if tidx < te {
+                    let tr = prog.tables[tidx]
+                    let load_va = base + tr.load_va.to_u64()
+                    idx.add(XrefRec {
+                        from_va: load_va,
+                        to_va: tr.table_va,
+                        from_func: fid,
+                        kind: XREF_OFFSET,
+                        is_user: false,
+                    })
+                    let t_start = frec.targets.to_u64() + tr.targets_start.to_u64()
+                    for j in 0u32..tr.targets_len {
+                        let target_va = base + prog.table_targets[t_start + j.to_u64()].to_u64()
+                        idx.add(XrefRec {
+                            from_va: tr.table_va + j.to_u64() * tr.entry.size.to_u64(),
+                            to_va: target_va,
+                            from_func: fid,
+                            kind: XREF_SWITCH,
+                            is_user: false,
+                        })
+                    }
+                }
+            }
+            if img.arch() is .X86_64 && bend > bva {
+                if img.bytes_at(bva, bend - bva) is .Mapped(bbytes) {
+                    scan_block_rip_rel_refs(img, bva, bbytes, fid, mut idx)
+                }
+            }
+        }
+    }
+
+    // Relocated pointer & vtable slots across data/rodata segments.
+    for ps in img.pointer_slots() {
+        idx.add(XrefRec {
+            from_va: ps.slot,
+            to_va: ps.target,
+            from_func: core.NONE,
+            kind: XREF_POINTER_VTABLE,
+            is_user: false,
+        })
+    }
+
+    idx.finalize(nf, func_va_to_id)
+    idx
+}

@@ -1,0 +1,394 @@
+namespace session
+
+// Progressive streaming analysis phases/events, NavBand bin data, FuzzyNamePool
+// over flat `\n`-packed ASCII records (`fuzzy.Matcher.scan_ascii_records`),
+// string extraction, and masked byte pattern search.
+
+pub const PHASE_IDLE: u8 = 0u8
+pub const PHASE_MMAP: u8 = 1u8
+pub const PHASE_PARSE: u8 = 2u8
+pub const PHASE_DISCOVER: u8 = 3u8
+pub const PHASE_XREFS: u8 = 4u8
+pub const PHASE_TYPES: u8 = 5u8
+pub const PHASE_READY: u8 = 6u8
+pub const PHASE_CANCELLED: u8 = 7u8
+pub const PHASE_ERROR: u8 = 8u8
+
+pub fn analysis_phase_name(phase: u8) -> str {
+    match phase {
+        0u8 => "Idle"
+        1u8 => "Mmap"
+        2u8 => "Parse"
+        3u8 => "Discover"
+        4u8 => "Xrefs"
+        5u8 => "Types"
+        6u8 => "Ready"
+        7u8 => "Cancelled"
+        8u8 => "Error"
+        _ => "Unknown"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct AnalysisProgress {
+    pub phase: u8,
+    pub entry_funcs: u32,
+    pub call_funcs: u32,
+    pub table_funcs: u32,
+    pub gap_funcs: u32,
+    pub total_funcs: u32,
+    pub strings_count: u32,
+    pub xrefs_count: u32,
+    pub insns_per_sec: u64,
+    pub mb_per_sec: f32,
+    pub progress_01: f32,
+    pub error_code: u8,
+}
+
+pub fn AnalysisProgress.idle() -> AnalysisProgress {
+    AnalysisProgress {
+        phase: PHASE_IDLE,
+        entry_funcs: 0u32,
+        call_funcs: 0u32,
+        table_funcs: 0u32,
+        gap_funcs: 0u32,
+        total_funcs: 0u32,
+        strings_count: 0u32,
+        xrefs_count: 0u32,
+        insns_per_sec: 0u64,
+        mb_per_sec: 0.0,
+        progress_01: 0.0,
+        error_code: 0u8,
+    }
+}
+
+pub enum AnalysisEvent {
+    PhaseChanged { phase: u8, progress: AnalysisProgress }
+    FunctionsDiscovered { wave: u32, count: u32 }
+    Ready { progress: AnalysisProgress }
+    Failed { message: str }
+    Cancelled
+}
+
+pub struct SessionSegment {
+    pub name: str,
+    pub start_va: u64,
+    pub end_va: u64,
+    pub file_off: u64,
+    pub file_size: u64,
+    pub perm: u8,
+    pub seg_class: str,
+}
+
+pub struct SessionFunc {
+    pub id: u32,
+    pub entry_va: u64,
+    pub end_va: u64,
+    pub size: u32,
+    pub insns: u32,
+    pub name: str,
+    pub demangled: str,
+    pub source: u8,
+    pub flags: u16,
+    pub scc_id: u32,
+    pub wave: u32,
+    pub proto_id: u32,
+    pub is_user_named: bool,
+}
+
+pub struct SymbolItem {
+    pub va: u64,
+    pub name: str,
+    pub library: str,
+    pub is_export: bool,
+}
+
+pub struct StringItem {
+    pub va: u64,
+    pub len: u32,
+    pub text: str,
+    pub is_wide: bool,
+}
+
+// Nav Band bin codes (aligned with `gui/nav_band.blood` & `docs/GUI_DESIGN_SPEC.md`).
+pub const NAV_BIN_UNEXPLORED: u8 = 0u8
+pub const NAV_BIN_USER_CODE: u8 = 1u8
+pub const NAV_BIN_LIB_CODE: u8 = 2u8
+pub const NAV_BIN_EXTERN: u8 = 3u8
+pub const NAV_BIN_RODATA: u8 = 4u8
+pub const NAV_BIN_DATA: u8 = 5u8
+pub const NAV_BIN_PROBLEM: u8 = 6u8
+
+pub struct NavBandData {
+    pub bins: Vec<u8>,
+    pub min_va: u64,
+    pub max_va: u64,
+    pub rev: u64,
+}
+
+pub fn NavBandData.empty() -> NavBandData {
+    NavBandData { bins: [], min_va: 0u64, max_va: 0u64, rev: 0u64 }
+}
+
+pub fn build_nav_band(
+    segments: [SessionSegment],
+    funcs: [SessionFunc],
+    problems: [ProblemItem],
+    width: u64,
+    rev: u64,
+) -> NavBandData {
+    let w = if width == 0u64 { 256u64 } else { width }
+    let bins: Vec<u8> = Vec.with_capacity(w)
+    for _ in 0u64..w { bins.push(NAV_BIN_UNEXPLORED) }
+    if segments.len() == 0u64 {
+        return NavBandData { bins: move bins, min_va: 0u64, max_va: 0u64, rev }
+    }
+    let min_va = segments[0u64].start_va
+    let max_va = segments[0u64].end_va
+    for seg in segments {
+        if seg.start_va < min_va { min_va = seg.start_va }
+        if seg.end_va > max_va { max_va = seg.end_va }
+    }
+    let span = if max_va > min_va { max_va - min_va } else { 1u64 }
+    for seg in segments {
+        let b0 = ((seg.start_va - min_va) * w) / span
+        let b1 = ((seg.end_va - min_va) * w) / span
+        let lo = if b0 < w { b0 } else { w - 1u64 }
+        let hi = if b1 <= w { if b1 > lo { b1 } else { lo + 1u64 } } else { w }
+        let kind = if (seg.perm & 4u8) != 0u8 {
+            NAV_BIN_UNEXPLORED
+        } else if seg.seg_class == "RODATA" || (seg.perm & 2u8) == 0u8 {
+            NAV_BIN_RODATA
+        } else {
+            NAV_BIN_DATA
+        }
+        for i in lo..hi {
+            bins[i] = kind
+        }
+    }
+    for f in funcs {
+        if f.entry_va < min_va || f.entry_va >= max_va { continue }
+        let b0 = ((f.entry_va - min_va) * w) / span
+        let end_v = if f.end_va > f.entry_va { f.end_va } else { f.entry_va + f.size.to_u64() }
+        let b1 = if end_v > min_va { ((end_v - min_va) * w) / span } else { b0 + 1u64 }
+        let lo = if b0 < w { b0 } else { w - 1u64 }
+        let hi = if b1 <= w { if b1 > lo { b1 } else { lo + 1u64 } } else { w }
+        let fkind = if f.source == discover.SRC_IMPORT_STUB {
+            NAV_BIN_EXTERN
+        } else if f.source == discover.SRC_SYMBOL && f.name.starts_with("__") {
+            NAV_BIN_LIB_CODE
+        } else {
+            NAV_BIN_USER_CODE
+        }
+        for i in lo..hi {
+            if bins[i] != NAV_BIN_PROBLEM {
+                bins[i] = fkind
+            }
+        }
+    }
+    for p in problems {
+        if p.va < min_va || p.va >= max_va { continue }
+        let idx = ((p.va - min_va) * w) / span
+        let bi = if idx < w { idx } else { w - 1u64 }
+        bins[bi] = NAV_BIN_PROBLEM
+    }
+    NavBandData { bins: move bins, min_va, max_va, rev }
+}
+
+// Flat `\n`-packed ASCII pool for sub-millisecond `fuzzy.Matcher.scan_ascii_records`.
+pub struct FuzzyNamePool {
+    pub buf: std.bytes.Bytes,
+    pub entry_ids: Vec<u32>,
+    pub line_offsets: Vec<u32>,
+    pub rev: u64,
+}
+
+pub fn FuzzyNamePool.new() -> FuzzyNamePool {
+    FuzzyNamePool {
+        buf: std.bytes.Bytes.new(),
+        entry_ids: [],
+        line_offsets: [],
+        rev: 0u64,
+    }
+}
+
+pub fn FuzzyNamePool.rebuild_from_funcs(mut pool: FuzzyNamePool, funcs: [SessionFunc], rev: u64) {
+    pool.buf.clear()
+    pool.entry_ids.clear()
+    pool.line_offsets.clear()
+    for f in funcs {
+        pool.line_offsets.push(pool.buf.len().to_u32())
+        pool.entry_ids.push(f.id)
+        let label = if f.demangled.len() > 0u64 { f.demangled } else { f.name }
+        let lbs = std.bytes.of_str(label)
+        for b in lbs {
+            pool.buf.push_byte(if b == 10u8 || b == 13u8 { 32u8 } else { b })
+        }
+        pool.buf.push_byte(10u8)
+    }
+    pool.rev = rev
+}
+
+fn find_line_entry_id(offsets: [u32], entry_ids: [u32], byte_pos: u32) -> u32 {
+    let n = offsets.len()
+    if n == 0u64 { return core.NONE }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if offsets[mid] <= byte_pos {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let idx = if lo > 0u64 { lo - 1u64 } else { 0u64 }
+    entry_ids[idx]
+}
+
+// Fuzzy-searches the flat `\n`-packed buffer via `pkg/fuzzy` and appends matching func IDs.
+pub fn FuzzyNamePool.search(pool: FuzzyNamePool, query: str, max_hits: u64, mut out_ids: Vec<u32>) {
+    out_ids.clear()
+    if pool.entry_ids.len() == 0u64 { return }
+    if query.len() == 0u64 {
+        let lim = if max_hits < pool.entry_ids.len() { max_hits } else { pool.entry_ids.len() }
+        for i in 0u64..lim {
+            out_ids.push(pool.entry_ids[i])
+        }
+        return
+    }
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let needle = std.bytes.of_str(query)
+    let nv = needle.view_of()
+    let text = pool.buf.view_of()
+    let fold = fuzzy.fold_of(.Smart, nv)
+    let hits: Vec<fuzzy.ScanHit> = []
+    let _ = matcher.scan_ascii_records(
+        nv,
+        text,
+        0u64,
+        text.len(),
+        10u8,
+        fold,
+        .Score,
+        0u8,
+        0u8,
+        max_hits,
+        mut hits,
+    )
+    for h in hits {
+        let id = find_line_entry_id(pool.line_offsets.view_of(), pool.entry_ids.view_of(), h.start.to_u32())
+        if id != core.NONE {
+            out_ids.push(id)
+        }
+    }
+}
+
+// Extracts printable ASCII strings from non-executable data/rodata segments.
+pub fn extract_strings(
+    data: [u8],
+    segments: [SessionSegment],
+    min_len: u64,
+    max_count: u64,
+) -> Vec<StringItem> {
+    let out: Vec<StringItem> = []
+    let mlen = if min_len < 3u64 { 3u64 } else { min_len }
+    for seg in segments {
+        if (seg.seg_class == "CODE" || ((seg.perm & 4u8) != 0u8 && seg.seg_class != "RODATA")) || seg.file_size == 0u64 {
+            continue
+        }
+        if seg.file_off >= data.len() { continue }
+        let avail = data.len() - seg.file_off
+        let take = if seg.file_size < avail { seg.file_size } else { avail }
+        let start = seg.file_off
+        let end = start + take
+        let run_start: u64 = 0u64
+        let in_run = false
+        for pos in start..end {
+            if out.len() >= max_count { return out }
+            let b = data[pos]
+            let ok = (b >= 32u8 && b < 127u8) || b == 9u8 || b == 10u8
+            if ok {
+                if !in_run {
+                    run_start = pos
+                    in_run = true
+                }
+            } else {
+                if in_run && b == 0u8 && (pos - run_start) >= mlen {
+                    let sl = data[run_start..pos]
+                    let txt = std.text.from_utf8_slice(sl) ?? ""
+                    let va = seg.start_va + (run_start - seg.file_off)
+                    out.push(StringItem { va, len: (pos - run_start).to_u32(), text: txt, is_wide: false })
+                }
+                in_run = false
+            }
+        }
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+// Parses a masked hex byte pattern like `"48 89 ?? 24"` into `(bytes, masks)`.
+pub fn parse_byte_pattern(pattern: str) -> (Vec<u8>, Vec<u8>) {
+    let bytes: Vec<u8> = []
+    let masks: Vec<u8> = []
+    for tok in pattern.split(" ") {
+        let t = tok.trim()
+        if t.len() == 0u64 { continue }
+        if t == "?" || t == "??" {
+            bytes.push(0u8)
+            masks.push(0u8)
+        } else if t.len() == 2u64 {
+            let hi = hex_nibble(t.byte(0u64))
+            let lo = hex_nibble(t.byte(1u64))
+            let val: u8 = 0u8
+            let msk: u8 = 0u8
+            if hi is .Some(h) { val = val | (h << 4u8); msk = msk | 0xf0u8 }
+            if lo is .Some(l) { val = val | l; msk = msk | 0x0fu8 }
+            bytes.push(val)
+            masks.push(msk)
+        }
+    }
+    (move bytes, move masks)
+}
+
+// Scans mapped segments for a masked byte pattern (`48 89 ?? 24`), returning matching VAs.
+pub fn search_masked_bytes(
+    pattern: str,
+    data: [u8],
+    segments: [SessionSegment],
+    max_hits: u64,
+) -> Vec<u64> {
+    let hits: Vec<u64> = []
+    let (pat, msk) = parse_byte_pattern(pattern)
+    let plen = pat.len()
+    if plen == 0u64 { return hits }
+    for seg in segments {
+        if seg.file_size < plen || seg.file_off >= data.len() { continue }
+        let avail = data.len() - seg.file_off
+        let take = if seg.file_size < avail { seg.file_size } else { avail }
+        if take < plen { continue }
+        let lim = take - plen + 1u64
+        for off in 0u64..lim {
+            let ok = true
+            for j in 0u64..plen {
+                let db = data[seg.file_off + off + j]
+                if (db & msk[j]) != (pat[j] & msk[j]) {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                hits.push(seg.start_va + off)
+                if hits.len() >= max_hits { return hits }
+            }
+        }
+    }
+    hits
+}

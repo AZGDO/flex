@@ -1,0 +1,575 @@
+namespace sig
+
+// Multi-pass structural BinDiff engine (name -> CFG+prime-product -> call-graph propagation -> fuzzy)
+// plus side-by-side & unified text diff wrappers over Blood's pkg/diff.
+
+pub const MATCH_NAME: u8 = 0u8
+pub const MATCH_CFG_HIST: u8 = 1u8
+pub const MATCH_CALLGRAPH: u8 = 2u8
+pub const MATCH_FUZZY: u8 = 3u8
+
+pub const DIFF_EQUAL: u8 = 0u8
+pub const DIFF_DELETE: u8 = 1u8
+pub const DIFF_INSERT: u8 = 2u8
+
+const PRIMES_64: [u64; 64] = [
+    2u64, 3u64, 5u64, 7u64, 11u64, 13u64, 17u64, 19u64,
+    23u64, 29u64, 31u64, 37u64, 41u64, 43u64, 47u64, 53u64,
+    59u64, 61u64, 67u64, 71u64, 73u64, 79u64, 83u64, 89u64,
+    97u64, 101u64, 103u64, 107u64, 109u64, 113u64, 127u64, 131u64,
+    137u64, 139u64, 149u64, 151u64, 157u64, 163u64, 167u64, 173u64,
+    179u64, 181u64, 191u64, 193u64, 197u64, 199u64, 211u64, 223u64,
+    227u64, 229u64, 233u64, 239u64, 241u64, 251u64, 257u64, 263u64,
+    269u64, 271u64, 277u64, 281u64, 283u64, 293u64, 307u64, 311u64,
+]
+
+// Order-independent prime-product instruction histogram modulo 2^64.
+@overflow(wrap)
+pub fn prime_product_hist(ops: [u16]) -> u64 {
+    let prod: u64 = 1u64
+    for op in ops {
+        let p = PRIMES_64[(op.to_u64() & 63u64)]
+        prod = prod * p
+    }
+    prod
+}
+
+pub struct FuncSummary {
+    pub id: u32,
+    pub va: u64,
+    pub name: str,
+    pub code_size: u32,
+    pub block_count: u32,
+    pub edge_count: u32,
+    pub loop_count: u32,
+    pub call_count: u32,
+    pub cfg_hash: u64,
+    pub prime_hist: u64,
+    pub callees: Vec<u32>,
+    pub callers: Vec<u32>,
+}
+
+pub fn FuncSummary.empty(id: u32, va: u64, name: str) -> FuncSummary {
+    FuncSummary {
+        id,
+        va,
+        name: name.clone(),
+        code_size: 0u32,
+        block_count: 0u32,
+        edge_count: 0u32,
+        loop_count: 0u32,
+        call_count: 0u32,
+        cfg_hash: 0u64,
+        prime_hist: 1u64,
+        callees: Vec.new<u32>(),
+        callers: Vec.new<u32>(),
+    }
+}
+
+pub struct FuncMatch {
+    pub func_a: u32,
+    pub func_b: u32,
+    pub similarity: f32,
+    pub pass: u8,
+}
+
+pub struct BinDiffReport {
+    pub matched: Vec<FuncMatch>,
+    pub unmatched_a: Vec<u32>,
+    pub unmatched_b: Vec<u32>,
+    pub overall_similarity: f32,
+}
+
+pub struct DiffLine {
+    pub op: u8,
+    pub line_a: u32,
+    pub line_b: u32,
+    pub text: str,
+}
+
+priv fn starts_with_bytes(s: [u8], pfx: [u8]) -> bool {
+    if s.len() < pfx.len() { return false }
+    for i in 0u64..pfx.len() {
+        if s[i] != pfx[i] { return false }
+    }
+    true
+}
+
+priv fn is_real_symbol_name(name: str) -> bool {
+    let b: [u8] = name
+    if b.len() == 0u64 { return false }
+    if starts_with_bytes(b, "sub_") { return false }
+    if starts_with_bytes(b, "func_") { return false }
+    if starts_with_bytes(b, "FUN_") { return false }
+    if starts_with_bytes(b, "loc_") { return false }
+    if starts_with_bytes(b, "0x") { return false }
+    true
+}
+
+priv fn ratio_sim_u32(a: u32, b: u32) -> f32 {
+    if a == 0u32 && b == 0u32 {
+        return 1.0f32
+    }
+    let hi = if a > b { a } else { b }
+    let lo = if a < b { a } else { b }
+    lo.to_f32() / hi.to_f32()
+}
+
+priv fn structural_sim(a: FuncSummary, b: FuncSummary) -> f32 {
+    let s_size = ratio_sim_u32(a.code_size, b.code_size)
+    let s_blk = ratio_sim_u32(a.block_count, b.block_count)
+    let s_edge = ratio_sim_u32(a.edge_count, b.edge_count)
+    let s_loop = ratio_sim_u32(a.loop_count, b.loop_count)
+    let s_call = ratio_sim_u32(a.call_count, b.call_count)
+    let s_in = ratio_sim_u32(a.callers.len().to_u32(), b.callers.len().to_u32())
+    let s_cfg: f32 = if a.cfg_hash != 0u64 && a.cfg_hash == b.cfg_hash { 1.0f32 } else { 0.0f32 }
+    let s_hist: f32 = if a.prime_hist != 1u64 && a.prime_hist == b.prime_hist { 1.0f32 } else { 0.0f32 }
+    s_size * 0.18f32
+        + s_blk * 0.22f32
+        + s_edge * 0.18f32
+        + s_loop * 0.08f32
+        + s_call * 0.12f32
+        + s_in * 0.06f32
+        + s_cfg * 0.08f32
+        + s_hist * 0.08f32
+}
+
+priv fn build_call_graph(funcs: [FuncSummary]) -> graph.CsrDiGraph<(), ()> {
+    let n = funcs.len()
+    let edges = Vec.new<(graph.NodeId, graph.NodeId)>()
+    for i in 0u64..n {
+        let u = graph.NodeId.from_u32(i.to_u32())
+        for cal in funcs[i].callees {
+            if cal.to_u64() < n {
+                let v = graph.NodeId.from_u32(cal)
+                edges.push((u, v))
+            }
+        }
+    }
+    let g = (try graph.CsrDiGraph.from_edges(n, edges.view_of())).ok()
+    match move g {
+        .Some(cg) => move cg
+        .None => {
+            let empty_e = Vec.new<(graph.NodeId, graph.NodeId)>()
+            graph.CsrDiGraph.from_edges(0u64, empty_e.view_of()) catch {
+                _ => {
+                    assert false
+                    let e2 = Vec.new<(graph.NodeId, graph.NodeId)>()
+                    let _ = e2
+                    graph.DiGraph.new<(), ()>().to_csr()
+                }
+            }
+        }
+    }
+}
+
+priv fn count_shared_matched_neighbors(
+    cg_a: graph.CsrDiGraph<(), ()>,
+    cg_b: graph.CsrDiGraph<(), ()>,
+    rev_a: graph.CsrDiGraph<(), ()>,
+    rev_b: graph.CsrDiGraph<(), ()>,
+    a_idx: u64,
+    b_idx: u64,
+    a_to_b: [u32],
+) -> u32 {
+    let shared: u32 = 0u32
+    let na_id = graph.NodeId.from_u32(a_idx.to_u32())
+    let nb_id = graph.NodeId.from_u32(b_idx.to_u32())
+    if a_idx < cg_a.node_count() && b_idx < cg_b.node_count() {
+        let out_a = (try cg_a.neighbor_ids_raw(na_id)).ok()
+        if out_a is .Some(nbrs) {
+            for w in nbrs {
+                let wu = w.to_u64()
+                if wu < a_to_b.len() {
+                    let mapped = a_to_b[wu]
+                    if mapped != core.NONE && cg_b.contains_edge(nb_id, graph.NodeId.from_u32(mapped)) {
+                        shared = shared + 1u32
+                    }
+                }
+            }
+        }
+        let in_a = (try rev_a.neighbor_ids_raw(na_id)).ok()
+        if in_a is .Some(preds) {
+            for w in preds {
+                let wu = w.to_u64()
+                if wu < a_to_b.len() {
+                    let mapped = a_to_b[wu]
+                    if mapped != core.NONE && rev_b.contains_edge(nb_id, graph.NodeId.from_u32(mapped)) {
+                        shared = shared + 1u32
+                    }
+                }
+            }
+        }
+    }
+    shared
+}
+
+// Multi-pass structural binary diff between two function summary lists.
+pub fn bindiff_functions(funcs_a: [FuncSummary], funcs_b: [FuncSummary]) -> BinDiffReport {
+    let na = funcs_a.len()
+    let nb = funcs_b.len()
+    let a_to_b = Vec.with_capacity<u32>(na)
+    let b_to_a = Vec.with_capacity<u32>(nb)
+    for _i in 0u64..na { a_to_b.push(core.NONE) }
+    for _j in 0u64..nb { b_to_a.push(core.NONE) }
+
+    let matched = Vec.new<FuncMatch>()
+
+    // Pass 1: exact non-auto symbol name match (index B names in Map).
+    let name_map: Map<str, u32> = Map.new()
+    let name_dups: Map<str, bool> = Map.new()
+    for j in 0u64..nb {
+        if is_real_symbol_name(funcs_b[j].name) {
+            if name_map.contains_str(funcs_b[j].name) {
+                name_dups.insert(funcs_b[j].name.clone(), true)
+            } else {
+                name_map.insert(funcs_b[j].name.clone(), j.to_u32())
+            }
+        }
+    }
+    for i in 0u64..na {
+        if is_real_symbol_name(funcs_a[i].name) && !name_dups.contains_str(funcs_a[i].name) {
+            let hit = (try name_map.get_str(funcs_a[i].name)).ok()
+            if hit is .Some(jv) {
+                let j = jv.to_u64()
+                if b_to_a[j] == core.NONE {
+                    a_to_b[i] = j.to_u32()
+                    b_to_a[j] = i.to_u32()
+                    let sim = structural_sim(funcs_a[i], funcs_b[j])
+                    let score = if sim < 0.85f32 { 0.85f32 + sim * 0.15f32 } else { 0.90f32 + sim * 0.10f32 }
+                    matched.push(FuncMatch {
+                        func_a: funcs_a[i].id,
+                        func_b: funcs_b[j].id,
+                        similarity: score,
+                        pass: MATCH_NAME,
+                    })
+                }
+            }
+        }
+    }
+
+    // Pass 2: exact CFG hash + prime-product instruction histogram (unique key first).
+    let cfg_map = core.U64Map.with_capacity(nb + 4u64)
+    let cfg_ambig = core.U64Map.with_capacity(nb + 4u64)
+    for j in 0u64..nb {
+        if b_to_a[j] != core.NONE || funcs_b[j].cfg_hash == 0u64 {
+            continue
+        }
+        let key = core.fx_mix64(core.fx_hash_u64(funcs_b[j].cfg_hash, funcs_b[j].prime_hist))
+        if cfg_map.contains(key) {
+            let _ = cfg_ambig.insert(key, 1u32)
+        } else {
+            let _ = cfg_map.insert(key, j.to_u32())
+        }
+    }
+    for i in 0u64..na {
+        if a_to_b[i] != core.NONE || funcs_a[i].cfg_hash == 0u64 {
+            continue
+        }
+        let key = core.fx_mix64(core.fx_hash_u64(funcs_a[i].cfg_hash, funcs_a[i].prime_hist))
+        if cfg_ambig.contains(key) {
+            continue
+        }
+        let j_u32 = cfg_map.get_or_none(key)
+        if j_u32 != core.NONE && b_to_a[j_u32.to_u64()] == core.NONE {
+            let j = j_u32.to_u64()
+            a_to_b[i] = j_u32
+            b_to_a[j] = i.to_u32()
+            let sim = structural_sim(funcs_a[i], funcs_b[j])
+            let score = if sim < 0.94f32 { 0.94f32 } else { sim }
+            matched.push(FuncMatch {
+                func_a: funcs_a[i].id,
+                func_b: funcs_b[j].id,
+                similarity: score,
+                pass: MATCH_CFG_HIST,
+            })
+        }
+    }
+
+    // Pass 3: call-graph neighborhood propagation using pkg/graph CsrDiGraph.
+    let cg_a = build_call_graph(funcs_a)
+    let cg_b = build_call_graph(funcs_b)
+    let rev_a = cg_a.reversed()
+    let rev_b = cg_b.reversed()
+    let round: u64 = 0u64
+    while round < 6u64 {
+        let best_i: u64 = 0u64
+        let best_j: u64 = 0u64
+        let best_shared: u32 = 0u32
+        let best_score: f32 = 0.0f32
+        let found = false
+        for i in 0u64..na {
+            if a_to_b[i] != core.NONE { continue }
+            for j in 0u64..nb {
+                if b_to_a[j] != core.NONE { continue }
+                let shared = count_shared_matched_neighbors(cg_a, cg_b, rev_a, rev_b, i, j, a_to_b.view_of())
+                if shared == 0u32 { continue }
+                let base_sim = structural_sim(funcs_a[i], funcs_b[j])
+                if base_sim < 0.40f32 { continue }
+                let boost = shared.to_f32() * 0.12f32
+                let score = base_sim + (if boost > 0.30f32 { 0.30f32 } else { boost })
+                if score > 0.98f32 { score = 0.98f32 }
+                if !found || shared > best_shared || (shared == best_shared && score > best_score) {
+                    found = true
+                    best_i = i
+                    best_j = j
+                    best_shared = shared
+                    best_score = score
+                }
+            }
+        }
+        if !found {
+            break
+        }
+        a_to_b[best_i] = best_j.to_u32()
+        b_to_a[best_j] = best_i.to_u32()
+        matched.push(FuncMatch {
+            func_a: funcs_a[best_i].id,
+            func_b: funcs_b[best_j].id,
+            similarity: best_score,
+            pass: MATCH_CALLGRAPH,
+        })
+        round = round + 1u64
+    }
+
+    // Pass 4: fuzzy similarity matching [0.0, 1.0] for remaining unmatched functions.
+    loop {
+        let best_i: u64 = 0u64
+        let best_j: u64 = 0u64
+        let best_score: f32 = 0.4999f32
+        let found = false
+        for i in 0u64..na {
+            if a_to_b[i] != core.NONE { continue }
+            for j in 0u64..nb {
+                if b_to_a[j] != core.NONE { continue }
+                let score = structural_sim(funcs_a[i], funcs_b[j])
+                if score > best_score {
+                    best_score = score
+                    best_i = i
+                    best_j = j
+                    found = true
+                }
+            }
+        }
+        if !found {
+            break
+        }
+        a_to_b[best_i] = best_j.to_u32()
+        b_to_a[best_j] = best_i.to_u32()
+        matched.push(FuncMatch {
+            func_a: funcs_a[best_i].id,
+            func_b: funcs_b[best_j].id,
+            similarity: best_score,
+            pass: MATCH_FUZZY,
+        })
+    }
+
+    let unmatched_a = Vec.new<u32>()
+    let unmatched_b = Vec.new<u32>()
+    for i in 0u64..na {
+        if a_to_b[i] == core.NONE {
+            unmatched_a.push(funcs_a[i].id)
+        }
+    }
+    for j in 0u64..nb {
+        if b_to_a[j] == core.NONE {
+            unmatched_b.push(funcs_b[j].id)
+        }
+    }
+
+    let denom = if na > nb { na } else { nb }
+    let overall: f32 = if denom == 0u64 {
+        1.0f32
+    } else {
+        let sum: f32 = 0.0f32
+        for m in matched {
+            sum = sum + m.similarity
+        }
+        sum / denom.to_u32().to_f32()
+    }
+
+    BinDiffReport { matched, unmatched_a, unmatched_b, overall_similarity: overall }
+}
+
+// Build FuncSummary records directly from a discover.Program.
+@overflow(wrap)
+pub fn func_summaries_from_program(prog: discover.Program) -> Vec<FuncSummary> {
+    let nf = prog.funcs.len()
+    let out = Vec.with_capacity<FuncSummary>(nf)
+    for id in 0u64..nf {
+        let f = prog.funcs[id]
+        let va = prog.image_base + f.entry.to_u64()
+        let name_bytes = prog.func_name_bytes(id)
+        let name = (try std.bytes.to_str(name_bytes)).ok() ?? ""
+        let code_sz = prog.func_code_size(id).to_u32()
+        let (bs, be) = prog.func_blocks_range(id)
+        let (cs, ce) = prog.func_calls_range(id)
+        let (ts, te) = prog.func_tables_range(id)
+        let blk_cnt = (be - bs).to_u32()
+        let call_cnt = (ce - cs).to_u32()
+
+        // Derive approximate edge count and prime-product histogram from block properties.
+        let edge_est: u32 = 0u32
+        let hist: u64 = 1u64
+        let h_wl: u64 = 0x9e37_79b9_7f4a_7c15u64
+        for bi in bs..be {
+            let b = prog.blocks[bi]
+            let sz = (b.end() - b.start).to_u64()
+            let kind = b.kind().to_u64()
+            let bucket = (kind ^ (sz >> 2u64)) & 63u64
+            hist = hist * PRIMES_64[bucket]
+            h_wl = core.fx_hash_u64(h_wl, sz)
+            h_wl = core.fx_hash_u32(h_wl, kind.to_u32())
+            edge_est = edge_est + 1u32
+        }
+        let loop_est = (te - ts).to_u32()
+        let cfg_h = compute_cfg_hash(blk_cnt, edge_est, loop_est, call_cnt, core.fx_mix64(h_wl))
+
+        let callees = Vec.new<u32>()
+        if id < prog.callee_start.len() {
+            let es = prog.callee_start[id].to_u64()
+            let ee = if id + 1u64 < prog.callee_start.len() {
+                prog.callee_start[id + 1u64].to_u64()
+            } else {
+                prog.callees.len()
+            }
+            for ei in es..ee {
+                callees.push(prog.callees[ei].function_id())
+            }
+        }
+        let callers = Vec.new<u32>()
+        if id < prog.caller_start.len() {
+            let rs = prog.caller_start[id].to_u64()
+            let re = if id + 1u64 < prog.caller_start.len() {
+                prog.caller_start[id + 1u64].to_u64()
+            } else {
+                prog.callers.len()
+            }
+            for ri in rs..re {
+                callers.push(prog.callers[ri].function_id())
+            }
+        }
+
+        out.push(FuncSummary {
+            id: id.to_u32(),
+            va,
+            name,
+            code_size: code_sz,
+            block_count: blk_cnt,
+            edge_count: edge_est,
+            loop_count: loop_est,
+            call_count: call_cnt,
+            cfg_hash: cfg_h,
+            prime_hist: hist,
+            callees,
+            callers,
+        })
+    }
+    out
+}
+
+pub fn bindiff_programs(prog_a: discover.Program, prog_b: discover.Program) -> BinDiffReport {
+    let sa = func_summaries_from_program(prog_a)
+    let sb = func_summaries_from_program(prog_b)
+    bindiff_functions(sa.view_of(), sb.view_of())
+}
+
+// ---- Side-by-Side & Unified Text Diff Wrapper over Blood pkg/diff ----
+
+priv fn split_line_bounds(data: [u8], mut starts: Vec<u64>, mut ends: Vec<u64>) {
+    starts.clear()
+    ends.clear()
+    if data.len() == 0u64 {
+        return
+    }
+    let pos: u64 = 0u64
+    let n = data.len()
+    while pos < n {
+        let eol = pos
+        while eol < n && data[eol] != 10u8 {
+            eol = eol + 1u64
+        }
+        let text_end = eol
+        if text_end > pos && data[text_end - 1u64] == 13u8 {
+            text_end = text_end - 1u64
+        }
+        starts.push(pos)
+        ends.push(text_end)
+        pos = if eol < n { eol + 1u64 } else { n }
+    }
+}
+
+pub fn diff_text_lines(a: str, b: str) -> Vec<DiffLine> {
+    let ba: [u8] = a
+    let bb: [u8] = b
+    let sa = Vec.new<u64>()
+    let ea = Vec.new<u64>()
+    let sb = Vec.new<u64>()
+    let eb = Vec.new<u64>()
+    split_line_bounds(ba, mut sa, mut ea)
+    split_line_bounds(bb, mut sb, mut eb)
+
+    let edits = diff.diff_lines(ba, bb)
+    let out = Vec.new<DiffLine>()
+    for e in edits {
+        match e.op {
+            .Equal => {
+                for k in 0u64..e.a_len {
+                    let ia = e.a_start + k
+                    let ib = e.b_start + k
+                    let txt = if ia < sa.len() {
+                        (try std.bytes.to_str(ba[sa[ia]..ea[ia]])).ok() ?? ""
+                    } else {
+                        ""
+                    }
+                    out.push(DiffLine {
+                        op: DIFF_EQUAL,
+                        line_a: (ia + 1u64).to_u32(),
+                        line_b: (ib + 1u64).to_u32(),
+                        text: txt,
+                    })
+                }
+            }
+            .Delete => {
+                for k in 0u64..e.a_len {
+                    let ia = e.a_start + k
+                    let txt = if ia < sa.len() {
+                        (try std.bytes.to_str(ba[sa[ia]..ea[ia]])).ok() ?? ""
+                    } else {
+                        ""
+                    }
+                    out.push(DiffLine {
+                        op: DIFF_DELETE,
+                        line_a: (ia + 1u64).to_u32(),
+                        line_b: core.NONE,
+                        text: txt,
+                    })
+                }
+            }
+            .Insert => {
+                for k in 0u64..e.b_len {
+                    let ib = e.b_start + k
+                    let txt = if ib < sb.len() {
+                        (try std.bytes.to_str(bb[sb[ib]..eb[ib]])).ok() ?? ""
+                    } else {
+                        ""
+                    }
+                    out.push(DiffLine {
+                        op: DIFF_INSERT,
+                        line_a: core.NONE,
+                        line_b: (ib + 1u64).to_u32(),
+                        text: txt,
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn diff_text_unified(a: str, b: str, label_a: str, label_b: str, context: u64) -> str {
+    let ba: [u8] = a
+    let bb: [u8] = b
+    let res = diff.format_unified(ba, bb, label_a, label_b, context)
+    (try res.to_str()).ok() ?? ""
+}

@@ -1,0 +1,497 @@
+namespace script
+
+// JSON-RPC 2.0 server router implementing:
+// - IDAPython-compatible methods (idc.*, ida_funcs.*, ida_xref.*, ida_hexrays.*)
+// - Flex native automation methods (flex.fear_decompile, flex.blood_check, flex.search_bytes)
+// - Opt-in MCP (Model Context Protocol: initialize, tools/list, tools/call) with safety gating
+//
+// Built directly on Blood's pkg/jsonrpc (jsonrpc.Handler + jsonrpc.Server<RpcRouter<B>>).
+
+pub const MCP_PROTOCOL_VERSION: str = "2024-11-05"
+pub const ERR_MCP_DISABLED: i32 = -32010i32
+pub const ERR_WRITE_DENIED: i32 = -32011i32
+pub const ERR_REVIEW_REQUIRED: i32 = -32012i32
+pub const ERR_BACKEND: i32 = -32020i32
+
+pub struct FuncInfo {
+    pub id: u32,
+    pub entry_va: u64,
+    pub end_va: u64,
+    pub name: str,
+    pub blocks: u32,
+}
+
+pub struct XrefEntry {
+    pub from_va: u64,
+    pub to_va: u64,
+    pub kind: str,
+}
+
+pub struct CheckResult {
+    pub ok: bool,
+    pub diagnostics: Vec<str>,
+}
+
+pub struct PendingReview {
+    pub id: u32,
+    pub tool: str,
+    pub summary: str,
+    pub args_json: str,
+}
+
+pub struct SafetyPolicy {
+    pub mcp_enabled: bool,
+    pub allow_writes: bool,
+    pub require_review_for_writes: bool,
+    pub allow_blood_check: bool,
+    pub max_read_bytes: u64,
+}
+
+pub fn SafetyPolicy.default_safe() -> SafetyPolicy {
+    SafetyPolicy {
+        mcp_enabled: false,
+        allow_writes: false,
+        require_review_for_writes: true,
+        allow_blood_check: true,
+        max_read_bytes: 65536u64,
+    }
+}
+
+pub fn SafetyPolicy.mcp_readonly() -> SafetyPolicy {
+    SafetyPolicy {
+        mcp_enabled: true,
+        allow_writes: false,
+        require_review_for_writes: true,
+        allow_blood_check: true,
+        max_read_bytes: 65536u64,
+    }
+}
+
+pub fn SafetyPolicy.mcp_readwrite_auto() -> SafetyPolicy {
+    SafetyPolicy {
+        mcp_enabled: true,
+        allow_writes: true,
+        require_review_for_writes: false,
+        allow_blood_check: true,
+        max_read_bytes: 65536u64,
+    }
+}
+
+// Bridge trait implemented by Wave 2 Session adapter (and MockRpcBackend in tests).
+pub trait RpcBackend {
+    fn get_name(b: Self, va: u64) -> Option<str>
+    fn set_name(mut b: Self, va: u64, name: str) -> bool
+    fn set_cmt(mut b: Self, va: u64, kind: u8, text: str) -> bool
+    fn get_bytes(b: Self, va: u64, len: u64) -> Option<Vec<u8>>
+    fn get_func(b: Self, va: u64) -> Option<FuncInfo>
+    fn list_funcs(b: Self, filter: str, limit: u64) -> Vec<FuncInfo>
+    fn xrefs_to(b: Self, va: u64) -> Vec<XrefEntry>
+    fn decompile_c(b: Self, va: u64) -> Option<str>
+    fn fear_decompile(b: Self, va: u64) -> Option<str>
+    fn blood_check(b: Self, source: str) -> CheckResult
+    fn search_bytes(b: Self, pattern: str, limit: u64) -> Vec<u64>
+}
+
+pub struct RpcRouter<B: RpcBackend> {
+    pub backend: B,
+    pub policy: SafetyPolicy,
+    pub pending_reviews: Vec<PendingReview>,
+    pub notifications: Vec<str>,
+    priv next_review_id: u32,
+}
+
+pub fn RpcRouter.new<B: RpcBackend>(move backend: B, policy: SafetyPolicy) -> RpcRouter<B> {
+    RpcRouter {
+        backend,
+        policy: policy.clone(),
+        pending_reviews: Vec.new<PendingReview>(),
+        notifications: Vec.new<str>(),
+        next_review_id: 1u32,
+    }
+}
+
+priv fn parse_params_obj(req: jsonrpc.RequestView) -> std.json.Value fails { jsonrpc.RpcError } {
+    if !req.has_params || req.params_raw.len() == 0u64 {
+        fail jsonrpc.RpcError.invalid_params("expected JSON object params")
+    }
+    let val = std.json.Value.parse_bytes(req.params_raw) catch {
+        _ => fail jsonrpc.RpcError.invalid_params("malformed params JSON")
+    }
+    if !val.is_object() {
+        fail jsonrpc.RpcError.invalid_params("params must be an object")
+    }
+    val
+}
+
+priv fn parse_u64_field(obj: std.json.Value, key: str) -> u64 fails { jsonrpc.RpcError } {
+    let fv = obj.get_view(key)
+    match fv {
+        .Some(v) => {
+            if v.as_u64() is .Some(n) {
+                return n
+            }
+            if v.as_str_view() is .Some(sv) {
+                let b: [u8] = sv
+                if b.len() > 2u64 && b[0] == 48u8 && (b[1] == 120u8 || b[1] == 88u8) {
+                    let acc: u64 = 0u64
+                    for i in 2u64..b.len() {
+                        let ch = b[i]
+                        let d: u64 = if ch >= 48u8 && ch <= 57u8 { (ch - 48u8).to_u64() }
+                            else if ch >= 97u8 && ch <= 102u8 { (ch - 97u8 + 10u8).to_u64() }
+                            else if ch >= 65u8 && ch <= 70u8 { (ch - 65u8 + 10u8).to_u64() }
+                            else { fail jsonrpc.RpcError.invalid_params("invalid hex address") }
+                        acc = (acc << 4u64) | d
+                    }
+                    return acc
+                }
+            }
+            fail jsonrpc.RpcError.invalid_params("expected unsigned integer field")
+        }
+        .None => fail jsonrpc.RpcError.invalid_params("missing required integer field")
+    }
+}
+
+priv fn opt_u64_field(obj: std.json.Value, key: str, default_val: u64) -> u64 {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            return n
+        }
+    }
+    default_val
+}
+
+priv fn req_str_field(obj: std.json.Value, key: str) -> str fails { jsonrpc.RpcError } {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return s
+        }
+    }
+    fail jsonrpc.RpcError.invalid_params("missing required string field")
+}
+
+priv fn opt_str_field(obj: std.json.Value, key: str) -> str {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return s
+        }
+    }
+    ""
+}
+
+priv fn write_hex_bytes(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    for x in bytes {
+        core.push_hex_byte(mut out, x)
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn write_func_obj(mut w: std.json.Writer, f: FuncInfo) {
+    w.begin_object()
+    w.field_u64("id", f.id.to_u64())
+    w.field_u64("entry_va", f.entry_va)
+    w.field_u64("end_va", f.end_va)
+    w.field_str("name", f.name)
+    w.field_u64("blocks", f.blocks.to_u64())
+    w.end_object()
+}
+
+priv fn check_write_gate_writer<B: RpcBackend>(
+    mut r: RpcRouter<B>,
+    via_mcp: bool,
+    method: str,
+    summary: str,
+    args_json: str,
+    mut w: std.json.Writer,
+) -> bool fails { jsonrpc.RpcError } {
+    if !via_mcp {
+        return true
+    }
+    if !r.policy.allow_writes {
+        fail jsonrpc.RpcError.new(ERR_WRITE_DENIED, "MCP write denied by safety policy (read-only mode)")
+    }
+    if r.policy.require_review_for_writes {
+        let rid = r.next_review_id
+        r.next_review_id = r.next_review_id + 1u32
+        r.pending_reviews.push(PendingReview {
+            id: rid,
+            tool: method.clone(),
+            summary: summary.clone(),
+            args_json: args_json.clone(),
+        })
+        w.begin_object()
+        w.field_bool("queued_for_review", true)
+        w.field_u64("review_id", rid.to_u64())
+        w.field_str("tool", method)
+        w.field_str("summary", summary)
+        w.end_object()
+        return false
+    }
+    true
+}
+
+priv fn dispatch_tool_writer<B: RpcBackend>(
+    mut r: RpcRouter<B>,
+    method: str,
+    params: std.json.Value,
+    args_raw: str,
+    via_mcp: bool,
+    mut w: std.json.Writer,
+) fails { jsonrpc.RpcError } {
+    if method == "idc.get_name" {
+        let va = parse_u64_field(params, "va")?
+        match r.backend.get_name(va) {
+            .Some(name) => w.str(name)
+            .None => w.null()
+        }
+        return
+    }
+    if method == "idc.set_name" {
+        let va = parse_u64_field(params, "va")?
+        let name = req_str_field(params, "name")?
+        if !check_write_gate_writer(mut r, via_mcp, method, "rename symbol", args_raw, mut w)? {
+            return
+        }
+        let ok = r.backend.set_name(va, name)
+        w.bool(ok)
+        return
+    }
+    if method == "idc.set_cmt" {
+        let va = parse_u64_field(params, "va")?
+        let text = req_str_field(params, "text")?
+        let kind = opt_u64_field(params, "kind", 0u64).to_u8()
+        if !check_write_gate_writer(mut r, via_mcp, method, "set comment", args_raw, mut w)? {
+            return
+        }
+        let ok = r.backend.set_cmt(va, kind, text)
+        w.bool(ok)
+        return
+    }
+    if method == "idc.get_bytes" {
+        let va = parse_u64_field(params, "va")?
+        let req_len = parse_u64_field(params, "len")?
+        let len = if req_len > r.policy.max_read_bytes { r.policy.max_read_bytes } else { req_len }
+        match r.backend.get_bytes(va, len) {
+            .Some(bytes) => w.str(write_hex_bytes(bytes.view_of()))
+            .None => w.null()
+        }
+        return
+    }
+    if method == "ida_funcs.get_func" {
+        let va = parse_u64_field(params, "va")?
+        match r.backend.get_func(va) {
+            .Some(f) => write_func_obj(mut w, f)
+            .None => w.null()
+        }
+        return
+    }
+    if method == "ida_funcs.list_funcs" {
+        let filter = opt_str_field(params, "filter")
+        let limit = opt_u64_field(params, "limit", 256u64)
+        let funcs = r.backend.list_funcs(filter, limit)
+        w.begin_array()
+        for f in funcs {
+            write_func_obj(mut w, f)
+        }
+        w.end_array()
+        return
+    }
+    if method == "ida_xref.xrefs_to" {
+        let va = parse_u64_field(params, "va")?
+        let xs = r.backend.xrefs_to(va)
+        w.begin_array()
+        for x in xs {
+            w.begin_object()
+            w.field_u64("from_va", x.from_va)
+            w.field_u64("to_va", x.to_va)
+            w.field_str("kind", x.kind)
+            w.end_object()
+        }
+        w.end_array()
+        return
+    }
+    if method == "ida_hexrays.decompile" {
+        let va = parse_u64_field(params, "va")?
+        match r.backend.decompile_c(va) {
+            .Some(code) => w.str(code)
+            .None => w.null()
+        }
+        return
+    }
+    if method == "flex.fear_decompile" {
+        let va = parse_u64_field(params, "va")?
+        match r.backend.fear_decompile(va) {
+            .Some(code) => w.str(code)
+            .None => w.null()
+        }
+        return
+    }
+    if method == "flex.blood_check" {
+        if !r.policy.allow_blood_check {
+            fail jsonrpc.RpcError.new(ERR_WRITE_DENIED, "flex.blood_check disabled by safety policy")
+        }
+        let source = req_str_field(params, "source")?
+        let res = r.backend.blood_check(source)
+        w.begin_object()
+        w.field_bool("ok", res.ok)
+        w.key("diagnostics")
+        w.begin_array()
+        for d in res.diagnostics {
+            w.str(d)
+        }
+        w.end_array()
+        w.end_object()
+        return
+    }
+    if method == "flex.search_bytes" {
+        let pattern = req_str_field(params, "pattern")?
+        let limit = opt_u64_field(params, "limit", 128u64)
+        let hits = r.backend.search_bytes(pattern, limit)
+        w.begin_array()
+        for va in hits {
+            w.u64(va)
+        }
+        w.end_array()
+        return
+    }
+    fail jsonrpc.RpcError.method_not_found_name(method)
+}
+
+priv fn write_tool_entry(mut w: std.json.Writer, name: str, desc: str, mutating: bool) {
+    w.begin_object()
+    w.field_str("name", name)
+    w.field_str("description", desc)
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.end_object()
+    w.field_bool("readOnly", !mutating)
+    w.end_object()
+}
+
+priv fn handle_mcp_initialize(mut out: jsonrpc.ResultWriter) {
+    out.with_json_writer({ mut w =>
+        w.begin_object()
+        w.field_str("protocolVersion", MCP_PROTOCOL_VERSION)
+        w.key("capabilities")
+        w.begin_object()
+        w.key("tools")
+        w.begin_object()
+        w.end_object()
+        w.end_object()
+        w.key("serverInfo")
+        w.begin_object()
+        w.field_str("name", "flex")
+        w.field_str("version", "0.1.0")
+        w.end_object()
+        w.end_object()
+    })
+}
+
+priv fn handle_mcp_tools_list(policy: SafetyPolicy, mut out: jsonrpc.ResultWriter) {
+    out.with_json_writer({ mut w =>
+        w.begin_object()
+        w.key("tools")
+        w.begin_array()
+        write_tool_entry(mut w, "idc.get_name", "Get symbol name at VA", false)
+        write_tool_entry(mut w, "idc.get_bytes", "Read hex bytes at VA", false)
+        write_tool_entry(mut w, "ida_funcs.get_func", "Get function metadata at VA", false)
+        write_tool_entry(mut w, "ida_funcs.list_funcs", "List analyzed functions", false)
+        write_tool_entry(mut w, "ida_xref.xrefs_to", "List cross-references to VA", false)
+        write_tool_entry(mut w, "ida_hexrays.decompile", "Decompile function to C", false)
+        write_tool_entry(mut w, "flex.fear_decompile", "Decompile function to Fear Blood", false)
+        write_tool_entry(mut w, "flex.search_bytes", "Search masked byte pattern", false)
+        if policy.allow_blood_check {
+            write_tool_entry(mut w, "flex.blood_check", "Check Fear Blood snippet with compiler", false)
+        }
+        if policy.allow_writes {
+            write_tool_entry(mut w, "idc.set_name", "Rename symbol at VA (review-gated if configured)", true)
+            write_tool_entry(mut w, "idc.set_cmt", "Set comment at VA (review-gated if configured)", true)
+        }
+        w.end_array()
+        w.end_object()
+    })
+}
+
+impl<B: RpcBackend> jsonrpc.Handler for RpcRouter<B> {
+    fn call(mut h: Self, req: jsonrpc.RequestView, mut out: jsonrpc.ResultWriter) fails { jsonrpc.RpcError } {
+        let method = req.method_str() catch { _ => fail jsonrpc.RpcError.invalid_request() }
+
+        // MCP protocol endpoints (opt-in gated).
+        if method == "initialize" {
+            if !h.policy.mcp_enabled {
+                fail jsonrpc.RpcError.new(ERR_MCP_DISABLED, "MCP server is disabled (opt-in required)")
+            }
+            handle_mcp_initialize(mut out)
+            return
+        }
+        if method == "tools/list" {
+            if !h.policy.mcp_enabled {
+                fail jsonrpc.RpcError.new(ERR_MCP_DISABLED, "MCP server is disabled (opt-in required)")
+            }
+            handle_mcp_tools_list(h.policy, mut out)
+            return
+        }
+        if method == "tools/call" {
+            if !h.policy.mcp_enabled {
+                fail jsonrpc.RpcError.new(ERR_MCP_DISABLED, "MCP server is disabled (opt-in required)")
+            }
+            let p = parse_params_obj(req)?
+            let tname = req_str_field(p, "name")?
+            let args_raw = match p.get_view("arguments") {
+                .Some(av) => av.encode()
+                .None => "{}"
+            }
+            let args_val = std.json.Value.parse(args_raw) catch {
+                _ => fail jsonrpc.RpcError.invalid_params("args")
+            }
+            // Route through tool dispatcher and wrap JSON text inside MCP content envelope.
+            let inner = std.json.Writer.with_capacity(256u64)
+            dispatch_tool_writer(mut h, tname, args_val, args_raw, true, mut inner)?
+            let text_payload = inner.finish()
+            out.with_json_writer({ mut w =>
+                w.begin_object()
+                w.key("content")
+                w.begin_array()
+                w.begin_object()
+                w.field_str("type", "text")
+                w.field_str("text", text_payload)
+                w.end_object()
+                w.end_array()
+                w.field_bool("isError", false)
+                w.end_object()
+            })
+            return
+        }
+
+        // Standard IDAPython-compat & flex.* direct JSON-RPC 2.0 calls.
+        let params = if req.has_params {
+            parse_params_obj(req)?
+        } else {
+            std.json.Value.parse("{}") catch { _ => fail jsonrpc.RpcError.invalid_params("params") }
+        }
+        let raw_s = (try std.bytes.to_str(req.params_raw)).ok() ?? "{}"
+        let inner = std.json.Writer.with_capacity(256u64)
+        dispatch_tool_writer(mut h, method, params, raw_s, false, mut inner)?
+        let res_json = inner.finish()
+        let ok = try {
+            out.raw(res_json)?
+            true
+        } catch {
+            _ => false
+        }
+        if !ok {
+            fail jsonrpc.RpcError.internal_error("failed to emit tool JSON")
+        }
+    }
+
+    fn notify(mut h: Self, req: jsonrpc.RequestView) {
+        let m = (try req.method_str()).ok() ?? ""
+        h.notifications.push(m)
+    }
+}
+
+pub fn make_rpc_server<B: RpcBackend>(move backend: B, policy: SafetyPolicy) -> jsonrpc.Server<RpcRouter<B>> {
+    let router = RpcRouter.new<B>(move backend, policy)
+    jsonrpc.Server.new<RpcRouter<B>>(move router)
+}

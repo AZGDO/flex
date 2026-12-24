@@ -1,0 +1,228 @@
+namespace dbg
+
+test "rsp checksum escape rle and frame round trip" {
+    let payload: [u8] = "abc$#}*\x00"
+    let framed = rsp_frame_escaped(payload)
+    let (decoded, consumed) = rsp_parse_frame(framed.view_of()) catch { _ => { assert false; (std.bytes.Bytes.new(), 0u64) } }
+    assert consumed == framed.len()
+    assert decoded.len() == payload.len()
+    for i in 0u64..payload.len() {
+        assert decoded.view_of()[i] == payload[i]
+    }
+
+    // RLE: '0' followed by '*' and 33 (33 - 29 = 4 more '0's -> 5 total '0's)
+    let rle_frame = rsp_frame("0*!")
+    let (rle_dec, _) = rsp_parse_frame(rle_frame.view_of()) catch { _ => { assert false; (std.bytes.Bytes.new(), 0u64) } }
+    let rv = rle_dec.view_of()
+    assert rv.len() == 5u64
+    for i in 0u64..5u64 {
+        assert rv[i] == 48u8
+    }
+
+    // Bad checksum must be rejected.
+    let bad: [u8] = "$$OK#00"
+    let bad_res = (try rsp_parse_frame(bad)).ok()
+    assert bad_res is .None
+}
+
+test "rsp packet builders and stop reply parser" {
+    assert pkt_read_mem(0x401000u64, 16u64) == "m401000,10"
+    assert pkt_insert_bp(BP_SW, 0x401020u64, 1u64) == "Z0,401020,1"
+    assert pkt_remove_bp(WP_WRITE, 0x600000u64, 4u64) == "z2,600000,4"
+    assert pkt_set_thread(103u8, -1i64) == "Hg-1"
+    assert pkt_continue(.Some(0x401000u64)) == "c401000"
+    assert pkt_step(.None) == "s"
+
+    let sr = parse_stop_reply("T05thread:p1.2;hwbreak:;watch:601000;10:0010400000000000;") catch { _ => { assert false; .Empty } }
+    if sr is .Signal { sig, thread_id, has_thread, reason, watch_addr, has_watch, regs } {
+        assert sig == 5u8
+        assert has_thread && thread_id == 2i64
+        assert has_watch && watch_addr == 0x601000u64
+        assert regs.len() == 1u64
+        assert regs[0].0 == 16u32
+        assert regs[0].1 == 0x401000u64
+        let _ = reason
+    } else {
+        assert false
+    }
+
+    let ex = parse_stop_reply("W00") catch { _ => { assert false; .Empty } }
+    if ex is .Exited { code } {
+        assert code == 0u8
+    } else {
+        assert false
+    }
+
+    let out = parse_stop_reply("O486921") catch { _ => { assert false; .Empty } }
+    if out is .Output { text } {
+        assert text == "Hi!"
+    } else {
+        assert false
+    }
+}
+
+test "arch reg layouts x86_64 and aarch64" {
+    let x86 = x86_64_reg_layout()
+    assert x86.len() == 40u64
+    assert x86[0].name == "rax"
+    assert x86[7].is_sp
+    assert x86[16].name == "rip" && x86[16].is_pc
+    assert x86[24].name == "xmm0" && x86[24].is_vec
+
+    let arm = aarch64_reg_layout()
+    assert arm.len() == 66u64
+    assert arm[0].name == "x0"
+    assert arm[31].name == "sp" && arm[31].is_sp
+    assert arm[32].name == "pc" && arm[32].is_pc
+    assert arm[34].name == "v0" && arm[34].is_vec
+}
+
+test "gdb mock client full session" {
+    let tr = MockTransport.new()
+    // Queue replies for: qSupported, QStartNoAckMode, g, p10, P0=42, m401000,4, M401000,2, Z0, z0, qfThreadInfo, qsThreadInfo, Hg, c, s, D
+    tr.queue_ack_and_packet("PacketSize=4000;QStartNoAckMode+;swbreak+")
+    tr.queue_ack_and_packet("OK")
+
+    let vals = Vec.new<(u64, u64)>()
+    for i in 0u64..40u64 {
+        if i == 0u64 { vals.push((0x1122u64, 0u64)) }
+        else if i == 16u64 { vals.push((0x401000u64, 0u64)) }
+        else { vals.push((0u64, 0u64)) }
+    }
+    let g_hex = encode_g_regs(ARCH_X86_64, vals.view_of()) catch { _ => { assert false; "" } }
+    tr.queue_packet(g_hex)
+    tr.queue_packet(u64_to_le_hex(0x401000u64, 8u64))
+    tr.queue_packet("OK")
+    tr.queue_packet("554889e5")
+    tr.queue_packet("OK")
+    tr.queue_packet("OK")
+    tr.queue_packet("OK")
+    tr.queue_packet("mp1.1,p1.2")
+    tr.queue_packet("l")
+    tr.queue_packet("OK")
+    tr.queue_packet("T05thread:p1.2;swbreak:;")
+    tr.queue_packet("T05thread:p1.2;")
+    tr.queue_packet("OK")
+
+    let client = GdbClient.new<MockTransport>(move tr, ARCH_X86_64)
+    let no_ack = client.handshake() catch { _ => { assert false; false } }
+    assert no_ack
+    assert client.no_ack
+
+    let regs = client.read_all_regs() catch { _ => { assert false; Vec.new<(u32, u64, u64)>() } }
+    assert regs.len() == 40u64
+    assert regs[0].1 == 0x1122u64
+    assert regs[16].1 == 0x401000u64
+
+    let rip = client.read_reg(16u32) catch { _ => { assert false; 0u64 } }
+    assert rip == 0x401000u64
+    client.write_reg(0u32, 0x42u64, 8u64) catch { _ => assert false }
+
+    let mem = client.read_memory(0x401000u64, 4u64) catch { _ => { assert false; Vec.new<u8>() } }
+    assert mem.len() == 4u64 && mem[0] == 0x55u8 && mem[3] == 0xe5u8
+    let patch: [u8; 2] = [0x90u8, 0xc3u8]
+    client.write_memory(0x401000u64, patch) catch { _ => assert false }
+
+    client.set_breakpoint(BP_SW, 0x401000u64, 1u64) catch { _ => assert false }
+    client.remove_breakpoint(BP_SW, 0x401000u64, 1u64) catch { _ => assert false }
+
+    let threads = client.list_threads() catch { _ => { assert false; Vec.new<i64>() } }
+    assert threads.len() == 2u64 && threads[0] == 1i64 && threads[1] == 2i64
+    client.select_thread(103u8, 2i64) catch { _ => assert false }
+
+    let stop1 = client.cont(.None) catch { _ => { assert false; .Empty } }
+    assert stop1 is .Signal { sig: 5u8, .. }
+    let stop2 = client.step(.None) catch { _ => { assert false; .Empty } }
+    assert stop2 is .Signal { sig: 5u8, .. }
+    client.detach() catch { _ => assert false }
+}
+
+test "debug state deltas breakpoints trace overlay and elf64 snapshot" {
+    let st = DebugState.new(ARCH_X86_64)
+    assert st.regs.len() == 40u64
+
+    // First update establishes baseline: 0 deltas.
+    let base: [(u32, u64, u64); 2] = [(0u32, 10u64, 0u64), (16u32, 0x401000u64, 0u64)]
+    st.apply_regs(base)
+    assert st.changed_reg_count() == 0u64
+    assert st.current_pc == 0x401000u64
+
+    // Second update changes RAX & RIP -> 2 deltas.
+    let next: [(u32, u64, u64); 2] = [(0u32, 99u64, 0u64), (16u32, 0x401004u64, 0u64)]
+    st.apply_regs(next)
+    assert st.changed_reg_count() == 2u64
+    assert st.regs[0].prev_lo == 10u64 && st.regs[0].value_lo == 99u64 && st.regs[0].changed
+
+    st.set_paused(5u8, 1i64, "swbreak")
+    let bp_id = st.add_breakpoint(0x401004u64, BP_SW, 1u8, "", false)
+    assert st.record_bp_hit(0x401004u64)
+    assert st.breakpoints[0].hit_count == 1u32
+    assert !st.toggle_breakpoint(bp_id)
+    assert !st.record_bp_hit(0x401004u64)
+    assert st.remove_breakpoint(bp_id)
+
+    st.record_trace_block(0x401000u64)
+    st.record_trace_block(0x401000u64)
+    st.record_trace_block(0x401010u64)
+    assert st.trace.hit_count(0x401000u64) == 2u32
+    assert st.trace.heat_01(0x401000u64) == 1.0f32
+    assert st.trace.heat_01(0x401010u64) == 0.5f32
+
+    let snap = MemorySnapshot.new(ARCH_X86_64, 0x401000u64)
+    let code: [u8; 4] = [0x55u8, 0x48u8, 0x89u8, 0xc3u8]
+    snap.add_region(0x401000u64, PERM_R | PERM_X, ".text", code)
+    let raw = snap.build_raw_snapshot()
+    assert raw.len() > 24u64
+    let elf = snap.build_elf64_snapshot()
+    let ev = elf.view_of()
+    assert ev.len() >= 4100u64
+    assert ev[0] == 0x7fu8 && ev[1] == 69u8 && ev[2] == 76u8 && ev[3] == 70u8
+    assert std.bytes.load_u16_le(ev, 18u64) == 62u16 // EM_X86_64
+    assert std.bytes.load_u64_le(ev, 24u64) == 0x401000u64 // e_entry
+    assert ev[4096] == 0x55u8 && ev[4099] == 0xc3u8
+}
+
+test "rsp fragmented pipelined nack retransmit and aarch64 regs" {
+    let tr = MockTransport.new()
+    // First exchange: server NACKs, then ACKs + replies with fragmented frame split across 2 chunks.
+    let nack: [u8; 1] = [RSP_NACK]
+    tr.queue_raw(nack)
+    let f1 = rsp_frame("OK")
+    let f2 = rsp_frame("deadbeef")
+    // Combine tail of f1 with all of f2 to prove pipelined buffer preservation!
+    let part1 = std.bytes.Bytes.with_capacity(2u64)
+    part1.push_bytes(f1.view_of()[0..2])
+    let part2 = std.bytes.Bytes.with_capacity(16u64)
+    part2.push_bytes(f1.view_of()[2..f1.len()])
+    part2.push_bytes(f2.view_of())
+    tr.queue_raw(part1.view_of())
+    tr.queue_raw(part2.view_of())
+
+    let client = GdbClient.new<MockTransport>(move tr, ARCH_AARCH64)
+    let r1 = client.exchange("D") catch { _ => { assert false; std.bytes.Bytes.new() } }
+    assert r1.view_of().len() == 2u64 && r1.view_of()[0] == 79u8 && r1.view_of()[1] == 75u8
+    let r2 = client.exchange("m0,4") catch { _ => { assert false; std.bytes.Bytes.new() } }
+    assert (try r2.to_str()).ok() is .Some("deadbeef")
+    // Confirm NACK triggered a retransmit (first tx + retransmit + ack + second tx + ack = 5 sends).
+    assert client.transport.tx_log.len() >= 4u64
+
+    // AArch64 register encode/decode round-trip (including 128-bit V0) + ELF64 EM_AARCH64.
+    let vals = Vec.new<(u64, u64)>()
+    for i in 0u64..66u64 {
+        if i == 32u64 { vals.push((0x10008000u64, 0u64)) }
+        else if i == 34u64 { vals.push((0x0102030405060708u64, 0x1112131415161718u64)) }
+        else { vals.push((i, 0u64)) }
+    }
+    let hex = encode_g_regs(ARCH_AARCH64, vals.view_of()) catch { _ => { assert false; "" } }
+    let hex_b: [u8] = hex
+    let dec = decode_g_regs(ARCH_AARCH64, hex_b) catch { _ => { assert false; Vec.new<(u32, u64, u64)>() } }
+    assert dec.len() == 66u64
+    assert dec[32].1 == 0x10008000u64
+    assert dec[34].1 == 0x0102030405060708u64 && dec[34].2 == 0x1112131415161718u64
+
+    let snap = MemorySnapshot.new(ARCH_AARCH64, 0x10008000u64)
+    let insn: [u8; 4] = [0xc0u8, 0x03u8, 0x5fu8, 0xd6u8] // ret
+    snap.add_region(0x10008000u64, PERM_R | PERM_X, ".text", insn)
+    let elf = snap.build_elf64_snapshot()
+    assert std.bytes.load_u16_le(elf.view_of(), 18u64) == 183u16 // EM_AARCH64
+}

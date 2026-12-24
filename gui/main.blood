@@ -1,5 +1,200 @@
 namespace gui
 
-pub fn main() -> u8 {
+// flex-gui CLI entrypoint supporting both real interactive multi-window desktop launch
+// and headless macOS Metal Retina 2x screenshot matrix capture:
+//   flex-gui [BINARY] [--flx FILE] [--light] [--reduced-motion] [--no-startup]
+//            [--headless --snap OUT.png --scene SCENE --size WxH]
+
+struct CliOpts {
+    binary_path: str,
+    flx_path: str,
+    dark: bool,
+    reduced_motion: bool,
+    no_startup: bool,
+    headless: bool,
+    snap_path: str,
+    scene: str,
+    width: f32,
+    height: f32,
+}
+
+priv fn parse_size(raw: str) -> (f32, f32) {
+    let sep: u64 = std.u64.MAX
+    for i in 0u64..raw.len() {
+        if raw.byte(i) == 'x' || raw.byte(i) == 'X' {
+            sep = i
+            break
+        }
+    }
+    if sep == std.u64.MAX || sep == 0u64 || sep + 1u64 >= raw.len() {
+        return (1440.0, 900.0)
+    }
+    let w_acc: u64 = 0u64
+    let h_acc: u64 = 0u64
+    for i in 0u64..sep {
+        let b = raw.byte(i)
+        if b >= '0' && b <= '9' { w_acc = w_acc * 10u64 + (b - '0').to_u64() }
+    }
+    for i in (sep + 1u64)..raw.len() {
+        let b = raw.byte(i)
+        if b >= '0' && b <= '9' { h_acc = h_acc * 10u64 + (b - '0').to_u64() }
+    }
+    let wf = if w_acc < 320u64 { 1440.0 } else { w_acc.to_f32() }
+    let hf = if h_acc < 240u64 { 900.0 } else { h_acc.to_f32() }
+    (wf, hf)
+}
+
+priv fn parse_cli(argv: [str]) -> CliOpts {
+    let opts = CliOpts {
+        binary_path: "",
+        flx_path: "",
+        dark: true,
+        reduced_motion: false,
+        no_startup: false,
+        headless: false,
+        snap_path: "",
+        scene: "linear_c",
+        width: 1440.0,
+        height: 900.0,
+    }
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "--light" { opts.dark = false }
+        else if a == "--reduced-motion" { opts.reduced_motion = true }
+        else if a == "--no-startup" { opts.no_startup = true }
+        else if a == "--headless" { opts.headless = true }
+        else if a == "--flx" && i + 1u64 < argv.len() { i += 1u64; opts.flx_path = argv[i].clone() }
+        else if a == "--snap" && i + 1u64 < argv.len() { i += 1u64; opts.snap_path = argv[i].clone() }
+        else if a == "--scene" && i + 1u64 < argv.len() { i += 1u64; opts.scene = argv[i].clone() }
+        else if a == "--size" && i + 1u64 < argv.len() {
+            i += 1u64
+            let (w, h) = parse_size(argv[i])
+            opts.width = w
+            opts.height = h
+        } else if a.len() > 0u64 && a.byte(0u64) != '-' && opts.binary_path.is_empty() {
+            opts.binary_path = a.clone()
+        }
+        i += 1u64
+    }
+    opts
+}
+
+priv fn run_headless_snap(opts: CliOpts) -> u8 needs { ui.WindowHost, std.sys.Fs, std.tasks.Tasks } {
+    if opts.snap_path.is_empty() {
+        return 2u8
+    }
+    if ui.host_capabilities().is_empty() {
+        return 2u8
+    }
+    let state = AppState.new(opts.dark, opts.reduced_motion, opts.no_startup, opts.width, opts.height)
+    let now_ns: u64 = 1_000_000_000u64
+    if !opts.binary_path.is_empty() {
+        let sess = try {
+            session.Session.open_file(opts.binary_path)?
+        } catch {
+            _ => {
+                prepare_scene_state(mut state, "error", now_ns)
+                state.wb.error_msg = "Failed to open binary: ${opts.binary_path}"
+                return snap_state(mut state, opts)
+            }
+        }
+        defer sess.close()
+        state.wb.sync_from_session(sess)
+        if state.wb.funcs.len() > 0u64 {
+            state.wb.pending_ops.push(workbench.SessionOp.DecompileFunc { func_id: state.wb.funcs[0u64].id })
+        }
+        state.motion.skip_startup()
+        state.no_startup = true
+    } else {
+        prepare_scene_state(mut state, opts.scene, now_ns)
+    }
+    snap_state(mut state, opts)
+}
+
+priv fn snap_state(mut state: AppState, opts: CliOpts) -> u8 needs { ui.WindowHost } {
+    let theme = if opts.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    let sh = ui.Window.open(opts.width, opts.height, "flex-headless", theme, ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x })
+    defer sh.close()
+    if !sh.is_open() { return 2u8 }
+    state.sync_gpu_textures(mut sh)
+    let scene = ui.Scene.open<Msg>(512u64, opts.width, opts.height)
+    let _ = scene.step_host_with(state, mut sh, draw_main_scene)
+    let _ = sh.flush_sync(scene.slab.v.decl.bytes.view_of(), ui.engine.FrameKind.Paint, false)
+    if sh.screenshot(opts.snap_path) { 0u8 } else { 1u8 }
+}
+
+priv fn handle_desktop_dialogs(mut state: AppState, mut sess: session.Session) needs { ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
+    if state.wb.pending_open_dialog {
+        state.wb.pending_open_dialog = false
+        let chosen = try { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Open Binary or .flx") })? } catch { _ => .None }
+        if chosen is .Some(paths) && !paths.is_empty() {
+            state.wb.pending_ops.push(workbench.SessionOp.OpenBinary { path: paths[0u64].clone() })
+        }
+    }
+    if state.wb.pending_save_dialog {
+        state.wb.pending_save_dialog = false
+        let chosen = try { ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Save .flx Database"), default_name: .Some("project.flx") })? } catch { _ => .None }
+        if chosen is .Some(path) {
+            state.wb.pending_ops.push(workbench.SessionOp.SaveFlx { path })
+        }
+    }
+    let _ = sess
+}
+
+priv fn run_main() -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let argv = std.os.args()
+    let opts = parse_cli(argv.view_of())
+    if opts.headless {
+        return run_headless_snap(opts)
+    }
+
+    let state = AppState.new(opts.dark, opts.reduced_motion, opts.no_startup, opts.width, opts.height)
+    let sess = session.Session.new()
+    defer sess.close()
+
+    if !opts.binary_path.is_empty() {
+        let opened = try { session.Session.open_file(opts.binary_path)? } catch {
+            _ => {
+                state.wb.error_msg = "Failed to open ${opts.binary_path}"
+                session.Session.new()
+            }
+        }
+        let old = move sess
+        old.close()
+        sess = move opened
+        if !opts.flx_path.is_empty() {
+            let _ = try { sess.load_flx(opts.flx_path)? } catch { _ => () }
+        }
+        state.wb.sync_from_session(sess)
+        if state.wb.funcs.len() > 0u64 {
+            state.wb.select_func(state.wb.funcs[0u64].id, 0u64)
+            state.wb.flush_session_ops(mut sess)
+        }
+        state.mount_fear_editor()
+    }
+    state.refresh_textures(state.vp_w.to_u64())
+
+    let runner = ui.app.Runner.open<workbench.WinId, Msg>()
+    defer runner.close()
+    runner.set_quit_policy(.LastWindowClosed)
+
+    while runner.next(mut state, shell_decl, draw_window, update_state) {
+        let now_ns = runner.now_ns()
+        state.last_now_ns = now_ns
+        if state.motion.is_active() || state.cfg_cam.is_animating() {
+            state.motion.tick(now_ns, state.analyzing, state.wb.progress.progress_01, 2u8, state.wb.progress.total_funcs, state.wb.progress.insns_per_sec)
+            state.cfg_cam.step(0.016, state.reduced_motion)
+        }
+        state.wb.prune_toasts(now_ns)
+        handle_desktop_dialogs(mut state, mut sess)
+        state.wb.flush_session_ops(mut sess)
+    }
     0u8
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        run_main()
+    }
 }

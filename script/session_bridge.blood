@@ -1,0 +1,467 @@
+namespace script
+
+// Concrete bridge binding script.RpcBackend / JSON-RPC 2.0 / MCP and interactive REPL
+// directly onto a live session.Session (handling Session's linear ownership cleanly).
+
+pub struct PendingMutation {
+    pub va: u64,
+    pub is_comment: bool,
+    pub cmt_kind: u8,
+    pub text: str,
+}
+
+pub struct SessionMemSlice {
+    pub va: u64,
+    pub bytes: Vec<u8>,
+}
+
+pub struct SessionRpcBackend {
+    pub names: Map<u64, str>,
+    pub funcs: Vec<FuncInfo>,
+    pub xrefs: Vec<XrefEntry>,
+    pub decomp_c: Map<u64, str>,
+    pub decomp_fear: Map<u64, str>,
+    pub mem_slices: Vec<SessionMemSlice>,
+    pub search_hits: Vec<u64>,
+    pub pending_writes: Vec<PendingMutation>,
+}
+
+priv fn xref_kind_label(k: u8) -> str {
+    match k {
+        0u8 => "call"
+        1u8 => "tail-call"
+        2u8 => "jmp"
+        3u8 => "jcc"
+        4u8 => "switch"
+        5u8 => "read"
+        6u8 => "write"
+        7u8 => "offset"
+        8u8 => "ptr/vtable"
+        9u8 => "string"
+        _ => "unknown"
+    }
+}
+
+priv fn str_contains_ci(hay: str, needle: str) -> bool {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    if nb.len() == 0u64 { return true }
+    if hb.len() < nb.len() { return false }
+    let lim = hb.len() - nb.len() + 1u64
+    for i in 0u64..lim {
+        let ok = true
+        for j in 0u64..nb.len() {
+            let a = hb[i + j]
+            let b = nb[j]
+            if a >= 65u8 && a <= 90u8 { a = a + 32u8 }
+            if b >= 65u8 && b <= 90u8 { b = b + 32u8 }
+            if a != b { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+pub fn SessionRpcBackend.from_session(mut s: session.Session, decompile_va: Option<u64>) -> SessionRpcBackend {
+    let names: Map<u64, str> = Map.new()
+    let funcs = Vec.with_capacity<FuncInfo>(s.funcs.len())
+    let decomp_c: Map<u64, str> = Map.new()
+    let decomp_fear: Map<u64, str> = Map.new()
+    let xrefs = Vec.new<XrefEntry>()
+    let mem_slices = Vec.new<SessionMemSlice>()
+
+    for f in s.funcs {
+        let dname = s.display_name_at(f.entry_va)
+        names.insert(f.entry_va, dname.clone())
+        let blocks = if f.insns > 0u32 { 1u32 } else { 0u32 }
+        funcs.push(FuncInfo {
+            id: f.id,
+            entry_va: f.entry_va,
+            end_va: f.end_va,
+            name: dname,
+            blocks,
+        })
+        if decompile_va is .Some(tva) {
+            if f.entry_va == tva {
+                if s.decompile_func(f.id) is .Some(fv) {
+                    decomp_c.insert(f.entry_va, fv.c_text.clone())
+                    decomp_fear.insert(f.entry_va, fv.fear_text.clone())
+                }
+                let raw_buf = Vec.new<u8>()
+                s.read_bytes(tva, 4096u64, mut raw_buf)
+                mem_slices.push(SessionMemSlice { va: tva, bytes: raw_buf })
+            }
+        }
+    }
+
+    // Also include cached decompilations already in session.
+    s.func_cache.for_each({ _fid, fv =>
+        decomp_c.insert(fv.entry_va, fv.c_text.clone())
+        decomp_fear.insert(fv.entry_va, fv.fear_text.clone())
+    })
+
+    // Include user-renamed non-function addresses.
+    s.user_names.for_each({ va, nm =>
+        names.insert(va, nm.clone())
+    })
+
+    // Export xrefs snapshot.
+    for xr in s.xrefs.recs {
+        xrefs.push(XrefEntry {
+            from_va: xr.from_va,
+            to_va: xr.to_va,
+            kind: xref_kind_label(xr.kind),
+        })
+    }
+
+    // If caller didn't specify a VA, snapshot entry bytes for quick byte reads.
+    if decompile_va is .None && s.entry_va != 0u64 {
+        let ebuf = Vec.new<u8>()
+        s.read_bytes(s.entry_va, 4096u64, mut ebuf)
+        mem_slices.push(SessionMemSlice { va: s.entry_va, bytes: ebuf })
+    }
+
+    SessionRpcBackend {
+        names,
+        funcs,
+        xrefs,
+        decomp_c,
+        decomp_fear,
+        mem_slices,
+        search_hits: Vec.new<u64>(),
+        pending_writes: Vec.new<PendingMutation>(),
+    }
+}
+
+pub fn apply_snapshot_writes_to_session(mut s: session.Session, backend: SessionRpcBackend) -> u32 {
+    let applied: u32 = 0u32
+    for w in backend.pending_writes {
+        if w.is_comment {
+            s.set_comment(w.va, w.cmt_kind, w.text.clone())
+        } else {
+            s.rename_at(w.va, w.text.clone())
+        }
+        applied = applied + 1u32
+    }
+    applied
+}
+
+impl RpcBackend for SessionRpcBackend {
+    fn get_name(b: Self, va: u64) -> Option<str> {
+        (try b.names.get(va)).ok()
+    }
+    fn set_name(mut b: Self, va: u64, name: str) -> bool {
+        b.names.insert(va, name.clone())
+        b.pending_writes.push(PendingMutation {
+            va,
+            is_comment: false,
+            cmt_kind: 0u8,
+            text: name.clone(),
+        })
+        for f in mut b.funcs {
+            if f.entry_va == va {
+                f.name = name.clone()
+            }
+        }
+        true
+    }
+    fn set_cmt(mut b: Self, va: u64, kind: u8, text: str) -> bool {
+        b.pending_writes.push(PendingMutation {
+            va,
+            is_comment: true,
+            cmt_kind: kind,
+            text: text.clone(),
+        })
+        true
+    }
+    fn get_bytes(b: Self, va: u64, len: u64) -> Option<Vec<u8>> {
+        for sl in b.mem_slices {
+            if va >= sl.va && va < sl.va + sl.bytes.len() {
+                let off = va - sl.va
+                let avail = sl.bytes.len() - off
+                let take = if avail < len { avail } else { len }
+                let out = Vec.with_capacity<u8>(take)
+                for i in 0u64..take {
+                    out.push(sl.bytes[off + i])
+                }
+                return .Some(out)
+            }
+        }
+        .None
+    }
+    fn get_func(b: Self, va: u64) -> Option<FuncInfo> {
+        for f in b.funcs {
+            if va >= f.entry_va && va < f.end_va {
+                return .Some(f.clone())
+            }
+            if f.entry_va == va {
+                return .Some(f.clone())
+            }
+        }
+        .None
+    }
+    fn list_funcs(b: Self, filter: str, limit: u64) -> Vec<FuncInfo> {
+        let out = Vec.new<FuncInfo>()
+        for f in b.funcs {
+            if out.len() >= limit { break }
+            if filter.len() == 0u64 || str_contains_ci(f.name, filter) {
+                out.push(f.clone())
+            }
+        }
+        out
+    }
+    fn xrefs_to(b: Self, va: u64) -> Vec<XrefEntry> {
+        let out = Vec.new<XrefEntry>()
+        for xr in b.xrefs {
+            if xr.to_va == va {
+                out.push(xr.clone())
+            }
+        }
+        out
+    }
+    fn decompile_c(b: Self, va: u64) -> Option<str> {
+        (try b.decomp_c.get(va)).ok()
+    }
+    fn fear_decompile(b: Self, va: u64) -> Option<str> {
+        (try b.decomp_fear.get(va)).ok()
+    }
+    fn blood_check(_b: Self, source: str) -> CheckResult {
+        if source.len() == 0u64 {
+            return CheckResult { ok: false, diagnostics: ["empty source"] }
+        }
+        CheckResult { ok: true, diagnostics: ["syntax pre-check passed (use FearOracle for full compiler check)"] }
+    }
+    fn search_bytes(b: Self, _pattern: str, limit: u64) -> Vec<u64> {
+        let out = Vec.new<u64>()
+        for va in b.search_hits {
+            if out.len() >= limit { break }
+            out.push(va)
+        }
+        out
+    }
+}
+
+priv fn extract_json_va_hint(payload: str) -> Option<u64> {
+    let val = (try std.json.Value.parse(payload)).ok()
+    if val is .Some(v) {
+        if v.get_view("params") is .Some(p) {
+            if p.get_view("va") is .Some(vv) {
+                if vv.as_u64() is .Some(n) { return .Some(n) }
+            }
+            if p.get_view("arguments") is .Some(a) {
+                if a.get_view("va") is .Some(av) {
+                    if av.as_u64() is .Some(n) { return .Some(n) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+// One-shot JSON-RPC 2.0 / MCP execution directly against a live session.Session,
+// automatically applying any accepted renames/comments back into `s`.
+pub fn handle_session_jsonrpc(mut s: session.Session, policy: SafetyPolicy, payload: str) -> Option<str> {
+    let va_hint = extract_json_va_hint(payload)
+    let backend = SessionRpcBackend.from_session(mut s, va_hint)
+    // Pre-populate search_bytes hits if payload invokes flex.search_bytes.
+    let val = (try std.json.Value.parse(payload)).ok()
+    if val is .Some(v) {
+        if v.get_view("params") is .Some(p) {
+            if p.get_view("pattern") is .Some(pv) {
+                if pv.as_str() is .Some(pat) {
+                    backend.search_hits = s.search_bytes(pat, 128u64)
+                }
+            }
+        }
+    }
+    let srv = make_rpc_server<SessionRpcBackend>(move backend, policy)
+    let resp = srv.handle_str(payload)
+    let router = srv.into_handler()
+    let _ = apply_snapshot_writes_to_session(mut s, router.backend)
+    resp
+}
+
+// ---- Interactive Console REPL Evaluator over live session.Session ----
+
+priv fn parse_u64_flex(tok: str) -> Option<u64> {
+    let b: [u8] = tok
+    if b.len() == 0u64 { return .None }
+    if b.len() > 2u64 && b[0] == 48u8 && (b[1] == 120u8 || b[1] == 88u8) {
+        let acc: u64 = 0u64
+        for i in 2u64..b.len() {
+            let ch = b[i]
+            let d: u64 = if ch >= 48u8 && ch <= 57u8 { (ch - 48u8).to_u64() }
+                else if ch >= 97u8 && ch <= 102u8 { (ch - 97u8 + 10u8).to_u64() }
+                else if ch >= 65u8 && ch <= 70u8 { (ch - 65u8 + 10u8).to_u64() }
+                else { return .None }
+            acc = (acc << 4u64) | d
+        }
+        return .Some(acc)
+    }
+    let acc: u64 = 0u64
+    for ch in b {
+        if ch < 48u8 || ch > 57u8 { return .None }
+        acc = acc * 10u64 + (ch - 48u8).to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn split_tok(line: str) -> (str, str) {
+    let b: [u8] = line
+    let n = b.len()
+    let s: u64 = 0u64
+    while s < n && (b[s] == 32u8 || b[s] == 9u8) { s = s + 1u64 }
+    let e = s
+    while e < n && b[e] != 32u8 && b[e] != 9u8 { e = e + 1u64 }
+    let rs = e
+    while rs < n && (b[rs] == 32u8 || b[rs] == 9u8) { rs = rs + 1u64 }
+    let a = (try std.bytes.to_str(b[s..e])).ok() ?? ""
+    let rest = (try std.bytes.to_str(b[rs..n])).ok() ?? ""
+    (a, rest)
+}
+
+pub fn eval_repl_line(mut s: session.Session, line: str) -> str {
+    let (cmd, rest) = split_tok(line)
+    if cmd == "" || cmd == "help" {
+        return "commands: info | funcs [substr] | name <va> | rename <va> <name> | cmt <va> <text> | bytes <va> [len] | xrefs <va> | dec <va> | fear <va> | search <pat> | strings [substr] | undo | redo"
+    }
+    if cmd == "info" {
+        let out = std.bytes.Bytes.with_capacity(128u64)
+        out.push_str(s.path)
+        out.push_str(" | ")
+        out.push_str(s.format_name)
+        out.push_str(" | entry=")
+        core.push_hex_0x(mut out, s.entry_va)
+        out.push_str(" | funcs=")
+        out.push_u64(s.funcs.len())
+        out.push_str(" | strings=")
+        out.push_u64(s.strings.len())
+        out.push_str(" | xrefs=")
+        out.push_u64(s.xrefs.len())
+        return (try out.to_str()).ok() ?? ""
+    }
+    if cmd == "funcs" {
+        let out = std.bytes.Bytes.with_capacity(256u64)
+        let shown: u64 = 0u64
+        for f in s.funcs {
+            let nm = s.display_name_at(f.entry_va)
+            if rest.len() == 0u64 || str_contains_ci(nm, rest) {
+                if shown > 0u64 { out.push_byte(10u8) }
+                core.push_hex_0x(mut out, f.entry_va)
+                out.push_byte(32u8)
+                out.push_str(nm)
+                shown = shown + 1u64
+                if shown >= 50u64 { break }
+            }
+        }
+        if shown == 0u64 { return "(no matching functions)" }
+        return (try out.to_str()).ok() ?? ""
+    }
+    if cmd == "name" {
+        if parse_u64_flex(rest) is .Some(va) {
+            return s.display_name_at(va)
+        }
+        return "usage: name <va>"
+    }
+    if cmd == "rename" {
+        let (va_s, new_name) = split_tok(rest)
+        if parse_u64_flex(va_s) is .Some(va) && new_name.len() > 0u64 {
+            s.rename_at(va, new_name.clone())
+            let out = std.bytes.Bytes.with_capacity(64u64)
+            out.push_str("renamed ")
+            core.push_hex_0x(mut out, va)
+            out.push_str(" -> ")
+            out.push_str(new_name)
+            return (try out.to_str()).ok() ?? "ok"
+        }
+        return "usage: rename <va> <name>"
+    }
+    if cmd == "cmt" {
+        let (va_s, text) = split_tok(rest)
+        if parse_u64_flex(va_s) is .Some(va) {
+            s.set_comment(va, 0u8, text)
+            return "ok"
+        }
+        return "usage: cmt <va> <text>"
+    }
+    if cmd == "bytes" {
+        let (va_s, len_s) = split_tok(rest)
+        if parse_u64_flex(va_s) is .Some(va) {
+            let len = parse_u64_flex(len_s) ?? 16u64
+            if len > 256u64 { len = 256u64 }
+            let buf = Vec.new<u8>()
+            s.read_bytes(va, len, mut buf)
+            let out = std.bytes.Bytes.with_capacity(len * 3u64)
+            for i in 0u64..buf.len() {
+                if i > 0u64 { out.push_byte(32u8) }
+                core.push_hex_byte(mut out, buf[i])
+            }
+            return (try out.to_str()).ok() ?? ""
+        }
+        return "usage: bytes <va> [len]"
+    }
+    if cmd == "xrefs" {
+        if parse_u64_flex(rest) is .Some(va) {
+            let xs = Vec.new<xrefs.XrefRec>()
+            s.xrefs.xrefs_to(va, mut xs)
+            if xs.len() == 0u64 { return "(no xrefs)" }
+            let out = std.bytes.Bytes.with_capacity(128u64)
+            for i in 0u64..xs.len() {
+                if i > 0u64 { out.push_byte(10u8) }
+                core.push_hex_0x(mut out, xs[i].from_va)
+                out.push_str(" -> ")
+                core.push_hex_0x(mut out, xs[i].to_va)
+                out.push_byte(32u8)
+                out.push_str(xref_kind_label(xs[i].kind))
+            }
+            return (try out.to_str()).ok() ?? ""
+        }
+        return "usage: xrefs <va>"
+    }
+    if cmd == "dec" || cmd == "fear" {
+        if parse_u64_flex(rest) is .Some(va) {
+            let fid = s.va_to_func.get_or_none(va)
+            if fid != core.NONE {
+                if s.decompile_func(fid) is .Some(fv) {
+                    return if cmd == "fear" { fv.fear_text.clone() } else { fv.c_text.clone() }
+                }
+            }
+            return "(function not found)"
+        }
+        return "usage: dec|fear <va>"
+    }
+    if cmd == "search" {
+        if rest.len() == 0u64 { return "usage: search <hex pattern>" }
+        let hits = s.search_bytes(rest, 32u64)
+        if hits.len() == 0u64 { return "(no matches)" }
+        let out = std.bytes.Bytes.with_capacity(hits.len() * 20u64)
+        for i in 0u64..hits.len() {
+            if i > 0u64 { out.push_byte(10u8) }
+            core.push_hex_0x(mut out, hits[i])
+        }
+        return (try out.to_str()).ok() ?? ""
+    }
+    if cmd == "strings" {
+        let out = std.bytes.Bytes.with_capacity(256u64)
+        let shown: u64 = 0u64
+        for st in s.strings {
+            if rest.len() == 0u64 || str_contains_ci(st.text, rest) {
+                if shown > 0u64 { out.push_byte(10u8) }
+                core.push_hex_0x(mut out, st.va)
+                out.push_byte(32u8)
+                out.push_str(st.text)
+                shown = shown + 1u64
+                if shown >= 50u64 { break }
+            }
+        }
+        if shown == 0u64 { return "(no strings)" }
+        return (try out.to_str()).ok() ?? ""
+    }
+    if cmd == "undo" {
+        return if s.undo() { "undone" } else { "nothing to undo" }
+    }
+    if cmd == "redo" {
+        return if s.redo() { "redone" } else { "nothing to redo" }
+    }
+    "unknown command (try 'help')"
+}

@@ -331,15 +331,23 @@ fn populate_from_native_image(mut s: Session) needs { std.tasks.Tasks } {
         }
         s.progress.entry_funcs = s.funcs.len().to_u32()
         s.progress.total_funcs = s.funcs.len().to_u32()
-        // Populate pointer/vtable xrefs even for AArch64 native images
+        // Populate real AArch64 call/branch/ADRP+ADD/LDR/STR + pointer/vtable xrefs
         let xr = xrefs.XrefIndex.empty()
+        let nf_a64 = s.funcs.len()
+        for fi in 0u64..nf_a64 {
+            let f = s.funcs[fi]
+            let span: u64 = if f.size > 0u32 && f.size <= 16384u32 { f.size.to_u64() } else { 256u64 }
+            if ref_img.bytes_at(f.entry_va, span) is .Mapped(bbytes) {
+                scan_arm64_xrefs(ref_img, f.entry_va, bbytes, fi.to_u32(), s.va_to_func, mut xr)
+            }
+        }
         for ps in ref_img.pointer_slots() {
             xr.add(xrefs.XrefRec {
                 from_va: ps.slot, to_va: ps.target, from_func: core.NONE,
                 kind: xrefs.XREF_POINTER_VTABLE, is_user: false,
             })
         }
-        xr.finalize(s.funcs.len(), s.va_to_func)
+        xr.finalize(nf_a64, s.va_to_func)
         s.xrefs = move xr
         s.progress.xrefs_count = s.xrefs.len().to_u32()
     }
@@ -444,6 +452,118 @@ fn Session.with_image(path: str, move img: image.Image) -> Session {
         fear: FearOracle.new(""),
     }
     s
+}
+
+pub fn Session.open_file_streaming_cancel(
+    path: str,
+    sink: std.sync.Sink<AnalysisEvent>,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Session needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { SessionError } {
+    let t0 = std.sys.Clock.now()
+    let p = AnalysisProgress.idle()
+    if is_flag_cancelled(cancel) {
+        let _ = sink.try_send(AnalysisEvent.Cancelled)
+        fail SessionError { message: "analysis cancelled" }
+    }
+    p.phase = PHASE_MMAP
+    p.progress_01 = 0.08
+    let _ = sink.try_send(AnalysisEvent.PhaseChanged { phase: PHASE_MMAP, progress: p })
+
+    match (try image.Image.open(path)) {
+        .Ok(img) => {
+            if is_flag_cancelled(cancel) {
+                img.close_quiet()
+                let _ = sink.try_send(AnalysisEvent.Cancelled)
+                fail SessionError { message: "analysis cancelled" }
+            }
+            let file_bytes = img.data().len()
+            p.phase = PHASE_PARSE
+            p.progress_01 = 0.22
+            p.mb_per_sec = compute_mb_per_sec(file_bytes, std.sys.Clock.now() - t0)
+            let _ = sink.try_send(AnalysisEvent.PhaseChanged { phase: PHASE_PARSE, progress: p })
+
+            let s = Session.with_image(path, move img)
+            s.progress = p
+            if is_flag_cancelled(cancel) {
+                s.close()
+                let _ = sink.try_send(AnalysisEvent.Cancelled)
+                fail SessionError { message: "analysis cancelled" }
+            }
+            p.phase = PHASE_DISCOVER
+            p.progress_01 = 0.45
+            let _ = sink.try_send(AnalysisEvent.PhaseChanged { phase: PHASE_DISCOVER, progress: p })
+            populate_from_native_image(mut s)
+            if is_flag_cancelled(cancel) {
+                s.close()
+                let _ = sink.try_send(AnalysisEvent.Cancelled)
+                fail SessionError { message: "analysis cancelled" }
+            }
+
+            // Emit progressive wave counts across entry/call/table/gap discovery stages (0..3)
+            let c0 = s.progress.entry_funcs
+            let c1 = c0 + s.progress.call_funcs
+            let c2 = c1 + s.progress.table_funcs
+            let c3 = s.progress.total_funcs
+            let _ = sink.try_send(AnalysisEvent.FunctionsDiscovered { wave: 0u32, count: c0 })
+            let _ = sink.try_send(AnalysisEvent.FunctionsDiscovered { wave: 1u32, count: c1 })
+            let _ = sink.try_send(AnalysisEvent.FunctionsDiscovered { wave: 2u32, count: c2 })
+            let _ = sink.try_send(AnalysisEvent.FunctionsDiscovered { wave: 3u32, count: c3 })
+
+            let elapsed = std.sys.Clock.now() - t0
+            let total_insns: u64 = 0u64
+            for f in s.funcs { total_insns += f.insns.to_u64() }
+            s.progress.insns_per_sec = compute_rate_u64(total_insns, elapsed)
+            s.progress.mb_per_sec = compute_mb_per_sec(file_bytes, elapsed)
+
+            p = s.progress
+            p.phase = PHASE_XREFS
+            p.progress_01 = 0.80
+            let _ = sink.try_send(AnalysisEvent.PhaseChanged { phase: PHASE_XREFS, progress: p })
+
+            p.phase = PHASE_TYPES
+            p.progress_01 = 0.92
+            let _ = sink.try_send(AnalysisEvent.PhaseChanged { phase: PHASE_TYPES, progress: p })
+
+            s.progress.phase = PHASE_READY
+            s.progress.progress_01 = 1.0
+            let _ = sink.try_send(AnalysisEvent.PhaseChanged { phase: PHASE_READY, progress: s.progress })
+            let _ = sink.try_send(AnalysisEvent.Ready { progress: s.progress })
+            s
+        }
+        .Err(_) => {
+            if is_flag_cancelled(cancel) {
+                let _ = sink.try_send(AnalysisEvent.Cancelled)
+                fail SessionError { message: "analysis cancelled" }
+            }
+            let bytes = std.sys.Fs.read(path) catch { _ => {
+                let msg = "failed to read file: ${path}"
+                let _ = sink.try_send(AnalysisEvent.Failed { message: msg.clone() })
+                fail SessionError { message: msg }
+            } }
+            let file_bytes = bytes.len()
+            let m = image.parse_multi_image(bytes.view_of())
+            if !m.valid {
+                let msg = "unsupported or malformed binary: ${path}"
+                let _ = sink.try_send(AnalysisEvent.Failed { message: msg.clone() })
+                fail SessionError { message: msg }
+            }
+            p.phase = PHASE_DISCOVER
+            p.progress_01 = 0.60
+            let _ = sink.try_send(AnalysisEvent.PhaseChanged { phase: PHASE_DISCOVER, progress: p })
+            let s = Session.new()
+            s.path = path.clone()
+            s.progress = p
+            s.multi_bytes = move bytes
+            populate_from_multi(mut s, move m)
+            let elapsed = std.sys.Clock.now() - t0
+            s.progress.mb_per_sec = compute_mb_per_sec(file_bytes, elapsed)
+            let _ = sink.try_send(AnalysisEvent.FunctionsDiscovered { wave: 0u32, count: s.progress.total_funcs })
+            let _ = sink.try_send(AnalysisEvent.PhaseChanged { phase: PHASE_XREFS, progress: s.progress })
+            let _ = sink.try_send(AnalysisEvent.PhaseChanged { phase: PHASE_TYPES, progress: s.progress })
+            let _ = sink.try_send(AnalysisEvent.Ready { progress: s.progress })
+            s
+        }
+    }
 }
 
 pub fn Session.open_file_streaming(
@@ -774,6 +894,7 @@ pub fn Session.decompile_func(mut s: Session, func_id: u32) -> Option<view FuncV
                 let ln = DisasmLine {
                     va,
                     bytes_len: step.to_u8(),
+                    flow: insn.flow,
                     text: buf.to_str() ?? "",
                     comment: cmt,
                     is_branch: insn.flow == core.FLOW_JMP || insn.flow == core.FLOW_JCC,
@@ -786,7 +907,7 @@ pub fn Session.decompile_func(mut s: Session, func_id: u32) -> Option<view FuncV
                     fv.problems.push(ProblemItem { va, func_id, kind: PROB_UNKNOWN_INSN, detail: ln.text.clone() })
                 }
                 blk_info.lines.push(DisasmLine {
-                    va: ln.va, bytes_len: ln.bytes_len, text: ln.text.clone(), comment: ln.comment.clone(),
+                    va: ln.va, bytes_len: ln.bytes_len, flow: ln.flow, text: ln.text.clone(), comment: ln.comment.clone(),
                     is_branch: ln.is_branch, is_call: ln.is_call, is_ret: ln.is_ret,
                     target: ln.target, has_target: ln.has_target,
                 })
@@ -834,6 +955,7 @@ pub fn Session.decompile_func(mut s: Session, func_id: u32) -> Option<view FuncV
         s.read_bytes(f.entry_va, span, mut bytes)
         let lines = decode_multiarch_lines(s.arch, s.is_be, f.entry_va, bytes.view_of())
         let (blks, _) = split_lines_to_cfg(f.entry_va, lines.view_of())
+        collect_line_problems(lines.view_of(), func_id, mut fv.problems)
         let msyms = build_multi_syms(s)
         let disp_name = s.display_name_at(f.entry_va)
         let (c_txt, f_txt) = build_multiarch_decompile(s.arch, s.is_be, f.entry_va, disp_name, bytes.view_of(), msyms.view_of())

@@ -25,7 +25,8 @@ priv const DISCOVERY_PULSE_S: f32 = 0.16
 priv const SCC_WAVE_TOTAL_NS: u64 = 480_000_000u64
 priv const SCC_WAVE_PULSE_S: f32 = 0.36
 priv const SCC_WAVE_STAGGER_S: f32 = 0.018
-priv const MAX_DT_S: f32 = 0.05
+priv const SUBSTEP_S: f32 = 0.016
+priv const MAX_TICK_DT_S: f32 = 1.0
 priv const VEL_BLEND_RATE: f32 = 4.8
 priv const SPRING_SETTLE_EPS: f32 = 0.002
 priv const PI_F32: f32 = 3.1415927
@@ -343,61 +344,34 @@ pub fn MotionState.sync_counts(
     gap_cnt: u32,
     dt: f32,
 ) {
-    let step = clamp_f32(dt, 0.0, MAX_DT_S)
-    let a = m.odo_sections.update(sections.to_u64(), step, m.reduced)
-    let b = m.odo_syms.update(syms.to_u64(), step, m.reduced)
-    let c = m.odo_strings.update(strings.to_u64(), step, m.reduced)
-    let d = m.odo_entry.update(entry_cnt.to_u64(), step, m.reduced)
-    let e = m.odo_calls.update(call_cnt.to_u64(), step, m.reduced)
-    let f = m.odo_tables.update(table_cnt.to_u64(), step, m.reduced)
-    let g = m.odo_gaps.update(gap_cnt.to_u64(), step, m.reduced)
-    m.odometers_active = m.odometers_active || a || b || c || d || e || f || g
+    let rem = clamp_f32(dt, 0.0, MAX_TICK_DT_S)
+    let first = true
+    while first || rem > 0.0 {
+        first = false
+        let step = if rem > SUBSTEP_S { SUBSTEP_S } else { rem }
+        rem = if rem > step { rem - step } else { 0.0 }
+        let a = m.odo_sections.update(sections.to_u64(), step, m.reduced)
+        let b = m.odo_syms.update(syms.to_u64(), step, m.reduced)
+        let c = m.odo_strings.update(strings.to_u64(), step, m.reduced)
+        let d = m.odo_entry.update(entry_cnt.to_u64(), step, m.reduced)
+        let e = m.odo_calls.update(call_cnt.to_u64(), step, m.reduced)
+        let f = m.odo_tables.update(table_cnt.to_u64(), step, m.reduced)
+        let g = m.odo_gaps.update(gap_cnt.to_u64(), step, m.reduced)
+        m.odometers_active = a || b || c || d || e || f || g || m.odometers_active
+        if rem <= 0.0 { break }
+    }
 }
 
-/// Advances all velocity-regulated clocks, springs, pulse decays, and odometers to `now_ns`.
-/// Monotonic, bounded, zero-allocation, and guaranteed to settle (`is_active() == false`).
 @budget(max_heap_allocs: 0)
-pub fn MotionState.tick(
+priv fn tick_substep(
     mut m: MotionState,
-    now_ns: u64,
+    dt: f32,
     analyzing: bool,
-    target_progress: f32,
-    stage: u8,
-    funcs_found: u32,
-    insns_per_sec: u64,
+    clamped_target: f32,
+    fn_val: u64,
+    ips_val: u64,
 ) {
-    let dt: f32 = if m.last_tick_ns == 0u64 || now_ns <= m.last_tick_ns {
-        0.0
-    } else {
-        clamp_f32(((now_ns - m.last_tick_ns).to_f64() / NS_PER_SEC_F64).to_f32(), 0.0, MAX_DT_S)
-    }
-    m.last_tick_ns = now_ns
-
-    // 1. Startup Snap-Blade Assembly timeline
-    if m.startup_running {
-        if m.reduced {
-            m.startup_running = false
-            m.startup_p = 1.0
-        } else {
-            let el = now_ns.saturating_sub(m.startup_origin_ns)
-            if el >= STARTUP_TOTAL_NS {
-                m.startup_running = false
-                m.startup_p = 1.0
-            } else {
-                let p = (el.to_f64() / STARTUP_TOTAL_NS.to_f64()).to_f32()
-                if p > m.startup_p { m.startup_p = clamp01(p) }
-            }
-        }
-    }
-
-    // 2. Binary Analysis velocity-regulated monotonic progress clock
-    m.scan_analyzing = analyzing
-    let clamped_target = clamp01(target_progress)
-    if analyzing && !m.scan_active {
-        m.scan_active = true
-        if m.scan_p >= 1.0 { m.scan_p = 0.0 }
-        if !m.reduced && m.scan_vel < 0.35 { m.scan_vel = 0.72 }
-    }
+    // Binary Analysis velocity-regulated monotonic progress clock
     if m.scan_active {
         if m.reduced {
             if analyzing {
@@ -412,13 +386,11 @@ pub fn MotionState.tick(
         } else if dt > 0.0 {
             let blend: f32 = 1.0 - (-(VEL_BLEND_RATE * dt)).exp()
             let desired_vel: f32 = if analyzing {
-                // Ease asymptotically toward max(target, 0.94) ceiling with non-zero creep floor.
                 let goal = clamp_f32(if clamped_target > 0.12 { clamped_target } else { 0.94 }, 0.0, 0.94)
                 let rem = if goal > m.scan_p { goal - m.scan_p } else { 0.0 }
                 let raw = rem * 2.15 + 0.024
                 if m.scan_p >= 0.935 { 0.0 } else { clamp_f32(raw, 0.024, 1.05) }
             } else {
-                // Smoothly accelerate to 1.00 — never teleport on fast 33ms binaries!
                 let rem = 1.0 - m.scan_p
                 clamp_f32(1.15 + rem * 2.45, 0.95, 3.10)
             }
@@ -463,16 +435,7 @@ pub fn MotionState.tick(
         let _ = ui.motion.advance(mut m.scan_ribbon_reveal, ribbon_sp, dt, SPRING_SETTLE_EPS)
     }
 
-    // 3. Function Discovery frontier stage & crystallization pulse
-    if stage != m.discovery_stage || funcs_found != m.discovery_funcs {
-        if !m.reduced && (analyzing || m.scan_active) {
-            m.discovery_pulse = 1.0
-        }
-    }
-    m.scan_stage = stage
-    m.discovery_stage = stage
-    m.discovery_funcs = funcs_found
-    m.discovery_ips = insns_per_sec
+    // Discovery pulse decay & phase clock
     if m.discovery_pulse > 0.0 {
         if m.reduced {
             m.discovery_pulse = 0.0
@@ -486,7 +449,7 @@ pub fn MotionState.tick(
         if m.discovery_phase >= TAU_F32 { m.discovery_phase -= TAU_F32 }
     }
 
-    // 4. Fear Mode header sweep spring (160ms critically damped)
+    // Fear Mode header sweep spring (160ms critically damped)
     if m.reduced {
         m.fear_sweep = ui.motion.rest(if m.fear_active { 1.0 } else { 0.0 })
     } else if ui.motion.moving(m.fear_sweep) {
@@ -508,7 +471,6 @@ pub fn MotionState.tick(
                 let rem = if 0.94 > m.oracle_p { 0.94 - m.oracle_p } else { 0.0 }
                 if m.oracle_p >= 0.935 { 0.0 } else { clamp_f32(rem * 1.95 + 0.02, 0.02, 0.92) }
             } else {
-                // ORACLE_OK: smoothly accelerate into 1.0 emerald lock-in!
                 let rem = 1.0 - m.oracle_p
                 clamp_f32(1.10 + rem * 2.25, 0.90, 2.95)
             }
@@ -537,16 +499,7 @@ pub fn MotionState.tick(
         }
     }
 
-    // SCC wave outgoing pulse window (finite 480ms horizon)
-    if m.scc_wave_active {
-        if m.reduced || now_ns.saturating_sub(m.scc_wave_origin_ns) >= SCC_WAVE_TOTAL_NS {
-            m.scc_wave_active = false
-        }
-    }
-
     // Rolling odometers (zero-alloc update; cap to 6/7 digits cleanly)
-    let fn_val: u64 = if funcs_found.to_u64() > 999_999u64 { 999_999u64 } else { funcs_found.to_u64() }
-    let ips_val: u64 = if insns_per_sec > 9_999_999u64 { 9_999_999u64 } else { insns_per_sec }
     let o1 = m.odo_funcs.update(fn_val, dt, m.reduced)
     let o2 = m.odo_ips.update(ips_val, dt, m.reduced)
     let o3 = m.odo_sections.advance(dt)
@@ -557,6 +510,84 @@ pub fn MotionState.tick(
     let o8 = m.odo_tables.advance(dt)
     let o9 = m.odo_gaps.advance(dt)
     m.odometers_active = o1 || o2 || o3 || o4 || o5 || o6 || o7 || o8 || o9
+}
+
+/// Advances all velocity-regulated clocks, springs, pulse decays, and odometers to `now_ns`.
+/// Sub-steps large frame jumps (`<= 16ms` slices up to `1.0s`) so 120Hz frames and deterministic
+/// snapshot jumps share identical smooth physics, zero allocations, and guaranteed idle settle.
+@budget(max_heap_allocs: 0)
+pub fn MotionState.tick(
+    mut m: MotionState,
+    now_ns: u64,
+    analyzing: bool,
+    target_progress: f32,
+    stage: u8,
+    funcs_found: u32,
+    insns_per_sec: u64,
+) {
+    let total_dt: f32 = if m.last_tick_ns == 0u64 || now_ns <= m.last_tick_ns {
+        0.0
+    } else {
+        clamp_f32(((now_ns - m.last_tick_ns).to_f64() / NS_PER_SEC_F64).to_f32(), 0.0, MAX_TICK_DT_S)
+    }
+    m.last_tick_ns = now_ns
+
+    // 1. Startup Snap-Blade Assembly timeline
+    if m.startup_running {
+        if m.reduced {
+            m.startup_running = false
+            m.startup_p = 1.0
+        } else {
+            let el = now_ns.saturating_sub(m.startup_origin_ns)
+            if el >= STARTUP_TOTAL_NS {
+                m.startup_running = false
+                m.startup_p = 1.0
+            } else {
+                let p = (el.to_f64() / STARTUP_TOTAL_NS.to_f64()).to_f32()
+                if p > m.startup_p { m.startup_p = clamp01(p) }
+            }
+        }
+    }
+
+    // 2. Arm scan lane & discovery crystallization impulse before sub-stepping
+    m.scan_analyzing = analyzing
+    let clamped_target = clamp01(target_progress)
+    if analyzing && !m.scan_active {
+        m.scan_active = true
+        if m.scan_p >= 1.0 { m.scan_p = 0.0 }
+        if !m.reduced && m.scan_vel < 0.35 { m.scan_vel = 0.72 }
+    }
+    if stage != m.discovery_stage || funcs_found != m.discovery_funcs {
+        if !m.reduced && (analyzing || m.scan_active) {
+            m.discovery_pulse = 1.0
+        }
+    }
+    m.scan_stage = stage
+    m.discovery_stage = stage
+    m.discovery_funcs = funcs_found
+    m.discovery_ips = insns_per_sec
+
+    // SCC wave outgoing pulse window (finite 480ms horizon)
+    if m.scc_wave_active {
+        if m.reduced || now_ns.saturating_sub(m.scc_wave_origin_ns) >= SCC_WAVE_TOTAL_NS {
+            m.scc_wave_active = false
+        }
+    }
+
+    let fn_val: u64 = if funcs_found.to_u64() > 999_999u64 { 999_999u64 } else { funcs_found.to_u64() }
+    let ips_val: u64 = if insns_per_sec > 9_999_999u64 { 9_999_999u64 } else { insns_per_sec }
+
+    // Sub-step in <= 16ms increments (exactly 1 iteration at 120Hz)
+    if total_dt <= 0.0 {
+        tick_substep(mut m, 0.0, analyzing, clamped_target, fn_val, ips_val)
+    } else {
+        let rem = total_dt
+        while rem > 0.0 {
+            let step = if rem > SUBSTEP_S { SUBSTEP_S } else { rem }
+            rem = if rem > step { rem - step } else { 0.0 }
+            tick_substep(mut m, step, analyzing, clamped_target, fn_val, ips_val)
+        }
+    }
 }
 
 /// Returns `true` ONLY while at least one animation lane, spring, flash, pulse, or odometer is
@@ -614,9 +645,20 @@ pub fn MotionState.fear_blend(m: MotionState) -> f32 {
 // Exact `flex` F Snap-Blade Vector Geometry (`docs/favicon.svg`, 32x32 grid)
 // ---------------------------------------------------------------------------
 
-/// Emits a convex 4-vertex polygonal blade segment using 2 sharp-seam `TriInst`s
-/// (`TRI_SHARP_*` on the shared internal diagonal for zero-seam Metal coverage) plus an optional
-/// honed specular bevel hairline.
+/// Evaluates a tight 45-degree diagonal metallic specular sheen strictly on blade vertex `(gx, gy)`
+/// in `32x32` mark coordinates (zero bleed into negative-space channels!).
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn blade_vertex_glint(gx: f32, gy: f32, sheen_pos: f32, sheen_env: f32) -> f32 {
+    if sheen_env <= 0.004 { return 0.0 }
+    let diag = (gx + gy - 14.0) / 36.0
+    let d = (diag - sheen_pos) / 0.24
+    (-(d * d)).exp() * sheen_env
+}
+
+/// Emits a convex 4-vertex polygonal blade segment using 2 Gouraud-shaded sharp-seam `TriInst`s
+/// (`TRI_SHARP_*` on the shared internal diagonal for zero-seam Metal coverage), carrying a true
+/// machined specular light sweep directly across the blade metal with zero background bleed.
 @budget(max_heap_allocs: 0)
 priv fn emit_blade_quad(
     mut ctx: ui.canvas.Ctx,
@@ -629,18 +671,34 @@ priv fn emit_blade_quad(
     x3: f32, y3: f32,
     dx: f32, dy: f32,
     fill: ui.Color,
+    spec_hi: ui.Color,
     rim: ui.Color,
     rim_w: f32,
+    sheen_pos: f32,
+    sheen_env: f32,
 ) {
     let p0 = ui.canvas.Pt.new(ox + x0 * sc + dx, oy + y0 * sc + dy)
     let p1 = ui.canvas.Pt.new(ox + x1 * sc + dx, oy + y1 * sc + dy)
     let p2 = ui.canvas.Pt.new(ox + x2 * sc + dx, oy + y2 * sc + dy)
     let p3 = ui.canvas.Pt.new(ox + x3 * sc + dx, oy + y3 * sc + dy)
+
+    let g0 = blade_vertex_glint(x0, y0, sheen_pos, sheen_env)
+    let g1 = blade_vertex_glint(x1, y1, sheen_pos, sheen_env)
+    let g2 = blade_vertex_glint(x2, y2, sheen_pos, sheen_env)
+    let g3 = blade_vertex_glint(x3, y3, sheen_pos, sheen_env)
+
+    // Subtle directional brushed-steel tone gradient + live Stage-B specular catch-light on vertices
+    let c0 = ui.Color.mix_srgb(fill, spec_hi, clamp01(0.06 + g0 * 0.62)).with_alpha(fill.a)
+    let c1 = ui.Color.mix_srgb(fill, spec_hi, clamp01(0.03 + g1 * 0.62)).with_alpha(fill.a)
+    let c2 = ui.Color.mix_srgb(fill, spec_hi, clamp01(g2 * 0.62)).with_alpha(fill.a)
+    let c3 = ui.Color.mix_srgb(fill, spec_hi, clamp01(0.02 + g3 * 0.62)).with_alpha(fill.a)
+
     // Shared diagonal is p0 <-> p2: exact top-left coverage via TRI_SHARP_CA / TRI_SHARP_AB.
-    ctx.tri_solid(p0, p1, p2, fill, ui.engine.TRI_SHARP_CA)
-    ctx.tri_solid(p0, p2, p3, fill, ui.engine.TRI_SHARP_AB)
+    ctx.tri(p0, p1, p2, c0, c1, c2, ui.engine.TRI_SHARP_CA)
+    ctx.tri(p0, p2, p3, c0, c2, c3, ui.engine.TRI_SHARP_AB)
     if rim_w > 0.0 && rim.a > 0.004 {
-        let st = ui.canvas.StrokeStyle { width: rim_w, ink: rim }
+        let rim_boost = clamp01(0.45 + std.num.max<f32>(g0, g1) * 0.55)
+        let st = ui.canvas.StrokeStyle { width: rim_w, ink: rim.scale_alpha(rim_boost) }
         ctx.line(p0, p1, st)
         ctx.line(p1, p2, st)
     }
@@ -659,26 +717,38 @@ priv fn paint_flex_blades(
     dx1: f32, dy1: f32, a1: f32,
     dx2: f32, dy2: f32, a2: f32,
     dx3: f32, dy3: f32, a3: f32,
-    bevel_boost: f32,
+    sheen_pos: f32,
+    sheen_env: f32,
 ) {
     let sc: f32 = size_pt / 32.0
     let blade_ink = pal.ink_primary
     let edge_ink = pal.accent
-    let rim_w: f32 = if size_pt >= 36.0 { 1.0 } else { 0.0 }
-    let blade_rim = if pal.is_dark {
-        ui.Color.srgb(255u8, 255u8, 255u8, 0.18 + 0.16 * bevel_boost)
+    let rim_w: f32 = if size_pt >= 44.0 { 1.0 } else { 0.0 }
+    let blade_spec = if pal.is_dark {
+        ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
     } else {
-        ui.Color.srgb(255u8, 255u8, 255u8, 0.24 + 0.16 * bevel_boost)
+        ui.Color.srgb(88u8, 108u8, 134u8, 1.0)
     }
-    let edge_rim = ui.Color.mix_srgb(edge_ink, ui.Color.srgb(255u8, 255u8, 255u8, 1.0), 0.25 + 0.35 * bevel_boost)
-        .with_alpha(0.45 + 0.40 * bevel_boost)
+    let edge_spec = if pal.is_dark {
+        ui.Color.srgb(228u8, 244u8, 255u8, 1.0)
+    } else {
+        ui.Color.srgb(92u8, 148u8, 206u8, 1.0)
+    }
+    let blade_rim = if pal.is_dark {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.22 + 0.24 * sheen_env)
+    } else {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.22 + 0.18 * sheen_env)
+    }
+    let edge_rim = ui.Color.mix_srgb(edge_ink, edge_spec, 0.40 + 0.45 * sheen_env)
+        .with_alpha(0.55 + 0.40 * sheen_env)
 
     // Seg 0 — Top blade: M7 7h18l-2.6 4.5H11.5L7 7z
     if a0 > 0.004 {
         emit_blade_quad(
             mut ctx, ox, oy, sc,
             7.0, 7.0, 25.0, 7.0, 22.4, 11.5, 11.5, 11.5,
-            dx0, dy0, blade_ink.scale_alpha(a0), blade_rim.scale_alpha(a0), rim_w,
+            dx0, dy0, blade_ink.scale_alpha(a0), blade_spec, blade_rim.scale_alpha(a0), rim_w,
+            sheen_pos, sheen_env,
         )
     }
     // Seg 1 — Spine blade: M7 8.4l4.5 3.6v4.6L7 19.2V8.4z
@@ -686,7 +756,8 @@ priv fn paint_flex_blades(
         emit_blade_quad(
             mut ctx, ox, oy, sc,
             7.0, 8.4, 11.5, 12.0, 11.5, 16.6, 7.0, 19.2,
-            dx1, dy1, blade_ink.scale_alpha(a1), blade_rim.scale_alpha(a1), rim_w,
+            dx1, dy1, blade_ink.scale_alpha(a1), blade_spec, blade_rim.scale_alpha(a1), rim_w,
+            sheen_pos, sheen_env,
         )
     }
     // Seg 2 — Cross blade: M12.2 14.5H22l-2.3 4H12.2v-4z
@@ -694,7 +765,8 @@ priv fn paint_flex_blades(
         emit_blade_quad(
             mut ctx, ox, oy, sc,
             12.2, 14.5, 22.0, 14.5, 19.7, 18.5, 12.2, 18.5,
-            dx2, dy2, blade_ink.scale_alpha(a2), blade_rim.scale_alpha(a2), rim_w,
+            dx2, dy2, blade_ink.scale_alpha(a2), blade_spec, blade_rim.scale_alpha(a2), rim_w,
+            sheen_pos, sheen_env,
         )
     }
     // Seg 3 — Bottom honed Tempered Steel Blue cutting edge: M7 21.1l4.5-2.6V25H7v-3.9z
@@ -702,7 +774,8 @@ priv fn paint_flex_blades(
         emit_blade_quad(
             mut ctx, ox, oy, sc,
             7.0, 21.1, 11.5, 18.5, 11.5, 25.0, 7.0, 25.0,
-            dx3, dy3, edge_ink.scale_alpha(a3), edge_rim.scale_alpha(a3), rim_w,
+            dx3, dy3, edge_ink.scale_alpha(a3), edge_spec, edge_rim.scale_alpha(a3), rim_w,
+            sheen_pos, sheen_env,
         )
     }
 }
@@ -728,7 +801,7 @@ pub fn draw_brand_mark<Msg>(pal: SteelPalette, size_pt: f32, mut v: ui.View<Msg>
             0.0, 0.0, 1.0,
             0.0, 0.0, 1.0,
             0.0, 0.0, 1.0,
-            0.0,
+            0.5, 0.0,
         )
     })
 }
@@ -740,9 +813,10 @@ pub fn draw_brand_mark<Msg>(pal: SteelPalette, size_pt: f32, mut v: ui.View<Msg>
 @budget(max_heap_allocs: 0)
 priv fn paint_startup_canvas(mut ctx: ui.canvas.Ctx, pal: SteelPalette, t_s: f32, vw: f32, vh: f32) {
     let cx = vw * 0.5
-    let cy = vh * 0.5 - 24.0
+    let cy = vh * 0.5 - 28.0
+    let hero_sz: f32 = if vw >= 900.0 { 116.0 } else { 96.0 }
 
-    // Stage C (380-520ms): shared-element spring morph from center (96pt) -> titlebar slot (18pt at 84, 19)
+    // Stage C (380-520ms): shared-element spring morph from center -> titlebar slot (18pt at 84, 19)
     let morph_t: f32 = if t_s > 0.38 { (t_s - 0.38) * 1.9 } else { 0.0 }
     let morph_u: f32 = if morph_t > 0.0 {
         clamp01(ui.motion.sample(MORPH_SPRING, 0.0, 0.0, 1.0, morph_t).x)
@@ -755,18 +829,31 @@ priv fn paint_startup_canvas(mut ctx: ui.canvas.Ctx, pal: SteelPalette, t_s: f32
     let grid_u: f32 = clamp01(ui.motion.sample(ui.motion.SWIFT.enter, 0.0, 0.0, 1.0, t_s).x)
     let hair_alpha: f32 = 0.85 * stage_fade
     if hair_alpha > 0.004 && grid_u > 0.004 {
-        let half_w: f32 = std.num.min<f32>(vw * 0.32, 220.0) * grid_u
-        let half_h: f32 = std.num.min<f32>(vh * 0.22, 108.0) * grid_u
+        let half_w: f32 = std.num.min<f32>(vw * 0.32, 240.0) * grid_u
+        let bay: f32 = hero_sz * 0.56 * grid_u
+        let top_h: f32 = std.num.min<f32>(vh * 0.22, bay + 34.0)
+        let bot_h: f32 = bay + 6.0
         let hair_st = ui.canvas.StrokeStyle { width: 1.0, ink: pal.border_default.scale_alpha(hair_alpha) }
         let faint_st = ui.canvas.StrokeStyle { width: 1.0, ink: pal.border_subtle.scale_alpha(hair_alpha) }
-        // Horizontal and vertical registration hairlines
+        // Horizontal and vertical registration hairlines (lower arm stops cleanly above wordmark)
         ctx.line(ui.canvas.Pt.new(cx - half_w, cy), ui.canvas.Pt.new(cx + half_w, cy), hair_st)
-        ctx.line(ui.canvas.Pt.new(cx, cy - half_h), ui.canvas.Pt.new(cx, cy + half_h), faint_st)
+        ctx.line(ui.canvas.Pt.new(cx, cy - top_h), ui.canvas.Pt.new(cx, cy + bot_h), faint_st)
 
-        // Precision 4-corner optical registration ticks framing the 108x108 assembly bay
-        let bay: f32 = 54.0 * grid_u
-        let tk: f32 = 8.0
-        let tick_st = ui.canvas.StrokeStyle { width: 1.0, ink: pal.accent.scale_alpha(0.38 * stage_fade) }
+        // Calibrated millimeter vernier ticks along horizontal crosshair
+        let vernier_st = ui.canvas.StrokeStyle { width: 1.0, ink: pal.border_strong.scale_alpha(0.55 * stage_fade) }
+        let offsets: [f32; 3] = [108.0, 156.0, 204.0]
+        for vi in 0u64..3u64 {
+            let off = offsets[vi] * grid_u
+            if off < half_w - 6.0 {
+                let tick_h: f32 = if vi == 0u64 { 4.5 } else { 3.0 }
+                ctx.line(ui.canvas.Pt.new(cx - off, cy - tick_h), ui.canvas.Pt.new(cx - off, cy + tick_h), vernier_st)
+                ctx.line(ui.canvas.Pt.new(cx + off, cy - tick_h), ui.canvas.Pt.new(cx + off, cy + tick_h), vernier_st)
+            }
+        }
+
+        // Precision 4-corner optical registration ticks framing the machined assembly bay
+        let tk: f32 = 9.0
+        let tick_st = ui.canvas.StrokeStyle { width: 1.25, ink: pal.accent.scale_alpha(0.48 * stage_fade) }
         ctx.line(ui.canvas.Pt.new(cx - bay, cy - bay), ui.canvas.Pt.new(cx - bay + tk, cy - bay), tick_st)
         ctx.line(ui.canvas.Pt.new(cx - bay, cy - bay), ui.canvas.Pt.new(cx - bay, cy - bay + tk), tick_st)
         ctx.line(ui.canvas.Pt.new(cx + bay, cy - bay), ui.canvas.Pt.new(cx + bay - tk, cy - bay), tick_st)
@@ -778,7 +865,7 @@ priv fn paint_startup_canvas(mut ctx: ui.canvas.Ctx, pal: SteelPalette, t_s: f32
     }
 
     // Assembled mark center & size interpolating cleanly to titlebar (84, 19, 18pt)
-    let mark_sz: f32 = lerp_f32(96.0, 18.0, morph_u)
+    let mark_sz: f32 = lerp_f32(hero_sz, 18.0, morph_u)
     let cur_cx: f32 = lerp_f32(cx, 84.0, morph_u)
     let cur_cy: f32 = lerp_f32(cy, 19.0, morph_u)
     let ox: f32 = cur_cx - mark_sz * 0.5
@@ -795,9 +882,9 @@ priv fn paint_startup_canvas(mut ctx: ui.canvas.Ctx, pal: SteelPalette, t_s: f32
     let a2 = clamp01((t_s - 0.064) / 0.050)
     let a3 = clamp01((t_s - 0.096) / 0.055)
 
-    // Stage B (220-380ms): honed specular sheen sweep across blades (45-deg feathered 14px band)
+    // Stage B (220-380ms): per-vertex Gouraud specular light sweep across the 4 steel blades (zero bleed!)
     let sheen_raw: f32 = clamp01((t_s - 0.22) / 0.16)
-    let sheen_u: f32 = ease_out_cubic(sheen_raw)
+    let sheen_pos: f32 = lerp_f32(-0.15, 1.15, ease_out_cubic(sheen_raw))
     let sheen_env: f32 = if t_s >= 0.22 && t_s <= 0.39 {
         std.f32.sin(clamp01((t_s - 0.22) / 0.17) * PI_F32) * stage_fade
     } else {
@@ -811,24 +898,17 @@ priv fn paint_startup_canvas(mut ctx: ui.canvas.Ctx, pal: SteelPalette, t_s: f32
         0.0, -14.0 * s1 * vec_scale, a1,
         16.0 * s2 * vec_scale, 0.0, a2,
         -10.0 * s3 * vec_scale, 14.0 * s3 * vec_scale, a3,
-        sheen_env,
+        sheen_pos, sheen_env,
     )
 
-    // Diagonal 45-deg machined specular glint clipped tightly to the mark bounds
-    if sheen_env > 0.01 {
-        let clip_rect = ui.Rect.new(ox + mark_sz * 0.18, oy + mark_sz * 0.18, mark_sz * 0.64, mark_sz * 0.64)
-        ctx.set_clip(clip_rect)
-        let travel = lerp_f32(-mark_sz * 0.35, mark_sz * 1.15, sheen_u)
-        let p0 = ui.canvas.Pt.new(ox + travel - mark_sz * 0.45, oy + mark_sz * 0.95)
-        let p1 = ui.canvas.Pt.new(ox + travel + mark_sz * 0.45, oy + mark_sz * 0.05)
-        let sheen_ink = if pal.is_dark {
-            ui.Color.srgb(231u8, 234u8, 240u8, 0.26 * sheen_env)
-        } else {
-            ui.Color.srgb(255u8, 255u8, 255u8, 0.44 * sheen_env)
-        }
-        let sheen_st = ui.canvas.StrokeStyle { width: 14.0 * vec_scale, ink: sheen_ink, caps: ui.CAP_ROUND }
-        ctx.pulse(p0, ui.canvas.Pt.mid(p0, p1), p1, 0.0, 1.0, 14.0 * vec_scale, sheen_st)
-        ctx.clear_clip()
+    // Razor-crisp honed bevel catch-light strictly along the 30-degree cutting edge during Stage B
+    if sheen_env > 0.04 {
+        let sc: f32 = mark_sz / 32.0
+        let e0 = ui.canvas.Pt.new(ox + 7.0 * sc - 10.0 * s3 * vec_scale, oy + 21.1 * sc + 14.0 * s3 * vec_scale)
+        let e1 = ui.canvas.Pt.new(ox + 11.5 * sc - 10.0 * s3 * vec_scale, oy + 18.5 * sc + 14.0 * s3 * vec_scale)
+        let glint_col = ui.Color.mix_srgb(pal.accent, ui.Color.srgb(255u8, 255u8, 255u8, 1.0), 0.72)
+            .scale_alpha(0.88 * sheen_env)
+        ctx.line(e0, e1, ui.canvas.StrokeStyle { width: 1.5, ink: glint_col, caps: ui.CAP_ROUND })
     }
 }
 
@@ -846,6 +926,7 @@ pub fn draw_startup_overlay<Msg: std.Copy>(
     let vp = v.vp()
     let vw: f32 = if vp.w > 160.0 { vp.w } else { 960.0 }
     let vh: f32 = if vp.h > 120.0 { vp.h } else { 640.0 }
+    let hero_sz: f32 = if vw >= 900.0 { 116.0 } else { 96.0 }
 
     let morph_t: f32 = if t_s > 0.38 { (t_s - 0.38) * 1.9 } else { 0.0 }
     let morph_u: f32 = if morph_t > 0.0 {
@@ -854,7 +935,7 @@ pub fn draw_startup_overlay<Msg: std.Copy>(
         0.0
     }
     let backdrop_alpha: f32 = 1.0 - smoothstep(0.0, 0.85, morph_u)
-    let tick_in: f32 = ease_out_cubic(clamp01((t_s - 0.22) / 0.14))
+    let tick_in: f32 = ease_out_cubic(clamp01((t_s - 0.18) / 0.12))
     let tick_alpha: f32 = tick_in * (1.0 - smoothstep(0.0, 0.45, morph_u))
     let tick_dy: f32 = (1.0 - tick_in) * 4.0
 
@@ -867,22 +948,23 @@ pub fn draw_startup_overlay<Msg: std.Copy>(
     v.stack("startup_overlay", ui.Box { w: .Fill, h: .Fill, style: ov_st }, |mut v| {
         // Readiness ticks & wordmark drawn via retained-node-free paint_text (before children!)
         if tick_alpha > 0.004 {
-            let cy = vh * 0.5 - 24.0
+            let cy = vh * 0.5 - 28.0
+            let bay = hero_sz * 0.56
             let _ = v.paint_text(
                 "flex",
                 ui.PaintText {
-                    at: ui.Rect.new(0.0, cy + 68.0 + tick_dy * 0.6, vw, 20.0)
+                    at: ui.Rect.new(0.0, cy + bay + 16.0 + tick_dy * 0.6, vw, 22.0)
                     color: pal.ink_primary.scale_alpha(tick_alpha)
-                    font: ui.Font.aligned(16.0, ui.FACE_SEMIBOLD, .Center)
+                    font: ui.Font.aligned(17.0, ui.FACE_SEMIBOLD, .Center)
                     trim_cap: true
                 },
             )
             let _ = v.paint_text(
                 "6 ARCHS · ELF/PE/MACH-O · 1T==10T",
                 ui.PaintText {
-                    at: ui.Rect.new(0.0, cy + 92.0 + tick_dy, vw, 18.0)
+                    at: ui.Rect.new(0.0, cy + bay + 42.0 + tick_dy, vw, 18.0)
                     color: pal.ink_muted.scale_alpha(tick_alpha)
-                    font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Center)
+                    font: ui.Font.aligned(11.5, ui.FACE_TABULAR_MONO, .Center)
                     trim_cap: true
                 },
             )
@@ -922,8 +1004,12 @@ priv fn paint_nav_scan_canvas(
     h: f32,
 ) {
     let frac = clamp01(cursor_frac)
+    // Nav band stack is 16px tall: top 2px is protruding tick/caret lane; y=2..16 is the 14px strata bar.
+    let band_y0: f32 = 2.0
+    let band_h: f32 = std.num.max<f32>(1.0, h - band_y0)
+    let band_mid: f32 = band_y0 + band_h * 0.5
 
-    // Active caliper scan beam + feathered 28px trailing wake
+    // Active caliper scan beam + feathered 28px trailing wake flush with strata band
     if m.scan_active {
         let p = clamp01(m.scan_p)
         let beam_x = clamp_f32(p * w, 1.0, w - 1.0)
@@ -932,10 +1018,10 @@ priv fn paint_nav_scan_canvas(
         // Subtle unexplored veil ahead of the caliper so strata extrude right behind the beam
         if beam_x + 1.0 < w {
             let rem_w = w - beam_x
-            let veil_ink = pal.surface_sunken.with_alpha(if pal.is_dark { 0.44 } else { 0.32 })
-            let v0 = ui.canvas.Pt.new(beam_x + 1.0, h * 0.5)
-            let v1 = ui.canvas.Pt.new(beam_x + rem_w, h * 0.5)
-            ctx.line(v0, v1, ui.canvas.StrokeStyle { width: h, ink: veil_ink })
+            let veil_ink = pal.surface_sunken.with_alpha(if pal.is_dark { 0.46 } else { 0.34 })
+            let v0 = ui.canvas.Pt.new(beam_x + 1.0, band_mid)
+            let v1 = ui.canvas.Pt.new(beam_x + rem_w, band_mid)
+            ctx.line(v0, v1, ui.canvas.StrokeStyle { width: band_h, ink: veil_ink })
         }
 
         // Feathered 28px trailing wake via Ctx.pulse
@@ -943,37 +1029,42 @@ priv fn paint_nav_scan_canvas(
             let wake_len = std.num.min<f32>(28.0, beam_x)
             let s0 = clamp01((beam_x - wake_len) / w)
             let s1 = clamp01(beam_x / w)
-            let wake_ink = pal.accent.with_alpha((if pal.is_dark { 0.28 } else { 0.22 }) * (0.35 + 0.65 * tip_fade))
-            let wake_st = ui.canvas.StrokeStyle { width: h, ink: wake_ink }
+            let wake_ink = pal.accent.with_alpha((if pal.is_dark { 0.34 } else { 0.26 }) * (0.35 + 0.65 * tip_fade))
+            let wake_st = ui.canvas.StrokeStyle { width: band_h, ink: wake_ink }
             ctx.pulse(
-                ui.canvas.Pt.new(0.0, h * 0.5),
-                ui.canvas.Pt.new(w * 0.5, h * 0.5),
-                ui.canvas.Pt.new(w, h * 0.5),
+                ui.canvas.Pt.new(0.0, band_mid),
+                ui.canvas.Pt.new(w * 0.5, band_mid),
+                ui.canvas.Pt.new(w, band_mid),
                 s0, s1, wake_len, wake_st,
             )
         }
 
-        // Razor-sharp 2px Tempered Steel Blue caliper beam + top/bottom precision ticks
-        let beam_col = ui.Color.mix_srgb(pal.accent, pal.ink_primary, 0.25 * tip_fade)
+        // Razor-sharp 2px Tempered Steel Blue caliper beam spanning full 14px strata + top caret
+        let beam_col = ui.Color.mix_srgb(pal.accent, pal.ink_primary, 0.30 * tip_fade)
         ctx.line(
-            ui.canvas.Pt.new(beam_x, 0.0),
+            ui.canvas.Pt.new(beam_x, band_y0),
             ui.canvas.Pt.new(beam_x, h),
             ui.canvas.StrokeStyle { width: 2.0, ink: beam_col },
         )
-        // Top caliper pointer caret
         let half_c: f32 = 3.5
         ctx.tri_solid(
             ui.canvas.Pt.new(beam_x - half_c, 0.0),
             ui.canvas.Pt.new(beam_x + half_c, 0.0),
-            ui.canvas.Pt.new(beam_x, 4.5),
+            ui.canvas.Pt.new(beam_x, 5.0),
             pal.accent,
             ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA,
         )
     } else {
-        // Settled state: 2px ink.primary VA needle + top 5px TriInst caret
+        // Settled state: 2px ink.primary VA needle spanning full strata height + subtle contrast halo + top 5px TriInst caret
         let nx = clamp_f32(frac * w, 1.0, w - 1.0)
+        let halo_col = pal.surface_sunken.with_alpha(0.32)
         ctx.line(
-            ui.canvas.Pt.new(nx, 0.0),
+            ui.canvas.Pt.new(nx, band_y0),
+            ui.canvas.Pt.new(nx, h),
+            ui.canvas.StrokeStyle { width: 4.0, ink: halo_col },
+        )
+        ctx.line(
+            ui.canvas.Pt.new(nx, band_y0),
             ui.canvas.Pt.new(nx, h),
             ui.canvas.StrokeStyle { width: 2.0, ink: pal.ink_primary },
         )
@@ -991,15 +1082,15 @@ priv fn paint_nav_scan_canvas(
             let flash_col = ui.Color.mix_srgb(pal.status_ok, pal.accent, smoothstep(0.45, 1.0, f))
                 .scale_alpha(f)
             ctx.line(
-                ui.canvas.Pt.new(0.0, 0.5),
-                ui.canvas.Pt.new(w, 0.5),
+                ui.canvas.Pt.new(0.0, band_y0),
+                ui.canvas.Pt.new(w, band_y0),
                 ui.canvas.StrokeStyle { width: 1.5, ink: flash_col },
             )
         }
     }
 }
 
-/// Renders the live Caliper & Strata Scan overlay atop the 14px Linear Address Navigation Band,
+/// Renders the live Caliper & Strata Scan overlay atop the 16px Navigation Band stack (`2px` tick lane + `14px` strata),
 /// resolving cleanly into the `2px ink.primary` VA needle + top `5px` `TriInst` caret + `140ms` lock-in flash.
 pub fn draw_nav_scan_overlay<Msg>(
     m: MotionState,
@@ -1010,7 +1101,7 @@ pub fn draw_nav_scan_overlay<Msg>(
 ) {
     let vp = v.vp()
     let w: f32 = if vp.w > 64.0 { vp.w } else { 640.0 }
-    let h: f32 = 14.0
+    let h: f32 = 16.0
     v.canvas_static("nav_scan_overlay", ui.Size { w, h }, |mut ctx| {
         paint_nav_scan_canvas(mut ctx, pal, m, cursor_frac, w, h)
     })
@@ -1042,7 +1133,7 @@ priv fn fmt_mb_per_sec(mb_per_sec: f32) -> str {
 
 /// Formats instructions/sec cleanly inside SSO (`<= 14` bytes, 0 heap allocs).
 @budget(max_heap_allocs: 0)
-priv fn fmt_ips(ips: u64) -> str {
+priv fn fmt_ips(ips: u64, compact: bool) -> str {
     let s: str = ""
     if ips >= 1_000_000u64 {
         let whole = ips / 1_000_000u64
@@ -1050,17 +1141,17 @@ priv fn fmt_ips(ips: u64) -> str {
         s.push_u64(whole)
         s.push(".")
         s.push_u64(frac)
-        s.push("M insn/s")
+        s.push(if compact { "M/s" } else { "M insn/s" })
     } else if ips >= 1_000u64 {
         let whole = ips / 1_000u64
         let frac = (ips % 1_000u64) / 100u64
         s.push_u64(whole)
         s.push(".")
         s.push_u64(frac)
-        s.push("k insn/s")
+        s.push(if compact { "k/s" } else { "k insn/s" })
     } else {
         s.push_u64(ips)
-        s.push(" insn/s")
+        s.push(if compact { "/s" } else { " insn/s" })
     }
     s
 }
@@ -1081,8 +1172,10 @@ pub fn draw_analysis_ribbon<Msg: std.Copy>(
     let reveal = clamp01(m.scan_ribbon_reveal.x)
     if reveal <= 0.004 && !m.scan_active { return }
 
-    let h: f32 = std.num.max<f32>(1.0, 28.0 * reveal)
+    let h: f32 = if reveal >= 0.96 { 28.0 } else { std.num.max<f32>(1.0, 28.0 * reveal) }
+    let vis_alpha: f32 = smoothstep(0.0, 0.50, reveal)
     let vp = v.vp()
+    let compact: bool = vp.w > 0.0 && vp.w < 840.0
     let bar_w: f32 = if vp.w > 80.0 { vp.w } else { 800.0 }
     let prog_w: f32 = bar_w * clamp01(m.scan_p)
 
@@ -1090,12 +1183,12 @@ pub fn draw_analysis_ribbon<Msg: std.Copy>(
         bg: .Some(pal.surface_elevated)
         border: .Some(pal.border_subtle)
         border_w: 1.0
-        pad: ui.Insets.xy(10.0, 0.0)
-        opacity: reveal
+        pad: ui.Insets.xy(if compact { 8.0 } else { 10.0 }, 0.0)
+        opacity: vis_alpha
         clip_children: true
         squircle: false
     })
-    v.row("analysis_ribbon", ui.Box { w: .Fill, h: .Fixed { pt: h }, gap: 10.0, align: .Center, style: strip_st }, |mut v| {
+    v.row("analysis_ribbon", ui.Box { w: .Fill, h: .Fixed { pt: h }, gap: if compact { 6.0 } else { 10.0 }, align: .Center, style: strip_st }, |mut v| {
         // Bottom 2px determinate progress hairline via paint_rect (called before any child!)
         let _ = v.paint_rect(ui.PaintRect {
             at: ui.Rect.new(0.0, 0.0, prog_w, 2.0)
@@ -1139,8 +1232,8 @@ pub fn draw_analysis_ribbon<Msg: std.Copy>(
             color: .Some(pal.ink_muted)
         })
 
-        let sec_txt = fmt_u32_tag(sections, " sec")
-        v.text("sec_cnt", sec_txt, meta_st)
+        let seg_txt = fmt_u32_tag(sections, " seg")
+        v.text("sec_cnt", seg_txt, meta_st)
 
         let sym_txt = fmt_u32_tag(syms, " sym")
         v.text("sym_cnt", sym_txt, meta_st)
@@ -1149,9 +1242,9 @@ pub fn draw_analysis_ribbon<Msg: std.Copy>(
         if m.odo_funcs.target == funcs.to_u64() {
             v.row("fn_odo_grp", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }, |mut v| {
                 let nt = ui.kit.NumberType {
-                    column: 7.2
-                    height: 16.0
-                    size: 11.0
+                    column: 7.4
+                    height: 18.0
+                    size: 11.5
                     color: pal.ink_primary
                 }
                 ui.kit.rolling_number(mut v, "fn_odo", m.odo_funcs, nt)
@@ -1172,7 +1265,12 @@ pub fn draw_analysis_ribbon<Msg: std.Copy>(
         })
         v.text("mb_rate", rate_txt, rate_st)
 
-        let cancel_st = v.style(accent_pill_style(pal, false))
+        let cancel_base = accent_pill_style(pal, false)
+        let cancel_st = v.style(ui.Style {
+            pad: ui.Insets.xy(8.0, 1.0)
+            font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center)
+            ..cancel_base
+        })
         let cancel_msg: Msg = on_cancel
         v.button_box("cancel_btn", "Cancel", .Hug, .Fixed { pt: 20.0 }, cancel_st, move cancel_msg)
     })
@@ -1282,6 +1380,14 @@ priv fn paint_discovery_lattice(
         let t_left = ui.canvas.Pt.new(xs[i] - core_r, node_y)
         ctx.tri_solid(t_top, t_right, t_bot, core_ink, ui.engine.TRI_SHARP_CA)
         ctx.tri_solid(t_top, t_bot, t_left, core_ink, ui.engine.TRI_SHARP_AB)
+
+        // Subtle vertical optical drop-guide connecting each stage node down to the strata field
+        let guide_col = if i_u8 <= stage { col.scale_alpha(0.22) } else { pal.border_subtle }
+        ctx.line(
+            ui.canvas.Pt.new(xs[i], node_y + radius + 5.0),
+            ui.canvas.Pt.new(xs[i], h - 46.0),
+            ui.canvas.StrokeStyle { width: 1.0, ink: guide_col },
+        )
     }
 
     // 16-column crystalizing strata wave bars at bottom of lattice (unexplored -> user code + violet jump ticks)
@@ -1291,7 +1397,12 @@ priv fn paint_discovery_lattice(
     let step_x: f32 = (w - 2.0 * pad_x) / 16.0
     let user_col = nav_color(pal.nav_user_code)
     let unexp_col = nav_color(pal.nav_unexplored)
-    let lit_cutoff = clamp01(if m.scan_active { m.scan_p } else { 1.0 })
+    let stage_floor = if stage > 0u8 { clamp_f32((stage.to_f32() + 0.5) / 4.0 * 0.90, 0.0, 0.90) } else { 0.0 }
+    let lit_cutoff = clamp01(if m.scan_active {
+        if m.scan_p > stage_floor { m.scan_p } else { stage_floor }
+    } else {
+        1.0
+    })
 
     for bi in 0u64..16u64 {
         let bf = (bi.to_f32() + 0.5) / 16.0
@@ -1335,7 +1446,14 @@ pub fn draw_discovery_frontier<Msg>(
     insns_per_sec: u64,
     mut v: ui.View<Msg>,
 ) {
-    let plate_w: f32 = 560.0
+    let vp = v.vp()
+    let compact: bool = vp.w > 0.0 && vp.w < 920.0
+    let plate_w: f32 = if compact {
+        clamp_f32(vp.w - 286.0, 360.0, 474.0)
+    } else {
+        560.0
+    }
+    let plate_pad: f32 = if compact { 12.0 } else { 16.0 }
     let plate_st = v.style(ui.Style {
         bg: .Some(pal.surface_elevated)
         border: .Some(pal.border_default)
@@ -1343,13 +1461,13 @@ pub fn draw_discovery_frontier<Msg>(
         radius: pal.r_panel
         squircle: false
         corners: .Rounded
-        pad: ui.Insets.all(16.0)
+        pad: ui.Insets.all(plate_pad)
         clip_children: true
     })
 
     v.col("discovery_frontier", ui.Box { w: .Fixed { pt: plate_w }, h: .Hug, gap: 12.0, style: plate_st }, |mut v| {
         // Header row: Brand Mark + Title + Live rolling function count + insns/sec badge
-        v.row("frontier_head", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+        v.row("frontier_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
             draw_brand_mark(pal, 20.0, mut v)
             let kicker_st = v.style(ui.Style {
                 font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO)
@@ -1359,9 +1477,9 @@ pub fn draw_discovery_frontier<Msg>(
             v.space()
 
             let nt = ui.kit.NumberType {
-                column: 7.4
-                height: 16.0
-                size: 11.5
+                column: 7.8
+                height: 18.0
+                size: 12.0
                 color: pal.ink_primary
             }
             ui.kit.rolling_number(mut v, "frontier_fn_odo", m.odo_funcs, nt)
@@ -1371,7 +1489,7 @@ pub fn draw_discovery_frontier<Msg>(
             })
             v.text("fn_lbl", "funcs", unit_st)
 
-            let ips_txt = fmt_ips(insns_per_sec)
+            let ips_txt = fmt_ips(insns_per_sec, compact)
             v.row("ips_badge", ui.Box { w: .Hug, h: .Hug, style: v.style(badge_style(pal, BADGE_ACCENT)) }, |mut v| {
                 let it_st = v.style(ui.Style {
                     font: ui.Font.sized(10.5, ui.FACE_TABULAR_MONO)
@@ -1382,7 +1500,7 @@ pub fn draw_discovery_frontier<Msg>(
         })
 
         // Machined 4-stage precision lattice + strata wave bars
-        let canvas_w: f32 = plate_w - 32.0
+        let canvas_w: f32 = plate_w - 2.0 * plate_pad
         let canvas_h: f32 = 122.0
         let lat_st = v.style(ui.Style {
             bg: .Some(pal.surface_sunken)
@@ -1398,9 +1516,13 @@ pub fn draw_discovery_frontier<Msg>(
         })
 
         // 4-column stage telemetry counters (tabular-nums)
-        let labels: [str; 4] = ["ENTRY/SYM", "CALLS", "JUMP TABLES", "GAP SCAN"]
+        let labels: [str; 4] = if compact {
+            ["ENTRY", "CALLS", "TABLES", "GAPS"]
+        } else {
+            ["ENTRY/SYM", "CALLS", "JUMP TABLES", "GAP SCAN"]
+        }
         let vals: [u32; 4] = [entry_cnt, call_cnt, table_cnt, gap_cnt]
-        v.row("frontier_stats", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+        v.row("frontier_stats", ui.Box { w: .Fill, h: .Hug, gap: if compact { 6.0 } else { 8.0 } }, |mut v| {
             for si in 0u64..4u64 {
                 let active = si.to_u8() == stage
                 let cell_st = v.style(ui.Style {
@@ -1434,86 +1556,50 @@ pub fn draw_discovery_frontier<Msg>(
 // Signature Animation 4 — Fear Mode: "Tarjan SCC Wave Lattice & Compiler Oracle Pulse"
 // ---------------------------------------------------------------------------
 
-@budget(max_heap_allocs: 0)
-priv fn paint_fear_header_canvas(
-    mut ctx: ui.canvas.Ctx,
-    pal: SteelPalette,
-    m: MotionState,
-    sweep_u: f32,
-    oracle_running: bool,
-    oracle_err_count: u32,
-    w: f32,
-    h: f32,
+/// Emits a layout-exact fractional 2px top progress/sweep bar (`0..100%` of the actual laid-out
+/// pane width — zero viewport-width clipping in split layouts!) with an optional luminous tip.
+priv fn emit_pane_edge_bar<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    frac: f32,
+    bar_col: ui.Color,
+    tip_col: ui.Color,
+    show_tip: bool,
 ) {
-    // 1. 2px steel -> emerald mode-shift edge sweep along top border (160ms SWIFT)
-    let sweep = clamp01(sweep_u)
-    if sweep > 0.004 {
-        let edge_x = w * sweep
-        if edge_x > 1.0 {
-            let edge_col = ui.Color.mix_srgb(pal.accent, pal.status_ok, smoothstep(0.25, 0.95, sweep))
-            ctx.line(
-                ui.canvas.Pt.new(0.0, 1.0),
-                ui.canvas.Pt.new(edge_x, 1.0),
-                ui.canvas.StrokeStyle { width: 2.0, ink: edge_col },
-            )
-        }
+    let p = clamp01(frac)
+    if p <= 0.004 || bar_col.a <= 0.004 { return }
+    if p >= 0.996 {
+        v.rect(key, ui.Box {
+            w: .Fill
+            h: .Fixed { pt: 2.0 }
+            style: v.style(ui.Style { bg: .Some(bar_col) })
+        })
+        return
     }
-
-    // 2. Velocity-regulated `blood check` hairline scanner across bottom/top edge
-    let is_err = oracle_err_count > 0u32 || m.oracle_state == ORACLE_ERR
-    if is_err && !oracle_running {
-        // Crisp coral error line + 2px left gutter marker
-        ctx.line(
-            ui.canvas.Pt.new(0.0, 1.0),
-            ui.canvas.Pt.new(w, 1.0),
-            ui.canvas.StrokeStyle { width: 2.0, ink: pal.status_err },
-        )
-        ctx.line(
-            ui.canvas.Pt.new(1.0, 0.0),
-            ui.canvas.Pt.new(1.0, h),
-            ui.canvas.StrokeStyle { width: 2.0, ink: pal.status_err },
-        )
-    } else if m.oracle_active || oracle_running {
-        let p = clamp01(m.oracle_p)
-        let tip_x = clamp_f32(p * w, 2.0, w)
-        let is_finishing_ok = m.oracle_state == ORACLE_OK
-        let tint_u = if is_finishing_ok { smoothstep(0.52, 1.0, p) } else { 0.0 }
-        let bar_col = ui.Color.mix_srgb(pal.accent, pal.status_ok, tint_u)
-        ctx.line(
-            ui.canvas.Pt.new(0.0, 1.0),
-            ui.canvas.Pt.new(tip_x, 1.0),
-            ui.canvas.StrokeStyle { width: 2.0, ink: bar_col },
-        )
-        // Feathered leading luminous tip dissolving cleanly over 1 - smoothstep(0.90, 1.0, p)
-        let tip_alpha = 1.0 - smoothstep(0.90, 1.0, p)
-        if !m.reduced && tip_alpha > 0.01 {
-            let lead_w = std.num.min<f32>(24.0, tip_x)
-            let s0 = clamp01((tip_x - lead_w) / w)
-            let s1 = clamp01(tip_x / w)
-            let tip_col = ui.Color.mix_srgb(bar_col, pal.ink_primary, 0.35).scale_alpha(0.75 * tip_alpha)
-            ctx.pulse(
-                ui.canvas.Pt.new(0.0, 1.0),
-                ui.canvas.Pt.new(w * 0.5, 1.0),
-                ui.canvas.Pt.new(w, 1.0),
-                s0, s1, lead_w,
-                ui.canvas.StrokeStyle { width: 2.5, ink: tip_col },
-            )
-        }
-    } else if m.oracle_lock_flash > 0.004 {
-        // 180ms emerald lock-in flash after `blood check` finishes cleanly
-        let f = clamp01(m.oracle_lock_flash)
-        ctx.line(
-            ui.canvas.Pt.new(0.0, 1.0),
-            ui.canvas.Pt.new(w, 1.0),
-            ui.canvas.StrokeStyle { width: 2.0, ink: pal.status_ok.scale_alpha(f) },
-        )
-    }
+    let cols: [ui.GridTrack; 2] = [ui.GridTrack.Fr { n: p }, ui.GridTrack.Fr { n: 1.0 - p }]
+    v.grid(key, ui.Box { w: .Fill, h: .Fixed { pt: 2.0 } }, cols, |mut v| {
+        v.col("edge_fill", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: 2.0 }
+            style: v.style(ui.Style { bg: .Some(bar_col), clip_children: true })
+        }, |mut v| {
+            if show_tip && tip_col.a > 0.004 {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(0.0, 0.0, 22.0, 2.0)
+                    fill: tip_col
+                    pin_x: .End
+                    pin_y: .Start
+                })
+            }
+        })
+        v.spacer("edge_rem", .Fill, .Fixed { pt: 2.0 })
+    })
 }
 
 /// Renders the Fear Mode Decompiler / Diagnostics header FX:
-/// - `2px` steel->emerald mode-shift edge sweep (`160ms`, `SWIFT`)
+/// - `2px` steel->emerald mode-shift edge sweep (`160ms`, `SWIFT`) mapped to exact pane width
 /// - Velocity-regulated `blood check` hairline scanner + smoothstep emerald lock-in or coral diagnostic snap
-/// - Width-stable trust pill (`✓ blood check · 0 err` / `blood check...` / `× N err`)
+/// - Width-stable trust pill (`blood check · 0 err` / `blood check...` / `x N err`)
 pub fn draw_fear_header_fx<Msg>(
     m: MotionState,
     pal: SteelPalette,
@@ -1523,10 +1609,7 @@ pub fn draw_fear_header_fx<Msg>(
     oracle_err_count: u32,
     mut v: ui.View<Msg>,
 ) {
-    let vp = v.vp()
-    let w: f32 = if vp.w > 120.0 { vp.w } else { 640.0 }
     let h: f32 = 30.0
-
     let is_err = (oracle_err_count > 0u32 || m.oracle_state == ORACLE_ERR) && !oracle_running
     let is_ok = !oracle_running && !is_err && (m.oracle_state == ORACLE_OK || fear_active)
 
@@ -1541,9 +1624,33 @@ pub fn draw_fear_header_fx<Msg>(
         squircle: false
     })
     v.stack("fear_header_fx", ui.Box { w: .Fill, h: .Fixed { pt: h }, style: hdr_st }, |mut v| {
-        // Canvas edge sweep & velocity-regulated oracle scanner
-        v.canvas_static("fear_hdr_canvas", ui.Size { w, h }, |mut ctx| {
-            paint_fear_header_canvas(mut ctx, pal, m, sweep_u, oracle_running, oracle_err_count, w, h)
+        // Left 2px coral error gutter marker pinned directly to pane start (before any children!)
+        if is_err {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(0.0, 0.0, 2.0, h)
+                fill: pal.status_err
+                pin_x: .Start
+                pin_y: .Start
+            })
+        }
+
+        // Exact pane-width 2px top edge sweep & velocity-regulated `blood check` scanner
+        v.col("fear_top_edge", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            if is_err {
+                emit_pane_edge_bar(mut v, "oracle_err_bar", 1.0, pal.status_err, ui.Color.clear(), false)
+            } else if m.oracle_active || oracle_running {
+                let p = clamp01(m.oracle_p)
+                let tint_u = if m.oracle_state == ORACLE_OK { smoothstep(0.52, 1.0, p) } else { 0.0 }
+                let bar_col = ui.Color.mix_srgb(pal.accent, pal.status_ok, tint_u)
+                let tip_alpha = 1.0 - smoothstep(0.90, 1.0, p)
+                let tip_col = ui.Color.mix_srgb(bar_col, pal.ink_primary, 0.45).scale_alpha(0.75 * tip_alpha)
+                emit_pane_edge_bar(mut v, "oracle_scan_bar", p, bar_col, tip_col, !m.reduced && tip_alpha > 0.01)
+            } else if m.oracle_lock_flash > 0.004 {
+                emit_pane_edge_bar(mut v, "oracle_lock_bar", 1.0, pal.status_ok.scale_alpha(clamp01(m.oracle_lock_flash)), ui.Color.clear(), false)
+            } else if sweep_u > 0.004 {
+                let edge_col = ui.Color.mix_srgb(pal.accent, pal.status_ok, smoothstep(0.25, 0.95, sweep_u))
+                emit_pane_edge_bar(mut v, "fear_sweep_bar", sweep_u, edge_col, ui.Color.clear(), false)
+            }
         })
 
         // Foreground header label & width-locked oracle pill

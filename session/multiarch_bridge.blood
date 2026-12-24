@@ -1,0 +1,398 @@
+namespace session
+
+// Unified multi-arch disassembly, basic-block CFG construction, and C / Fear Blood
+// decompilation bridge across x86-64, AArch64, x86-32, ARM32, RISC-V 64, and MIPS32/64.
+
+pub struct MultiSymLite {
+    pub va: u64,
+    pub blood_name: str,
+    pub raw_name: str,
+}
+
+pub struct DisasmLine {
+    pub va: u64,
+    pub bytes_len: u8,
+    pub text: str,
+    pub comment: str,
+    pub is_branch: bool,
+    pub is_call: bool,
+    pub is_ret: bool,
+    pub target: u64,
+    pub has_target: bool,
+}
+
+pub struct CfgBlockInfo {
+    pub id: u32,
+    pub start_va: u64,
+    pub end_va: u64,
+    pub succs: Vec<u32>,
+    pub lines: Vec<DisasmLine>,
+}
+
+pub struct ProblemItem {
+    pub va: u64,
+    pub func_id: u32,
+    pub kind: u8,
+    pub detail: str,
+}
+
+pub const PROB_UNKNOWN_INSN: u8 = 0u8
+pub const PROB_INDIRECT_JUMP: u8 = 1u8
+pub const PROB_UNPROVEN_TABLE: u8 = 2u8
+pub const PROB_INVALID_CODE: u8 = 3u8
+
+fn sanitize_blood_name(raw: str, va: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+    out.push_str("f_")
+    if raw.len() == 0u64 {
+        out.push_str("sub_")
+        core.push_hex_u64(mut out, va)
+    } else {
+        let bs = std.bytes.of_str(raw)
+        for b in bs {
+            let ok = (b >= 48u8 && b <= 57u8)
+                || (b >= 65u8 && b <= 90u8)
+                || (b >= 97u8 && b <= 122u8)
+                || b == 95u8
+            out.push_byte(if ok { b } else { 95u8 })
+        }
+    }
+    out.to_str() ?? "f_sub"
+}
+
+fn sanitize_c_name(raw: str, va: u64) -> str {
+    if raw.len() == 0u64 {
+        let out = std.bytes.Bytes.with_capacity(24u64)
+        out.push_str("sub_")
+        core.push_hex_u64(mut out, va)
+        return out.to_str() ?? "sub_0"
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 4u64)
+    let bs = std.bytes.of_str(raw)
+    for b in bs {
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 95u8
+        out.push_byte(if ok { b } else { 95u8 })
+    }
+    out.to_str() ?? "sub_0"
+}
+
+// Extracts a trimmed mnemonic/operand line from formatted multi-arch disasm bytes.
+fn trim_disasm_text(buf: std.bytes.Bytes) -> str {
+    let s = buf.to_str() ?? ""
+    s.trim()
+}
+
+fn line_is_arm64_branch(text: str) -> (bool, bool, bool, bool, u64) {
+    // Simple conservative classifier for basic-block splitting across formatted lines.
+    // Returns (is_branch, is_call, is_ret, has_target, target_va).
+    let low = text
+    let is_ret = low.contains("ret") && !low.contains("cret")
+    if is_ret {
+        return (false, false, true, false, 0u64)
+    }
+    let is_call = low.contains(" bl ") || low.contains("\tbl ") || low.contains(" blr ") || low.contains("\tcall ") || low.contains(" call ") || low.contains(" jal ")
+    let is_br = low.contains(" b ") || low.contains("\tb ") || low.contains("\tb.") || low.contains(" b.")
+        || low.contains(" cbz ") || low.contains(" cbnz ") || low.contains(" tbz ") || low.contains(" tbnz ")
+        || low.contains(" jmp ") || low.contains("\tjmp ") || low.contains(" j") && low.contains("0x")
+        || low.contains(" beq ") || low.contains(" bne ") || low.contains(" blt ") || low.contains(" bge ")
+    let has_t = false
+    let tgt: u64 = 0u64
+    if (is_br || is_call) {
+        if (try low.find("0x")) is .Ok(pos) {
+            let start = pos + 2u64
+            let end = start
+            let n = low.len()
+            while end < n {
+                let b = low.byte(end)
+                let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+                if !is_hex { break }
+                end += 1u64
+            }
+            if end > start {
+                let acc: u64 = 0u64
+                for i in start..end {
+                    let b = low.byte(i)
+                    let d: u64 = if b >= '0' && b <= '9' {
+                        (b - '0').to_u64()
+                    } else if b >= 'a' && b <= 'f' {
+                        (b - 'a' + 10u8).to_u64()
+                    } else {
+                        (b - 'A' + 10u8).to_u64()
+                    }
+                    acc = (acc << 4u64) | d
+                }
+                tgt = acc
+                has_t = true
+            }
+        }
+    }
+    (is_br, is_call, false, has_t, tgt)
+}
+
+pub fn decode_multiarch_lines(arch: u8, is_be: bool, start_va: u64, bytes: [u8]) -> Vec<DisasmLine> {
+    let lines: Vec<DisasmLine> = []
+    let buf = std.bytes.Bytes.with_capacity(96u64)
+    if arch == ARCH_ARM64 {
+        let insns: Vec<arm64.ArmInsn> = []
+        arm64.decode_range(start_va, bytes, mut insns)
+        for ins in insns {
+            buf.clear()
+            arm64.format_insn_into(ins, mut buf)
+            let txt = trim_disasm_text(buf)
+            let (is_br, is_call, is_ret, has_t, tgt) = line_is_arm64_branch(txt)
+            lines.push(DisasmLine {
+                va: ins.va, bytes_len: 4u8, text: txt, comment: "",
+                is_branch: is_br, is_call, is_ret, target: tgt, has_target: has_t,
+            })
+        }
+    } else if arch == ARCH_ARM32 {
+        let insns: Vec<arm32.Arm32Insn> = []
+        arm32.decode_range(start_va, bytes, mut insns)
+        for ins in insns {
+            buf.clear()
+            arm32.format_insn_into(ins, mut buf)
+            let txt = trim_disasm_text(buf)
+            let (is_br, is_call, is_ret, has_t, tgt) = line_is_arm64_branch(txt)
+            lines.push(DisasmLine {
+                va: ins.va, bytes_len: 4u8, text: txt, comment: "",
+                is_branch: is_br, is_call, is_ret, target: tgt, has_target: has_t,
+            })
+        }
+    } else if arch == ARCH_RISCV64 {
+        let insns: Vec<riscv64.RvInsn> = []
+        riscv64.decode_range(start_va, bytes, mut insns)
+        for ins in insns {
+            buf.clear()
+            riscv64.format_insn_into(ins, mut buf)
+            let txt = trim_disasm_text(buf)
+            let (is_br, is_call, is_ret, has_t, tgt) = line_is_arm64_branch(txt)
+            lines.push(DisasmLine {
+                va: ins.va, bytes_len: ins.len, text: txt, comment: "",
+                is_branch: is_br, is_call, is_ret, target: tgt, has_target: has_t,
+            })
+        }
+    } else if arch == ARCH_MIPS32 || arch == ARCH_MIPS64 {
+        let insns: Vec<mips.MipsInsn> = []
+        mips.decode_range(start_va, bytes, is_be, mut insns)
+        for ins in insns {
+            buf.clear()
+            mips.format_insn_into(ins, mut buf)
+            let txt = trim_disasm_text(buf)
+            let (is_br, is_call, is_ret, has_t, tgt) = line_is_arm64_branch(txt)
+            lines.push(DisasmLine {
+                va: ins.va, bytes_len: 4u8, text: txt, comment: "",
+                is_branch: is_br, is_call, is_ret, target: tgt, has_target: has_t,
+            })
+        }
+    } else if arch == ARCH_X86_32 {
+        let insns: Vec<x86_32.X86_32Insn> = []
+        x86_32.decode_range(start_va, bytes, mut insns)
+        for ins in insns {
+            buf.clear()
+            x86_32.format_insn_into(ins, mut buf)
+            let txt = trim_disasm_text(buf)
+            let (is_br, is_call, is_ret, has_t, tgt) = line_is_arm64_branch(txt)
+            lines.push(DisasmLine {
+                va: ins.va, bytes_len: ins.len, text: txt, comment: "",
+                is_branch: is_br, is_call, is_ret, target: tgt, has_target: has_t,
+            })
+        }
+    } else {
+        // x86-64 raw decode path
+        let insns: Vec<core.Insn> = []
+        x86.decode_stream(bytes, start_va, mut insns)
+        for ins in insns {
+            buf.clear()
+            core.push_hex_0x(mut buf, ins.va)
+            buf.push_str("  ")
+            x86.format_insn(ins, mut buf)
+            let is_br = ins.flow == core.FLOW_JMP || ins.flow == core.FLOW_JCC
+            let is_call = ins.flow == core.FLOW_CALL || ins.flow == core.FLOW_ICALL
+            let is_ret = ins.flow == core.FLOW_RET
+            lines.push(DisasmLine {
+                va: ins.va, bytes_len: ins.len, text: buf.to_str() ?? "", comment: "",
+                is_branch: is_br, is_call, is_ret, target: ins.target, has_target: ins.target != 0u64,
+            })
+        }
+    }
+    lines
+}
+
+// Splits linear `DisasmLine`s into basic blocks + builds a `core.FuncGraph` usable by CFG layout.
+pub fn split_lines_to_cfg(entry_va: u64, lines: [DisasmLine]) -> (Vec<CfgBlockInfo>, core.FuncGraph) {
+    let fg = core.FuncGraph.new()
+    fg.entry = entry_va
+    let blocks: Vec<CfgBlockInfo> = []
+    if lines.len() == 0u64 {
+        return (move blocks, move fg)
+    }
+    let min_va = lines[0u64].va
+    let last_ln = lines[lines.len() - 1u64]
+    let max_va = last_ln.va + last_ln.bytes_len.to_u64()
+
+    let leaders = Set.new<u64>()
+    let _ = leaders.insert(lines[0u64].va)
+    for i in 0u64..lines.len() {
+        let ln = lines[i]
+        if ln.is_branch && ln.has_target && ln.target >= min_va && ln.target < max_va {
+            let _ = leaders.insert(ln.target)
+        }
+        if (ln.is_branch || ln.is_ret) && i + 1u64 < lines.len() {
+            let _ = leaders.insert(lines[i + 1u64].va)
+        }
+    }
+
+    let va_to_blk = core.U64Map.with_capacity(leaders.len() + 8u64)
+    let cur_lines: Vec<DisasmLine> = []
+    let cur_start = lines[0u64].va
+    for i in 0u64..lines.len() {
+        let ln = lines[i]
+        if i > 0u64 && leaders.contains(ln.va) && cur_lines.len() > 0u64 {
+            let bid = blocks.len().to_u32()
+            let _ = va_to_blk.insert(cur_start, bid)
+            blocks.push(CfgBlockInfo {
+                id: bid, start_va: cur_start, end_va: ln.va, succs: [], lines: move cur_lines,
+            })
+            cur_lines = []
+            cur_start = ln.va
+        }
+        cur_lines.push(DisasmLine {
+            va: ln.va, bytes_len: ln.bytes_len, text: ln.text.clone(), comment: ln.comment.clone(),
+            is_branch: ln.is_branch, is_call: ln.is_call, is_ret: ln.is_ret,
+            target: ln.target, has_target: ln.has_target,
+        })
+    }
+    if cur_lines.len() > 0u64 {
+        let bid = blocks.len().to_u32()
+        let _ = va_to_blk.insert(cur_start, bid)
+        blocks.push(CfgBlockInfo {
+            id: bid, start_va: cur_start, end_va: max_va, succs: [], lines: move cur_lines,
+        })
+    }
+
+    let nb = blocks.len()
+    for bi in 0u64..nb {
+        let b_lines_len = blocks[bi].lines.len()
+        if b_lines_len == 0u64 { continue }
+        let tail = blocks[bi].lines[b_lines_len - 1u64]
+        let e_start = fg.edges.len().to_u32()
+        let end_kind = core.END_FALLTHROUGH
+        if tail.is_ret {
+            end_kind = core.END_RETURN
+        } else if tail.is_branch {
+            end_kind = core.END_COND_JUMP
+            if tail.has_target {
+                let tid = va_to_blk.get_or_none(tail.target)
+                if tid != core.NONE {
+                    blocks[bi].succs.push(tid)
+                    fg.edges.push(core.FgEdge { kind: core.EDGE_COND_TAKEN, case_index: 0u32, target: tid })
+                }
+            }
+            if bi + 1u64 < nb {
+                let next_id = (bi + 1u64).to_u32()
+                blocks[bi].succs.push(next_id)
+                fg.edges.push(core.FgEdge { kind: core.EDGE_COND_NOT_TAKEN, case_index: 0u32, target: next_id })
+            }
+        } else if bi + 1u64 < nb {
+            let next_id = (bi + 1u64).to_u32()
+            blocks[bi].succs.push(next_id)
+            fg.edges.push(core.FgEdge { kind: core.EDGE_FALLTHROUGH, case_index: 0u32, target: next_id })
+        }
+        let e_len = fg.edges.len().to_u32() - e_start
+        fg.blocks.push(core.FgBlockData {
+            start: blocks[bi].start_va,
+            end: blocks[bi].end_va,
+            end_kind,
+            end_target: tail.target,
+            has_end_target: tail.has_target,
+            edges: core.ListRef.new(e_start, e_len),
+            calls: core.ListRef.empty(),
+            insns: core.ListRef.empty(),
+        })
+    }
+    (move blocks, move fg)
+}
+
+// Builds line-level SourceMap spans binding every emitted line back to its function entry VA.
+pub fn build_line_source_map(text: str, entry_va: u64, func_id: u32) -> emit.SourceMap {
+    let smap = emit.SourceMap.new()
+    let bs = std.bytes.of_str(text)
+    let n = bs.len()
+    let start: u64 = 0u64
+    let idx: u32 = 0u32
+    for i in 0u64..n {
+        if bs[i] == 10u8 {
+            if i > start {
+                let kind = if idx == 0u32 { emit.ENTITY_FUNC } else { emit.ENTITY_INSN }
+                smap.push(start.to_u32(), (i - start).to_u32(), entry_va, 0u32, idx, kind, func_id)
+            }
+            start = i + 1u64
+            idx += 1u32
+        }
+    }
+    if n > start {
+        smap.push(start.to_u32(), (n - start).to_u32(), entry_va, 0u32, idx, emit.ENTITY_INSN, func_id)
+    }
+    smap
+}
+
+pub fn build_multiarch_decompile(
+    arch: u8,
+    is_be: bool,
+    entry_va: u64,
+    name: str,
+    bytes: [u8],
+    syms: [MultiSymLite],
+) -> (str, str) {
+    let bn = sanitize_blood_name(name, entry_va)
+    let cn = sanitize_c_name(name, entry_va)
+    let c_out = std.bytes.Bytes.with_capacity(2048u64)
+    let f_out = std.bytes.Bytes.with_capacity(2048u64)
+    if arch == ARCH_ARM64 {
+        let asyms: Vec<arm64.ArmSym> = []
+        for s in syms {
+            asyms.push(arm64.ArmSym { va: s.va, blood_name: s.blood_name.clone(), raw_name: s.raw_name.clone() })
+        }
+        let _ = arm64.decompile_arm64_c(entry_va, cn, name, name, bytes, asyms.view_of(), mut c_out)
+        let _ = arm64.decompile_arm64_fear(entry_va, bn, name, name, bytes, asyms.view_of(), mut f_out)
+    } else if arch == ARCH_ARM32 {
+        let asyms: Vec<arm32.Arm32Sym> = []
+        for s in syms {
+            asyms.push(arm32.Arm32Sym { va: s.va, blood_name: s.blood_name.clone(), raw_name: s.raw_name.clone() })
+        }
+        let _ = arm32.decompile_arm32_fear(entry_va, bn, name, name, bytes, asyms.view_of(), mut f_out)
+        c_out.push_str("// ARM32 C preview (Fear Mode structured lift available)\n")
+        c_out.push_bytes(f_out.view_of())
+    } else if arch == ARCH_RISCV64 {
+        let rsyms: Vec<riscv64.RvSym> = []
+        for s in syms {
+            rsyms.push(riscv64.RvSym { va: s.va, blood_name: s.blood_name.clone(), raw_name: s.raw_name.clone() })
+        }
+        let _ = riscv64.decompile_riscv64_fear(entry_va, bn, name, name, bytes, rsyms.view_of(), mut f_out)
+        c_out.push_str("// RISC-V 64 C preview (Fear Mode structured lift available)\n")
+        c_out.push_bytes(f_out.view_of())
+    } else if arch == ARCH_MIPS32 || arch == ARCH_MIPS64 {
+        let msyms: Vec<mips.MipsSym> = []
+        for s in syms {
+            msyms.push(mips.MipsSym { va: s.va, blood_name: s.blood_name.clone(), raw_name: s.raw_name.clone() })
+        }
+        let _ = mips.decompile_mips_fear(entry_va, bn, name, name, bytes, is_be, msyms.view_of(), mut f_out)
+        c_out.push_str("// MIPS C preview (Fear Mode structured lift available)\n")
+        c_out.push_bytes(f_out.view_of())
+    } else if arch == ARCH_X86_32 {
+        let xsyms: Vec<x86_32.X32Sym> = []
+        for s in syms {
+            xsyms.push(x86_32.X32Sym { va: s.va, blood_name: s.blood_name.clone(), raw_name: s.raw_name.clone() })
+        }
+        let _ = x86_32.decompile_x86_32_fear(entry_va, bn, name, name, bytes, xsyms.view_of(), mut f_out)
+        c_out.push_str("// x86-32 C preview (Fear Mode structured lift available)\n")
+        c_out.push_bytes(f_out.view_of())
+    } else {
+        c_out.push_str("// Raw x86-64 disassembly view\n")
+        f_out.push_str("// Raw x86-64 Fear view\n")
+    }
+    (c_out.to_str() ?? "", f_out.to_str() ?? "")
+}

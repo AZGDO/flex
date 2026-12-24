@@ -1,6 +1,6 @@
 /* ============================================================================
  * flex — Interactive Workbench, Fear Explorer, Benchmarks, 15-Pkg DAG & ⌘K
- * Zero-dependency, XSS-safe DOM builders, URL-synced filters, 0ms hotkeys.
+ * Zero-dependency, XSS-safe, clip-path sliding tabs, 0ms hotkeys, OS polarity.
  * ============================================================================ */
 (() => {
   "use strict";
@@ -20,31 +20,41 @@
   }[c]));
 
   /* ------------------------------------------------------------------------
-   * 1. Theme Switcher (1-frame .theme-switching transition suppression)
+   * 1. Appearance Controller (Auto OS Sync + Dark / Light + URL Override)
    * ------------------------------------------------------------------------ */
-  const savedTheme = (() => {
-    try { return localStorage.getItem("flex-theme"); } catch { return null; }
-  })();
+  const osLightMq = window.matchMedia("(prefers-color-scheme: light)");
   const urlTheme = params.get("theme");
-  const initialTheme = (urlTheme === "light" || urlTheme === "dark")
+  let themePref = (urlTheme === "light" || urlTheme === "dark")
     ? urlTheme
-    : (savedTheme === "light" || savedTheme === "dark" ? savedTheme : "dark");
+    : (() => {
+        try {
+          const saved = localStorage.getItem("flex-theme-pref");
+          return (saved === "light" || saved === "dark" || saved === "auto") ? saved : "auto";
+        } catch { return "auto"; }
+      })();
 
-  const themeBtn = document.getElementById("theme-toggle");
-  const themeLabel = document.getElementById("theme-label");
-  const sunIcon = document.getElementById("theme-icon-sun");
-  const moonIcon = document.getElementById("theme-icon-moon");
+  function resolveTheme(pref) {
+    if (pref === "light" || pref === "dark") return pref;
+    return osLightMq.matches ? "light" : "dark";
+  }
 
-  function applyTheme(theme, suppressTransition) {
+  function applyThemePref(pref, suppressTransition, persist) {
+    themePref = pref;
+    const resolved = resolveTheme(pref);
     if (suppressTransition) root.classList.add("theme-switching");
-    root.setAttribute("data-theme", theme);
-    const isLight = theme === "light";
-    if (themeLabel) themeLabel.textContent = isLight ? "Dark" : "Light";
-    if (themeBtn) themeBtn.setAttribute("aria-label", isLight ? "Switch to dark mode" : "Switch to light mode");
-    if (sunIcon) sunIcon.toggleAttribute("hidden", isLight);
-    if (moonIcon) moonIcon.toggleAttribute("hidden", !isLight);
+    root.setAttribute("data-theme", resolved);
+    root.setAttribute("data-theme-pref", pref);
     const metaTheme = document.querySelector('meta[name="theme-color"]');
-    if (metaTheme) metaTheme.setAttribute("content", isLight ? "#f2f4f7" : "#0d0f13");
+    if (metaTheme) metaTheme.setAttribute("content", resolved === "light" ? "#f5f6f8" : "#121213");
+
+    document.querySelectorAll("[data-theme-pref]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.themePref === pref));
+    });
+    syncAllClipTabs(true);
+
+    if (persist) {
+      try { localStorage.setItem("flex-theme-pref", pref); } catch { /* ignore */ }
+    }
     if (suppressTransition) {
       requestAnimationFrame(() => {
         requestAnimationFrame(() => root.classList.remove("theme-switching"));
@@ -52,75 +62,177 @@
     }
   }
 
-  function toggleTheme() {
-    const next = root.getAttribute("data-theme") === "light" ? "dark" : "light";
-    applyTheme(next, true);
-    try { localStorage.setItem("flex-theme", next); } catch { /* ignore */ }
+  function cycleTheme() {
+    const cur = root.getAttribute("data-theme");
+    const next = cur === "light" ? "dark" : "light";
+    applyThemePref(next, true, true);
     announce(`Switched to ${next} mode`);
   }
 
-  applyTheme(initialTheme, false);
-  themeBtn?.addEventListener("click", toggleTheme);
+  osLightMq.addEventListener?.("change", () => {
+    if (themePref === "auto") applyThemePref("auto", true, false);
+  });
+  document.querySelectorAll("[data-theme-pref]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.themePref;
+      applyThemePref(next, true, true);
+      announce(`Appearance set to ${next}`);
+    });
+  });
 
   /* ------------------------------------------------------------------------
-   * 2. Scroll Progress Rail & Section Spy
+   * 2. Dual-Layer Clip-Path Seamless Sliding Tabs (0ms on mount & keyboard)
+   * ------------------------------------------------------------------------ */
+  const clipContainers = Array.from(document.querySelectorAll("[data-clip-tabs]"));
+  const clipState = new WeakMap();
+
+  function initClipTabs(container) {
+    const buttons = Array.from(container.querySelectorAll(".seg-btn"));
+    if (!buttons.length) return;
+    const layer = document.createElement("div");
+    layer.className = "seg-clip-layer";
+    layer.setAttribute("aria-hidden", "true");
+    layer.innerHTML = buttons.map((b) => `<span class="seg-clip-item">${esc(b.textContent)}</span>`).join("");
+    container.appendChild(layer);
+    container.dataset.clipReady = "true";
+    clipState.set(container, { buttons, layer });
+
+    container.addEventListener("keydown", () => {
+      container.dataset.instant = "true";
+    });
+    container.addEventListener("pointerdown", () => {
+      container.dataset.instant = "false";
+    });
+  }
+
+  function syncClipTab(container, instant) {
+    const st = clipState.get(container);
+    if (!st) return;
+    const active = st.buttons.find((b) => b.getAttribute("aria-selected") === "true" || b.getAttribute("aria-pressed") === "true");
+    if (!active) return;
+    const prevInstant = container.dataset.instant;
+    if (instant) container.dataset.instant = "true";
+
+    const layerW = st.layer.offsetWidth;
+    if (layerW > 0) {
+      const leftPx = Math.max(0, active.offsetLeft - 3);
+      const rightPx = Math.max(0, layerW - (leftPx + active.offsetWidth));
+      st.layer.style.setProperty("--cl", `${leftPx.toFixed(1)}px`);
+      st.layer.style.setProperty("--cr", `${rightPx.toFixed(1)}px`);
+    }
+    if (instant) {
+      requestAnimationFrame(() => { container.dataset.instant = prevInstant || "false"; });
+    }
+  }
+
+  function syncAllClipTabs(instant) {
+    clipContainers.forEach((c) => syncClipTab(c, instant));
+  }
+
+  clipContainers.forEach(initClipTabs);
+  if ("ResizeObserver" in window) {
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) syncClipTab(entry.target, true);
+    });
+    clipContainers.forEach((c) => ro.observe(c));
+  }
+  applyThemePref(themePref, false, false);
+
+  /* ------------------------------------------------------------------------
+   * 3. Semantic Icon Persistence (data-jiggling completes hover arc smoothly)
+   * ------------------------------------------------------------------------ */
+  document.addEventListener("animationstart", (e) => {
+    if (e.animationName === "icon-pop" && e.target instanceof Element) {
+      e.target.setAttribute("data-jiggling", "");
+    }
+  });
+  const clearJiggle = (e) => {
+    if (e.animationName === "icon-pop" && e.target instanceof Element) {
+      e.target.removeAttribute("data-jiggling");
+    }
+  };
+  document.addEventListener("animationend", clearJiggle);
+  document.addEventListener("animationcancel", clearJiggle);
+
+  /* ------------------------------------------------------------------------
+   * 4. Pointer-Tracking Corner Speculars (.edge-highlight) & Blade Parallax
+   * ------------------------------------------------------------------------ */
+  const fineMotion =
+    window.matchMedia("(hover: hover) and (pointer: fine)").matches &&
+    !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  if (fineMotion) {
+    document.querySelectorAll(".edge-highlight").forEach((card) => {
+      card.addEventListener("pointermove", (e) => {
+        const r = card.getBoundingClientRect();
+        const hx = (((e.clientX - r.left) / Math.max(1, r.width)) * 100).toFixed(1);
+        const hy = (((e.clientY - r.top) / Math.max(1, r.height)) * 100).toFixed(1);
+        card.style.setProperty("--hx", `${hx}%`);
+        card.style.setProperty("--hy", `${hy}%`);
+      });
+    });
+
+    const bladeStage = document.getElementById("blade-stage");
+    if (bladeStage) {
+      bladeStage.addEventListener("pointermove", (e) => {
+        const r = bladeStage.getBoundingClientRect();
+        const nx = (e.clientX - r.left) / Math.max(1, r.width) - 0.5;
+        const ny = (e.clientY - r.top) / Math.max(1, r.height) - 0.5;
+        bladeStage.style.setProperty("--px", `${(nx * 10).toFixed(1)}px`);
+        bladeStage.style.setProperty("--py", `${(ny * 6).toFixed(1)}px`);
+      });
+      bladeStage.addEventListener("pointerleave", () => {
+        bladeStage.style.setProperty("--px", "0px");
+        bladeStage.style.setProperty("--py", "0px");
+      });
+    }
+  }
+
+  /* ------------------------------------------------------------------------
+   * 5. Scroll Progress Hairline, Header Hairline Fallback & Scroll-Spy Rail
    * ------------------------------------------------------------------------ */
   const progressFill = document.getElementById("progress-fill");
+  const siteHeader = document.getElementById("site-header");
   const navLinks = Array.from(document.querySelectorAll(".nav-links a"));
-  const sections = navLinks
-    .map((a) => document.querySelector(a.getAttribute("href")))
-    .filter(Boolean);
+  const spyLinks = Array.from(document.querySelectorAll(".spy-link"));
+  const observedIds = ["top", "breakthroughs", "workbench", "fear-mode", "benchmarks", "architecture", "quickstart"];
+  const observedSections = observedIds.map((id) => document.getElementById(id)).filter(Boolean);
 
   let scrollRaf = 0;
-  function updateProgress() {
+  function updateScroll() {
     scrollRaf = 0;
-    if (!progressFill) return;
-    const maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
-    const frac = Math.max(0, Math.min(1, window.scrollY / maxScroll));
-    progressFill.style.transform = `scaleX(${frac.toFixed(4)})`;
+    const y = window.scrollY;
+    if (siteHeader) siteHeader.classList.toggle("is-scrolled", y > 10);
+    if (progressFill) {
+      const maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+      const frac = Math.max(0, Math.min(1, y / maxScroll));
+      progressFill.style.transform = `scaleX(${frac.toFixed(4)})`;
+    }
   }
   window.addEventListener("scroll", () => {
-    if (!scrollRaf) scrollRaf = requestAnimationFrame(updateProgress);
+    if (!scrollRaf) scrollRaf = requestAnimationFrame(updateScroll);
   }, { passive: true });
-  updateProgress();
+  updateScroll();
 
-  if ("IntersectionObserver" in window && sections.length) {
+  function setActiveSection(id) {
+    navLinks.forEach((a) => a.classList.toggle("active", a.getAttribute("href") === `#${id}`));
+    spyLinks.forEach((a) => a.classList.toggle("is-active", a.dataset.spy === id));
+  }
+  setActiveSection("top");
+
+  if ("IntersectionObserver" in window && observedSections.length) {
     const spy = new IntersectionObserver((entries) => {
       let best = null;
       for (const e of entries) {
         if (e.isIntersecting && (!best || e.intersectionRatio > best.intersectionRatio)) best = e;
       }
-      if (!best) return;
-      const id = `#${best.target.id}`;
-      navLinks.forEach((a) => a.classList.toggle("active", a.getAttribute("href") === id));
-    }, { rootMargin: "-20% 0px -55% 0px", threshold: [0.1, 0.4] });
-    sections.forEach((s) => spy.observe(s));
+      if (best) setActiveSection(best.target.id);
+    }, { rootMargin: "-18% 0px -56% 0px", threshold: [0.05, 0.25, 0.5] });
+    observedSections.forEach((s) => spy.observe(s));
   }
 
   /* ------------------------------------------------------------------------
-   * 3. Subtle Blade Plate Parallax (fine-pointer + non-reduced-motion only)
-   * ------------------------------------------------------------------------ */
-  const bladePlate = document.getElementById("blade-plate");
-  if (
-    bladePlate &&
-    window.matchMedia("(hover: hover) and (pointer: fine)").matches &&
-    !window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  ) {
-    bladePlate.addEventListener("pointermove", (e) => {
-      const r = bladePlate.getBoundingClientRect();
-      const nx = (e.clientX - r.left) / Math.max(1, r.width) - 0.5;
-      const ny = (e.clientY - r.top) / Math.max(1, r.height) - 0.5;
-      bladePlate.style.setProperty("--px", (nx * 12).toFixed(1) + "px");
-      bladePlate.style.setProperty("--py", (ny * 7).toFixed(1) + "px");
-    });
-    bladePlate.addEventListener("pointerleave", () => {
-      bladePlate.style.setProperty("--px", "0px");
-      bladePlate.style.setProperty("--py", "0px");
-    });
-  }
-
-  /* ------------------------------------------------------------------------
-   * 4. Mobile Drawer (focus restoration + Esc)
+   * 6. Mobile Drawer (focus restoration + Esc)
    * ------------------------------------------------------------------------ */
   const menuBtn = document.getElementById("menu-toggle");
   const drawerCloseBtn = document.getElementById("drawer-close");
@@ -148,36 +260,36 @@
           drawer.hidden = true;
           scrim.hidden = true;
         }
-      }, 160);
+      }, 150);
       menuBtn?.focus();
     }
   }
-
   menuBtn?.addEventListener("click", () => setDrawer(!drawerOpen));
   drawerCloseBtn?.addEventListener("click", () => setDrawer(false));
   scrim?.addEventListener("click", () => setDrawer(false));
   drawer?.querySelectorAll("a").forEach((a) => a.addEventListener("click", () => setDrawer(false)));
 
   /* ------------------------------------------------------------------------
-   * 5. Copy Helper with Width-Locked Icon Morph & Fallback Selection
+   * 7. Blur-Masked Copy -> Check Morph Helper + Fallback Selection
    * ------------------------------------------------------------------------ */
-  const ICON_COPY = "M9 9h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2ZM5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1";
-  const ICON_CHECK = "M4 12.5 9.5 18 20 6";
+  const copyTimers = new WeakMap();
 
   async function copyTextWithFeedback(btn, text, fallbackNode) {
     const label = btn?.querySelector(".copy-text");
-    const path = btn?.querySelector(".copy-path");
+    const morph = btn?.querySelector(".copy-morph");
     try {
       await navigator.clipboard.writeText(text);
+      if (copyTimers.has(btn)) clearTimeout(copyTimers.get(btn));
       btn?.classList.add("is-copied");
+      if (morph) morph.dataset.copied = "true";
       if (label) label.textContent = "Copied";
-      if (path) path.setAttribute("d", ICON_CHECK);
       announce("Copied to clipboard");
-      setTimeout(() => {
+      const timer = setTimeout(() => {
         btn?.classList.remove("is-copied");
+        if (morph) morph.dataset.copied = "false";
         if (label) label.textContent = "Copy";
-        if (path) path.setAttribute("d", ICON_COPY);
       }, 1500);
+      copyTimers.set(btn, timer);
     } catch {
       if (fallbackNode) {
         const range = document.createRange();
@@ -197,33 +309,32 @@
   });
 
   /* ------------------------------------------------------------------------
-   * 6. Lightweight Deterministic Syntax Highlighter (escaped static text)
+   * 8. Deterministic Zero-Dep Syntax Highlighter (XSS-safe)
    * ------------------------------------------------------------------------ */
   const KW_BLOOD = new Set([
-    "namespace", "pub", "fn", "let", "mut", "while", "true", "false", "if", "else",
-    "match", "return", "break", "for", "in", "struct", "u8", "u16", "u32", "u64",
-    "i64", "bool", "str", "Mem", "Vec", "V256", "Package"
+    "namespace", "pub", "const", "fn", "let", "mut", "while", "true", "false", "if",
+    "else", "match", "return", "break", "for", "in", "struct", "u8", "u16", "u32",
+    "u64", "i64", "bool", "str", "Mem", "Vec", "V256", "Package"
   ]);
   const KW_C = new Set([
     "uint64_t", "uint32_t", "uint128_t", "uint64_u", "uint128_u", "uintptr_t",
-    "float", "double", "int", "void", "if", "else", "for", "while", "return", "break"
+    "v256_t", "float", "double", "int", "void", "if", "else", "for", "while",
+    "return", "break", "typedef"
   ]);
 
   function highlightLine(line, lang) {
     if (lang === "tsv") {
-      return line.startsWith("//")
-        ? `<span class="tok-cmt">${esc(line)}</span>`
-        : esc(line).replace(/\b0x[0-9a-fA-F]+\b/g, (m) => `<span class="tok-num">${m}</span>`);
+      if (line.startsWith("//")) return `<span class="tok-cmt">${esc(line)}</span>`;
+      return esc(line).replace(/\b0x[0-9a-fA-F]+\b/g, (m) => `<span class="tok-num">${m}</span>`);
     }
     if (lang === "sh") {
       const trim = line.trimStart();
       if (trim.startsWith("#")) return `<span class="tok-cmt">${esc(line)}</span>`;
       return esc(line)
         .replace(/(&#39;[^&#]*&#39;|&quot;[^&]*&quot;)/g, '<span class="tok-str">$1</span>')
-        .replace(/(^|\s)(--?[a-zA-Z0-9-]+)/g, '$1<span class="tok-kw">$2</span>');
+        .replace(/(^|\s)(--?[a-zA-Z0-9_-]+)/g, '$1<span class="tok-kw">$2</span>');
     }
 
-    // Split trailing line comment safely
     let codePart = line;
     let cmtPart = "";
     const cmtIdx = line.indexOf("//");
@@ -249,7 +360,7 @@
         const w = m[3];
         if (kwSet.has(w)) {
           out += `<span class="tok-kw">${esc(w)}</span>`;
-        } else if (w.startsWith("fear_") || w.startsWith("fd_v_") || w.startsWith("f_")) {
+        } else if (w.startsWith("fear_") || w.startsWith("fd_v_") || w.startsWith("f_") || w.startsWith("OS_")) {
           out += `<span class="tok-fn">${esc(w)}</span>`;
         } else {
           out += esc(w);
@@ -263,7 +374,7 @@
   }
 
   /* ------------------------------------------------------------------------
-   * 7. Section 01 — Interactive Workbench (3 Real flex Specimens + Trace)
+   * 9. Band 2 — Interactive Workbench (4 Specimens, <=74-col clean lines)
    * ------------------------------------------------------------------------ */
   const SPECIMENS = {
     arm64: {
@@ -273,7 +384,6 @@
       cmds: {
         fear: "flex decompile test_objc_arm64 --function '-[Greeter greet:]' --fear",
         c:    "flex decompile test_objc_arm64 --function '-[Greeter greet:]'",
-        asm:  "flex disasm test_objc_arm64 --function '-[Greeter greet:]'",
       },
       disasm: [
         { hdr: "; -[Greeter greet:] @ 0x100000868" },
@@ -285,39 +395,40 @@
         { addr: "10000087c", bytes: "f9400fe9", asm: "ldr   x9, [sp, #0x18]", g: 4, note: "Reload self pointer into x9" },
         { addr: "100000880", bytes: "b9400929", asm: "ldr   w9, [x9, #0x8]", g: 4, note: "Load Greeter.count ivar at +0x8" },
         { addr: "100000884", bytes: "0b090100", asm: "add   w0, w8, w9", g: 5, note: "32-bit wrapping addition into w0" },
-        { addr: "100000888", bytes: "910083ff", asm: "add   sp, sp, #0x20", g: 6, note: "Tear down 32-byte frame" },
+        { addr: "100000888", bytes: "910083ff", asm: "add   sp, sp, #0x20", g: 6, note: "Tear down 32-byte stack frame" },
         { addr: "10000088c", bytes: "d65f03c0", asm: "ret", g: 6, note: "Return w0 to caller" },
       ],
       fear: [
-        { t: "// -[Greeter greet:] @ 0x100000868 | arch=arm64 | insns=10 | blocks=1" },
-        { t: "pub fn f___Greeter_greet__(mut mem: Mem, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {" },
+        { t: "// -[Greeter greet:] @ 0x100000868 | arch=arm64 | insns=10" },
+        { t: "pub fn f___Greeter_greet__(" },
+        { t: "    mut mem: Mem, a0: u64, a1: u64, a2: u64," },
+        { t: "    a3: u64, a4: u64, a5: u64," },
+        { t: ") -> u64 {" },
         { t: "    let __r = Vec.with_capacity<u64>(32u64)" },
         { t: "    for _i in 0u64..32u64 { __r.push(0u64) }" },
         { t: "    __r[0u64] = a0; __r[1u64] = a1; __r[2u64] = a2" },
-        { t: "    let __pc: u64 = 0x100000868u64" },
-        { t: "    while true {" },
-        { t: "        match __pc {" },
-        { t: "            0x100000868u64 => {" },
-        { t: "                mem.sp = fear_sub(mem.sp, 32u64)", g: 1 },
-        { t: "                fear_store_u64(mut mem, fear_add(mem.sp, 24u64), __r[0u64])", g: 2 },
-        { t: "                fear_store_u64(mut mem, fear_add(mem.sp, 16u64), __r[1u64])", g: 2 },
-        { t: "                fear_store_u32(mut mem, fear_add(mem.sp, 12u64), fear_trunc(__r[2u64], 32u64))", g: 2 },
-        { t: "                __r[8u64] = fear_load_u32(mem, fear_add(mem.sp, 12u64))", g: 3 },
-        { t: "                __r[9u64] = fear_load_u64(mem, fear_add(mem.sp, 24u64))", g: 4 },
-        { t: "                __r[9u64] = fear_load_u32(mem, fear_add(__r[9u64], 8u64))", g: 4 },
-        { t: "                __r[0u64] = fear_trunc(fear_add(fear_trunc(__r[8u64], 32u64), fear_trunc(__r[9u64], 32u64)), 32u64)", g: 5 },
-        { t: "                mem.sp = fear_add(mem.sp, 32u64)", g: 6 },
-        { t: "                return __r[0u64]", g: 6 },
-        { t: "            }," },
-        { t: "            _ => { return __r[0u64] }," },
-        { t: "        }" },
-        { t: "    }" },
-        { t: "    return __r[0u64]" },
+        { t: "    mem.sp = fear_sub(mem.sp, 32u64)", g: 1 },
+        { t: "    fear_store_u64(mut mem, fear_add(mem.sp, 24u64), __r[0u64])", g: 2 },
+        { t: "    fear_store_u64(mut mem, fear_add(mem.sp, 16u64), __r[1u64])", g: 2 },
+        { t: "    let w2 = fear_trunc(__r[2u64], 32u64)", g: 2 },
+        { t: "    fear_store_u32(mut mem, fear_add(mem.sp, 12u64), w2)", g: 2 },
+        { t: "    __r[8u64] = fear_load_u32(mem, fear_add(mem.sp, 12u64))", g: 3 },
+        { t: "    __r[9u64] = fear_load_u64(mem, fear_add(mem.sp, 24u64))", g: 4 },
+        { t: "    // field: Greeter.count (+0x8)", g: 4 },
+        { t: "    __r[9u64] = fear_load_u32(mem, fear_add(__r[9u64], 8u64))", g: 4 },
+        { t: "    let sum = fear_add(fear_trunc(__r[8u64], 32u64),", g: 5 },
+        { t: "                       fear_trunc(__r[9u64], 32u64))", g: 5 },
+        { t: "    __r[0u64] = fear_trunc(sum, 32u64)", g: 5 },
+        { t: "    mem.sp = fear_add(mem.sp, 32u64)", g: 6 },
+        { t: "    return __r[0u64]", g: 6 },
         { t: "}" },
       ],
       c: [
-        { t: "// -[Greeter greet:] @ 0x100000868 | arch=arm64 | insns=10 | blocks=1" },
-        { t: "uint64_t f___Greeter_greet__(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7) {" },
+        { t: "// -[Greeter greet:] @ 0x100000868 | arch=arm64 | insns=10" },
+        { t: "uint64_t f___Greeter_greet__(" },
+        { t: "    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3," },
+        { t: "    uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7" },
+        { t: ") {" },
         { t: "    uint64_t x0 = a0, x1 = a1, x2 = a2;" },
         { t: "    uint64_t x8, x9;" },
         { t: "    uint64_t local_18, local_10;", g: 1 },
@@ -341,24 +452,26 @@
       cmds: {
         fear: "flex decompile demo.so --function list_sum --fear",
         c:    "flex decompile demo.so --function list_sum",
-        asm:  "flex disasm demo.so --function list_sum",
       },
       disasm: [
         { hdr: "; list_sum @ 0x1100 (clang -O2 -shared)" },
-        { addr: "00001100", bytes: "31c0", asm: "xor     eax, eax", g: 1, note: "Zero accumulator before null guard" },
-        { addr: "00001102", bytes: "4885ff", asm: "test    rdi, rdi", g: 1, note: "Check if head == NULL" },
-        { addr: "00001105", bytes: "7415", asm: "je      short 0x111c", g: 1, note: "Early return 0 when head == NULL" },
-        { addr: "00001107", bytes: "660f1f8400…", asm: "nop     [rax+rax]", g: 2, note: "Loop alignment padding (folded out)" },
-        { addr: "00001110", bytes: "480307", asm: "add     rax, [rdi]", g: 3, note: "Load Node.value (+0x0) and accumulate" },
-        { addr: "00001113", bytes: "488b7f08", asm: "mov     rdi, [rdi+8]", g: 4, note: "Advance cursor via Node.next (+0x8)" },
-        { addr: "00001117", bytes: "4885ff", asm: "test    rdi, rdi", g: 5, note: "Test next != NULL" },
-        { addr: "0000111a", bytes: "75f4", asm: "jne     short 0x1110", g: 5, note: "Back-edge to structured loop header" },
+        { addr: "00001100", bytes: "31c0", asm: "xor   eax, eax", g: 1, note: "Zero accumulator before null guard" },
+        { addr: "00001102", bytes: "4885ff", asm: "test  rdi, rdi", g: 1, note: "Check if head == NULL" },
+        { addr: "00001105", bytes: "7415", asm: "je    short 0x111c", g: 1, note: "Early return 0 when head == NULL" },
+        { addr: "00001107", bytes: "660f1f84…", asm: "nop   [rax+rax]", g: 2, note: "Loop alignment padding (folded out)" },
+        { addr: "00001110", bytes: "480307", asm: "add   rax, [rdi]", g: 3, note: "Load Node.value (+0x0) and accumulate" },
+        { addr: "00001113", bytes: "488b7f08", asm: "mov   rdi, [rdi+8]", g: 4, note: "Advance cursor via Node.next (+0x8)" },
+        { addr: "00001117", bytes: "4885ff", asm: "test  rdi, rdi", g: 5, note: "Test next != NULL" },
+        { addr: "0000111a", bytes: "75f4", asm: "jne   short 0x1110", g: 5, note: "Back-edge to structured loop header" },
         { addr: "0000111c", bytes: "c3", asm: "ret", g: 6, note: "Return final sum in rax" },
       ],
       fear: [
         { t: "// list_sum @ 0x1100 | insns=9 | unknowns=0 | indirects=0" },
-        { t: "pub fn f_list_sum(mut mem: Mem, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {" },
-        { t: "    let r_rdi: u64 = a0 // rdi" },
+        { t: "pub fn f_list_sum(" },
+        { t: "    mut mem: Mem, a0: u64, a1: u64, a2: u64," },
+        { t: "    a3: u64, a4: u64, a5: u64," },
+        { t: ") -> u64 {" },
+        { t: "    let r_rdi: u64 = a0 // head" },
         { t: "    let v1: u64 = 0u64; let v2: u64 = 0u64; let v3: u64 = 0u64" },
         { t: "    let v4: u64 = 0u64; let v5: u64 = 0u64" },
         { t: "    if fear_eq(r_rdi, 0u64) != 0u64 {", g: 1 },
@@ -367,7 +480,8 @@
         { t: "        v2 = r_rdi; v3 = 0u64", g: 2 },
         { t: "        while true {", g: 2 },
         { t: "            v4 = fear_add(v3, fear_load_u64(mem, v2))", g: 3 },
-        { t: "            v5 = fear_load_u64(mem, fear_add(v2, 8u64)) // field: Node.next (+0x8)", g: 4 },
+        { t: "            // field: Node.next (+0x8)", g: 4 },
+        { t: "            v5 = fear_load_u64(mem, fear_add(v2, 8u64))", g: 4 },
         { t: "            if fear_ne(v5, 0u64) != 0u64 {", g: 5 },
         { t: "                v2 = v5; v3 = v4", g: 5 },
         { t: "            } else {", g: 5 },
@@ -411,7 +525,6 @@
       cmds: {
         fear: "flex decompile demo.so --function vec_dot4 --fear",
         c:    "flex decompile demo.so --function vec_dot4",
-        asm:  "flex disasm demo.so --function vec_dot4",
       },
       disasm: [
         { hdr: "; vec_dot4 @ 0x1120 (clang -O2 -mavx2 -mfma)" },
@@ -424,37 +537,104 @@
         { addr: "00001139", bytes: "c3", asm: "ret", g: 5, note: "Return scalar float in xmm0[31:0]" },
       ],
       fear: [
-        { t: "// vec_dot4 @ 0x1120 | insns=7 | unknowns=0 | indirects=0" },
-        { t: "pub fn f_vec_dot4(mut mem: Mem, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {" },
+        { t: "// vec_dot4 @ 0x1120 | insns=7 | unknowns=0 | V256 lanes" },
+        { t: "pub fn f_vec_dot4(" },
+        { t: "    mut mem: Mem, a0: u64, a1: u64," },
+        { t: "    a2: u64, a3: u64, a4: u64, a5: u64," },
+        { t: ") -> u64 {" },
         { t: "    let r_rdi: u64 = a0; let r_rsi: u64 = a1" },
-        { t: "    let __w1 = Vec.with_capacity<u64>(5u64)" },
-        { t: "    let __vr: V256 = V256.zero()" },
-        { t: "    __vr = fear_v_bin(3u64, 3u64, 128u64,", g: 1 },
-        { t: "        V256 { w0: fear_load_u64(mem, r_rdi), w1: fear_load_u64(mem, fear_add(r_rdi, 8u64)), w2: 0u64, w3: 0u64 },", g: 1 },
-        { t: "        V256 { w0: fear_load_u64(mem, r_rsi), w1: fear_load_u64(mem, fear_add(r_rsi, 8u64)), w2: 0u64, w3: 0u64 }) // mulps", g: 1 },
-        { t: "    v1 = __vr.w0; __w1[1u64] = __vr.w1", g: 1 },
-        { t: "    __vr = fear_v_un(65u64, 3u64, 128u64, V256 { w0: v1, w1: __w1[1u64], w2: 0u64, w3: 0u64 }) // movshdup", g: 2 },
-        { t: "    v2 = __vr.w0; __w1[2u64] = __vr.w1", g: 2 },
-        { t: "    __vr = fear_v_bin(1u64, 3u64, 128u64, V256 { w0: v1, w1: __w1[1u64], w2: 0u64, w3: 0u64 }, V256 { w0: v2, w1: __w1[2u64], w2: 0u64, w3: 0u64 }) // addps", g: 3 },
-        { t: "    v3 = __vr.w0; __w1[3u64] = __vr.w1", g: 3 },
-        { t: "    __vr = fear_v_bin_imm(57u64, 4u64, 128u64, V256 { w0: v3, w1: __w1[3u64], w2: 0u64, w3: 0u64 }, V256 { w0: v3, w1: __w1[3u64], w2: 0u64, w3: 0u64 }, 1u64) // shufpd", g: 4 },
-        { t: "    v4 = __vr.w0; __w1[4u64] = __vr.w1", g: 4 },
-        { t: "    return fear_or(fear_and(v3, fear_not(fear_mask(32u64))), fear_trunc(fear_fadd(fear_trunc(v3, 32u64), fear_trunc(v4, 32u64), 32u64), 32u64))", g: 5 },
+        { t: "    let va = V256 { w0: fear_load_u64(mem, r_rdi),", g: 1 },
+        { t: "        w1: fear_load_u64(mem, fear_add(r_rdi, 8u64)),", g: 1 },
+        { t: "        w2: 0u64, w3: 0u64 }", g: 1 },
+        { t: "    let vb = V256 { w0: fear_load_u64(mem, r_rsi),", g: 1 },
+        { t: "        w1: fear_load_u64(mem, fear_add(r_rsi, 8u64)),", g: 1 },
+        { t: "        w2: 0u64, w3: 0u64 }", g: 1 },
+        { t: "    let v1 = fear_v_bin(3u64, 3u64, 128u64, va, vb) // mulps", g: 1 },
+        { t: "    let v2 = fear_v_un(65u64, 3u64, 128u64, v1)     // shdup", g: 2 },
+        { t: "    let v3 = fear_v_bin(1u64, 3u64, 128u64, v1, v2) // addps", g: 3 },
+        { t: "    let v4 = fear_v_bin_imm(", g: 4 },
+        { t: "        57u64, 4u64, 128u64, v3, v3, 1u64)          // shufpd", g: 4 },
+        { t: "    let lo = fear_fadd(fear_trunc(v3.w0, 32u64),", g: 5 },
+        { t: "                       fear_trunc(v4.w0, 32u64), 32u64)", g: 5 },
+        { t: "    return fear_or(fear_and(v3.w0, fear_not(fear_mask(32u64))),", g: 5 },
+        { t: "                   fear_trunc(lo, 32u64))", g: 5 },
         { t: "}" },
       ],
       c: [
         { t: "/* vec_dot4 @ 0x1120" },
-        { t: " * 26 bytes, 1 blocks, 7 instructions; state ok" },
+        { t: " * 26 bytes, 1 block, 7 instructions; state ok" },
         { t: " */" },
         { t: "float vec_dot4(uint64_t rdi, uint64_t rsi)" },
         { t: "{" },
-        { t: "    uint128_t v1, v2, v3, v4;" },
-        { t: "" },
-        { t: "    v1 = fd_v_to_u128(fd_v_bin(3u, 3u, 128u, fd_v_u128(*(uint128_u *)(uintptr_t)rdi), fd_v_u128(*(uint128_u *)(uintptr_t)rsi)));", g: 1 },
-        { t: "    v2 = fd_v_to_u128(fd_v_un(65u, 3u, 128u, fd_v_u128(v1)));", g: 2 },
-        { t: "    v3 = fd_v_to_u128(fd_v_bin(1u, 3u, 128u, fd_v_u128(v1), fd_v_u128(v2)));", g: 3 },
-        { t: "    v4 = fd_v_to_u128(fd_v_bin_imm(57u, 4u, 128u, fd_v_u128(v3), fd_v_u128(v3), 1));", g: 4 },
-        { t: "    return as_f32((uint32_t)insert128(v3, as_u32(as_f32((uint32_t)v3) + as_f32((uint32_t)v4)), 0, 32));", g: 5 },
+        { t: "    v256_t va = fd_v_u128(*(uint128_u *)(uintptr_t)rdi);", g: 1 },
+        { t: "    v256_t vb = fd_v_u128(*(uint128_u *)(uintptr_t)rsi);", g: 1 },
+        { t: "    v256_t v1 = fd_v_bin(3u, 3u, 128u, va, vb);   /* mulps */", g: 1 },
+        { t: "    v256_t v2 = fd_v_un(65u, 3u, 128u, v1);       /* shdup */", g: 2 },
+        { t: "    v256_t v3 = fd_v_bin(1u, 3u, 128u, v1, v2);   /* addps */", g: 3 },
+        { t: "    v256_t v4 = fd_v_bin_imm(", g: 4 },
+        { t: "        57u, 4u, 128u, v3, v3, 1);                /* shufpd */", g: 4 },
+        { t: "    uint32_t s = as_u32(as_f32((uint32_t)v3.w0)", g: 5 },
+        { t: "                      + as_f32((uint32_t)v4.w0));", g: 5 },
+        { t: "    return as_f32(s);", g: 5 },
+        { t: "}" },
+      ],
+    },
+    vtable: {
+      arch: "x86-64 · Stripped C++ RTTI",
+      disasmMeta: "eval_shape · 11 insns · 2 virtual calls",
+      srcMeta: "cli/rtti.blood + 512-arm fear_dispatch",
+      cmds: {
+        fear: "flex decompile shapes_stripped.so --address 0x1240 --fear",
+        c:    "flex decompile shapes_stripped.so --address 0x1240",
+      },
+      disasm: [
+        { hdr: "; eval_shape(Shape const*) @ 0x1240 (stripped ELF)" },
+        { addr: "00001240", bytes: "53", asm: "push  rbx", g: 1, note: "Save callee-saved rbx (this pointer)" },
+        { addr: "00001241", bytes: "4889fb", asm: "mov   rbx, rdi", g: 1, note: "Preserve Shape* this in rbx" },
+        { addr: "00001244", bytes: "488b07", asm: "mov   rax, [rdi]", g: 2, note: "Load vptr from Shape* object header (+0x0)" },
+        { addr: "00001247", bytes: "ff5010", asm: "call  qword [rax+0x10]", g: 3, note: "Virtual call vtable[2] (Rect/Square::area)" },
+        { addr: "0000124a", bytes: "486bc01f", asm: "imul  rax, rax, 0x1f", g: 4, note: "Scale area result by 31" },
+        { addr: "0000124e", bytes: "488b13", asm: "mov   rdx, [rbx]", g: 5, note: "Reload vptr after first virtual call" },
+        { addr: "00001251", bytes: "4889df", asm: "mov   rdi, rbx", g: 5, note: "Restore this argument in rdi" },
+        { addr: "00001254", bytes: "4889c5", asm: "mov   rbp, rax", g: 4, note: "Hold scaled area across second call" },
+        { addr: "00001257", bytes: "ff5218", asm: "call  qword [rdx+0x18]", g: 6, note: "Virtual call vtable[3] (Rect/Square::perim)" },
+        { addr: "0000125a", bytes: "4801e8", asm: "add   rax, rbp", g: 7, note: "Combine area * 31 + perim" },
+        { addr: "0000125d", bytes: "5bc3", asm: "pop   rbx; ret", g: 7, note: "Restore rbx and return result in rax" },
+      ],
+      fear: [
+        { t: "// sub_1240 @ 0x1240 | stripped RTTI: Shape -> Rect, Square" },
+        { t: "pub fn f_sub_1240(" },
+        { t: "    mut mem: Mem, a0: u64, a1: u64, a2: u64," },
+        { t: "    a3: u64, a4: u64, a5: u64," },
+        { t: ") -> u64 {" },
+        { t: "    let r_rbx: u64 = a0 // Shape* this", g: 1 },
+        { t: "    let vptr0 = fear_load_u64(mem, r_rbx)", g: 2 },
+        { t: "    // vtable[2]: Rect::area / Square::area (fear_classes.tsv)", g: 3 },
+        { t: "    let fn_area = fear_load_u64(mem, fear_add(vptr0, 16u64))", g: 3 },
+        { t: "    let area = fear_indirect_call(", g: 3 },
+        { t: "        mut mem, fn_area, r_rbx, 0u64, 0u64, 0u64, 0u64, 0u64)", g: 3 },
+        { t: "    let scaled = fear_mul(area, 31u64)", g: 4 },
+        { t: "    let vptr1 = fear_load_u64(mem, r_rbx)", g: 5 },
+        { t: "    // vtable[3]: Rect::perim / Square::perim", g: 6 },
+        { t: "    let fn_perim = fear_load_u64(mem, fear_add(vptr1, 24u64))", g: 6 },
+        { t: "    let perim = fear_indirect_call(", g: 6 },
+        { t: "        mut mem, fn_perim, r_rbx, 0u64, 0u64, 0u64, 0u64, 0u64)", g: 6 },
+        { t: "    return fear_add(scaled, perim)", g: 7 },
+        { t: "}" },
+      ],
+      c: [
+        { t: "/* sub_1240 @ 0x1240" },
+        { t: " * Stripped C++ virtual dispatch (36/36 round-trip verified)" },
+        { t: " */" },
+        { t: "typedef uint64_t (*vfn1_t)(uint64_t);" },
+        { t: "uint64_t sub_1240(uint64_t rdi)" },
+        { t: "{" },
+        { t: "    uint64_t vptr0 = *(uint64_u *)(uintptr_t)rdi;", g: 2 },
+        { t: "    vfn1_t fn_area = (vfn1_t)*(uint64_u *)(uintptr_t)(vptr0 + 16);", g: 3 },
+        { t: "    uint64_t scaled = fn_area(rdi) * 31ULL;", g: 4 },
+        { t: "    uint64_t vptr1 = *(uint64_u *)(uintptr_t)rdi;", g: 5 },
+        { t: "    vfn1_t fn_perim = (vfn1_t)*(uint64_u *)(uintptr_t)(vptr1 + 24);", g: 6 },
+        { t: "    return scaled + fn_perim(rdi);", g: 7 },
         { t: "}" },
       ],
     },
@@ -480,7 +660,7 @@
     });
     if (wbTraceHint) {
       if (g == null) {
-        wbTraceHint.textContent = "Select or hover a line to trace instruction → lifted statement";
+        wbTraceHint.textContent = "Hover or click any line to trace instruction → lifted statement";
       } else {
         const hit = spec.disasm.find((d) => d.g === g && d.note);
         wbTraceHint.textContent = hit ? `Trace #${g}: ${hit.note}` : `Trace #${g}`;
@@ -488,7 +668,7 @@
     }
   }
 
-  function renderWorkbench() {
+  function renderWorkbench(instantTabs) {
     const spec = SPECIMENS[wbState.specimen];
     if (!spec) return;
 
@@ -529,6 +709,7 @@
 
     wbState.pinnedGroup = null;
     applyTraceGroup(null);
+    syncAllClipTabs(Boolean(instantTabs));
   }
 
   wbGrid?.addEventListener("pointerover", (e) => {
@@ -552,13 +733,13 @@
   });
 
   document.querySelectorAll("[data-specimen]").forEach((b) => {
-    b.addEventListener("click", () => { wbState.specimen = b.dataset.specimen; renderWorkbench(); });
+    b.addEventListener("click", () => { wbState.specimen = b.dataset.specimen; renderWorkbench(false); });
   });
   document.querySelectorAll("[data-src-lang]").forEach((b) => {
     b.addEventListener("click", () => {
       wbState.lang = b.dataset.srcLang;
       if (wbState.mobilePane !== "disasm") wbState.mobilePane = wbState.lang;
-      renderWorkbench();
+      renderWorkbench(false);
     });
   });
   document.querySelectorAll("[data-mobile-pane]").forEach((b) => {
@@ -567,7 +748,7 @@
       if (b.dataset.mobilePane === "fear" || b.dataset.mobilePane === "c") {
         wbState.lang = b.dataset.mobilePane;
       }
-      renderWorkbench();
+      renderWorkbench(false);
     });
   });
   wbCopyBtn?.addEventListener("click", () => {
@@ -575,12 +756,57 @@
     const text = (wbState.lang === "fear" ? spec.fear : spec.c).map((l) => l.t).join("\n");
     copyTextWithFeedback(wbCopyBtn, text, wbSourceEl);
   });
-  renderWorkbench();
+  renderWorkbench(true);
 
   /* ------------------------------------------------------------------------
-   * 8. Section 02 — Fear Mode Workspace Explorer (arrow-key tablist)
+   * 10. Band 3 — Fear Mode Workspace Explorer (Real commit 68477a7 files)
    * ------------------------------------------------------------------------ */
   const WS_FILES = {
+    prelude: {
+      name: "fear_prelude.blood",
+      lang: "blood",
+      body: `namespace fear_out
+
+// Cross-OS syscall ABI selectors (Mem.os_kind)
+pub const OS_LINUX_X64: u64 = 0u64
+pub const OS_LINUX_I386: u64 = 1u64
+pub const OS_DARWIN_X64: u64 = 2u64
+pub const OS_WINDOWS_NT: u64 = 3u64
+pub const OS_FREEBSD_X64: u64 = 4u64
+
+pub struct Mem {
+    pub bytes: Vec<u8>,
+    pub base: u64,
+    pub sp: u64,
+    pub heap_ptr: u64,
+    pub os_kind: u64,
+    pub last_unknown: u64,
+    pub last_syscall: u64,
+    pub halted: bool,
+    pub exit_code: u64,
+    pub stdout_buf: Vec<u8>,
+}
+
+pub fn fear_syscall6(
+    mut mem: Mem, nr: u64,
+    a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
+) -> u64 { ... }
+
+pub fn fear_v_bin(op: u64, ec: u64, bits: u64, a: V256, b: V256) -> V256
+pub fn fear_unknown_mem(mut mem: Mem, id: u64)   // never fabricated`,
+    },
+    classes: {
+      name: "fear_classes.tsv",
+      lang: "tsv",
+      body: `class   base   vtable_va  typeinfo_va  slot  method_va  method_blood_name
+Rect    Shape  0x3d80     0x3dc0       0     0x1140     f_sub_1140
+Rect    Shape  0x3d80     0x3dc0       2     0x1180     f_sub_1180
+Rect    Shape  0x3d80     0x3dc0       3     0x11a0     f_sub_11a0
+Square  Shape  0x3de0     0x3e20       2     0x11c0     f_sub_11c0
+Square  Shape  0x3de0     0x3e20       3     0x11e0     f_sub_11e0
+
+// Recovered from stripped ELF .data.rel.ro by cli/rtti.blood (evidence-only).`,
+    },
     types: {
       name: "fear_types.blood",
       lang: "blood",
@@ -598,7 +824,6 @@
 // @interface Greeter (instance_size=24)
 //   +0x8  count: i
 //   +0x10 label: r*
-//   @property count
 
 // === DWARF Structs / Classes / Unions ===
 // struct Node (size=16)
@@ -608,25 +833,28 @@
     index: {
       name: "fear_index.tsv",
       lang: "tsv",
-      body: `wave  scc  module    va      name       blood_name    size  insns  callers  callees  unk
-0     0    mod_0000  0x1000  _init      f__init       27    8      0        0        0
-0     6    mod_0000  0x1100  list_sum   f_list_sum    29    9      0        0        0
-0     7    mod_0000  0x1120  vec_dot4   f_vec_dot4    26    7      0        0        0
-1     4    mod_0000  0x10b0  __dtors    f___dtors     54    14     0        2        0
+      body: `wave  scc  module    va      name       blood_name  size  insns  unk
+0     0    mod_0000  0x1000  _init      f__init     27    8      0
+0     6    mod_0000  0x1100  list_sum   f_list_sum  29    9      0
+0     7    mod_0000  0x1120  vec_dot4   f_vec_dot4  26    7      0
+1     4    mod_0000  0x10b0  __dtors    f___dtors   54    14     0
 
-// Bottom-up queue: rename wave-0 leaves first so callers inherit typed names.
-// Full fear_index.tsv exports 14 TSV columns including indirects, string_refs & flags.`,
+// 14-column bottom-up wave queue: rename wave-0 leaves first so callers
+// inherit verified typed signatures via blood check.`,
     },
     mod: {
       name: "mod_0000.blood",
       lang: "blood",
       body: `namespace fear_out
 
-// module mod_0000 | wave 0..1 | SCCs preserved intact
+// module mod_0000 | wave 0..1 | Tarjan SCCs preserved intact
 
 // list_sum @ 0x1100 | insns=9 | unknowns=0 | indirects=0
-pub fn f_list_sum(mut mem: Mem, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
-    let r_rdi: u64 = a0 // rdi
+pub fn f_list_sum(
+    mut mem: Mem, a0: u64, a1: u64, a2: u64,
+    a3: u64, a4: u64, a5: u64,
+) -> u64 {
+    let r_rdi: u64 = a0 // head
     let v1: u64 = 0u64; let v2: u64 = 0u64; let v3: u64 = 0u64
     let v4: u64 = 0u64; let v5: u64 = 0u64
     if fear_eq(r_rdi, 0u64) != 0u64 {
@@ -635,7 +863,8 @@ pub fn f_list_sum(mut mem: Mem, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
         v2 = r_rdi; v3 = 0u64
         while true {
             v4 = fear_add(v3, fear_load_u64(mem, v2))
-            v5 = fear_load_u64(mem, fear_add(v2, 8u64)) // field: Node.next (+0x8)
+            // field: Node.next (+0x8)
+            v5 = fear_load_u64(mem, fear_add(v2, 8u64))
             if fear_ne(v5, 0u64) != 0u64 {
                 v2 = v5; v3 = v4
             } else {
@@ -646,44 +875,23 @@ pub fn f_list_sum(mut mem: Mem, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
     return v1
 }`,
     },
-    prelude: {
-      name: "fear_prelude.blood",
-      lang: "blood",
-      body: `namespace fear_out
-
-// Flat bounds-checked memory oracle + @overflow(wrap) scalar & V256 SIMD ops.
-pub struct Mem {
-    pub bytes: Vec<u8>
-    pub base: u64
-    pub sp: u64
-    pub last_unknown: u64
-    pub last_syscall: u64
-    pub halted: bool
-}
-
-pub fn fear_add(a: u64, b: u64) -> u64 { ... } // @overflow(wrap)
-pub fn fear_load_u64(mem: Mem, addr: u64) -> u64 { ... }
-pub fn fear_store_u64(mut mem: Mem, addr: u64, val: u64) { ... }
-pub fn fear_v_bin(op: u64, ec: u64, bits: u64, a: V256, b: V256) -> V256 { ... }
-
-// Explicit no-invented-semantics markers:
-pub fn fear_unknown_mem(mut mem: Mem, id: u64) { ... }
-pub fn fear_indirect_call(mut mem: Mem, target: u64, ...) -> u64 { ... }
-pub fn fear_trap_kind(kind: str) -> u64 { ... }`,
-    },
     rodata: {
       name: "fear_rodata.blood",
       lang: "blood",
       body: `namespace fear_out
 
-// Auto-generated static section image loader for executable round-trip tests.
-// Populates .rodata, .data, .data.rel.ro, and relocated C++ vtable slots.
-pub fn fear_init_mem(mut mem: Mem) {
+// Chunked static section loader (up to 4 MiB / 131K relocs).
+// Emits companion fear_image_sections.tsv for large binaries.
+fn fear_init_c0(mut mem: Mem) {
     // .rodata @ 0x2000 (const tables & string literals)
     fear_store_u64(mut mem, 0x2000u64, 0x3f8000003f800000u64)
     fear_store_u64(mut mem, 0x2008u64, 0x4000000040000000u64)
-    // .data.rel.ro @ 0x3dc0 (Itanium ABI vtable entries)
-    fear_store_u64(mut mem, 0x3dd0u64, 0x1100u64)
+    // .data.rel.ro @ 0x3d80 (Itanium ABI vtable slots)
+    fear_store_u64(mut mem, 0x3d90u64, 0x1180u64)
+}
+
+pub fn fear_init_mem(mut mem: Mem) {
+    fear_init_c0(mut mem)
 }`,
     },
     pkg: {
@@ -697,7 +905,7 @@ pub fn fear_init_mem(mut mem: Mem) {
     },
   };
 
-  let activeWs = "types";
+  let activeWs = "prelude";
   const wsCodeEl = document.getElementById("ws-code");
   const wsActiveFileEl = document.getElementById("ws-active-file");
   const wsTabs = Array.from(document.querySelectorAll("[data-ws]"));
@@ -738,10 +946,10 @@ pub fn fear_init_mem(mut mem: Mem) {
     const file = WS_FILES[activeWs];
     if (file) copyTextWithFeedback(wsCopyBtn, file.body, wsCodeEl);
   });
-  setWsFile("types");
+  setWsFile("prelude");
 
   /* ------------------------------------------------------------------------
-   * 9. Section 03 — Always-Visible URL-Synced Benchmark Explorer
+   * 11. Band 4 — URL-Synced M1 Max Benchmark Telemetry
    * ------------------------------------------------------------------------ */
   const DATA = JSON.parse(document.getElementById("bench-data").textContent);
   const benchState = {
@@ -778,9 +986,8 @@ pub fn fear_init_mem(mut mem: Mem) {
       if (benchState.showFd) next.set("fd", "1"); else next.delete("fd");
       if (benchState.query.trim()) next.set("q", benchState.query.trim()); else next.delete("q");
       const qs = next.toString();
-      const url = `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash}`;
-      history.replaceState(null, "", url);
-    } catch { /* file:// origins disallow replaceState */ }
+      history.replaceState(null, "", `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash}`);
+    } catch { /* file:// origin */ }
   }
 
   function scaleFrac(val, maxVal, minVal) {
@@ -791,7 +998,7 @@ pub fn fear_init_mem(mut mem: Mem) {
     return Math.max(0.025, Math.min(1, (Math.log10(Math.max(1, val)) - lo) / (hi - lo)));
   }
 
-  function renderBench() {
+  function renderBench(instantTabs) {
     document.querySelectorAll("[data-view]").forEach((b) => {
       b.setAttribute("aria-pressed", String(b.dataset.view === benchState.view));
     });
@@ -855,9 +1062,11 @@ pub fn fear_init_mem(mut mem: Mem) {
 
     if (benchNoteEl) {
       benchNoteEl.textContent = isMem
-        ? "Peak RSS (MB/GB) · lower is better."
-        : "Wall time (ms/s/min) · lower is better.";
+        ? "PEAK RSS (MB/GB) · LOWER IS BETTER"
+        : "WALL TIME (MS/S/MIN) · LOWER IS BETTER";
     }
+
+    syncAllClipTabs(Boolean(instantTabs));
 
     if (rows.length === 0) {
       if (benchEmpty) benchEmpty.hidden = false;
@@ -909,7 +1118,7 @@ pub fn fear_init_mem(mut mem: Mem) {
 
     if (benchTbodyEl) {
       benchTbodyEl.innerHTML = rows.map((r) => `
-        <tr>
+        <tr class="craft-row">
           <td class="mono">${esc(r.name)}</td>
           <td class="num">${(r.funcs || 0).toLocaleString()}</td>
           <td class="num mono">${esc(fmt(r.flexVal))}</td>
@@ -925,28 +1134,36 @@ pub fn fear_init_mem(mut mem: Mem) {
   }
 
   document.querySelectorAll("[data-view]").forEach((b) => {
-    b.addEventListener("click", () => { benchState.view = b.dataset.view; renderBench(); });
+    b.addEventListener("click", () => { benchState.view = b.dataset.view; renderBench(false); });
   });
   document.querySelectorAll("[data-filter]").forEach((b) => {
-    b.addEventListener("click", () => { benchState.filter = b.dataset.filter; renderBench(); });
+    b.addEventListener("click", () => { benchState.filter = b.dataset.filter; renderBench(false); });
   });
   document.getElementById("scale-toggle")?.addEventListener("click", () => {
     benchState.scale = benchState.scale === "log" ? "linear" : "log";
-    renderBench();
+    renderBench(false);
   });
   document.getElementById("fd-toggle")?.addEventListener("click", () => {
     benchState.showFd = !benchState.showFd;
-    renderBench();
+    renderBench(false);
   });
   benchSearch?.addEventListener("input", () => {
     benchState.query = benchSearch.value;
-    renderBench();
+    renderBench(true);
+  });
+  benchSearch?.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && benchSearch.value) {
+      e.preventDefault();
+      benchSearch.value = "";
+      benchState.query = "";
+      renderBench(true);
+    }
   });
   benchResetBtn?.addEventListener("click", () => {
     benchState.filter = "all";
     benchState.query = "";
     if (benchSearch) benchSearch.value = "";
-    renderBench();
+    renderBench(false);
   });
   document.querySelectorAll("[data-sort]").forEach((b) => {
     b.addEventListener("click", () => {
@@ -955,44 +1172,37 @@ pub fn fear_init_mem(mut mem: Mem) {
         ? (benchState.sortDir === "asc" ? "desc" : "asc")
         : (col === "name" ? "asc" : "desc");
       benchState.sortCol = col;
-      renderBench();
+      renderBench(true);
     });
   });
-  renderBench();
+  renderBench(true);
 
   /* ------------------------------------------------------------------------
-   * 10. Section 04 — Full 15-Package Interactive DAG + Mobile Tier Matrix
+   * 12. Band 5A — 15-Package Interactive Acyclic DAG (Exact Verified Counts)
    * ------------------------------------------------------------------------ */
   const PACKAGES = [
-    // Tier 0: Foundation (x=14)
-    { id: "core",      tier: 0, x: 14,  y: 84,  sub: "types · hash · Insn",    files: "7 files · 1,174 lines",  deps: [],                           metric: "0 steady-state allocs",    role: "Zero dependencies: IDs, Va, RegSet (256-bit), BitSet, Worklist, FxHash + U64Map, zero-alloc Bytes formatters, frozen Insn & FuncGraph contracts." },
-    { id: "image",     tier: 0, x: 14,  y: 230, sub: "ELF · PE · Mach-O",      files: "21 files · 9,408 lines", deps: [],                           metric: "16/16 fixtures exact",     role: "Zero-copy mmap ELF64/32, PE32+/32, Mach-O 64 (thin/fat), Objective-C, DWARF v2–v5, Microsoft PDB MSF 7.00, and C++/Rust/MSVC demangler." },
+    { id: "core",      tier: 0, x: 14,  y: 84,  sub: "types · hash · Insn",   files: "7 files · 1,174 lines",   deps: [],                           metric: "0 steady-state allocs",  role: "Zero dependencies: IDs, Va, RegSet (256-bit), BitSet, Worklist, FxHash + U64Map, zero-alloc Bytes formatters, frozen Insn & FuncGraph contracts." },
+    { id: "image",     tier: 0, x: 14,  y: 230, sub: "ELF · PE · Mach-O",     files: "21 files · 9,408 lines",  deps: [],                           metric: "16/16 fixtures exact",   role: "Zero-copy mmap ELF64/32, PE32+/32, Mach-O 64 (thin/fat), Objective-C, DWARF v2–v5, Microsoft PDB MSF 7.00, and C++/Rust/MSVC demangler." },
 
-    // Tier 1: IR & 6 CPU Targets (x=214, step 50px)
-    { id: "ir",        tier: 1, x: 214, y: 14,  sub: "SoA SSA · CFG · Dom",    files: "6 files · 1,218 lines",  deps: ["core"],                     metric: "reused via clear()",       role: "SoA SSA Function (inst/blk/edge/pool/site vectors), SysV/Win64/Darwin AbiDesc, compact Summary, reusable Cfg & DomTree." },
-    { id: "x86",       tier: 1, x: 214, y: 64,  sub: "2,204 codes · 17ns",     files: "8 files · 8,084 lines",  deps: ["core"],                     metric: "0 errors / 8.06M insns",   role: "Flat L1D table-driven x86-64 decoder (Legacy, VEX2/3, x87 — 2,204 encodings, 2,159 deduplicated templates) plus Intel formatter." },
-    { id: "arm64",     tier: 1, x: 214, y: 114, sub: "AArch64 · C + Fear",     files: "6 files · 3,383 lines",  deps: ["core"],                     metric: "12/12 unit tests",         role: "AArch64 decoder, formatter, Fear Mode Blood emitter, and structured C emitter with stack-slot and ADRP page folding." },
-    { id: "x86_32",    tier: 1, x: 214, y: 164, sub: "IA-32 · ModRM+SIB",      files: "5 files · 2,262 lines",  deps: ["core"],                     metric: "12/12 unit tests",         role: "IA-32 protected-mode decoder, Intel-syntax formatter, and direct Fear Mode Blood emitter for ELF32 & PE32 binaries." },
-    { id: "arm32",     tier: 1, x: 214, y: 214, sub: "ARMv7-A · cond+shift",   files: "5 files · 1,796 lines",  deps: ["core"],                     metric: "14/14 unit tests",         role: "ARMv7-A / AArch32 instruction decoder with conditional predicates and barrel-shifter operands, formatter, and Fear emitter." },
-    { id: "riscv64",   tier: 1, x: 214, y: 264, sub: "RV64IM + basic RVC",     files: "5 files · 1,751 lines",  deps: ["core"],                     metric: "12/12 unit tests",         role: "RISC-V 64-bit integer + multiply/divide + compressed 16-bit RVC decoder, formatter, and direct Fear Mode emitter." },
-    { id: "mips",      tier: 1, x: 214, y: 314, sub: "MIPS32/64 · LE & BE",    files: "5 files · 1,473 lines",  deps: ["core"],                     metric: "12/12 unit tests",         role: "Little- and big-endian MIPS32/MIPS64 decoder, formatter, and direct Fear Mode Blood emitter." },
+    { id: "ir",        tier: 1, x: 214, y: 14,  sub: "SoA SSA · CFG · Dom",   files: "6 files · 1,220 lines",   deps: ["core"],                     metric: "reused via clear()",     role: "SoA SSA Function (inst/blk/edge/pool/site vectors), INTR_VEC_* SIMD opcodes, SysV/Win64/Darwin AbiDesc, compact Summary, reusable Cfg & DomTree." },
+    { id: "x86",       tier: 1, x: 214, y: 64,  sub: "2,204 codes · 17ns",    files: "8 files · 8,084 lines",   deps: ["core"],                     metric: "0 errors / 8.06M insns", role: "Flat L1D table-driven x86-64 decoder (Legacy, VEX2/3, x87 — 2,204 encodings, 2,159 deduplicated templates) plus Intel formatter." },
+    { id: "arm64",     tier: 1, x: 214, y: 114, sub: "AArch64 · C + Fear",    files: "6 files · 3,383 lines",   deps: ["core"],                     metric: "12/12 unit tests",       role: "AArch64 decoder, formatter, Fear Mode Blood emitter, and structured C emitter with stack-slot and ADRP page folding." },
+    { id: "x86_32",    tier: 1, x: 214, y: 164, sub: "IA-32 · ModRM+SIB",     files: "5 files · 2,262 lines",   deps: ["core"],                     metric: "12/12 unit tests",       role: "IA-32 protected-mode decoder, Intel-syntax formatter, and direct Fear Mode Blood emitter for ELF32 & PE32 binaries." },
+    { id: "arm32",     tier: 1, x: 214, y: 214, sub: "ARMv7-A · cond+shift",  files: "5 files · 1,796 lines",   deps: ["core"],                     metric: "14/14 unit tests",       role: "ARMv7-A / AArch32 instruction decoder with conditional predicates and barrel-shifter operands, formatter, and Fear emitter." },
+    { id: "riscv64",   tier: 1, x: 214, y: 264, sub: "RV64IM + basic RVC",    files: "5 files · 1,751 lines",   deps: ["core"],                     metric: "12/12 unit tests",       role: "RISC-V 64-bit integer + multiply/divide + compressed 16-bit RVC decoder, formatter, and direct Fear Mode emitter." },
+    { id: "mips",      tier: 1, x: 214, y: 314, sub: "MIPS32/64 · LE & BE",   files: "5 files · 1,473 lines",   deps: ["core"],                     metric: "12/12 unit tests",       role: "Little- and big-endian MIPS32/MIPS64 decoder, formatter, and direct Fear Mode Blood emitter." },
 
-    // Tier 2: Lifting & Discovery (x=428)
-    { id: "lift",      tier: 2, x: 428, y: 40,  sub: "direct SSA · SIMD",      files: "10 files · 4,026 lines", deps: ["core", "ir", "x86"],        metric: "SSE → AVX2/FMA lanes",     role: "Direct x86-64 → SoA SSA lifting, backward flag liveness & fusion, epoch GVN, Braun block params, and packed SSE/AVX2/FMA vector intrinsics." },
-    { id: "discover",  tier: 2, x: 428, y: 188, sub: "PoolTasks · CFG",        files: "16 files · 8,937 lines", deps: ["core", "image", "x86"],     metric: "99.91% exact parity",      role: "Parallel PoolTasks function discovery on ImgSnap, settle loop, jump-table recovery, noreturn fixpoint, and monotonic gap scanning." },
+    { id: "lift",      tier: 2, x: 428, y: 40,  sub: "direct SSA · AVX2",     files: "10 files · 4,043 lines",  deps: ["core", "ir", "x86"],        metric: "−99.13% Chromium unk",   role: "Direct x86-64 → SoA SSA lifting, flag liveness & fusion, epoch GVN, Braun block params, and 128/256-bit SSE/AVX2/FMA vector engine (vec_lift.blood)." },
+    { id: "discover",  tier: 2, x: 428, y: 188, sub: "PoolTasks · CFG",       files: "16 files · 8,937 lines",  deps: ["core", "image", "x86"],     metric: "99.91% exact parity",    role: "Parallel PoolTasks function discovery on ImgSnap, settle loop, jump-table recovery, noreturn fixpoint, and monotonic gap scanning." },
 
-    // Tier 3: Optimize & Structure (x=616)
-    { id: "opt",       tier: 3, x: 616, y: 40,  sub: "stack · DCE · Summary",  files: "10 files · 2,831 lines", deps: ["core", "ir"],               metric: "bitwidth-exact eval",      role: "@overflow(wrap) bitwidth-exact evaluation, cascading DCE, dirty_slots stack slot promotion, and bottom-up interprocedural Summary." },
-    { id: "structure", tier: 3, x: 616, y: 132, sub: "regions · DomTree",      files: "12 files · 6,548 lines", deps: ["core", "ir"],               metric: "62/62 unit tests",         role: "LoopForest, Regions tree (If/Switch/Loop), Lengauer–Tarjan dominators, verify_regions_with checker, and safe flat fallback." },
+    { id: "opt",       tier: 3, x: 616, y: 40,  sub: "stack · DCE · Summary", files: "10 files · 2,831 lines",  deps: ["core", "ir"],               metric: "bitwidth-exact eval",    role: "@overflow(wrap) bitwidth-exact evaluation, cascading DCE, dirty_slots stack slot promotion, and bottom-up interprocedural Summary." },
+    { id: "structure", tier: 3, x: 616, y: 132, sub: "regions · DomTree",     files: "12 files · 6,548 lines",  deps: ["core", "ir"],               metric: "62/62 unit tests",       role: "LoopForest, Regions tree (If/Switch/Loop), Lengauer–Tarjan dominators, verify_regions_with checker, and safe flat fallback." },
 
-    // Tier 4: Emit (x=794)
-    { id: "emit",      tier: 4, x: 794, y: 108, sub: "C + Fear + fold",        files: "14 files · 13,920 lines", deps: ["core", "ir", "structure"], metric: "21/21 unit tests",         role: "Zero-AST streaming C and Fear Mode Blood emitters into reusable Bytes, fear_prelude.blood runtime oracle, and DWARF/ObjC field-offset annotator." },
+    { id: "emit",      tier: 4, x: 794, y: 108, sub: "C + Fear + syscalls",   files: "15 files · 16,778 lines", deps: ["core", "ir", "structure"],  metric: "4/4 C libs compile",     role: "Zero-AST streaming C & Fear Mode emitters, cross-OS syscall engine (Linux/Darwin/FreeBSD/Windows NT), libc/C++ shims, V256 runtime, and field-offset folding." },
 
-    // Tier 5: CLI Driver (x=966)
-    { id: "cli",       tier: 5, x: 966, y: 162, sub: "SCC waves · RTTI",       files: "13 files · 5,202 lines", deps: ["core", "image", "ir", "x86", "x86_32", "arm64", "arm32", "riscv64", "mips", "discover", "lift", "opt", "structure", "emit"], metric: "1T == 10T exact", role: "Tarjan SCC wave scheduler, coarse n_buckets PoolTasks, Fear cluster/index/rodata generators, stripped-ELF RTTI recovery, --symbols sidecar, and multi-arch CLI." },
+    { id: "cli",       tier: 5, x: 966, y: 162, sub: "SCC waves · RTTI",      files: "13 files · 5,235 lines",  deps: ["core", "image", "ir", "x86", "x86_32", "arm64", "arm32", "riscv64", "mips", "discover", "lift", "opt", "structure", "emit"], metric: "1T == 10T exact", role: "Tarjan SCC wave scheduler, coarse PoolTasks, chunked fear_init_cN & 512-arm fear_dispatch, stripped-ELF RTTI recovery (rtti.blood), --symbols TSV, and multi-arch CLI." },
   ];
 
-  // Visual architectural backbone edges matching real Blood package dependencies
   const VISUAL_EDGES = [
     ["core", "ir"], ["core", "x86"], ["core", "arm64"], ["core", "x86_32"], ["core", "arm32"], ["core", "riscv64"], ["core", "mips"],
     ["image", "discover"], ["x86", "discover"],
@@ -1030,17 +1240,15 @@ pub fn fear_init_mem(mut mem: Mem) {
         return `<path class="dag-edge" data-from="${fromId}" data-to="${toId}" d="${d}" marker-end="url(#dag-arr)"/>`;
       }).join("");
     }
-
     if (dagNodesEl) {
       dagNodesEl.innerHTML = PACKAGES.map((p) => `
         <g class="dag-node" data-pkg="${p.id}" tabindex="0" role="button" aria-label="Inspect ${p.id} package" aria-pressed="false">
-          <rect x="${p.x}" y="${p.y}" width="${NODE_W}" height="${NODE_H}" rx="6"/>
+          <rect x="${p.x}" y="${p.y}" width="${NODE_W}" height="${NODE_H}" rx="2"/>
           <text class="dag-title" x="${p.x + NODE_W / 2}" y="${p.y + 17}" text-anchor="middle">${esc(p.id)}</text>
           <text class="dag-sub" x="${p.x + NODE_W / 2}" y="${p.y + 31}" text-anchor="middle">${esc(p.sub)}</text>
         </g>
       `).join("");
     }
-
     if (dagMobileEl) {
       const TIER_NAMES = [
         "L0 · Foundation",
@@ -1132,51 +1340,78 @@ pub fn fear_init_mem(mut mem: Mem) {
   selectPkg("lift");
 
   /* ------------------------------------------------------------------------
-   * 11. Section 06 — CLI Quickstart Tabs
+   * 13. Band 5B — Zero-JS-Style 0fr -> 1fr Disclosures (+ beforematch ⌘F)
+   * ------------------------------------------------------------------------ */
+  document.querySelectorAll(".disclosure-trigger").forEach((btn) => {
+    const panelId = btn.getAttribute("aria-controls");
+    const panel = panelId ? document.getElementById(panelId) : null;
+    if (!panel) return;
+
+    const setOpen = (open) => {
+      btn.setAttribute("aria-expanded", String(open));
+      panel.dataset.open = String(open);
+      if (open) {
+        panel.removeAttribute("hidden");
+      } else {
+        setTimeout(() => {
+          if (panel.dataset.open !== "true") panel.setAttribute("hidden", "until-found");
+        }, 210);
+      }
+    };
+
+    btn.addEventListener("click", () => setOpen(btn.getAttribute("aria-expanded") !== "true"));
+    panel.addEventListener("beforematch", () => setOpen(true));
+  });
+
+  /* ------------------------------------------------------------------------
+   * 14. Band 6 — CLI Quickstart Recipes (incl. Round-Trip Verification)
    * ------------------------------------------------------------------------ */
   const CLI_SNIPPETS = {
     build: `# Build flex with peak LLVM optimizations (Blood 0.0.19+)
 blood build cli.main --release --opt 3 --lto full -o ./flex
 
-# Inspect container headers, sections, demangled symbols & metadata
+# Inspect container headers, sections, demangled symbols & RTTI
 ./flex info sqlite-musl-O2
 
-# Export all functions to a single C file across 10 cores
+# Export all functions to a compilable single C file across 10 cores
 ./flex export sqlite-musl-O2 --out out.c --single-file --jobs 10`,
-    fear: `# Export an SCC-clustered, blood check-clean Fear Mode Blood workspace
+    fear: `# Export an SCC-clustered, blood check-clean Fear Mode workspace
 ./flex export sqlite-musl-O2 --out out_fear --fear --jobs 10
 
-# Verify output with the Blood compiler acting as a type oracle
+# Verify the entire generated workspace with Blood as a type oracle
 cd out_fear && blood check
 
-# Or emit a single self-contained .blood file
+# Emit a single self-contained .blood file with optional host syscalls
 ./flex export m-musl-O2 --out out_fear.blood --lang blood --single-file`,
+    roundtrip: `# Compile, decompile, recompile & assert bit-exact output vs native ELF
+# 36/36 Fear Mode Blood tests (C + C++ vtables + SIMD + syscalls)
+python3 tools/fear_roundtrip.py --flex ./flex
+
+# 26/26 Structured C round-trip tests (clang -fsyntax-only + native run)
+python3 tools/roundtrip.py --flex ./flex`,
     arm64: `# Inspect Mach-O 64 (thin or universal fat) with ObjC & DWARF
 ./flex info test_objc_arm64
 ./flex info test_cpp_arm64.dSYM/Contents/Resources/DWARF/test_cpp_arm64
 
 # Disassemble & decompile real Apple Silicon ARM64 ObjC methods
 ./flex disasm test_objc_arm64 --function '-[Greeter greet:]'
-./flex decompile test_objc_arm64 --function '-[Greeter greet:]'
-./flex export test_objc_arm64 --out fear_objc --fear`,
+./flex decompile test_objc_arm64 --function '-[Greeter greet:]' --fear`,
     multi: `# Inspect, disassemble & export ELF32/64 and PE32 multi-arch targets
-# x86-32, ARM32, AArch64, RISC-V 64, and MIPS32/64 (LE & BE)
 ./flex info firmware_mips_be.elf
-./flex functions app_rv64.elf
+./flex functions app_rv64.elf --json
 ./flex disasm app_arm32.elf --function main
-./flex export legacy_win32.exe --out out_x86_32 --fear`,
-    bench: `# In-process per-phase benchmark with machine-readable JSON output
-./flex bench sqlite-musl-O2 --jobs 10 --repeat 5 --json
+./flex export legacy_win32.exe --out out_x86_32 --fear
 
-# Attach a zero-copy external TSV symbol sidecar (va\\tname[\\tfile[\\tline]])
-./flex export stripped_target.elf --symbols symbols.tsv --out out_fear --fear`,
+# In-process benchmark & zero-copy external TSV symbol sidecar
+./flex bench sqlite-musl-O2 --jobs 10 --repeat 5 --json
+./flex export stripped.elf --symbols symbols.tsv --out out_fear --fear`,
   };
 
   let activeCli = "build";
   const cliCodeEl = document.getElementById("cli-code");
   const cliCopyBtn = document.getElementById("copy-cli");
 
-  function setCliTab(key) {
+  function setCliTab(key, instantTabs) {
     const code = CLI_SNIPPETS[key];
     if (!code || !cliCodeEl) return;
     activeCli = key;
@@ -1186,17 +1421,18 @@ cd out_fear && blood check
     cliCodeEl.innerHTML = code.split("\n").map((line, i) => (
       `<div class="code-line"><span class="ln-num">${i + 1}</span><span class="ln-text">${highlightLine(line, "sh")}</span></div>`
     )).join("");
+    syncAllClipTabs(Boolean(instantTabs));
   }
   document.querySelectorAll("[data-cli]").forEach((b) => {
-    b.addEventListener("click", () => setCliTab(b.dataset.cli));
+    b.addEventListener("click", () => setCliTab(b.dataset.cli, false));
   });
   cliCopyBtn?.addEventListener("click", () => {
     copyTextWithFeedback(cliCopyBtn, CLI_SNIPPETS[activeCli], cliCodeEl);
   });
-  setCliTab("build");
+  setCliTab("build", true);
 
   /* ------------------------------------------------------------------------
-   * 12. Global 0ms ⌘K Command Palette
+   * 15. Global 0ms ⌘K Command Palette (+ 1.5pt pointer-park slop guard)
    * ------------------------------------------------------------------------ */
   const cmdkTrigger = document.getElementById("cmdk-trigger");
   const cmdkScrim = document.getElementById("cmdk-scrim");
@@ -1205,20 +1441,24 @@ cd out_fear && blood check
   const cmdkList = document.getElementById("cmdk-list");
 
   const COMMANDS = [
-    { id: "sec-wb",   label: "Jump to Interactive Workbench",       group: "Section",   run: () => jumpTo("#workbench") },
-    { id: "sec-fear", label: "Jump to Fear Mode Explorer",          group: "Section",   run: () => jumpTo("#fear-mode") },
-    { id: "sec-bmk",  label: "Jump to M1 Max Benchmarks",           group: "Section",   run: () => jumpTo("#benchmarks") },
-    { id: "sec-dag",  label: "Jump to 15-Package Architecture DAG", group: "Section",   run: () => jumpTo("#architecture") },
-    { id: "sec-tgt",  label: "Jump to Targets, Metadata & RTTI",    group: "Section",   run: () => jumpTo("#targets") },
-    { id: "sec-cli",  label: "Jump to CLI Quickstart",              group: "Section",   run: () => jumpTo("#quickstart") },
-    { id: "wb-arm",   label: "Workbench: ARM64 ObjC (-[Greeter greet:])", group: "Specimen", run: () => { wbState.specimen = "arm64"; renderWorkbench(); jumpTo("#workbench"); } },
-    { id: "wb-x86",   label: "Workbench: x86-64 Struct Loop (list_sum)",  group: "Specimen", run: () => { wbState.specimen = "x86_loop"; renderWorkbench(); jumpTo("#workbench"); } },
-    { id: "wb-avx",   label: "Workbench: x86-64 AVX2 / SSE (vec_dot4)",   group: "Specimen", run: () => { wbState.specimen = "avx2"; renderWorkbench(); jumpTo("#workbench"); } },
-    { id: "bmk-10t",  label: "Benchmarks: 10T Export Wall Time",    group: "Telemetry", run: () => { benchState.view = "10t"; renderBench(); jumpTo("#benchmarks"); } },
-    { id: "bmk-rss",  label: "Benchmarks: Peak RSS Memory",         group: "Telemetry", run: () => { benchState.view = "rss"; renderBench(); jumpTo("#benchmarks"); } },
-    { id: "bmk-fd",   label: "Benchmarks: Toggle fast-decomp Ref",  group: "Telemetry", run: () => { benchState.showFd = !benchState.showFd; renderBench(); jumpTo("#benchmarks"); } },
-    { id: "act-thm",  label: "Toggle Dark / Light Theme",           group: "Action",    kbd: "t", run: toggleTheme },
-    { id: "act-copy", label: "Copy blood build Command",            group: "Action",    run: () => { if (heroBuildCode) copyTextWithFeedback(heroBuildBtn, heroBuildCode.textContent, heroBuildCode); } },
+    { id: "sec-brk",  label: "Jump to Verified Breakthroughs",           group: "Section",    run: () => jumpTo("#breakthroughs") },
+    { id: "sec-wb",   label: "Jump to Interactive Workbench",            group: "Section",    run: () => jumpTo("#workbench") },
+    { id: "sec-fear", label: "Jump to Fear Mode Explorer",               group: "Section",    run: () => jumpTo("#fear-mode") },
+    { id: "sec-bmk",  label: "Jump to M1 Max Benchmarks",                group: "Section",    run: () => jumpTo("#benchmarks") },
+    { id: "sec-dag",  label: "Jump to 15-Package Architecture DAG",      group: "Section",    run: () => jumpTo("#architecture") },
+    { id: "sec-tgt",  label: "Jump to Targets, Formats & Metadata",      group: "Section",    run: () => jumpTo("#targets") },
+    { id: "sec-cli",  label: "Jump to CLI & Round-Trip Quickstart",      group: "Section",    run: () => jumpTo("#quickstart") },
+    { id: "wb-arm",   label: "Workbench: ARM64 ObjC (-[Greeter greet:])", group: "Specimen",  run: () => { wbState.specimen = "arm64"; renderWorkbench(true); jumpTo("#workbench"); } },
+    { id: "wb-x86",   label: "Workbench: x86-64 Struct Loop (list_sum)",  group: "Specimen",  run: () => { wbState.specimen = "x86_loop"; renderWorkbench(true); jumpTo("#workbench"); } },
+    { id: "wb-avx",   label: "Workbench: AVX2 / FMA SIMD (vec_dot4)",     group: "Specimen",  run: () => { wbState.specimen = "avx2"; renderWorkbench(true); jumpTo("#workbench"); } },
+    { id: "wb-vtbl",  label: "Workbench: Stripped C++ VTable (eval_shape)", group: "Specimen", run: () => { wbState.specimen = "vtable"; renderWorkbench(true); jumpTo("#workbench"); } },
+    { id: "bmk-10t",  label: "Benchmarks: 10T Export Wall Time",         group: "Telemetry",  run: () => { benchState.view = "10t"; renderBench(true); jumpTo("#benchmarks"); } },
+    { id: "bmk-rss",  label: "Benchmarks: Peak RSS Memory",              group: "Telemetry",  run: () => { benchState.view = "rss"; renderBench(true); jumpTo("#benchmarks"); } },
+    { id: "bmk-fd",   label: "Benchmarks: Toggle fast-decomp Reference", group: "Telemetry",  run: () => { benchState.showFd = !benchState.showFd; renderBench(true); jumpTo("#benchmarks"); } },
+    { id: "thm-auto", label: "Appearance: Follow OS (Auto)",             group: "Theme",      run: () => { applyThemePref("auto", true, true); announce("Appearance set to Auto"); } },
+    { id: "thm-dark", label: "Appearance: Matte Carbon Dark",            group: "Theme",      run: () => { applyThemePref("dark", true, true); announce("Switched to dark mode"); } },
+    { id: "thm-lgt",  label: "Appearance: Machined Mineral Light",       group: "Theme",      run: () => { applyThemePref("light", true, true); announce("Switched to light mode"); } },
+    { id: "act-copy", label: "Copy blood build Release Command",         group: "Action",     run: () => { if (heroBuildCode) copyTextWithFeedback(heroBuildBtn, heroBuildCode.textContent, heroBuildCode); } },
   ];
 
   function jumpTo(hash) {
@@ -1230,6 +1470,9 @@ cd out_fear && blood check
   let cmdkActive = 0;
   let cmdkFiltered = COMMANDS;
   let prevFocus = null;
+  let pointerParked = false;
+  let lastPtrX = 0;
+  let lastPtrY = 0;
 
   function renderCmdkList() {
     if (!cmdkList) return;
@@ -1250,11 +1493,11 @@ cd out_fear && blood check
         <span>${esc(c.label)}</span>
         <span class="cmdk-row-meta">
           <span class="cmdk-group">${esc(c.group)}</span>
-          ${c.kbd ? `<kbd class="kbd">${esc(c.kbd)}</kbd>` : ""}
         </span>
       </li>
     `).join("");
     cmdkInput?.setAttribute("aria-activedescendant", `cmdk-opt-${cmdkFiltered[cmdkActive].id}`);
+    cmdkList.querySelector(".cmdk-row.is-active")?.scrollIntoView({ block: "nearest" });
   }
 
   function openCmdk() {
@@ -1262,6 +1505,7 @@ cd out_fear && blood check
     prevFocus = document.activeElement;
     cmdkOpen = true;
     cmdkActive = 0;
+    pointerParked = true;
     cmdkInput.value = "";
     cmdkScrim.hidden = false;
     renderCmdkList();
@@ -1282,8 +1526,24 @@ cd out_fear && blood check
   });
   cmdkInput?.addEventListener("input", () => {
     cmdkActive = 0;
+    pointerParked = true;
     renderCmdkList();
   });
+  cmdkList?.addEventListener("pointermove", (e) => {
+    const dist = Math.hypot(e.clientX - lastPtrX, e.clientY - lastPtrY);
+    if (pointerParked && dist < 1.5) return;
+    pointerParked = false;
+    lastPtrX = e.clientX;
+    lastPtrY = e.clientY;
+    const row = e.target.closest("[data-cmd-idx]");
+    if (!row) return;
+    const idx = Number(row.dataset.cmdIdx);
+    if (idx !== cmdkActive) {
+      cmdkActive = idx;
+      renderCmdkList();
+    }
+  });
+  cmdkList?.addEventListener("wheel", () => { pointerParked = true; }, { passive: true });
   cmdkList?.addEventListener("click", (e) => {
     const row = e.target.closest("[data-cmd-idx]");
     if (!row) return;
@@ -1297,16 +1557,20 @@ cd out_fear && blood check
       closeCmdk();
     } else if (e.key === "ArrowDown") {
       e.preventDefault();
+      pointerParked = true;
       if (cmdkFiltered.length) { cmdkActive = (cmdkActive + 1) % cmdkFiltered.length; renderCmdkList(); }
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
+      pointerParked = true;
       if (cmdkFiltered.length) { cmdkActive = (cmdkActive - 1 + cmdkFiltered.length) % cmdkFiltered.length; renderCmdkList(); }
     } else if (e.key === "Home") {
       e.preventDefault();
+      pointerParked = true;
       cmdkActive = 0;
       renderCmdkList();
     } else if (e.key === "End") {
       e.preventDefault();
+      pointerParked = true;
       if (cmdkFiltered.length) { cmdkActive = cmdkFiltered.length - 1; renderCmdkList(); }
     } else if (e.key === "Enter" && cmdkFiltered[cmdkActive]) {
       e.preventDefault();
@@ -1317,7 +1581,7 @@ cd out_fear && blood check
   });
 
   /* ------------------------------------------------------------------------
-   * 13. Global Keyboard Shortcuts (0ms, safe input guards)
+   * 16. Global 0ms Keyboard Shortcuts (safe editable-input guards)
    * ------------------------------------------------------------------------ */
   document.addEventListener("keydown", (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -1341,7 +1605,12 @@ cd out_fear && blood check
       jumpTo("#benchmarks");
       benchSearch?.focus();
     } else if (e.key === "t" || e.key === "T") {
-      toggleTheme();
+      cycleTheme();
     }
   });
+
+  /* Re-sync clip-path pills after web fonts settle */
+  if (document.fonts?.ready) {
+    document.fonts.ready.then(() => syncAllClipTabs(true));
+  }
 })();

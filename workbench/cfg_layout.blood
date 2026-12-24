@@ -1,0 +1,693 @@
+namespace workbench
+
+// Pure-Blood Sugiyama hierarchical CFG layout engine.
+// Operates on core.FuncGraph and generic node/edge inputs (all 6 archs + Call Graph).
+// All graph traversals are iterative so deep CFGs never overflow the stack.
+
+pub const CFG_EDGE_FALLTHROUGH: u8 = 0u8
+pub const CFG_EDGE_UNCOND: u8 = 1u8
+pub const CFG_EDGE_TAKEN: u8 = 2u8
+pub const CFG_EDGE_NOT_TAKEN: u8 = 3u8
+pub const CFG_EDGE_SWITCH: u8 = 4u8
+pub const CFG_EDGE_INDIRECT: u8 = 5u8
+pub const CFG_EDGE_LOOP_BACK: u8 = 6u8
+
+pub const CFG_BLOCK_MIN_W: f32 = 160.0
+pub const CFG_BLOCK_MIN_H: f32 = 44.0
+pub const CFG_GAP_X: f32 = 34.0
+pub const CFG_GAP_Y: f32 = 46.0
+pub const CFG_MARGIN: f32 = 32.0
+pub const CFG_BACK_EDGE_GUTTER: f32 = 28.0
+pub const CFG_HALO_WIDTH: f32 = 3.5
+
+@derive(Copy, Eq)
+pub struct CfgBlockSize {
+    pub w: f32,
+    pub h: f32,
+}
+
+@derive(Copy, Eq)
+pub struct CfgInputEdge {
+    pub from: u32,
+    pub to: u32,
+    pub kind: u8,
+    pub case_index: u32 = 0u32,
+}
+
+@derive(Copy)
+pub struct CfgBlockBox {
+    pub id: u32,
+    pub va: u64,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub layer: u32,
+    pub order: u32,
+}
+
+@derive(Copy)
+pub struct CfgEdgeRoute {
+    pub from: u32,
+    pub to: u32,
+    pub kind: u8,
+    pub case_index: u32,
+    pub is_back_edge: bool,
+    pub has_crossing: bool,
+    // Cubic Bezier control points in graph coordinates.
+    pub x0: f32,
+    pub y0: f32,
+    pub c1x: f32,
+    pub c1y: f32,
+    pub c2x: f32,
+    pub c2y: f32,
+    pub x1: f32,
+    pub y1: f32,
+    // Orthogonal Manhattan guide midpoints (x0,y0) -> (x0,mid_y) -> (mid_x,mid_y) -> (mid_x,y1) -> (x1,y1).
+    pub mid_x: f32,
+    pub mid_y: f32,
+    // Arrowhead direction unit vector arriving at (x1, y1).
+    pub dir_x: f32,
+    pub dir_y: f32,
+    // Cached axis-aligned bbox for fast viewport culling & crossing tests.
+    pub min_x: f32,
+    pub min_y: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+}
+
+pub struct CfgLayout {
+    pub blocks: Vec<CfgBlockBox>,
+    pub edges: Vec<CfgEdgeRoute>,
+    pub bounds_w: f32,
+    pub bounds_h: f32,
+    pub rev: u64,
+}
+
+pub fn CfgLayout.empty() -> CfgLayout {
+    CfgLayout {
+        blocks: Vec.new<CfgBlockBox>(),
+        edges: Vec.new<CfgEdgeRoute>(),
+        bounds_w: 0.0,
+        bounds_h: 0.0,
+        rev: 0u64,
+    }
+}
+
+priv fn min_f32(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+priv fn max_f32(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+priv fn abs_f32(a: f32) -> f32 { if a < 0.0 { 0.0 - a } else { a } }
+
+priv fn sanitize_w(w: f32) -> f32 {
+    if !std.f32.is_finite(w) || w < CFG_BLOCK_MIN_W { CFG_BLOCK_MIN_W } else { w }
+}
+
+priv fn sanitize_h(h: f32) -> f32 {
+    if !std.f32.is_finite(h) || h < CFG_BLOCK_MIN_H { CFG_BLOCK_MIN_H } else { h }
+}
+
+// Builds CSR adjacency list from edges.
+priv fn build_csr(n: u64, edges: [CfgInputEdge], mut head: Vec<u32>, mut dst: Vec<u32>, mut eidx: Vec<u32>) {
+    head.clear()
+    dst.clear()
+    eidx.clear()
+    for _ in 0u64..(n + 1u64) { head.push(0u32) }
+    for i in 0u64..edges.len() {
+        let u = edges[i].from.to_u64()
+        let v = edges[i].to.to_u64()
+        if u < n && v < n {
+            head[u + 1u64] = head[u + 1u64] + 1u32
+        }
+    }
+    for i in 0u64..n {
+        head[i + 1u64] = head[i + 1u64] + head[i]
+    }
+    let total = head[n].to_u64()
+    for _ in 0u64..total {
+        dst.push(0u32)
+        eidx.push(0u32)
+    }
+    let cur: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0u64..n { cur.push(head[i]) }
+    for i in 0u64..edges.len() {
+        let u = edges[i].from.to_u64()
+        let v = edges[i].to.to_u64()
+        if u < n && v < n {
+            let p = cur[u].to_u64()
+            dst[p] = v.to_u32()
+            eidx[p] = i.to_u32()
+            cur[u] = cur[u] + 1u32
+        }
+    }
+}
+
+// Iterative DFS back-edge detection (0=unvisited, 1=on-stack, 2=done).
+priv fn detect_back_edges(n: u64, entry: u32, head: [u32], dst: [u32], eidx: [u32], m: u64, mut is_back: Vec<bool>) {
+    is_back.clear()
+    for _ in 0u64..m { is_back.push(false) }
+    let color: Vec<u8> = Vec.with_capacity<u8>(n)
+    let stk_u: Vec<u32> = Vec.with_capacity<u32>(n)
+    let stk_p: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _ in 0u64..n { color.push(0u8) }
+
+    // Seed entry first, then sweep remaining components deterministically.
+    for pass in 0u64..(n + 1u64) {
+        let seed: u64 = if pass == 0u64 {
+            if entry.to_u64() < n { entry.to_u64() } else { 0u64 }
+        } else {
+            pass - 1u64
+        }
+        if seed >= n || color[seed] != 0u8 { continue }
+        color[seed] = 1u8
+        stk_u.push(seed.to_u32())
+        stk_p.push(head[seed])
+        while !stk_u.is_empty() {
+            let top = stk_u.len() - 1u64
+            let u = stk_u[top].to_u64()
+            let p = stk_p[top]
+            let end_p = head[u + 1u64]
+            if p >= end_p {
+                color[u] = 2u8
+                stk_u.truncate(top)
+                stk_p.truncate(top)
+                continue
+            }
+            stk_p[top] = p + 1u32
+            let v = dst[p.to_u64()].to_u64()
+            let ei = eidx[p.to_u64()].to_u64()
+            if u == v || color[v] == 1u8 {
+                is_back[ei] = true
+            } else if color[v] == 0u8 {
+                color[v] = 1u8
+                stk_u.push(v.to_u32())
+                stk_p.push(head[v])
+            }
+        }
+    }
+}
+
+// Computes longest-path layer indices on the acyclic graph obtained by ignoring back-edges.
+priv fn assign_layers(n: u64, edges: [CfgInputEdge], is_back: [bool], mut layer: Vec<u32>) -> u32 {
+    layer.clear()
+    let indeg: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _ in 0u64..n {
+        layer.push(0u32)
+        indeg.push(0u32)
+    }
+    // Build forward DAG CSR (back-edges ignored so graph is guaranteed acyclic).
+    let fhead: Vec<u32> = Vec.with_capacity<u32>(n + 1u64)
+    for _ in 0u64..(n + 1u64) { fhead.push(0u32) }
+    for i in 0u64..edges.len() {
+        if is_back[i] { continue }
+        let u = edges[i].from.to_u64()
+        let v = edges[i].to.to_u64()
+        if u < n && v < n && u != v {
+            fhead[u + 1u64] = fhead[u + 1u64] + 1u32
+            indeg[v] = indeg[v] + 1u32
+        }
+    }
+    for i in 0u64..n { fhead[i + 1u64] = fhead[i + 1u64] + fhead[i] }
+    let fdst: Vec<u32> = Vec.with_capacity<u32>(fhead[n].to_u64())
+    for _ in 0u64..fhead[n].to_u64() { fdst.push(0u32) }
+    let cur: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0u64..n { cur.push(fhead[i]) }
+    for i in 0u64..edges.len() {
+        if is_back[i] { continue }
+        let u = edges[i].from.to_u64()
+        let v = edges[i].to.to_u64()
+        if u < n && v < n && u != v {
+            let p = cur[u].to_u64()
+            fdst[p] = v.to_u32()
+            cur[u] = cur[u] + 1u32
+        }
+    }
+    let queue: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0u64..n {
+        if indeg[i] == 0u32 { queue.push(i.to_u32()) }
+    }
+    let qhead: u64 = 0u64
+    let max_layer: u32 = 0u32
+    while qhead < queue.len() {
+        let u = queue[qhead].to_u64()
+        qhead += 1u64
+        let lu = layer[u]
+        if lu > max_layer { max_layer = lu }
+        let p = fhead[u].to_u64()
+        let pe = fhead[u + 1u64].to_u64()
+        while p < pe {
+            let v = fdst[p].to_u64()
+            if lu + 1u32 > layer[v] { layer[v] = lu + 1u32 }
+            indeg[v] = indeg[v] - 1u32
+            if indeg[v] == 0u32 { queue.push(v.to_u32()) }
+            p += 1u64
+        }
+    }
+    max_layer + 1u32
+}
+
+priv fn sort_layer_by_key(mut nodes: Vec<u32>, start: u64, end: u64, keys: [f32]) {
+    let i = start + 1u64
+    while i < end {
+        let id = nodes[i]
+        let k = keys[id.to_u64()]
+        let j = i
+        while j > start {
+            let prev_id = nodes[j - 1u64]
+            let pk = keys[prev_id.to_u64()]
+            if pk > k || (pk == k && prev_id > id) {
+                nodes[j] = prev_id
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        nodes[j] = id
+        i += 1u64
+    }
+}
+
+priv fn segs_cross(ax0: f32, ay0: f32, ax1: f32, ay1: f32, bx0: f32, by0: f32, bx1: f32, by1: f32) -> bool {
+    let d1x = ax1 - ax0
+    let d1y = ay1 - ay0
+    let d2x = bx1 - bx0
+    let d2y = by1 - by0
+    let denom = d1x * d2y - d1y * d2x
+    if abs_f32(denom) < 0.0001 { return false }
+    let t = ((bx0 - ax0) * d2y - (by0 - ay0) * d2x) / denom
+    let u = ((bx0 - ax0) * d1y - (by0 - ay0) * d1x) / denom
+    t > 0.05 && t < 0.95 && u > 0.05 && u < 0.95
+}
+
+// Core Sugiyama layout from explicit block VAs, sizes, and edges.
+pub fn layout_generic_cfg(
+    entry_block: u32,
+    vas: [u64],
+    sizes: [CfgBlockSize],
+    edges: [CfgInputEdge],
+    rev: u64,
+) -> CfgLayout {
+    let n = vas.len()
+    if n == 0u64 { return CfgLayout.empty() }
+    let m = edges.len()
+
+    let head: Vec<u32> = Vec.new<u32>()
+    let dst: Vec<u32> = Vec.new<u32>()
+    let eidx: Vec<u32> = Vec.new<u32>()
+    build_csr(n, edges, mut head, mut dst, mut eidx)
+
+    let is_back: Vec<bool> = Vec.new<bool>()
+    detect_back_edges(n, entry_block, head.view_of(), dst.view_of(), eidx.view_of(), m, mut is_back)
+
+    let layer: Vec<u32> = Vec.new<u32>()
+    let num_layers = assign_layers(n, edges, is_back.view_of(), mut layer)
+    let nl = num_layers.to_u64()
+
+    // Group blocks by layer (CSR bucket layout).
+    let l_head: Vec<u32> = Vec.with_capacity<u32>(nl + 1u64)
+    for _ in 0u64..(nl + 1u64) { l_head.push(0u32) }
+    for i in 0u64..n {
+        let li = layer[i].to_u64()
+        l_head[li + 1u64] = l_head[li + 1u64] + 1u32
+    }
+    for i in 0u64..nl { l_head[i + 1u64] = l_head[i + 1u64] + l_head[i] }
+    let l_nodes: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _ in 0u64..n { l_nodes.push(0u32) }
+    let l_cur: Vec<u32> = Vec.with_capacity<u32>(nl)
+    for i in 0u64..nl { l_cur.push(l_head[i]) }
+    let order: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _ in 0u64..n { order.push(0u32) }
+    for i in 0u64..n {
+        let li = layer[i].to_u64()
+        let p = l_cur[li].to_u64()
+        l_nodes[p] = i.to_u32()
+        order[i] = (p - l_head[li].to_u64()).to_u32()
+        l_cur[li] = l_cur[li] + 1u32
+    }
+
+    // Build incoming & outgoing neighbor CSR on the forward DAG for barycentric sweeps.
+    let out_h: Vec<u32> = Vec.with_capacity<u32>(n + 1u64)
+    let in_h: Vec<u32> = Vec.with_capacity<u32>(n + 1u64)
+    for _ in 0u64..(n + 1u64) { out_h.push(0u32); in_h.push(0u32) }
+    for i in 0u64..m {
+        if is_back[i] { continue }
+        let u = edges[i].from.to_u64()
+        let v = edges[i].to.to_u64()
+        if u < n && v < n && u != v {
+            out_h[u + 1u64] = out_h[u + 1u64] + 1u32
+            in_h[v + 1u64] = in_h[v + 1u64] + 1u32
+        }
+    }
+    for i in 0u64..n {
+        out_h[i + 1u64] = out_h[i + 1u64] + out_h[i]
+        in_h[i + 1u64] = in_h[i + 1u64] + in_h[i]
+    }
+    let out_d: Vec<u32> = Vec.with_capacity<u32>(out_h[n].to_u64())
+    for _ in 0u64..out_h[n].to_u64() { out_d.push(0u32) }
+    let in_d: Vec<u32> = Vec.with_capacity<u32>(in_h[n].to_u64())
+    for _ in 0u64..in_h[n].to_u64() { in_d.push(0u32) }
+    let oc: Vec<u32> = Vec.with_capacity<u32>(n)
+    let ic: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0u64..n { oc.push(out_h[i]); ic.push(in_h[i]) }
+    for i in 0u64..m {
+        if is_back[i] { continue }
+        let u = edges[i].from.to_u64()
+        let v = edges[i].to.to_u64()
+        if u < n && v < n && u != v {
+            out_d[oc[u].to_u64()] = v.to_u32(); oc[u] = oc[u] + 1u32
+            in_d[ic[v].to_u64()] = u.to_u32(); ic[v] = ic[v] + 1u32
+        }
+    }
+
+    // 4 sweeps of alternating down/up barycentric crossing minimization.
+    let bary: Vec<f32> = Vec.with_capacity<f32>(n)
+    for _ in 0u64..n { bary.push(0.0) }
+    for sweep in 0u64..4u64 {
+        let down = (sweep & 1u64) == 0u64
+        for step in 1u64..nl {
+            let li = if down { step } else { nl - 1u64 - step }
+            let s = l_head[li].to_u64()
+            let e = l_head[li + 1u64].to_u64()
+            if e - s <= 1u64 { continue }
+            for k in s..e {
+                let u = l_nodes[k].to_u64()
+                let sum: f32 = 0.0
+                let cnt: u32 = 0u32
+                if down {
+                    let p = in_h[u].to_u64()
+                    let pe = in_h[u + 1u64].to_u64()
+                    while p < pe {
+                        sum += order[in_d[p].to_u64()].to_f32()
+                        cnt += 1u32
+                        p += 1u64
+                    }
+                } else {
+                    let p = out_h[u].to_u64()
+                    let pe = out_h[u + 1u64].to_u64()
+                    while p < pe {
+                        sum += order[out_d[p].to_u64()].to_f32()
+                        cnt += 1u32
+                        p += 1u64
+                    }
+                }
+                bary[u] = if cnt > 0u32 { sum / cnt.to_f32() } else { order[u].to_f32() }
+            }
+            sort_layer_by_key(mut l_nodes, s, e, bary.view_of())
+            for k in s..e {
+                order[l_nodes[k].to_u64()] = (k - s).to_u32()
+            }
+        }
+    }
+
+    // Measure sanitized block widths/heights & per-layer heights/widths.
+    let bw: Vec<f32> = Vec.with_capacity<f32>(n)
+    let bh: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        if i < sizes.len() {
+            bw.push(sanitize_w(sizes[i].w))
+            bh.push(sanitize_h(sizes[i].h))
+        } else {
+            bw.push(CFG_BLOCK_MIN_W)
+            bh.push(CFG_BLOCK_MIN_H)
+        }
+    }
+    let layer_h: Vec<f32> = Vec.with_capacity<f32>(nl)
+    let layer_w: Vec<f32> = Vec.with_capacity<f32>(nl)
+    let max_layer_w: f32 = 0.0
+    for li in 0u64..nl {
+        let s = l_head[li].to_u64()
+        let e = l_head[li + 1u64].to_u64()
+        let mh: f32 = 0.0
+        let total_w: f32 = 0.0
+        for k in s..e {
+            let u = l_nodes[k].to_u64()
+            if bh[u] > mh { mh = bh[u] }
+            total_w += bw[u]
+            if k + 1u64 < e { total_w += CFG_GAP_X }
+        }
+        layer_h.push(mh)
+        layer_w.push(total_w)
+        if total_w > max_layer_w { max_layer_w = total_w }
+    }
+
+    // Initial centered X placement per layer + Brandes-Kopf-style fallthrough spine alignment.
+    let bx: Vec<f32> = Vec.with_capacity<f32>(n)
+    let by: Vec<f32> = Vec.with_capacity<f32>(n)
+    for _ in 0u64..n { bx.push(0.0); by.push(0.0) }
+    let has_back = false
+    for i in 0u64..m { if is_back[i] { has_back = true; break } }
+    let left_pad = CFG_MARGIN + (if has_back { CFG_BACK_EDGE_GUTTER } else { 0.0 })
+    let cur_y = CFG_MARGIN
+    for li in 0u64..nl {
+        let s = l_head[li].to_u64()
+        let e = l_head[li + 1u64].to_u64()
+        let cur_x = left_pad + (max_layer_w - layer_w[li]) * 0.5
+        for k in s..e {
+            let u = l_nodes[k].to_u64()
+            bx[u] = cur_x
+            by[u] = cur_y
+            cur_x += bw[u] + CFG_GAP_X
+        }
+        cur_y += layer_h[li] + CFG_GAP_Y
+    }
+
+    // Two top-down passes aligning blocks to median parent center (favoring fallthrough spine).
+    let spine_parent: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _ in 0u64..n { spine_parent.push(core.NONE) }
+    for i in 0u64..m {
+        if is_back[i] { continue }
+        let ed = edges[i]
+        let u = ed.from.to_u64()
+        let v = ed.to.to_u64()
+        if u < n && v < n && (ed.kind == CFG_EDGE_FALLTHROUGH || ed.kind == CFG_EDGE_NOT_TAKEN) {
+            if spine_parent[v] == core.NONE { spine_parent[v] = u.to_u32() }
+        }
+    }
+    for _pass in 0u64..2u64 {
+        for li in 1u64..nl {
+            let s = l_head[li].to_u64()
+            let e = l_head[li + 1u64].to_u64()
+            // Compute desired centers.
+            let prev_right = left_pad - CFG_GAP_X
+            for k in s..e {
+                let u = l_nodes[k].to_u64()
+                let desired_cx: f32 = bx[u] + bw[u] * 0.5
+                let sp = spine_parent[u]
+                if sp != core.NONE {
+                    let su = sp.to_u64()
+                    desired_cx = bx[su] + bw[su] * 0.5
+                } else {
+                    let p = in_h[u].to_u64()
+                    let pe = in_h[u + 1u64].to_u64()
+                    if pe > p {
+                        let sum: f32 = 0.0
+                        let cnt: u32 = 0u32
+                        while p < pe {
+                            let par = in_d[p].to_u64()
+                            sum += bx[par] + bw[par] * 0.5
+                            cnt += 1u32
+                            p += 1u64
+                        }
+                        desired_cx = sum / cnt.to_f32()
+                    }
+                }
+                let x = desired_cx - bw[u] * 0.5
+                let min_x = prev_right + CFG_GAP_X
+                if x < min_x { x = min_x }
+                bx[u] = x
+                prev_right = x + bw[u]
+            }
+        }
+    }
+
+    // Re-normalize X so minimum left edge (including back-edge gutter) stays cleanly inside bounds.
+    let global_min_x: f32 = bx[0u64]
+    let global_max_x: f32 = bx[0u64] + bw[0u64]
+    let global_max_y: f32 = by[0u64] + bh[0u64]
+    for i in 1u64..n {
+        if bx[i] < global_min_x { global_min_x = bx[i] }
+        if bx[i] + bw[i] > global_max_x { global_max_x = bx[i] + bw[i] }
+        if by[i] + bh[i] > global_max_y { global_max_y = by[i] + bh[i] }
+    }
+    let back_count_total: u32 = 0u32
+    for i in 0u64..m { if is_back[i] { back_count_total += 1u32 } }
+    let back_lanes = if back_count_total > 6u32 { 6u32 } else { back_count_total }
+    let effective_left_pad = if back_count_total > 0u32 {
+        CFG_MARGIN + CFG_BACK_EDGE_GUTTER + back_lanes.to_f32() * 10.0
+    } else {
+        CFG_MARGIN
+    }
+    let shift_x = effective_left_pad - global_min_x
+    let blocks: Vec<CfgBlockBox> = Vec.with_capacity<CfgBlockBox>(n)
+    for i in 0u64..n {
+        let final_x = bx[i] + shift_x
+        bx[i] = final_x
+        blocks.push(CfgBlockBox {
+            id: i.to_u32(),
+            va: vas[i],
+            x: final_x,
+            y: by[i],
+            w: bw[i],
+            h: bh[i],
+            layer: layer[i],
+            order: order[i],
+        })
+    }
+    let bounds_w = (global_max_x + shift_x) + CFG_MARGIN
+    let bounds_h = global_max_y + CFG_MARGIN
+
+    // Route edges with fan-out ports + cubic Bezier control points + Manhattan midpoints.
+    let out_total: Vec<u32> = Vec.with_capacity<u32>(n)
+    let out_seen: Vec<u32> = Vec.with_capacity<u32>(n)
+    let in_total: Vec<u32> = Vec.with_capacity<u32>(n)
+    let in_seen: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _ in 0u64..n {
+        out_total.push(0u32); out_seen.push(0u32)
+        in_total.push(0u32); in_seen.push(0u32)
+    }
+    for i in 0u64..m {
+        let u = edges[i].from.to_u64()
+        let v = edges[i].to.to_u64()
+        if u < n && v < n {
+            out_total[u] = out_total[u] + 1u32
+            in_total[v] = in_total[v] + 1u32
+        }
+    }
+
+    let routes: Vec<CfgEdgeRoute> = Vec.with_capacity<CfgEdgeRoute>(m)
+    let back_lane: u32 = 0u32
+    for i in 0u64..m {
+        let ed = edges[i]
+        let u = ed.from.to_u64()
+        let v = ed.to.to_u64()
+        if u >= n || v >= n { continue }
+        let oi = out_seen[u]; out_seen[u] = oi + 1u32
+        let ot = max_f32(1.0, out_total[u].to_f32())
+        let ii = in_seen[v]; in_seen[v] = ii + 1u32
+        let it = max_f32(1.0, in_total[v].to_f32())
+
+        let x0 = bx[u] + bw[u] * ((oi.to_f32() + 1.0) / (ot + 1.0))
+        let y0 = by[u] + bh[u]
+        let x1 = bx[v] + bw[v] * ((ii.to_f32() + 1.0) / (it + 1.0))
+        let y1 = by[v]
+
+        let back = is_back[i]
+        let eff_kind = if back { CFG_EDGE_LOOP_BACK } else { ed.kind }
+        if back {
+            let lo_layer = if layer[u] < layer[v] { layer[u] } else { layer[v] }
+            let hi_layer = if layer[u] > layer[v] { layer[u] } else { layer[v] }
+            let span_min_x = min_f32(bx[u], bx[v])
+            for bi in 0u64..n {
+                if layer[bi] >= lo_layer && layer[bi] <= hi_layer && bx[bi] < span_min_x {
+                    span_min_x = bx[bi]
+                }
+            }
+            let lane_x = span_min_x - 22.0 - (back_lane % 6u32).to_f32() * 10.0
+            back_lane += 1u32
+            let sy0 = by[u] + bh[u] * 0.65
+            let sy1 = by[v] + bh[v] * 0.50
+            let sx0 = bx[u]
+            let sx1 = bx[v]
+            let min_x = min_f32(lane_x, min_f32(sx0, sx1))
+            let max_x = max_f32(sx0, sx1)
+            let min_y = min_f32(sy0, sy1)
+            let max_y = max_f32(sy0, sy1)
+            routes.push(CfgEdgeRoute {
+                from: ed.from, to: ed.to, kind: eff_kind, case_index: ed.case_index,
+                is_back_edge: true, has_crossing: false,
+                x0: sx0, y0: sy0, c1x: lane_x, c1y: sy0, c2x: lane_x, c2y: sy1, x1: sx1, y1: sy1,
+                mid_x: lane_x, mid_y: (sy0 + sy1) * 0.5,
+                dir_x: 1.0, dir_y: 0.0,
+                min_x, min_y, max_x, max_y,
+            })
+        } else {
+            let dy = max_f32(20.0, y1 - y0)
+            let mid_y = y0 + dy * 0.5
+            let mid_x = (x0 + x1) * 0.5
+            let c1y = y0 + dy * 0.45
+            let c2y = y1 - dy * 0.45
+            let dx = x1 - x0
+            let adx = abs_f32(dx)
+            let ady = max_f32(1.0, y1 - c2y)
+            let len = std.f32.sqrt(adx * 0.15 * adx * 0.15 + ady * ady)
+            let dir_x = if len > 0.001 { (dx * 0.15) / len } else { 0.0 }
+            let dir_y = if len > 0.001 { ady / len } else { 1.0 }
+            routes.push(CfgEdgeRoute {
+                from: ed.from, to: ed.to, kind: eff_kind, case_index: ed.case_index,
+                is_back_edge: false, has_crossing: false,
+                x0, y0, c1x: x0, c1y, c2x: x1, c2y, x1, y1,
+                mid_x, mid_y,
+                dir_x, dir_y,
+                min_x: min_f32(x0, x1),
+                min_y: min_f32(y0, y1),
+                max_x: max_f32(x0, x1),
+                max_y: max_f32(y0, y1),
+            })
+        }
+    }
+
+    // Fast pairwise crossing check (bounded to 1500 routes so 500-block switches stay < 15 ms).
+    let rn = routes.len()
+    let check_n = if rn > 1500u64 { 1500u64 } else { rn }
+    for i in 0u64..check_n {
+        let a = routes[i]
+        // Short vertical segments sharing a single gap rarely need halo checks outside overlapping bbox.
+        for j in (i + 1u64)..check_n {
+            let b = routes[j]
+            if a.from == b.from || a.to == b.to { continue }
+            if a.max_x < b.min_x || b.max_x < a.min_x || a.max_y < b.min_y || b.max_y < a.min_y {
+                continue
+            }
+            if segs_cross(a.x0, a.y0, a.x1, a.y1, b.x0, b.y0, b.x1, b.y1) {
+                routes[j].has_crossing = true
+            }
+        }
+    }
+
+    CfgLayout {
+        blocks: move blocks,
+        edges: move routes,
+        bounds_w,
+        bounds_h,
+        rev,
+    }
+}
+
+priv fn fg_edge_to_cfg_kind(k: u8) -> u8 {
+    match k {
+        core.EDGE_FALLTHROUGH => CFG_EDGE_FALLTHROUGH,
+        core.EDGE_JUMP => CFG_EDGE_UNCOND,
+        core.EDGE_COND_TAKEN => CFG_EDGE_TAKEN,
+        core.EDGE_COND_NOT_TAKEN => CFG_EDGE_NOT_TAKEN,
+        core.EDGE_SWITCH_CASE => CFG_EDGE_SWITCH,
+        _ => CFG_EDGE_INDIRECT,
+    }
+}
+
+// Lays out a core.FuncGraph directly (defaulting missing block sizes to CFG_BLOCK_MIN_W x H).
+pub fn layout_func_graph(g: core.FuncGraph, sizes: [CfgBlockSize], rev: u64) -> CfgLayout {
+    let nb = g.blocks.len()
+    if nb == 0u64 { return CfgLayout.empty() }
+    let vas: Vec<u64> = Vec.with_capacity<u64>(nb)
+    let edges: Vec<CfgInputEdge> = Vec.with_capacity<CfgInputEdge>(g.edges.len())
+    for i in 0u64..nb {
+        let blk = g.blocks[i]
+        vas.push(blk.start)
+        let s = blk.edges.start.to_u64()
+        let e = s + blk.edges.len.to_u64()
+        let k = s
+        while k < e && k < g.edges.len() {
+            let ge = g.edges[k]
+            if ge.target.to_u64() < nb {
+                edges.push(CfgInputEdge {
+                    from: i.to_u32(),
+                    to: ge.target,
+                    kind: fg_edge_to_cfg_kind(ge.kind),
+                    case_index: ge.case_index,
+                })
+            }
+            k += 1u64
+        }
+    }
+    let entry = g.entry_block()
+    layout_generic_cfg(if entry == core.NONE { 0u32 } else { entry }, vas.view_of(), sizes, edges.view_of(), rev)
+}

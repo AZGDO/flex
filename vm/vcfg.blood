@@ -1,0 +1,228 @@
+namespace vm
+
+// Multi-run virtual instruction extraction, bytecode key-state tracking,
+// and virtual CFG (vCFG) recovery with loop & dead-edge detection.
+
+pub struct VirtualInsn {
+    pub index: u32,
+    pub vip: u64,
+    pub opcode: u32,
+    pub handler_va: u64,
+    pub key_state: u64,
+    pub semantic_op: u8,
+    pub semantic_name: str,
+    pub next_vip: u64,
+    pub alt_vip: u64,
+    pub has_alt: bool,
+    pub effect_summary: str,
+    pub hit_count: u32,
+}
+
+pub struct VBlock {
+    pub id: u32,
+    pub start_vip: u64,
+    pub end_vip: u64,
+    pub insn_indices: Vec<u32>,
+    pub succs: Vec<u32>,
+}
+
+pub struct VEdge {
+    pub from_blk: u32,
+    pub to_blk: u32,
+    pub from_vip: u64,
+    pub to_vip: u64,
+    pub is_back_edge: bool,
+    pub is_conditional: bool,
+}
+
+pub struct VirtualCfg {
+    pub dispatcher_va: u64,
+    pub vm_style: str,
+    pub insns: Vec<VirtualInsn>,
+    pub blocks: Vec<VBlock>,
+    pub edges: Vec<VEdge>,
+    pub loop_count: u32,
+    pub encrypted_bytecode: bool,
+    pub total_runs_merged: u32,
+}
+
+priv fn find_handler_for_va(handlers: [HandlerCluster], va: u64) -> Option<u64> {
+    for i in 0u64..handlers.len() {
+        if handlers[i].entry_va == va { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_vinsn_by_vip(insns: [VirtualInsn], vip: u64) -> Option<u64> {
+    for i in 0u64..insns.len() {
+        if insns[i].vip == vip { return .Some(i) }
+    }
+    .None
+}
+
+pub fn recover_vcfg(
+    traces: [emu.EmuTrace],
+    disp: DispatcherCandidate,
+    handlers: [HandlerCluster],
+) -> VirtualCfg {
+    let vinsns = Vec.new<VirtualInsn>()
+    let encrypted = false
+    let vip_idx = if disp.vip_reg >= 0i32 { disp.vip_reg.to_u64() } else { 0u64 }
+    let key_idx = if disp.vkey_reg >= 0i32 { disp.vkey_reg.to_u64() } else { 0u64 }
+
+    for h in handlers {
+        if h.uses_encryption { encrypted = true }
+    }
+
+    for tr in traces {
+        // Extract sequence of (vip, key_state, handler_va) from hub snapshots + insns.
+        let step_vips = Vec.new<u64>()
+        let step_keys = Vec.new<u64>()
+        for sn in tr.hub_snapshots {
+            if sn.pc == disp.hub_va {
+                let vip_val = if disp.vip_reg >= 0i32 { sn.xregs[vip_idx] } else { sn.step }
+                let key_val = if disp.vkey_reg >= 0i32 { sn.xregs[key_idx] } else { 0u64 }
+                step_vips.push(vip_val)
+                step_keys.push(key_val)
+            }
+        }
+        // Match handler entries following each dispatch hub hit.
+        let step_handlers = Vec.new<u64>()
+        for i in 0u64..tr.insns.len() {
+            if tr.insns[i].pc == disp.hub_va && i + 1u64 < tr.insns.len() {
+                step_handlers.push(tr.insns[i].next_pc)
+            }
+        }
+        let count = step_vips.len()
+        if step_handlers.len() < count { count = step_handlers.len() }
+
+        for i in 0u64..count {
+            let vip = step_vips[i]
+            let hva = step_handlers[i]
+            let key_st = step_keys[i]
+            let next_v = if i + 1u64 < count { step_vips[i + 1u64] } else { 0u64 }
+            let sem_op = VOP_CUSTOM
+            let sem_name = "CUSTOM"
+            let eff = "handler@${hva}"
+            if find_handler_for_va(handlers, hva) is .Some(hi) {
+                sem_op = handlers[hi].semantic_op
+                sem_name = handlers[hi].semantic_name.clone()
+                eff = handlers[hi].expr_template.clone()
+            }
+            if find_vinsn_by_vip(vinsns.view_of(), vip) is .Some(ei) {
+                vinsns[ei].hit_count = vinsns[ei].hit_count + 1u32
+                if next_v != 0u64 && vinsns[ei].next_vip != next_v && vinsns[ei].next_vip != 0u64 {
+                    vinsns[ei].alt_vip = next_v
+                    vinsns[ei].has_alt = true
+                } else if vinsns[ei].next_vip == 0u64 {
+                    vinsns[ei].next_vip = next_v
+                }
+            } else {
+                let idx = vinsns.len().to_u32()
+                vinsns.push(VirtualInsn {
+                    index: idx,
+                    vip,
+                    opcode: (hva & 0xffffu64).to_u32(),
+                    handler_va: hva,
+                    key_state: key_st,
+                    semantic_op: sem_op,
+                    semantic_name: sem_name,
+                    next_vip: next_v,
+                    alt_vip: 0u64,
+                    has_alt: false,
+                    effect_summary: eff,
+                    hit_count: 1u32,
+                })
+            }
+        }
+    }
+
+    // Build basic blocks at branch targets & split points.
+    let leaders = Set.new<u64>()
+    if vinsns.len() > 0u64 {
+        let _ = leaders.insert(vinsns[0].vip)
+    }
+    for vi in vinsns {
+        if vi.has_alt {
+            if vi.next_vip != 0u64 { let _ = leaders.insert(vi.next_vip) }
+            if vi.alt_vip != 0u64 { let _ = leaders.insert(vi.alt_vip) }
+        }
+    }
+
+    let blocks = Vec.new<VBlock>()
+    let vip_to_blk = core.U64Map.with_capacity(vinsns.len() + 4u64)
+    let cur_blk: i32 = -1i32
+    for i in 0u64..vinsns.len() {
+        let vi = vinsns[i]
+        if cur_blk < 0i32 || leaders.contains(vi.vip) {
+            let bid = blocks.len().to_u32()
+            blocks.push(VBlock {
+                id: bid,
+                start_vip: vi.vip,
+                end_vip: vi.vip,
+                insn_indices: [vi.index],
+                succs: Vec.new<u32>(),
+            })
+            let _ = vip_to_blk.insert(vi.vip, bid)
+            cur_blk = bid.to_i32()
+        } else {
+            let bi = cur_blk.to_u64()
+            blocks[bi].end_vip = vi.vip
+            blocks[bi].insn_indices.push(vi.index)
+            let _ = vip_to_blk.insert(vi.vip, cur_blk.to_u32())
+        }
+    }
+
+    let edges = Vec.new<VEdge>()
+    let loops: u32 = 0u32
+    for bi in 0u64..blocks.len() {
+        let blk_id = blocks[bi].id
+        let n_insns = blocks[bi].insn_indices.len()
+        if n_insns == 0u64 { continue }
+        let last_idx = blocks[bi].insn_indices[n_insns - 1u64].to_u64()
+        let last_vi = vinsns[last_idx]
+        if last_vi.next_vip != 0u64 {
+            let dst = vip_to_blk.get_or_none(last_vi.next_vip)
+            if dst != core.NONE {
+                let is_back = last_vi.next_vip <= last_vi.vip
+                if is_back { loops += 1u32 }
+                edges.push(VEdge {
+                    from_blk: blk_id,
+                    to_blk: dst,
+                    from_vip: last_vi.vip,
+                    to_vip: last_vi.next_vip,
+                    is_back_edge: is_back,
+                    is_conditional: last_vi.has_alt,
+                })
+                blocks[bi].succs.push(dst)
+            }
+        }
+        if last_vi.has_alt && last_vi.alt_vip != 0u64 {
+            let dst2 = vip_to_blk.get_or_none(last_vi.alt_vip)
+            if dst2 != core.NONE {
+                let is_back = last_vi.alt_vip <= last_vi.vip
+                if is_back { loops += 1u32 }
+                edges.push(VEdge {
+                    from_blk: blk_id,
+                    to_blk: dst2,
+                    from_vip: last_vi.vip,
+                    to_vip: last_vi.alt_vip,
+                    is_back_edge: is_back,
+                    is_conditional: true,
+                })
+                blocks[bi].succs.push(dst2)
+            }
+        }
+    }
+
+    VirtualCfg {
+        dispatcher_va: disp.hub_va,
+        vm_style: disp.vm_style.clone(),
+        insns: vinsns,
+        blocks,
+        edges,
+        loop_count: loops,
+        encrypted_bytecode: encrypted,
+        total_runs_merged: traces.len().to_u32(),
+    }
+}

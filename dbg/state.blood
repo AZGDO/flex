@@ -78,6 +78,9 @@ pub struct Breakpoint {
 pub struct TraceOverlay {
     pub block_hits: core.U64Map,
     pub hot_path: Vec<u64>,
+    pub edges: Vec<(u64, u64)>,
+    pub edge_counts: Vec<u32>,
+    pub self_mod_pages: Vec<u64>,
     pub total_hits: u64,
     pub max_hits: u32,
 }
@@ -86,6 +89,9 @@ pub fn TraceOverlay.new() -> TraceOverlay {
     TraceOverlay {
         block_hits: core.U64Map.with_capacity(64u64),
         hot_path: Vec.new<u64>(),
+        edges: Vec.new<(u64, u64)>(),
+        edge_counts: Vec.new<u32>(),
+        self_mod_pages: Vec.new<u64>(),
         total_hits: 0u64,
         max_hits: 0u32,
     }
@@ -94,6 +100,9 @@ pub fn TraceOverlay.new() -> TraceOverlay {
 pub fn TraceOverlay.clear(mut t: TraceOverlay) {
     t.block_hits.clear()
     t.hot_path.clear()
+    t.edges.clear()
+    t.edge_counts.clear()
+    t.self_mod_pages.clear()
     t.total_hits = 0u64
     t.max_hits = 0u32
 }
@@ -109,6 +118,32 @@ pub fn TraceOverlay.record_block(mut t: TraceOverlay, va: u64) {
     if t.hot_path.len() < 4096u64 {
         t.hot_path.push(va)
     }
+}
+
+pub fn TraceOverlay.record_edge(mut t: TraceOverlay, src_va: u64, dst_va: u64) {
+    for i in 0u64..t.edges.len() {
+        let e = t.edges[i]
+        if e.0 == src_va && e.1 == dst_va {
+            t.edge_counts[i] = t.edge_counts[i] + 1u32
+            return
+        }
+    }
+    if t.edges.len() < 4096u64 {
+        t.edges.push((src_va, dst_va))
+        t.edge_counts.push(1u32)
+    }
+}
+
+pub fn TraceOverlay.record_self_mod(mut t: TraceOverlay, va: u64) {
+    let page = va & 0xffff_ffff_ffff_f000u64
+    for p in t.self_mod_pages {
+        if p == page { return }
+    }
+    t.self_mod_pages.push(page)
+}
+
+pub fn TraceOverlay.unique_edge_count(t: TraceOverlay) -> u64 {
+    t.edges.len()
 }
 
 pub fn TraceOverlay.hit_count(t: TraceOverlay, va: u64) -> u32 {
@@ -185,11 +220,13 @@ priv fn align_up(v: u64, align: u64) -> u64 {
 }
 
 // Build a minimal valid ELF64 little-endian executable buffer with PT_LOAD segments
-// for every captured memory region, suitable for static loading & decompilation.
+// AND matching ELF64 section headers for every captured memory region, suitable for
+// static loading & decompilation in flex, objdump, radare2, or GDB.
 pub fn MemorySnapshot.build_elf64_snapshot(s: MemorySnapshot) -> std.bytes.Bytes {
     let nr = s.regions.len()
     let ehdr_size: u64 = 64u64
     let phdr_size: u64 = 56u64
+    let shdr_size: u64 = 64u64
     let phdrs_end = ehdr_size + phdr_size * nr
     let first_off = align_up(phdrs_end, 4096u64)
 
@@ -200,7 +237,27 @@ pub fn MemorySnapshot.build_elf64_snapshot(s: MemorySnapshot) -> std.bytes.Bytes
         cur_off = align_up(cur_off + r.bytes.len(), 4096u64)
     }
 
-    let out = std.bytes.Bytes.with_capacity(cur_off)
+    // Build .shstrtab with null entry + region names + ".shstrtab".
+    let shstr = std.bytes.Bytes.with_capacity(128u64 + nr * 24u64)
+    shstr.push_byte(0u8)
+    let name_offs = Vec.with_capacity<u32>(nr)
+    for r in s.regions {
+        name_offs.push(shstr.len().to_u32())
+        let nm = if r.name.len() > 0u64 { r.name } else { ".region" }
+        let nb: [u8] = nm
+        shstr.push_bytes(nb)
+        shstr.push_byte(0u8)
+    }
+    let shstr_name_off = shstr.len().to_u32()
+    shstr.push_str(".shstrtab")
+    shstr.push_byte(0u8)
+
+    let shstr_off = cur_off
+    let shoff = align_up(shstr_off + shstr.len(), 8u64)
+    let shnum = nr + 2u64 // NULL + nr regions + .shstrtab
+    let total_size = shoff + shnum * shdr_size
+
+    let out = std.bytes.Bytes.with_capacity(total_size)
     // e_ident[16]
     out.push_byte(0x7fu8)
     out.push_byte(69u8) // 'E'
@@ -218,14 +275,14 @@ pub fn MemorySnapshot.build_elf64_snapshot(s: MemorySnapshot) -> std.bytes.Bytes
     out.push_u32_le(1u32) // e_version
     out.push_u64_le(s.entry_va)
     out.push_u64_le(ehdr_size) // e_phoff
-    out.push_u64_le(0u64)      // e_shoff
+    out.push_u64_le(shoff)     // e_shoff
     out.push_u32_le(0u32)      // e_flags
     out.push_u16_le(ehdr_size.to_u16())
     out.push_u16_le(phdr_size.to_u16())
     out.push_u16_le(nr.to_u16())
-    out.push_u16_le(0u16) // e_shentsize
-    out.push_u16_le(0u16) // e_shnum
-    out.push_u16_le(0u16) // e_shstrndx
+    out.push_u16_le(shdr_size.to_u16())
+    out.push_u16_le(shnum.to_u16())
+    out.push_u16_le((nr + 1u64).to_u16()) // e_shstrndx
 
     // PT_LOAD program headers
     for i in 0u64..nr {
@@ -247,6 +304,43 @@ pub fn MemorySnapshot.build_elf64_snapshot(s: MemorySnapshot) -> std.bytes.Bytes
         }
         out.push_bytes(s.regions[i].bytes.view_of())
     }
+    while out.len() < shstr_off {
+        out.push_byte(0u8)
+    }
+    out.push_bytes(shstr.view_of())
+    while out.len() < shoff {
+        out.push_byte(0u8)
+    }
+    // SHDR[0]: SHT_NULL
+    for _z in 0u64..64u64 { out.push_byte(0u8) }
+    // SHDR[1..=nr]: region sections (SHT_PROGBITS)
+    for i in 0u64..nr {
+        let r = s.regions[i]
+        let sflags: u64 = 2u64 // SHF_ALLOC
+        if (r.perm & PERM_W) != 0u8 { sflags = sflags | 1u64 } // SHF_WRITE
+        if (r.perm & PERM_X) != 0u8 { sflags = sflags | 4u64 } // SHF_EXECINSTR
+        out.push_u32_le(name_offs[i])
+        out.push_u32_le(1u32) // SHT_PROGBITS
+        out.push_u64_le(sflags)
+        out.push_u64_le(r.base_va)
+        out.push_u64_le(offsets[i])
+        out.push_u64_le(r.bytes.len())
+        out.push_u32_le(0u32) // sh_link
+        out.push_u32_le(0u32) // sh_info
+        out.push_u64_le(16u64) // sh_addralign
+        out.push_u64_le(0u64) // sh_entsize
+    }
+    // SHDR[nr+1]: .shstrtab (SHT_STRTAB)
+    out.push_u32_le(shstr_name_off)
+    out.push_u32_le(3u32) // SHT_STRTAB
+    out.push_u64_le(0u64)
+    out.push_u64_le(0u64)
+    out.push_u64_le(shstr_off)
+    out.push_u64_le(shstr.len())
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u64_le(1u64)
+    out.push_u64_le(0u64)
     out
 }
 

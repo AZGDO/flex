@@ -1,0 +1,209 @@
+namespace opt
+
+// Architecture-neutral execution-trace-to-IR lifter & formatter.
+// Converts recorded concrete traces (from `emu` or `dbg`, even across indirect jumps
+// and self-modifying code) into simplified linear SSA `ir.Function`, collapsing
+// VM dispatch, context bookkeeping, and MBA expressions.
+
+pub const TOP_NOP: u8 = 0u8
+pub const TOP_MOV: u8 = 1u8
+pub const TOP_CONST: u8 = 2u8
+pub const TOP_ADD: u8 = 3u8
+pub const TOP_SUB: u8 = 4u8
+pub const TOP_MUL: u8 = 5u8
+pub const TOP_AND: u8 = 6u8
+pub const TOP_OR: u8 = 7u8
+pub const TOP_XOR: u8 = 8u8
+pub const TOP_SHL: u8 = 9u8
+pub const TOP_SHR: u8 = 10u8
+pub const TOP_NOT: u8 = 11u8
+pub const TOP_NEG: u8 = 12u8
+pub const TOP_LOAD: u8 = 13u8
+pub const TOP_STORE: u8 = 14u8
+pub const TOP_BRANCH: u8 = 15u8
+pub const TOP_RET: u8 = 16u8
+
+pub struct TraceOp {
+    pub pc: u64,
+    pub kind: u8,
+    pub dst_reg: u8,
+    pub src_a: u8,
+    pub src_b: u8,
+    pub has_imm: bool,
+    pub imm: u64,
+    pub mem_addr: u64,
+    pub mem_size: u8,
+    pub is_indirect: bool,
+}
+
+fn ensure_trace_reg(mut f: ir.Function, blk: u32, mut reg_vals: Vec<u32>, reg: u8) -> u32 {
+    let idx = reg.to_u64()
+    if idx >= reg_vals.len() { return f.push_const(blk, ir.TY_I64, 0u64, 0u64) }
+    if reg_vals[idx] == core.NONE {
+        let e = f.push_inst(blk, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, reg.to_u32(), 0u64)
+        reg_vals[idx] = e
+    }
+    reg_vals[idx]
+}
+
+// Lift a linear trace slice into simplified SSA `ir.Function`.
+pub fn lift_trace_to_ir(ops: [TraceOp], entry_va: u64, ret_reg: u8) -> ir.Function {
+    let f = ir.Function.new()
+    f.va = entry_va
+    let blk = f.add_block(entry_va)
+    let reg_vals = Vec.with_capacity<u32>(32u64)
+    for _i in 0u64..32u64 { reg_vals.push(core.NONE) }
+
+    for op in ops {
+        if op.kind == TOP_NOP || op.kind == TOP_BRANCH { continue }
+        if op.kind == TOP_CONST {
+            if op.dst_reg < 32u8 {
+                let c = f.push_const(blk, ir.TY_I64, op.imm, op.pc)
+                reg_vals[op.dst_reg.to_u64()] = c
+            }
+            continue
+        }
+        if op.kind == TOP_MOV {
+            if op.dst_reg < 32u8 && op.src_a < 32u8 {
+                let v = ensure_trace_reg(mut f, blk, mut reg_vals, op.src_a)
+                reg_vals[op.dst_reg.to_u64()] = v
+            }
+            continue
+        }
+        if op.kind == TOP_NOT || op.kind == TOP_NEG {
+            let a = ensure_trace_reg(mut f, blk, mut reg_vals, op.src_a)
+            let ir_op = if op.kind == TOP_NOT { ir.OP_NOT } else { ir.OP_NEG }
+            let id = f.push_inst(blk, ir_op, 0u8, ir.TY_I64, a, 0u32, 0u32, op.pc)
+            if op.dst_reg < 32u8 { reg_vals[op.dst_reg.to_u64()] = id }
+            continue
+        }
+        if op.kind >= TOP_ADD && op.kind <= TOP_SHR {
+            let a = ensure_trace_reg(mut f, blk, mut reg_vals, op.src_a)
+            let b = if op.has_imm {
+                f.push_const(blk, ir.TY_I64, op.imm, op.pc)
+            } else {
+                ensure_trace_reg(mut f, blk, mut reg_vals, op.src_b)
+            }
+            let ir_op = match op.kind {
+                TOP_ADD => ir.OP_ADD,
+                TOP_SUB => ir.OP_SUB,
+                TOP_MUL => ir.OP_MUL,
+                TOP_AND => ir.OP_AND,
+                TOP_OR => ir.OP_OR,
+                TOP_XOR => ir.OP_XOR,
+                TOP_SHL => ir.OP_SHL,
+                _ => ir.OP_LSHR,
+            }
+            let id = f.push_inst(blk, ir_op, 0u8, ir.TY_I64, a, b, 0u32, op.pc)
+            if op.dst_reg < 32u8 { reg_vals[op.dst_reg.to_u64()] = id }
+            continue
+        }
+        if op.kind == TOP_LOAD {
+            let addr = if op.mem_addr != 0u64 {
+                f.push_const(blk, ir.TY_I64, op.mem_addr, op.pc)
+            } else {
+                ensure_trace_reg(mut f, blk, mut reg_vals, op.src_a)
+            }
+            let ty: u16 = if op.mem_size == 1u8 { ir.TY_I8 } else if op.mem_size == 2u8 { ir.TY_I16 } else if op.mem_size == 4u8 { ir.TY_I32 } else { ir.TY_I64 }
+            let id = f.push_inst(blk, ir.OP_LOAD, 0u8, ty, addr, 0u32, 0u32, op.pc)
+            if op.dst_reg < 32u8 { reg_vals[op.dst_reg.to_u64()] = id }
+            continue
+        }
+        if op.kind == TOP_STORE {
+            let addr = if op.mem_addr != 0u64 {
+                f.push_const(blk, ir.TY_I64, op.mem_addr, op.pc)
+            } else {
+                ensure_trace_reg(mut f, blk, mut reg_vals, op.src_a)
+            }
+            let val = ensure_trace_reg(mut f, blk, mut reg_vals, op.dst_reg)
+            let _ = f.push_inst(blk, ir.OP_STORE, 0u8, ir.TY_VOID, addr, val, 0u32, op.pc)
+            continue
+        }
+        if op.kind == TOP_RET {
+            break
+        }
+    }
+
+    let rv = ensure_trace_reg(mut f, blk, mut reg_vals, ret_reg)
+    let ret_site = f.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_NONE, 0u8, false, [])
+    let rargs: [u32; 1] = [rv]
+    let _ = f.push_variadic(blk, ir.OP_RETURN, 0u8, ir.TY_VOID, rargs, ret_site, 0u64)
+
+    let stats = SimplifyStats.new()
+    let _ = simplify_mba_ir(mut f, mut stats)
+    let _ = dead_store_elim_trace(mut f)
+    let simp_scratch = SimplifyScratch.new()
+    let _ = simplify(mut f, mut simp_scratch)
+    f
+}
+
+fn ir_op_label(op: u8) -> str {
+    match op {
+        ir.OP_CONST => "const",
+        ir.OP_ENTRY_REG => "arg_reg",
+        ir.OP_ADD => "add",
+        ir.OP_SUB => "sub",
+        ir.OP_MUL => "mul",
+        ir.OP_AND => "and",
+        ir.OP_OR => "or",
+        ir.OP_XOR => "xor",
+        ir.OP_SHL => "shl",
+        ir.OP_LSHR => "lshr",
+        ir.OP_ASHR => "ashr",
+        ir.OP_NOT => "not",
+        ir.OP_NEG => "neg",
+        ir.OP_LOAD => "load",
+        ir.OP_STORE => "store",
+        ir.OP_RETURN => "ret",
+        ir.OP_BRANCH => "br",
+        ir.OP_JUMP => "jmp",
+        ir.OP_ICMP => "icmp",
+        _ => "op",
+    }
+}
+
+pub fn format_ir_function(f: ir.Function) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    for bi in 0u64..f.num_blocks() {
+        out.push_str("bb")
+        out.push_u64(bi)
+        out.push_str(":\n")
+        let cur = f.blk_first[bi]
+        loop (id: u32 = cur) {
+            if id == core.NONE { break () }
+            let ii = id.to_u64()
+            let op = f.inst_op[ii]
+            if op != ir.OP_NOP {
+                out.push_str("  v")
+                out.push_u64(id.to_u64())
+                out.push_str(" = ")
+                out.push_str(ir_op_label(op))
+                if op == ir.OP_CONST {
+                    out.push_byte(32u8)
+                    core.push_hex_0x(mut out, f.const_u64(id))
+                } else if op == ir.OP_ENTRY_REG {
+                    out.push_str(" r")
+                    out.push_u64(f.inst_c[ii].to_u64())
+                } else if op == ir.OP_RETURN {
+                    let args = f.variadic_args_view(id)
+                    for a in args {
+                        out.push_str(" v")
+                        out.push_u64(a.to_u64())
+                    }
+                } else {
+                    if f.inst_a[ii] != core.NONE {
+                        out.push_str(" v")
+                        out.push_u64(f.inst_a[ii].to_u64())
+                    }
+                    if f.inst_b[ii] != core.NONE && op != ir.OP_NOT && op != ir.OP_NEG && op != ir.OP_LOAD {
+                        out.push_str(", v")
+                        out.push_u64(f.inst_b[ii].to_u64())
+                    }
+                }
+                out.push_byte(10u8)
+            }
+            continue(f.inst_next[ii])
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}

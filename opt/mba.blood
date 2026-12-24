@@ -1,0 +1,798 @@
+namespace opt
+
+// Mixed Boolean-Arithmetic (MBA) simplification, opaque predicate folding,
+// standalone expression deobfuscation with differential soundness verification,
+// and trace basic-block dead-store elimination.
+
+// ---- Part 1: IR-Level MBA & Opaque Predicate Pass ----
+
+fn is_inst_const_val(f: ir.Function, id: u32, val: u64) -> bool {
+    if id == core.NONE { return false }
+    let ii = id.to_u64()
+    if f.inst_op[ii] != ir.OP_CONST { return false }
+    let m = width_mask(f.inst_ty[ii])
+    (f.const_u64(id) & m) == (val & m)
+}
+
+fn is_inst_all_ones(f: ir.Function, id: u32) -> bool {
+    if id == core.NONE { return false }
+    let ii = id.to_u64()
+    if f.inst_op[ii] != ir.OP_CONST { return false }
+    is_all_ones(f.const_u64(id), f.inst_ty[ii])
+}
+
+fn is_inst_not_of(f: ir.Function, id: u32, x: u32) -> bool {
+    if id == core.NONE { return false }
+    let ii = id.to_u64()
+    if f.inst_op[ii] == ir.OP_NOT && f.inst_a[ii] == x { return true }
+    if f.inst_op[ii] == ir.OP_XOR {
+        if f.inst_a[ii] == x && is_inst_all_ones(f, f.inst_b[ii]) { return true }
+        if f.inst_b[ii] == x && is_inst_all_ones(f, f.inst_a[ii]) { return true }
+    }
+    false
+}
+
+fn match_same_pair_op(f: ir.Function, id: u32, op: u8, x: u32, y: u32) -> bool {
+    if id == core.NONE { return false }
+    let ii = id.to_u64()
+    if f.inst_op[ii] != op { return false }
+    let a = f.inst_a[ii]
+    let b = f.inst_b[ii]
+    (a == x && b == y) || (a == y && b == x)
+}
+
+// Match `2 * (x OP y)`, `(x OP y) << 1`, or `(x OP y) + (x OP y)` returning `inner_id` if matched.
+fn match_twice_op(f: ir.Function, id: u32, op: u8) -> Option<(u32, u32)> {
+    if id == core.NONE { return .None }
+    let ii = id.to_u64()
+    let iop = f.inst_op[ii]
+    let ia = f.inst_a[ii]
+    let ib = f.inst_b[ii]
+    let inner = core.NONE
+    if iop == ir.OP_SHL && is_inst_const_val(f, ib, 1u64) {
+        inner = ia
+    } else if iop == ir.OP_MUL && is_inst_const_val(f, ib, 2u64) {
+        inner = ia
+    } else if iop == ir.OP_MUL && is_inst_const_val(f, ia, 2u64) {
+        inner = ib
+    } else if iop == ir.OP_ADD && ia == ib {
+        inner = ia
+    }
+    if inner == core.NONE { return .None }
+    let ni = inner.to_u64()
+    if f.inst_op[ni] == op {
+        return .Some((f.inst_a[ni], f.inst_b[ni]))
+    }
+    .None
+}
+
+// Run MBA & opaque-predicate rewriting on `f` until fixpoint (bounded to 8 rounds).
+// Returns total number of IR instructions simplified.
+@overflow(wrap)
+pub fn simplify_mba_ir(mut f: ir.Function, mut stats: SimplifyStats) -> u32 {
+    let total: u32 = 0u32
+    let ni = f.num_insts()
+    if ni == 0u64 { return 0u32 }
+    let fwd = Vec.with_capacity<u32>(ni)
+    for _i in 0u64..ni { fwd.push(core.NONE) }
+
+    for _round in 0u32..8u32 {
+        let changed = false
+        for i in 0u64..ni {
+            let id = i.to_u32()
+            let op = f.inst_op[i]
+            if op == ir.OP_NOP || op == ir.OP_CONST || ir.is_terminator(op) { continue }
+            let a = f.inst_a[i]
+            let b = f.inst_b[i]
+
+            // 1. Self-op identities & complement tautologies
+            if op == ir.OP_XOR && a == b {
+                rewrite_to_const(mut f, id, 0u64); changed = true; total += 1u32; stats.algebra += 1u32; continue
+            }
+            if op == ir.OP_SUB && a == b {
+                rewrite_to_const(mut f, id, 0u64); changed = true; total += 1u32; stats.algebra += 1u32; continue
+            }
+            if (op == ir.OP_AND || op == ir.OP_OR) && a == b {
+                fwd[i] = a; f.inst_op[i] = ir.OP_NOP; changed = true; total += 1u32; stats.algebra += 1u32; continue
+            }
+            if op == ir.OP_OR && (is_inst_not_of(f, a, b) || is_inst_not_of(f, b, a)) {
+                rewrite_to_const(mut f, id, width_mask(f.inst_ty[i])); changed = true; total += 1u32; stats.algebra += 1u32; continue
+            }
+            if op == ir.OP_AND && (is_inst_not_of(f, a, b) || is_inst_not_of(f, b, a)) {
+                rewrite_to_const(mut f, id, 0u64); changed = true; total += 1u32; stats.algebra += 1u32; continue
+            }
+
+            // 2. Double NOT / double NEG / (~x + 1 -> -x) / (-(~x) -> x + 1)
+            if op == ir.OP_NOT && a != core.NONE && f.inst_op[a.to_u64()] == ir.OP_NOT {
+                fwd[i] = f.inst_a[a.to_u64()]; f.inst_op[i] = ir.OP_NOP; changed = true; total += 1u32; continue
+            }
+            if op == ir.OP_NEG && a != core.NONE && f.inst_op[a.to_u64()] == ir.OP_NEG {
+                fwd[i] = f.inst_a[a.to_u64()]; f.inst_op[i] = ir.OP_NOP; changed = true; total += 1u32; continue
+            }
+            if op == ir.OP_ADD && a != core.NONE && b != core.NONE {
+                if is_inst_const_val(f, b, 1u64) && f.inst_op[a.to_u64()] == ir.OP_NOT {
+                    f.inst_op[i] = ir.OP_NEG; f.inst_a[i] = f.inst_a[a.to_u64()]; f.inst_b[i] = 0u32
+                    changed = true; total += 1u32; stats.algebra += 1u32; continue
+                }
+                if is_inst_const_val(f, a, 1u64) && f.inst_op[b.to_u64()] == ir.OP_NOT {
+                    f.inst_op[i] = ir.OP_NEG; f.inst_a[i] = f.inst_a[b.to_u64()]; f.inst_b[i] = 0u32
+                    changed = true; total += 1u32; stats.algebra += 1u32; continue
+                }
+            }
+
+            // 3. Classic Binary MBA Identities
+            if op == ir.OP_ADD && a != core.NONE && b != core.NONE {
+                let aop = f.inst_op[a.to_u64()]
+                let bop = f.inst_op[b.to_u64()]
+                // (x ^ y) + 2*(x & y) -> x + y
+                if aop == ir.OP_XOR {
+                    let x = f.inst_a[a.to_u64()]; let y = f.inst_b[a.to_u64()]
+                    if match_twice_op(f, b, ir.OP_AND) is .Some((u, v)) && ((u == x && v == y) || (u == y && v == x)) {
+                        f.inst_a[i] = x; f.inst_b[i] = y; changed = true; total += 1u32; stats.algebra += 1u32; continue
+                    }
+                    // (x ^ y) + (x & y) -> x | y
+                    if match_same_pair_op(f, b, ir.OP_AND, x, y) {
+                        f.inst_op[i] = ir.OP_OR; f.inst_a[i] = x; f.inst_b[i] = y; changed = true; total += 1u32; stats.algebra += 1u32; continue
+                    }
+                }
+                if bop == ir.OP_XOR {
+                    let x = f.inst_a[b.to_u64()]; let y = f.inst_b[b.to_u64()]
+                    if match_twice_op(f, a, ir.OP_AND) is .Some((u, v)) && ((u == x && v == y) || (u == y && v == x)) {
+                        f.inst_a[i] = x; f.inst_b[i] = y; changed = true; total += 1u32; stats.algebra += 1u32; continue
+                    }
+                    if match_same_pair_op(f, a, ir.OP_AND, x, y) {
+                        f.inst_op[i] = ir.OP_OR; f.inst_a[i] = x; f.inst_b[i] = y; changed = true; total += 1u32; stats.algebra += 1u32; continue
+                    }
+                }
+                // (x | y) + (x & y) -> x + y
+                if aop == ir.OP_OR {
+                    let x = f.inst_a[a.to_u64()]; let y = f.inst_b[a.to_u64()]
+                    if match_same_pair_op(f, b, ir.OP_AND, x, y) {
+                        f.inst_a[i] = x; f.inst_b[i] = y; changed = true; total += 1u32; stats.algebra += 1u32; continue
+                    }
+                }
+                if bop == ir.OP_OR {
+                    let x = f.inst_a[b.to_u64()]; let y = f.inst_b[b.to_u64()]
+                    if match_same_pair_op(f, a, ir.OP_AND, x, y) {
+                        f.inst_a[i] = x; f.inst_b[i] = y; changed = true; total += 1u32; stats.algebra += 1u32; continue
+                    }
+                }
+            }
+
+            if op == ir.OP_SUB && a != core.NONE && b != core.NONE {
+                let aop = f.inst_op[a.to_u64()]
+                // (x | y) - (x ^ y) -> x & y
+                if aop == ir.OP_OR {
+                    let x = f.inst_a[a.to_u64()]; let y = f.inst_b[a.to_u64()]
+                    if match_same_pair_op(f, b, ir.OP_XOR, x, y) {
+                        f.inst_op[i] = ir.OP_AND; f.inst_a[i] = x; f.inst_b[i] = y; changed = true; total += 1u32; stats.algebra += 1u32; continue
+                    }
+                    // (x | y) - (x & y) -> x ^ y
+                    if match_same_pair_op(f, b, ir.OP_AND, x, y) {
+                        f.inst_op[i] = ir.OP_XOR; f.inst_a[i] = x; f.inst_b[i] = y; changed = true; total += 1u32; stats.algebra += 1u32; continue
+                    }
+                }
+                // (x + y) - 2*(x & y) -> x ^ y
+                if aop == ir.OP_ADD {
+                    let x = f.inst_a[a.to_u64()]; let y = f.inst_b[a.to_u64()]
+                    if match_twice_op(f, b, ir.OP_AND) is .Some((u, v)) && ((u == x && v == y) || (u == y && v == x)) {
+                        f.inst_op[i] = ir.OP_XOR; f.inst_a[i] = x; f.inst_b[i] = y; changed = true; total += 1u32; stats.algebra += 1u32; continue
+                    }
+                }
+                // 2*(x | y) - (x ^ y) -> x + y
+                if match_twice_op(f, a, ir.OP_OR) is .Some((x, y)) && match_same_pair_op(f, b, ir.OP_XOR, x, y) {
+                    f.inst_op[i] = ir.OP_ADD; f.inst_a[i] = x; f.inst_b[i] = y; changed = true; total += 1u32; stats.algebra += 1u32; continue
+                }
+            }
+
+            // (x & ~y) | (~x & y) -> x ^ y
+            if op == ir.OP_OR && a != core.NONE && b != core.NONE {
+                if f.inst_op[a.to_u64()] == ir.OP_AND && f.inst_op[b.to_u64()] == ir.OP_AND {
+                    let a0 = f.inst_a[a.to_u64()]; let a1 = f.inst_b[a.to_u64()]
+                    let b0 = f.inst_a[b.to_u64()]; let b1 = f.inst_b[b.to_u64()]
+                    if (is_inst_not_of(f, a1, b1) && is_inst_not_of(f, b0, a0))
+                        || (is_inst_not_of(f, a0, b0) && is_inst_not_of(f, b1, a1)) {
+                        let x = if f.inst_op[a0.to_u64()] == ir.OP_NOT { f.inst_a[a0.to_u64()] } else { a0 }
+                        let y = if f.inst_op[b0.to_u64()] == ir.OP_NOT { f.inst_a[b0.to_u64()] } else { b0 }
+                        f.inst_op[i] = ir.OP_XOR; f.inst_a[i] = x; f.inst_b[i] = y
+                        changed = true; total += 1u32; stats.algebra += 1u32; continue
+                    }
+                }
+            }
+
+            // (x | y) & ~(x & y) -> x ^ y
+            if op == ir.OP_AND && a != core.NONE && b != core.NONE {
+                if f.inst_op[a.to_u64()] == ir.OP_OR && f.inst_op[b.to_u64()] == ir.OP_NOT {
+                    let inner = f.inst_a[b.to_u64()]
+                    let x = f.inst_a[a.to_u64()]; let y = f.inst_b[a.to_u64()]
+                    if match_same_pair_op(f, inner, ir.OP_AND, x, y) {
+                        f.inst_op[i] = ir.OP_XOR; f.inst_a[i] = x; f.inst_b[i] = y
+                        changed = true; total += 1u32; stats.algebra += 1u32; continue
+                    }
+                }
+                // Opaque predicate: (x * (x + 1)) & 1 -> 0  and  (x * (x - 1)) & 1 -> 0
+                if is_inst_const_val(f, b, 1u64) && f.inst_op[a.to_u64()] == ir.OP_MUL {
+                    let m0 = f.inst_a[a.to_u64()]; let m1 = f.inst_b[a.to_u64()]
+                    let m0_op = f.inst_op[m0.to_u64()]
+                    let m1_op = f.inst_op[m1.to_u64()]
+                    let is_even = ((m1_op == ir.OP_ADD || m1_op == ir.OP_SUB) && f.inst_a[m1.to_u64()] == m0 && is_inst_const_val(f, f.inst_b[m1.to_u64()], 1u64))
+                        || ((m0_op == ir.OP_ADD || m0_op == ir.OP_SUB) && f.inst_a[m0.to_u64()] == m1 && is_inst_const_val(f, f.inst_b[m0.to_u64()], 1u64))
+                    if is_even {
+                        rewrite_to_const(mut f, id, 0u64)
+                        changed = true; total += 1u32; stats.algebra += 1u32; continue
+                    }
+                }
+            }
+
+            // De Morgan: ~(~x & ~y) -> x | y  and  ~(~x | ~y) -> x & y
+            if op == ir.OP_NOT && a != core.NONE {
+                let aop = f.inst_op[a.to_u64()]
+                if aop == ir.OP_AND || aop == ir.OP_OR {
+                    let l = f.inst_a[a.to_u64()]; let r = f.inst_b[a.to_u64()]
+                    if f.inst_op[l.to_u64()] == ir.OP_NOT && f.inst_op[r.to_u64()] == ir.OP_NOT {
+                        f.inst_op[i] = if aop == ir.OP_AND { ir.OP_OR } else { ir.OP_AND }
+                        f.inst_a[i] = f.inst_a[l.to_u64()]
+                        f.inst_b[i] = f.inst_a[r.to_u64()]
+                        changed = true; total += 1u32; stats.algebra += 1u32; continue
+                    }
+                }
+            }
+
+            // (x ^ y) ^ y -> x
+            if op == ir.OP_XOR && a != core.NONE && f.inst_op[a.to_u64()] == ir.OP_XOR {
+                let x = f.inst_a[a.to_u64()]; let y = f.inst_b[a.to_u64()]
+                if y == b { fwd[i] = x; f.inst_op[i] = ir.OP_NOP; changed = true; total += 1u32; continue }
+                if x == b { fwd[i] = y; f.inst_op[i] = ir.OP_NOP; changed = true; total += 1u32; continue }
+            }
+        }
+        if !changed { break }
+        apply_forwarding(mut f, fwd.view_of())
+        for x in mut fwd { x = core.NONE }
+    }
+    total
+}
+
+fn same_store_addr(f: ir.Function, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    if a == core.NONE || b == core.NONE { return false }
+    if f.inst_op[a.to_u64()] == ir.OP_CONST && f.inst_op[b.to_u64()] == ir.OP_CONST {
+        return f.const_u64(a) == f.const_u64(b)
+    }
+    false
+}
+
+// Eliminate overwritten OP_STORE instructions within each linear block when no load/call intervenes.
+pub fn dead_store_elim_trace(mut f: ir.Function) -> u32 {
+    let removed: u32 = 0u32
+    for bi in 0u64..f.num_blocks() {
+        let seen_addrs = Vec.new<(u32, u32)>() // (addr_inst, store_inst)
+        let cur = f.blk_first[bi]
+        loop (id: u32 = cur) {
+            if id == core.NONE { break () }
+            let ii = id.to_u64()
+            let next = f.inst_next[ii]
+            let op = f.inst_op[ii]
+            if op == ir.OP_LOAD || op == ir.OP_CALL || op == ir.OP_UNKNOWN || op == ir.OP_INTRINSIC {
+                seen_addrs.clear()
+            } else if op == ir.OP_STORE {
+                let addr = f.inst_a[ii]
+                let found = false
+                for s in mut seen_addrs {
+                    if same_store_addr(f, s.0, addr) {
+                        f.unlink_inst(s.1)
+                        removed += 1u32
+                        s.1 = id
+                        s.0 = addr
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    seen_addrs.push((addr, id))
+                }
+            }
+            continue(next)
+        }
+    }
+    removed
+}
+
+// ---- Part 2: Standalone Text Expression MBA Simplifier + Differential Verifier ----
+
+pub const EK_CONST: u8 = 0u8
+pub const EK_VAR: u8 = 1u8
+pub const EK_NOT: u8 = 2u8
+pub const EK_NEG: u8 = 3u8
+pub const EK_ADD: u8 = 4u8
+pub const EK_SUB: u8 = 5u8
+pub const EK_MUL: u8 = 6u8
+pub const EK_AND: u8 = 7u8
+pub const EK_OR: u8 = 8u8
+pub const EK_XOR: u8 = 9u8
+pub const EK_SHL: u8 = 10u8
+pub const EK_SHR: u8 = 11u8
+
+pub struct ExprNode {
+    pub kind: u8,
+    pub val: u64,
+    pub var_id: u32,
+    pub a: u32,
+    pub b: u32,
+}
+
+pub struct ExprPool {
+    pub nodes: Vec<ExprNode>,
+    pub vars: Vec<str>,
+    pub rules: Vec<str>,
+}
+
+pub fn ExprPool.new() -> ExprPool {
+    ExprPool { nodes: Vec.new<ExprNode>(), vars: Vec.new<str>(), rules: Vec.new<str>() }
+}
+
+fn ep_add(mut p: ExprPool, kind: u8, val: u64, var_id: u32, a: u32, b: u32) -> u32 {
+    let id = p.nodes.len().to_u32()
+    p.nodes.push(ExprNode { kind, val, var_id, a, b })
+    id
+}
+
+fn ep_var(mut p: ExprPool, name: str) -> u32 {
+    for i in 0u64..p.vars.len() {
+        if p.vars[i] == name { return i.to_u32() }
+    }
+    let id = p.vars.len().to_u32()
+    p.vars.push(name.clone())
+    id
+}
+
+fn ep_eq(p: ExprPool, x: u32, y: u32) -> bool {
+    if x == y { return true }
+    let a = p.nodes[x.to_u64()]
+    let b = p.nodes[y.to_u64()]
+    if a.kind != b.kind { return false }
+    if a.kind == EK_CONST { return a.val == b.val }
+    if a.kind == EK_VAR { return a.var_id == b.var_id }
+    if a.kind == EK_NOT || a.kind == EK_NEG { return ep_eq(p, a.a, b.a) }
+    if ep_eq(p, a.a, b.a) && ep_eq(p, a.b, b.b) { return true }
+    if (a.kind == EK_ADD || a.kind == EK_MUL || a.kind == EK_AND || a.kind == EK_OR || a.kind == EK_XOR)
+        && ep_eq(p, a.a, b.b) && ep_eq(p, a.b, b.a) {
+        return true
+    }
+    false
+}
+
+fn ep_is_const(p: ExprPool, id: u32, v: u64) -> bool {
+    let n = p.nodes[id.to_u64()]
+    n.kind == EK_CONST && n.val == v
+}
+
+fn ep_is_not_of(p: ExprPool, id: u32, x: u32) -> bool {
+    let n = p.nodes[id.to_u64()]
+    if n.kind == EK_NOT && ep_eq(p, n.a, x) { return true }
+    if n.kind == EK_XOR {
+        if ep_eq(p, n.a, x) && ep_is_const(p, n.b, 0xffff_ffff_ffff_ffffu64) { return true }
+        if ep_eq(p, n.b, x) && ep_is_const(p, n.a, 0xffff_ffff_ffff_ffffu64) { return true }
+    }
+    false
+}
+
+fn ep_match_twice(p: ExprPool, id: u32, inner_kind: u8) -> Option<(u32, u32)> {
+    let n = p.nodes[id.to_u64()]
+    let inner = core.NONE
+    if n.kind == EK_MUL && ep_is_const(p, n.a, 2u64) { inner = n.b }
+    else if n.kind == EK_MUL && ep_is_const(p, n.b, 2u64) { inner = n.a }
+    else if n.kind == EK_SHL && ep_is_const(p, n.b, 1u64) { inner = n.a }
+    else if n.kind == EK_ADD && ep_eq(p, n.a, n.b) { inner = n.a }
+    if inner == core.NONE { return .None }
+    let in_n = p.nodes[inner.to_u64()]
+    if in_n.kind == inner_kind { return .Some((in_n.a, in_n.b)) }
+    .None
+}
+
+fn ep_match_pair(p: ExprPool, id: u32, kind: u8, x: u32, y: u32) -> bool {
+    let n = p.nodes[id.to_u64()]
+    if n.kind != kind { return false }
+    (ep_eq(p, n.a, x) && ep_eq(p, n.b, y)) || (ep_eq(p, n.a, y) && ep_eq(p, n.b, x))
+}
+
+struct ExprParser {
+    src: [u8],
+    pos: u64,
+    pool: ExprPool,
+}
+
+fn expr_ws(mut p: ExprParser) {
+    while p.pos < p.src.len() && (p.src[p.pos] == 32u8 || p.src[p.pos] == 9u8) { p.pos += 1u64 }
+}
+
+fn expr_is_ident(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+@overflow(wrap)
+fn expr_parse_num(tok: str) -> u64 {
+    if tok.starts_with("0x") || tok.starts_with("0X") {
+        let acc: u64 = 0u64
+        let tb: [u8] = tok
+        for i in 2u64..tb.len() {
+            let c = tb[i]
+            let d: u64 = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() }
+                else if c >= 97u8 && c <= 102u8 { (c - 97u8 + 10u8).to_u64() }
+                else if c >= 65u8 && c <= 70u8 { (c - 65u8 + 10u8).to_u64() }
+                else { 0u64 }
+            acc = (acc << 4u64) | d
+        }
+        return acc
+    }
+    (try std.num.parse_u64(tok)).ok() ?? 0u64
+}
+
+fn expr_parse_primary(mut p: ExprParser) -> u32 {
+    expr_ws(mut p)
+    if p.pos >= p.src.len() { return ep_add(mut p.pool, EK_CONST, 0u64, 0u32, 0u32, 0u32) }
+    let c = p.src[p.pos]
+    if c == 40u8 { // '('
+        p.pos += 1u64
+        let v = expr_parse_or(mut p)
+        expr_ws(mut p)
+        if p.pos < p.src.len() && p.src[p.pos] == 41u8 { p.pos += 1u64 }
+        return v
+    }
+    if c == 126u8 { // '~'
+        p.pos += 1u64
+        let a = expr_parse_primary(mut p)
+        return ep_add(mut p.pool, EK_NOT, 0u64, 0u32, a, 0u32)
+    }
+    if c == 45u8 { // unary '-'
+        p.pos += 1u64
+        let a = expr_parse_primary(mut p)
+        return ep_add(mut p.pool, EK_NEG, 0u64, 0u32, a, 0u32)
+    }
+    let start = p.pos
+    while p.pos < p.src.len() && expr_is_ident(p.src[p.pos]) { p.pos += 1u64 }
+    if p.pos == start { return ep_add(mut p.pool, EK_CONST, 0u64, 0u32, 0u32, 0u32) }
+    let tok = (try std.bytes.to_str(p.src[start..p.pos])).ok() ?? "0"
+    if p.src[start] >= 48u8 && p.src[start] <= 57u8 {
+        return ep_add(mut p.pool, EK_CONST, expr_parse_num(tok), 0u32, 0u32, 0u32)
+    }
+    let vid = ep_var(mut p.pool, tok)
+    ep_add(mut p.pool, EK_VAR, 0u64, vid, 0u32, 0u32)
+}
+
+fn expr_parse_mul(mut p: ExprParser) -> u32 {
+    let l = expr_parse_primary(mut p)
+    loop {
+        expr_ws(mut p)
+        if p.pos < p.src.len() && p.src[p.pos] == 42u8 {
+            p.pos += 1u64
+            let r = expr_parse_primary(mut p)
+            l = ep_add(mut p.pool, EK_MUL, 0u64, 0u32, l, r)
+        } else { break }
+    }
+    l
+}
+
+fn expr_parse_add(mut p: ExprParser) -> u32 {
+    let l = expr_parse_mul(mut p)
+    loop {
+        expr_ws(mut p)
+        if p.pos >= p.src.len() { break }
+        let c = p.src[p.pos]
+        if c == 43u8 { p.pos += 1u64; let r = expr_parse_mul(mut p); l = ep_add(mut p.pool, EK_ADD, 0u64, 0u32, l, r) }
+        else if c == 45u8 { p.pos += 1u64; let r = expr_parse_mul(mut p); l = ep_add(mut p.pool, EK_SUB, 0u64, 0u32, l, r) }
+        else { break }
+    }
+    l
+}
+
+fn expr_parse_shift(mut p: ExprParser) -> u32 {
+    let l = expr_parse_add(mut p)
+    loop {
+        expr_ws(mut p)
+        if p.pos + 1u64 >= p.src.len() { break }
+        if p.src[p.pos] == 60u8 && p.src[p.pos + 1u64] == 60u8 { p.pos += 2u64; let r = expr_parse_add(mut p); l = ep_add(mut p.pool, EK_SHL, 0u64, 0u32, l, r) }
+        else if p.src[p.pos] == 62u8 && p.src[p.pos + 1u64] == 62u8 { p.pos += 2u64; let r = expr_parse_add(mut p); l = ep_add(mut p.pool, EK_SHR, 0u64, 0u32, l, r) }
+        else { break }
+    }
+    l
+}
+
+fn expr_parse_and(mut p: ExprParser) -> u32 {
+    let l = expr_parse_shift(mut p)
+    loop {
+        expr_ws(mut p)
+        if p.pos < p.src.len() && p.src[p.pos] == 38u8 { p.pos += 1u64; let r = expr_parse_shift(mut p); l = ep_add(mut p.pool, EK_AND, 0u64, 0u32, l, r) }
+        else { break }
+    }
+    l
+}
+
+fn expr_parse_xor(mut p: ExprParser) -> u32 {
+    let l = expr_parse_and(mut p)
+    loop {
+        expr_ws(mut p)
+        if p.pos < p.src.len() && p.src[p.pos] == 94u8 { p.pos += 1u64; let r = expr_parse_and(mut p); l = ep_add(mut p.pool, EK_XOR, 0u64, 0u32, l, r) }
+        else { break }
+    }
+    l
+}
+
+fn expr_parse_or(mut p: ExprParser) -> u32 {
+    let l = expr_parse_xor(mut p)
+    loop {
+        expr_ws(mut p)
+        if p.pos < p.src.len() && p.src[p.pos] == 124u8 { p.pos += 1u64; let r = expr_parse_xor(mut p); l = ep_add(mut p.pool, EK_OR, 0u64, 0u32, l, r) }
+        else { break }
+    }
+    l
+}
+
+fn ep_record_rule(mut p: ExprPool, rule: str) {
+    for r in p.rules { if r == rule { return } }
+    p.rules.push(rule.clone())
+}
+
+@overflow(wrap)
+fn ep_simplify_node(mut p: ExprPool, id: u32) -> u32 {
+    let n = p.nodes[id.to_u64()]
+    if n.kind == EK_CONST || n.kind == EK_VAR { return id }
+    let a = ep_simplify_node(mut p, n.a)
+    let b = if n.kind >= EK_ADD { ep_simplify_node(mut p, n.b) } else { 0u32 }
+    let na = p.nodes[a.to_u64()]
+    let nb = p.nodes[b.to_u64()]
+
+    // Constant folding
+    if n.kind == EK_NOT && na.kind == EK_CONST {
+        return ep_add(mut p, EK_CONST, na.val ^ 0xffff_ffff_ffff_ffffu64, 0u32, 0u32, 0u32)
+    }
+    if n.kind == EK_NEG && na.kind == EK_CONST {
+        return ep_add(mut p, EK_CONST, 0u64 - na.val, 0u32, 0u32, 0u32)
+    }
+    if n.kind >= EK_ADD && na.kind == EK_CONST && nb.kind == EK_CONST {
+        let v = match n.kind {
+            EK_ADD => na.val + nb.val,
+            EK_SUB => na.val - nb.val,
+            EK_MUL => na.val * nb.val,
+            EK_AND => na.val & nb.val,
+            EK_OR => na.val | nb.val,
+            EK_XOR => na.val ^ nb.val,
+            EK_SHL => na.val << (nb.val & 63u64),
+            _ => na.val >> (nb.val & 63u64),
+        }
+        return ep_add(mut p, EK_CONST, v, 0u32, 0u32, 0u32)
+    }
+
+    // Unary rewrites
+    if n.kind == EK_NOT {
+        if na.kind == EK_NOT { ep_record_rule(mut p, "~~x -> x"); return na.a }
+        if na.kind == EK_NEG { ep_record_rule(mut p, "~(-x) -> x - 1"); let one = ep_add(mut p, EK_CONST, 1u64, 0u32, 0u32, 0u32); return ep_add(mut p, EK_SUB, 0u64, 0u32, na.a, one) }
+        if (na.kind == EK_AND || na.kind == EK_OR) && p.nodes[na.a.to_u64()].kind == EK_NOT && p.nodes[na.b.to_u64()].kind == EK_NOT {
+            let new_k = if na.kind == EK_AND { EK_OR } else { EK_AND }
+            ep_record_rule(mut p, "de_morgan")
+            return ep_add(mut p, new_k, 0u64, 0u32, p.nodes[na.a.to_u64()].a, p.nodes[na.b.to_u64()].a)
+        }
+        return ep_add(mut p, EK_NOT, 0u64, 0u32, a, 0u32)
+    }
+    if n.kind == EK_NEG {
+        if na.kind == EK_NEG { ep_record_rule(mut p, "--x -> x"); return na.a }
+        if na.kind == EK_NOT { ep_record_rule(mut p, "-(~x) -> x + 1"); let one = ep_add(mut p, EK_CONST, 1u64, 0u32, 0u32, 0u32); return ep_add(mut p, EK_ADD, 0u64, 0u32, na.a, one) }
+        return ep_add(mut p, EK_NEG, 0u64, 0u32, a, 0u32)
+    }
+
+    // Identities
+    if n.kind == EK_ADD {
+        if ep_is_const(p, a, 0u64) { return b }
+        if ep_is_const(p, b, 0u64) { return a }
+        if ep_is_const(p, b, 1u64) && na.kind == EK_NOT { ep_record_rule(mut p, "~x + 1 -> -x"); return ep_add(mut p, EK_NEG, 0u64, 0u32, na.a, 0u32) }
+        if ep_is_const(p, a, 1u64) && nb.kind == EK_NOT { ep_record_rule(mut p, "~x + 1 -> -x"); return ep_add(mut p, EK_NEG, 0u64, 0u32, nb.a, 0u32) }
+        if na.kind == EK_XOR {
+            if ep_match_twice(p, b, EK_AND) is .Some((u, v)) && ((ep_eq(p, u, na.a) && ep_eq(p, v, na.b)) || (ep_eq(p, u, na.b) && ep_eq(p, v, na.a))) {
+                ep_record_rule(mut p, "(x^y)+2*(x&y) -> x+y")
+                return ep_add(mut p, EK_ADD, 0u64, 0u32, na.a, na.b)
+            }
+            if ep_match_pair(p, b, EK_AND, na.a, na.b) {
+                ep_record_rule(mut p, "(x^y)+(x&y) -> x|y")
+                return ep_add(mut p, EK_OR, 0u64, 0u32, na.a, na.b)
+            }
+        }
+        if nb.kind == EK_XOR {
+            if ep_match_twice(p, a, EK_AND) is .Some((u, v)) && ((ep_eq(p, u, nb.a) && ep_eq(p, v, nb.b)) || (ep_eq(p, u, nb.b) && ep_eq(p, v, nb.a))) {
+                ep_record_rule(mut p, "(x^y)+2*(x&y) -> x+y")
+                return ep_add(mut p, EK_ADD, 0u64, 0u32, nb.a, nb.b)
+            }
+            if ep_match_pair(p, a, EK_AND, nb.a, nb.b) {
+                ep_record_rule(mut p, "(x^y)+(x&y) -> x|y")
+                return ep_add(mut p, EK_OR, 0u64, 0u32, nb.a, nb.b)
+            }
+        }
+        if na.kind == EK_OR && ep_match_pair(p, b, EK_AND, na.a, na.b) {
+            ep_record_rule(mut p, "(x|y)+(x&y) -> x+y")
+            return ep_add(mut p, EK_ADD, 0u64, 0u32, na.a, na.b)
+        }
+        if nb.kind == EK_OR && ep_match_pair(p, a, EK_AND, nb.a, nb.b) {
+            ep_record_rule(mut p, "(x|y)+(x&y) -> x+y")
+            return ep_add(mut p, EK_ADD, 0u64, 0u32, nb.a, nb.b)
+        }
+    }
+    if n.kind == EK_SUB {
+        if ep_is_const(p, b, 0u64) { return a }
+        if ep_eq(p, a, b) { ep_record_rule(mut p, "x - x -> 0"); return ep_add(mut p, EK_CONST, 0u64, 0u32, 0u32, 0u32) }
+        if na.kind == EK_OR && ep_match_pair(p, b, EK_XOR, na.a, na.b) {
+            ep_record_rule(mut p, "(x|y)-(x^y) -> x&y")
+            return ep_add(mut p, EK_AND, 0u64, 0u32, na.a, na.b)
+        }
+        if na.kind == EK_OR && ep_match_pair(p, b, EK_AND, na.a, na.b) {
+            ep_record_rule(mut p, "(x|y)-(x&y) -> x^y")
+            return ep_add(mut p, EK_XOR, 0u64, 0u32, na.a, na.b)
+        }
+        if na.kind == EK_ADD {
+            if ep_match_twice(p, b, EK_AND) is .Some((u, v)) && ((ep_eq(p, u, na.a) && ep_eq(p, v, na.b)) || (ep_eq(p, u, na.b) && ep_eq(p, v, na.a))) {
+                ep_record_rule(mut p, "(x+y)-2*(x&y) -> x^y")
+                return ep_add(mut p, EK_XOR, 0u64, 0u32, na.a, na.b)
+            }
+        }
+        if ep_match_twice(p, a, EK_OR) is .Some((x, y)) && ep_match_pair(p, b, EK_XOR, x, y) {
+            ep_record_rule(mut p, "2*(x|y)-(x^y) -> x+y")
+            return ep_add(mut p, EK_ADD, 0u64, 0u32, x, y)
+        }
+    }
+    if n.kind == EK_MUL {
+        if ep_is_const(p, a, 0u64) || ep_is_const(p, b, 0u64) { return ep_add(mut p, EK_CONST, 0u64, 0u32, 0u32, 0u32) }
+        if ep_is_const(p, a, 1u64) { return b }
+        if ep_is_const(p, b, 1u64) { return a }
+    }
+    if n.kind == EK_AND {
+        if ep_is_const(p, a, 0u64) || ep_is_const(p, b, 0u64) { return ep_add(mut p, EK_CONST, 0u64, 0u32, 0u32, 0u32) }
+        if ep_is_const(p, a, 0xffff_ffff_ffff_ffffu64) { return b }
+        if ep_is_const(p, b, 0xffff_ffff_ffff_ffffu64) { return a }
+        if ep_eq(p, a, b) { ep_record_rule(mut p, "x & x -> x"); return a }
+        if ep_is_not_of(p, a, b) || ep_is_not_of(p, b, a) { ep_record_rule(mut p, "x & ~x -> 0"); return ep_add(mut p, EK_CONST, 0u64, 0u32, 0u32, 0u32) }
+        // Opaque evenness tautology: (x * (x + 1)) & 1 -> 0
+        if ep_is_const(p, b, 1u64) && na.kind == EK_MUL {
+            let m0 = p.nodes[na.a.to_u64()]
+            let m1 = p.nodes[na.b.to_u64()]
+            let even = ((m1.kind == EK_ADD || m1.kind == EK_SUB) && ep_eq(p, m1.a, na.a) && ep_is_const(p, m1.b, 1u64))
+                || ((m0.kind == EK_ADD || m0.kind == EK_SUB) && ep_eq(p, m0.a, na.b) && ep_is_const(p, m0.b, 1u64))
+            if even {
+                ep_record_rule(mut p, "(x*(x+1))&1 -> 0")
+                return ep_add(mut p, EK_CONST, 0u64, 0u32, 0u32, 0u32)
+            }
+        }
+        if na.kind == EK_OR && nb.kind == EK_NOT && ep_match_pair(p, nb.a, EK_AND, na.a, na.b) {
+            ep_record_rule(mut p, "(x|y)&~(x&y) -> x^y")
+            return ep_add(mut p, EK_XOR, 0u64, 0u32, na.a, na.b)
+        }
+    }
+    if n.kind == EK_OR {
+        if ep_is_const(p, a, 0u64) { return b }
+        if ep_is_const(p, b, 0u64) { return a }
+        if ep_eq(p, a, b) { ep_record_rule(mut p, "x | x -> x"); return a }
+        if ep_is_not_of(p, a, b) || ep_is_not_of(p, b, a) { ep_record_rule(mut p, "x | ~x -> ~0"); return ep_add(mut p, EK_CONST, 0xffff_ffff_ffff_ffffu64, 0u32, 0u32, 0u32) }
+        if na.kind == EK_AND && nb.kind == EK_AND {
+            if ep_is_not_of(p, na.b, nb.b) && ep_is_not_of(p, nb.a, na.a) {
+                ep_record_rule(mut p, "(x&~y)|(~x&y) -> x^y")
+                return ep_add(mut p, EK_XOR, 0u64, 0u32, na.a, nb.b)
+            }
+            if ep_is_not_of(p, na.a, nb.a) && ep_is_not_of(p, nb.b, na.b) {
+                ep_record_rule(mut p, "(~x&y)|(x&~y) -> x^y")
+                return ep_add(mut p, EK_XOR, 0u64, 0u32, nb.a, na.b)
+            }
+            if ep_is_not_of(p, na.b, nb.a) && ep_is_not_of(p, nb.b, na.a) {
+                ep_record_rule(mut p, "(x&~y)|(y&~x) -> x^y")
+                return ep_add(mut p, EK_XOR, 0u64, 0u32, na.a, nb.a)
+            }
+            if ep_is_not_of(p, na.a, nb.b) && ep_is_not_of(p, nb.a, na.b) {
+                ep_record_rule(mut p, "(~x&y)|(y&~x) -> x^y")
+                return ep_add(mut p, EK_XOR, 0u64, 0u32, nb.b, na.b)
+            }
+        }
+    }
+    if n.kind == EK_XOR {
+        if ep_is_const(p, a, 0u64) { return b }
+        if ep_is_const(p, b, 0u64) { return a }
+        if ep_is_const(p, b, 0xffff_ffff_ffff_ffffu64) { ep_record_rule(mut p, "x ^ ~0 -> ~x"); return ep_add(mut p, EK_NOT, 0u64, 0u32, a, 0u32) }
+        if ep_is_const(p, a, 0xffff_ffff_ffff_ffffu64) { ep_record_rule(mut p, "x ^ ~0 -> ~x"); return ep_add(mut p, EK_NOT, 0u64, 0u32, b, 0u32) }
+        if ep_eq(p, a, b) { ep_record_rule(mut p, "x ^ x -> 0"); return ep_add(mut p, EK_CONST, 0u64, 0u32, 0u32, 0u32) }
+        if na.kind == EK_XOR && ep_eq(p, na.b, b) { ep_record_rule(mut p, "(x^y)^y -> x"); return na.a }
+        if na.kind == EK_XOR && ep_eq(p, na.a, b) { ep_record_rule(mut p, "(x^y)^x -> y"); return na.b }
+    }
+    ep_add(mut p, n.kind, 0u64, 0u32, a, b)
+}
+
+@overflow(wrap)
+fn ep_eval(p: ExprPool, id: u32, env: [u64]) -> u64 {
+    let n = p.nodes[id.to_u64()]
+    match n.kind {
+        EK_CONST => n.val,
+        EK_VAR => if n.var_id.to_u64() < env.len() { env[n.var_id.to_u64()] } else { 0u64 },
+        EK_NOT => ep_eval(p, n.a, env) ^ 0xffff_ffff_ffff_ffffu64,
+        EK_NEG => 0u64 - ep_eval(p, n.a, env),
+        EK_ADD => ep_eval(p, n.a, env) + ep_eval(p, n.b, env),
+        EK_SUB => ep_eval(p, n.a, env) - ep_eval(p, n.b, env),
+        EK_MUL => ep_eval(p, n.a, env) * ep_eval(p, n.b, env),
+        EK_AND => ep_eval(p, n.a, env) & ep_eval(p, n.b, env),
+        EK_OR => ep_eval(p, n.a, env) | ep_eval(p, n.b, env),
+        EK_XOR => ep_eval(p, n.a, env) ^ ep_eval(p, n.b, env),
+        EK_SHL => ep_eval(p, n.a, env) << (ep_eval(p, n.b, env) & 63u64),
+        _ => ep_eval(p, n.a, env) >> (ep_eval(p, n.b, env) & 63u64),
+    }
+}
+
+fn ep_fmt(p: ExprPool, id: u32, is_root: bool, mut out: std.bytes.Bytes) {
+    let n = p.nodes[id.to_u64()]
+    if n.kind == EK_CONST {
+        if n.val == 0xffff_ffff_ffff_ffffu64 { out.push_str("~0") }
+        else if n.val >= 0x100u64 { core.push_hex_0x(mut out, n.val) }
+        else { out.push_u64(n.val) }
+        return
+    }
+    if n.kind == EK_VAR {
+        out.push_str(p.vars[n.var_id.to_u64()])
+        return
+    }
+    if n.kind == EK_NOT { out.push_byte(126u8); ep_fmt(p, n.a, false, mut out); return }
+    if n.kind == EK_NEG { out.push_byte(45u8); ep_fmt(p, n.a, false, mut out); return }
+    let op_s = match n.kind {
+        EK_ADD => " + ",
+        EK_SUB => " - ",
+        EK_MUL => " * ",
+        EK_AND => " & ",
+        EK_OR => " | ",
+        EK_XOR => " ^ ",
+        EK_SHL => " << ",
+        _ => " >> ",
+    }
+    if !is_root { out.push_byte(40u8) }
+    ep_fmt(p, n.a, false, mut out)
+    out.push_str(op_s)
+    ep_fmt(p, n.b, false, mut out)
+    if !is_root { out.push_byte(41u8) }
+}
+
+pub struct ExprSimpResult {
+    pub original: str,
+    pub simplified: str,
+    pub rules_applied: Vec<str>,
+    pub verified: bool,
+    pub test_vectors: u32,
+}
+
+@overflow(wrap)
+pub fn simplify_expr_text(expr: str) -> ExprSimpResult {
+    let eb: [u8] = expr
+    let parser = ExprParser { src: eb, pos: 0u64, pool: ExprPool.new() }
+    let root = expr_parse_or(mut parser)
+    let cur = root
+    for _r in 0u32..8u32 {
+        let next = ep_simplify_node(mut parser.pool, cur)
+        if ep_eq(parser.pool, cur, next) { break }
+        cur = next
+    }
+    // Verify equivalence on 16 deterministic pseudo-random vectors
+    let verified = true
+    let nvars = parser.pool.vars.len()
+    let env = Vec.with_capacity<u64>(nvars)
+    for _i in 0u64..nvars { env.push(0u64) }
+    let seed: u64 = 0x9e37_79b9_7f4a_7c15u64
+    for _t in 0u32..16u32 {
+        for vi in 0u64..nvars {
+            seed = seed * 6364136223846793005u64 + 1442695040888963407u64
+            env[vi] = seed
+        }
+        let v_orig = ep_eval(parser.pool, root, env.view_of())
+        let v_simp = ep_eval(parser.pool, cur, env.view_of())
+        if v_orig != v_simp {
+            verified = false
+            break
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(expr.len() + 16u64)
+    ep_fmt(parser.pool, cur, true, mut out)
+    ExprSimpResult {
+        original: expr.clone(),
+        simplified: (try out.to_str()).ok() ?? expr,
+        rules_applied: parser.pool.rules,
+        verified,
+        test_vectors: 16u32,
+    }
+}

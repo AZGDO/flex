@@ -134,9 +134,201 @@ test "session_open_streaming_macho_arm64_if_present" {
             assert s.segments.len() > 0u64
             assert s.funcs.len() > 0u64
             assert s.strings.len() > 0u64
+            assert s.xrefs.len() > 0u64
             let fv = s.decompile_func(0u32)
             assert fv is .Some(_)
             s.close()
+        }
+    }
+}
+
+test "arm64_multiblock_cfg_exact_edges" {
+    // AArch64: cmp x0, #0; b.eq +8 (0x100c); mov w0, #1; b +8 (0x1014); mov w0, #2; ret
+    let code: Vec<u8> = [
+        0x1fu8, 0x00u8, 0x00u8, 0xf1u8, // 0x1000: cmp x0, #0
+        0x40u8, 0x00u8, 0x00u8, 0x54u8, // 0x1004: b.eq 0x100c
+        0x20u8, 0x00u8, 0x80u8, 0x52u8, // 0x1008: mov w0, #1
+        0x02u8, 0x00u8, 0x00u8, 0x14u8, // 0x100c: b 0x1014
+        0x40u8, 0x00u8, 0x80u8, 0x52u8, // 0x1010: mov w0, #2
+        0xc0u8, 0x03u8, 0x5fu8, 0xd6u8, // 0x1014: ret
+    ]
+    let lines = decode_multiarch_lines(ARCH_ARM64, false, 0x1000u64, code.view_of())
+    assert lines.len() == 6u64
+    assert lines[1u64].flow == core.FLOW_JCC && lines[1u64].target == 0x100cu64
+    assert lines[3u64].flow == core.FLOW_JMP && lines[3u64].target == 0x1014u64
+    assert lines[5u64].flow == core.FLOW_RET
+
+    let (blks, fg) = split_lines_to_cfg(0x1000u64, lines.view_of())
+    assert blks.len() >= 3u64
+    assert fg.blocks.len() == blks.len()
+    assert fg.blocks[0u64].end_kind == core.END_COND_JUMP
+    assert fg.blocks[0u64].edges.len == 2u32
+}
+
+test "streaming_cancel_and_full_stages_ls" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.tasks.PoolTasks } {
+        // 1. Pre-cancelled AnalysisHandle immediately emits Cancelled and refuses cleanly
+        let h_cancel = AnalysisHandle.new(8u64)
+        h_cancel.cancel()
+        assert h_cancel.is_cancelled()
+        let sink_c = h_cancel.sink()
+        let flag_c = h_cancel.share_cancel()
+        let cancelled_res = try Session.open_file_streaming_cancel("/bin/ls", sink_c, flag_c)
+        sink_c.release()
+        flag_c.release_atomic()
+        let got_cancelled = false
+        while h_cancel.poll_event() is .Some(ev) {
+            if ev is .Cancelled { got_cancelled = true }
+        }
+        h_cancel.release()
+        match move cancelled_res {
+            .Ok(s_unexpected) => { s_unexpected.close(); assert false }
+            .Err(_) => { assert got_cancelled }
+        }
+
+        // 2. Full stage progression on macOS arm64 /bin/ls
+        if (try std.sys.Fs.exists("/bin/ls")) is .Ok(true) {
+            let h = AnalysisHandle.new(32u64)
+            let sink_ls = h.sink()
+            let flag_ls = h.share_cancel()
+            let s = Session.open_file_streaming_cancel("/bin/ls", sink_ls, flag_ls) catch {
+                _ => {
+                    sink_ls.release()
+                    flag_ls.release_atomic()
+                    h.release()
+                    assert false
+                    return
+                }
+            }
+            sink_ls.release()
+            flag_ls.release_atomic()
+            let saw_mmap = false
+            let saw_parse = false
+            let saw_discover = false
+            let saw_xrefs = false
+            let saw_types = false
+            let saw_ready = false
+            let waves: u32 = 0u32
+            while h.poll_event() is .Some(ev) {
+                match ev {
+                    .PhaseChanged { phase, .. } => {
+                        if phase == PHASE_MMAP { saw_mmap = true }
+                        if phase == PHASE_PARSE { saw_parse = true }
+                        if phase == PHASE_DISCOVER { saw_discover = true }
+                        if phase == PHASE_XREFS { saw_xrefs = true }
+                        if phase == PHASE_TYPES { saw_types = true }
+                        if phase == PHASE_READY { saw_ready = true }
+                    }
+                    .FunctionsDiscovered { .. } => { waves += 1u32 }
+                    .Ready { .. } => { saw_ready = true }
+                    _ => {}
+                }
+            }
+            h.release()
+            assert saw_mmap && saw_parse && saw_discover && saw_xrefs && saw_types && saw_ready
+            assert waves == 4u32
+            assert s.xrefs.len() > 0u64
+            s.close()
+        }
+    }
+}
+
+test "incremental_redecompile_under_5ms_and_determinism" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let code: Vec<u8> = [
+            0x40u8, 0x05u8, 0x80u8, 0x52u8, // mov w0, #42
+            0xc0u8, 0x03u8, 0x5fu8, 0xd6u8, // ret
+        ]
+        let s1 = Session.open_raw(move code, ARCH_ARM64, true, false, 0x1000u64, 0x1000u64, "lat.bin")
+        let _ = s1.decompile_func(0u32) // warmup
+
+        let t0 = std.sys.Clock.now()
+        s1.rename_at(0x1000u64, "fast_answer")
+        s1.set_comment(0x1000u64, db.CMT_REGULAR, "live edit")
+        let .Some(fv1) = s1.decompile_func(0u32) else {
+            s1.close()
+            assert false
+            return
+        }
+        let elapsed_ns = std.sys.Clock.now() - t0
+        assert elapsed_ns < 5_000_000u64
+        let c1 = fv1.c_text.clone()
+        let f1 = fv1.fear_text.clone()
+        s1.close()
+
+        // Determinism check: identical inputs produce byte-identical output across repeated runs
+        let code2: Vec<u8> = [
+            0x40u8, 0x05u8, 0x80u8, 0x52u8,
+            0xc0u8, 0x03u8, 0x5fu8, 0xd6u8,
+        ]
+        let s2 = Session.open_raw(move code2, ARCH_ARM64, true, false, 0x1000u64, 0x1000u64, "lat.bin")
+        s2.rename_at(0x1000u64, "fast_answer")
+        s2.set_comment(0x1000u64, db.CMT_REGULAR, "live edit")
+        let .Some(fv2) = s2.decompile_func(0u32) else {
+            s2.close()
+            assert false
+            return
+        }
+        assert c1 == fv2.c_text
+        assert f1 == fv2.fear_text
+        s2.close()
+    }
+}
+
+test "fear_oracle_real_workspace_blood_check" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let ws = "/tmp/flex-oracle-test-ws"
+        let _ = try std.sys.Fs.make_dir_all(ws)
+        let oracle = FearOracle.new(ws)
+        oracle.add_or_update_module(0u32, "namespace fear_out\npub fn f_demo(mut mem: Mem, a0: u64) -> u64 {\n    let _ = mem\n    a0\n}\n")
+        let ok = oracle.run_blood_check()
+        assert ok
+        assert oracle.diags.len() == 0u64
+
+        oracle.add_or_update_module(0u32, "namespace fear_out\npub fn f_demo(x: u64) -> u64 {\n    \"wrong\"\n}\n")
+        let ok2 = oracle.run_blood_check()
+        assert !ok2
+        assert oracle.diags.len() > 0u64
+    }
+}
+
+test "session_qa_fixtures_x86_64_and_arm64_determinism" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let p_x64 = "/tmp/flex_qa_fixtures/sample_target_x86_64_O2"
+        if (try std.sys.Fs.exists(p_x64)) is .Ok(true) {
+            let s1 = Session.open_file(p_x64) catch { _ => { assert false; return } }
+            let s2 = Session.open_file(p_x64) catch { _ => { s1.close(); assert false; return } }
+            assert s1.funcs.len() > 0u64
+            assert s1.funcs.len() == s2.funcs.len()
+            assert s1.xrefs.len() > 0u64
+            assert s1.xrefs.len() == s2.xrefs.len()
+            assert s1.strings.len() > 0u64
+            if s1.prog is .Some(p1) && s2.prog is .Some(p2) {
+                assert p1.fingerprint() == p2.fingerprint()
+            }
+            let .Some(fv1) = s1.decompile_func(0u32) else { s1.close(); s2.close(); assert false; return }
+            let .Some(fv2) = s2.decompile_func(0u32) else { s1.close(); s2.close(); assert false; return }
+            assert fv1.c_text == fv2.c_text
+            assert fv1.fear_text == fv2.fear_text
+            assert fv1.c_map.len() > 0u64
+            assert fv1.fear_map.len() > 0u64
+            s1.close()
+            s2.close()
+        }
+
+        let p_a64 = "/tmp/flex_qa_fixtures/sample_target_arm64_O2"
+        if (try std.sys.Fs.exists(p_a64)) is .Ok(true) {
+            let sa = Session.open_file(p_a64) catch { _ => { assert false; return } }
+            assert sa.arch == ARCH_ARM64
+            assert sa.funcs.len() > 0u64
+            assert sa.xrefs.len() > 0u64
+            assert sa.strings.len() > 0u64
+            let .Some(fva) = sa.decompile_func(0u32) else { sa.close(); assert false; return }
+            assert fva.disasm_lines.len() > 0u64
+            assert fva.c_text.len() > 0u64
+            assert fva.fear_text.len() > 0u64
+            assert fva.c_map.len() > 0u64
+            sa.close()
         }
     }
 }

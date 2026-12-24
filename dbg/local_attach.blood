@@ -1,0 +1,120 @@
+namespace dbg
+
+// Local process debugger launcher/attacher: spawns lldb-server (macOS) or gdbserver (Linux)
+// and connects TcpGdbClient cleanly to the loopback RSP endpoint.
+
+pub struct LocalServerCfg {
+    pub backend: str, // "lldb-server" or "gdbserver"
+    pub host: str,
+    pub port: u16,
+    pub arch: u8,
+}
+
+pub fn LocalServerCfg.default_macos(port: u16) -> LocalServerCfg {
+    LocalServerCfg {
+        backend: "lldb-server",
+        host: "127.0.0.1",
+        port,
+        arch: ARCH_AARCH64,
+    }
+}
+
+pub fn LocalServerCfg.default_linux(port: u16) -> LocalServerCfg {
+    LocalServerCfg {
+        backend: "gdbserver",
+        host: "127.0.0.1",
+        port,
+        arch: ARCH_X86_64,
+    }
+}
+
+pub fn endpoint_str(cfg: LocalServerCfg) -> str {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_str(cfg.host)
+    out.push_byte(58u8) // ':'
+    out.push_u64(cfg.port.to_u64())
+    (try out.to_str()).ok() ?? "127.0.0.1:1234"
+}
+
+pub fn build_server_args(cfg: LocalServerCfg, target_path: str, target_args: [str]) -> Vec<str> {
+    let args = Vec.with_capacity<str>(target_args.len() + 4u64)
+    if cfg.backend == "lldb-server" {
+        args.push("gdbserver")
+    }
+    args.push(endpoint_str(cfg))
+    args.push(target_path.clone())
+    for a in target_args {
+        args.push(a.clone())
+    }
+    args
+}
+
+pub fn build_attach_args(cfg: LocalServerCfg, pid: u32) -> Vec<str> {
+    let args = Vec.with_capacity<str>(4u64)
+    if cfg.backend == "lldb-server" {
+        args.push("gdbserver")
+    }
+    args.push("--attach")
+    args.push(endpoint_str(cfg))
+    let pbuf = std.bytes.Bytes.with_capacity(16u64)
+    pbuf.push_u64(pid.to_u64())
+    args.push((try pbuf.to_str()).ok() ?? "0")
+    args
+}
+
+pub linear struct LocalDebugSession {
+    pub child: std.sys.IoChild,
+    pub client: TcpGdbClient,
+    pub pid: u32,
+}
+
+priv fn spawn_and_connect(cfg: LocalServerCfg, move args: Vec<str>) -> LocalDebugSession needs { std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock } fails { DbgError } {
+    let cmd = std.sys.Command {
+        program: cfg.backend.clone(),
+        args,
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0u64,
+        raw_win_args: .None,
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        _ => fail DbgError.Io { msg: "failed to spawn local debug server" }
+    }
+    let server_pid = child.pid()
+
+    // Retry loopback connection briefly while server binds socket.
+    let tries: u64 = 0u64
+    while tries < 25u64 {
+        let attempt = (try TcpGdbClient.connect(cfg.host.clone(), cfg.port, cfg.arch)).ok()
+        match move attempt {
+            .Some(client) => {
+                let _ = (try client.handshake()).ok()
+                return LocalDebugSession { child, client, pid: server_pid }
+            }
+            .None => {}
+        }
+        std.sys.Clock.sleep(std.time.millis(40i64))
+        tries = tries + 1u64
+    }
+    child.abort()
+    fail DbgError.Io { msg: "timed out connecting to local debug server" }
+}
+
+pub fn launch_and_connect(cfg: LocalServerCfg, target_path: str, target_args: [str]) -> LocalDebugSession needs { std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock } fails { DbgError } {
+    let args = build_server_args(cfg, target_path, target_args)
+    spawn_and_connect(cfg, move args)?
+}
+
+pub fn attach_pid_and_connect(cfg: LocalServerCfg, pid: u32) -> LocalDebugSession needs { std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock } fails { DbgError } {
+    let args = build_attach_args(cfg, pid)
+    spawn_and_connect(cfg, move args)?
+}
+
+pub fn LocalDebugSession.stop(move s: LocalDebugSession) needs { std.sys.Process, std.sys.Net } {
+    let LocalDebugSession { child, client, pid: _ } = move s
+    let _ = (try client.detach()).ok()
+    client.close()
+    child.abort()
+}

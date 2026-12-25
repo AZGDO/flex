@@ -1401,10 +1401,12 @@ pub fn run_all_fear_functions(
     let zmeta = FearFuncMeta.zero()
     let locs = Vec.with_capacity<TextLoc>(nf)
     let zloc = TextLoc { chunk_idx: 0u32, off: 0u32, len: 0u32 }
+    let wave_of = Vec.with_capacity<u32>(nf)
     for _i in 0u64..nf {
         summaries.push(unk)
         metas.push(zmeta)
         locs.push(zloc)
+        wave_of.push(0xffffffffu32)
     }
     let seeded = seed_security_cookie_summaries(maps, data, prog, abi_id, mut summaries)
 
@@ -1430,6 +1432,9 @@ pub fn run_all_fear_functions(
         let ws = sched.wave_start[wi].to_u64()
         let wl = sched.wave_len[wi].to_u64()
         let we = ws + wl
+        for pos in ws..we {
+            wave_of[sched.order[pos].to_u64()] = wi.to_u32()
+        }
         if use_par && wl >= n_buckets * 4u64 && n_buckets > 1u64 {
             big_ids.clear()
             small_ids.clear()
@@ -1557,6 +1562,114 @@ pub fn run_all_fear_functions(
             for k in 0u64..wave_ids.len() {
                 let wid = wave_ids[k]
                 if seeded[wid] == 0u8 { summaries[wid] = wave_sums[k] }
+            }
+            if seq_blob.len() > 0u64 {
+                blobs.push(seq_blob.view_of().to_vec())
+            }
+        }
+    }
+
+    // Second-pass re-emit for callers in SCC cycles or earlier waves whose callees turned out
+    // to read non-ABI volatile GPRs (`rax`, `r10`, `r11`) — e.g. MSVC `/guard:cf`
+    // `_guard_dispatch_icall` (`f_qsort` and ~1,000 callers in `ntoskrnl.exe` wave < 35).
+    // Uses finalized `summaries` without mutating them, so 100% sound & convergent in one pass.
+    let reemit_ids = Vec.new<u32>()
+    for id in 0u64..nf {
+        let my_wave = wave_of[id]
+        let cs = prog.callee_start[id].to_u64()
+        let ce = prog.callee_start[id + 1u64].to_u64()
+        let needs_reemit = false
+        for k in cs..ce {
+            let cid = prog.callees[k].function_id().to_u64()
+            if cid < nf && wave_of[cid] >= my_wave && summaries[cid].known {
+                let cr = summaries[cid].reads
+                if cr.has(core.RREG_RAX) || cr.has(core.RREG_R10) || cr.has(core.RREG_R11) {
+                    needs_reemit = true
+                    break
+                }
+            }
+        }
+        if needs_reemit {
+            reemit_ids.push(id.to_u32())
+        }
+    }
+    let nr = reemit_ids.len()
+    if nr > 0u64 {
+        let sview = summaries.view_of()
+        if use_par && nr >= n_buckets * 4u64 && n_buckets > 1u64 {
+            let r_order = reemit_ids.view_of()
+            spans.clear()
+            let base_sz = nr / n_buckets
+            let rem = nr % n_buckets
+            let pos: u64 = 0u64
+            for bi in 0u64..n_buckets {
+                let cnt = base_sz + (if bi < rem { 1u64 } else { 0u64 })
+                if cnt > 0u64 {
+                    spans.push(ChunkSpan { start: pos, end: pos + cnt })
+                    pos = pos + cnt
+                }
+            }
+            let rres = std.tasks.par_map_dynamic(spans.view_of(), 1u64) { sp =>
+                let lw = Worker.new()
+                let lbuf = std.bytes.Bytes.with_capacity(8192u64)
+                let lsrefs = Vec.new<u64>()
+                let cnt = sp.end - sp.start
+                let c_ids = Vec.with_capacity<u64>(cnt)
+                let c_sums = Vec.with_capacity<ir.Summary>(0u64)
+                let c_metas = Vec.with_capacity<FearFuncMeta>(cnt)
+                let c_offs = Vec.with_capacity<u64>(cnt)
+                let c_lens = Vec.with_capacity<u64>(cnt)
+                let c_blob = std.bytes.Bytes.with_capacity(cnt * 1024u64)
+                let c_srefs = Vec.new<FearStringRef>()
+                let c_tot: u64 = 0u64
+                for p in sp.start..sp.end {
+                    let id = r_order[p].to_u64()
+                    lbuf.clear()
+                    lsrefs.clear()
+                    let res = decompile_func_fear_raw(maps, data, prog, names, bnames, abi_id, id, sview, opts, mut lbuf, mut lw, mut lsrefs)
+                    c_ids.push(id)
+                    c_metas.push(res.meta)
+                    let flen = lbuf.len()
+                    c_tot = c_tot + flen
+                    c_offs.push(c_blob.len())
+                    c_lens.push(flen)
+                    c_blob.push_bytes(lbuf.view_of())
+                }
+                let bv = std.bytes.Bytes.into_vec(move c_blob)
+                FearChunkResult {
+                    ids: move c_ids,
+                    summaries: move c_sums,
+                    metas: move c_metas,
+                    offsets: move c_offs,
+                    lens: move c_lens,
+                    blob: move bv,
+                    str_refs: move c_srefs,
+                    total_len: c_tot,
+                }
+            }
+            for r in move rres {
+                let bidx = blobs.len().to_u32()
+                for k in 0u64..r.ids.len() {
+                    let id = r.ids[k]
+                    total_bytes = total_bytes - locs[id].len.to_u64() + r.lens[k]
+                    metas[id] = r.metas[k]
+                    locs[id] = TextLoc { chunk_idx: bidx, off: r.offsets[k].to_u32(), len: r.lens[k].to_u32() }
+                }
+                blobs.push(move r.blob)
+            }
+        } else {
+            let bidx = blobs.len().to_u32()
+            seq_blob.clear()
+            for ri in reemit_ids {
+                let id = ri.to_u64()
+                tmp.clear()
+                tmp_srefs.clear()
+                let res = decompile_func_fear_raw(maps, data, prog, names, bnames, abi_id, id, sview, opts, mut tmp, mut w, mut tmp_srefs)
+                metas[id] = res.meta
+                let flen = tmp.len()
+                total_bytes = total_bytes - locs[id].len.to_u64() + flen
+                locs[id] = TextLoc { chunk_idx: bidx, off: seq_blob.len().to_u32(), len: flen.to_u32() }
+                seq_blob.push_bytes(tmp.view_of())
             }
             if seq_blob.len() > 0u64 {
                 blobs.push(seq_blob.view_of().to_vec())

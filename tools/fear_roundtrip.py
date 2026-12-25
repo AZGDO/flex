@@ -1153,6 +1153,44 @@ int main(void) {
     print_hex64(h)
 """,
     },
+    "chunked_state_machine": {
+        "lang": "c",
+        "funcs": r"""
+#include <stdint.h>
+uint64_t big_fsm(uint64_t x, uint64_t steps) {
+    uint64_t st = x & 63u;
+    uint64_t acc = x ^ 0x9e3779b97f4a7c15ull;
+    for (uint64_t i = 0; i < steps; i++) {
+        switch (st) {
+""" + "\n".join(
+            f"            case {k}u: if (acc & {(1 << (k % 7))}u) {{ acc = (acc * {(k * 2 + 13)}ull) ^ {hex(0x10001 + k * 0x1337)}; st = {(k * 7 + 3) & 63}u; }} else {{ acc += {k * 31 + 17}ull; st = {(k * 5 + 11) & 63}u; }} break;"
+            for k in range(64)
+        ) + r"""
+            default: st = 0u; break;
+        }
+        if ((acc & 0xffu) == 0x5au) { acc ^= (acc >> 13); st = (st + 17u) & 63u; }
+    }
+    return acc ^ st;
+}
+""",
+        "c_driver": r"""
+#include <stdio.h>
+#include <stdint.h>
+extern uint64_t big_fsm(uint64_t, uint64_t);
+int main(void) {
+    uint64_t h = big_fsm(0x123456789abcdef0ull, 200ull);
+    h ^= big_fsm(42ull, 500ull) * 17ull;
+    printf("%016llx\n", (unsigned long long)h);
+    return 0;
+}
+""",
+        "funcs_list": ["big_fsm"],
+        "blood_body": r"""
+    let h = {big_fsm}(mut mem, 0x123456789abcdef0u64, 200u64, 0u64, 0u64, 0u64, 0u64)
+    h = fear_xor(h, fear_mul({big_fsm}(mut mem, 42u64, 500u64, 0u64, 0u64, 0u64, 0u64), 17u64))
+    print_hex64(h)
+""",
+    },
 }
 
 DRIVER_PREFIX = r"""namespace fear_out

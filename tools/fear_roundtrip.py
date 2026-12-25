@@ -936,6 +936,223 @@ int main(void) {
     print_hex64(h)
 """,
     },
+    "adx_bmi2_crc_cx16": {
+        "lang": "c",
+        "cflags": ["-madx", "-mbmi", "-mbmi2", "-msse4.2", "-mcx16"],
+        "funcs": r"""
+#include <stdint.h>
+#include <immintrin.h>
+uint64_t adx_bmi2_crc(uint64_t a, uint64_t b, uint64_t mask) {
+    unsigned long long lo = 0, hi = 0;
+    uint64_t r = 0;
+    uint8_t c = _addcarryx_u64(1, a, b, &lo);
+    r ^= lo ^ (uint64_t)c;
+    lo = _mulx_u64(a, b, &hi);
+    r ^= lo ^ (hi * 31ull);
+    r ^= _pdep_u64(a, mask);
+    r ^= _pext_u64(b, mask) * 17ull;
+    r ^= _bzhi_u64(a ^ b, 19u);
+    r ^= _bextr_u64(a, 5u, 11u);
+    uint64_t crc = 0xffffffffu;
+    crc = _mm_crc32_u64(crc, r);
+    crc = _mm_crc32_u32((uint32_t)crc, (uint32_t)a);
+    crc = _mm_crc32_u8((uint32_t)crc, (uint8_t)b);
+    return r ^ crc;
+}
+uint64_t rcl_rcr_mix(uint64_t x) {
+    uint64_t r = x;
+    __asm__ volatile(
+        "stc\n\t"
+        "rclq $3, %0\n\t"
+        "rcrq $5, %0\n\t"
+        : "+r"(r)
+        :
+        : "cc"
+    );
+    return r;
+}
+uint64_t cx16_test(uint64_t *p16, uint64_t exp_lo, uint64_t exp_hi, uint64_t new_lo, uint64_t new_hi) {
+    uint8_t ok = 0;
+    __asm__ volatile(
+        "lock cmpxchg16b (%3)\n\t"
+        "sete %0\n\t"
+        : "=q"(ok), "+a"(exp_lo), "+d"(exp_hi)
+        : "r"(p16), "b"(new_lo), "c"(new_hi)
+        : "memory", "cc"
+    );
+    return (uint64_t)ok ^ (exp_lo << 1) ^ (exp_hi * 7ull) ^ p16[0] ^ p16[1];
+}
+""",
+        "c_driver": r"""
+#include <stdio.h>
+#include <stdint.h>
+extern uint64_t adx_bmi2_crc(uint64_t, uint64_t, uint64_t);
+extern uint64_t rcl_rcr_mix(uint64_t);
+extern uint64_t cx16_test(uint64_t *, uint64_t, uint64_t, uint64_t, uint64_t);
+int main(void) {
+    uint64_t h = adx_bmi2_crc(0x123456789abcdef1ull, 0xfedcba9876543210ull, 0x0f0f33335555aaaau);
+    h ^= rcl_rcr_mix(0x8123456789abcdefull);
+    _Alignas(16) uint64_t pair[2] = { 0x1111ull, 0x2222ull };
+    h ^= cx16_test(pair, 0x1111ull, 0x2222ull, 0x3333ull, 0x4444ull);
+    h ^= cx16_test(pair, 0x1111ull, 0x2222ull, 0x9999ull, 0x8888ull);
+    printf("%016llx\n", (unsigned long long)h);
+    return 0;
+}
+""",
+        "funcs_list": ["adx_bmi2_crc", "rcl_rcr_mix", "cx16_test"],
+        "blood_body": r"""
+    let h = {adx_bmi2_crc}(mut mem, 0x123456789abcdef1u64, 0xfedcba9876543210u64, 0x0f0f33335555aaaau64, 0u64, 0u64, 0u64)
+    h = fear_xor(h, {rcl_rcr_mix}(mut mem, 0x8123456789abcdefu64, 0u64, 0u64, 0u64, 0u64, 0u64))
+    let p: u64 = 0x20000u64
+    mem.store_u64(p, 0x1111u64)
+    mem.store_u64(p + 8u64, 0x2222u64)
+    h = fear_xor(h, {cx16_test}(mut mem, p, 0x1111u64, 0x2222u64, 0x3333u64, 0x4444u64, 0u64))
+    h = fear_xor(h, {cx16_test}(mut mem, p, 0x1111u64, 0x2222u64, 0x9999u64, 0x8888u64, 0u64))
+    print_hex64(h)
+""",
+    },
+    "crypto_aes_pclmul_sha_sse4": {
+        "lang": "c",
+        "cflags": ["-msse4.2", "-mssse3", "-maes", "-mpclmul", "-msha", "-mavx"],
+        "funcs": r"""
+#include <stdint.h>
+#include <immintrin.h>
+#include <wmmintrin.h>
+uint64_t crypto_mix(const uint64_t *in, uint64_t *out) {
+    __m128i a = _mm_loadu_si128((const __m128i *)in);
+    __m128i b = _mm_loadu_si128((const __m128i *)(in + 2));
+    __m128i al = _mm_alignr_epi8(a, b, 5);
+    __m128i cl = _mm_clmulepi64_si128(al, b, 0x10);
+    __m128i e1 = _mm_aesenc_si128(a, b);
+    __m128i e2 = _mm_aesenclast_si128(e1, cl);
+    __m128i ic = _mm_aesimc_si128(e2);
+    __m128i d1 = _mm_aesdec_si128(e2, ic);
+    __m128i d2 = _mm_aesdeclast_si128(d1, b);
+    __m128i kg = _mm_aeskeygenassist_si128(d2, 0x01);
+    __m128i s1 = _mm_sha256msg1_epu32(a, b);
+    __m128i s2 = _mm_sha256msg2_epu32(s1, kg);
+    __m128i sr = _mm_sha256rnds2_epu32(s1, s2, al);
+    __m128i res = _mm_xor_si128(kg, sr);
+    _mm_storeu_si128((__m128i *)out, res);
+    uint64_t pt = (uint64_t)_mm_testz_si128(a, b) | ((uint64_t)_mm_testc_si128(a, b) << 1);
+    return out[0] ^ out[1] ^ pt;
+}
+""",
+        "c_driver": r"""
+#include <stdio.h>
+#include <stdint.h>
+extern uint64_t crypto_mix(const uint64_t *, uint64_t *);
+int main(void) {
+    uint64_t in[4] = { 0x0123456789abcdefull, 0x1122334455667788ull, 0xfedcba9876543210ull, 0xdeadbeefcafebabeull };
+    uint64_t out[2] = { 0, 0 };
+    printf("%016llx\n", (unsigned long long)crypto_mix(in, out));
+    return 0;
+}
+""",
+        "funcs_list": ["crypto_mix"],
+        "blood_body": r"""
+    let inp: u64 = 0x20000u64
+    let outp: u64 = 0x20100u64
+    mem.store_u64(inp, 0x0123456789abcdefu64)
+    mem.store_u64(inp + 8u64, 0x1122334455667788u64)
+    mem.store_u64(inp + 16u64, 0xfedcba9876543210u64)
+    mem.store_u64(inp + 24u64, 0xdeadbeefcafebabeu64)
+    print_hex64({crypto_mix}(mut mem, inp, outp, 0u64, 0u64, 0u64, 0u64))
+""",
+    },
+    "avx_maskmov_sse4a_strings": {
+        "lang": "c",
+        "cflags": ["-mavx2", "-msse4a"],
+        "funcs": r"""
+#include <stdint.h>
+#include <immintrin.h>
+#include <ammintrin.h>
+uint64_t maskmov_and_sse4a(const uint64_t *src, uint64_t *dst, const int64_t *mask) {
+    __m256d m = _mm256_loadu_pd((const double *)mask);
+    __m256d v = _mm256_maskload_pd((const double *)src, _mm256_castpd_si256(m));
+    _mm256_maskstore_pd((double *)dst, _mm256_castpd_si256(m), v);
+    __m128i x = _mm_loadu_si128((const __m128i *)src);
+    __m128i y = _mm_loadu_si128((const __m128i *)(src + 2));
+    __m128i ex = _mm_extracti_si64(x, 12, 4);
+    __m128i ins = _mm_inserti_si64(y, ex, 12, 8);
+    uint64_t lo = (uint64_t)_mm_cvtsi128_si64(ins);
+    return lo ^ dst[0] ^ dst[1] ^ dst[2] ^ dst[3];
+}
+uint64_t x87_and_flags(double x, double y) {
+    double out = 0.0;
+    __asm__ volatile(
+        "fldl %1\n\t"
+        "fldl %2\n\t"
+        "faddp\n\t"
+        "fsqrt\n\t"
+        "fchs\n\t"
+        "fabs\n\t"
+        "fstpl %0\n\t"
+        : "=m"(out)
+        : "m"(x), "m"(y)
+    );
+    uint64_t u = 0;
+    __builtin_memcpy(&u, &out, 8);
+    uint64_t flags = 0;
+    __asm__ volatile(
+        "pushfq\n\t"
+        "popq %0\n\t"
+        : "=r"(flags)
+    );
+    return u ^ (flags & 0u);
+}
+uint64_t str_scan(const uint8_t *s, uint64_t cap) {
+    const uint8_t *p = s;
+    uint64_t c = cap;
+    __asm__ volatile(
+        "cld\n\t"
+        "xor %%eax, %%eax\n\t"
+        "repne scasb\n\t"
+        : "+D"(p), "+c"(c)
+        :
+        : "rax", "cc"
+    );
+    return (uint64_t)(p - s);
+}
+""",
+        "c_driver": r"""
+#include <stdio.h>
+#include <stdint.h>
+extern uint64_t maskmov_and_sse4a(const uint64_t *, uint64_t *, const int64_t *);
+extern uint64_t x87_and_flags(double, double);
+extern uint64_t str_scan(const uint8_t *, uint64_t);
+int main(void) {
+    uint64_t src[4] = { 0x1122334455667788ull, 0xaabbccddeeff0011ull, 0x0f0e0d0c0b0a0908ull, 0x9988776655443322ull };
+    uint64_t dst[4] = { 1, 2, 3, 4 };
+    int64_t mask[4] = { -1, 0, -1, 0 };
+    uint64_t h = maskmov_and_sse4a(src, dst, mask);
+    h ^= x87_and_flags(9.0, 16.0);
+    h ^= str_scan((const uint8_t *)"hello_flex", 32);
+    printf("%016llx\n", (unsigned long long)h);
+    return 0;
+}
+""",
+        "funcs_list": ["maskmov_and_sse4a", "x87_and_flags", "str_scan"],
+        "blood_body": r"""
+    let sp: u64 = 0x20000u64
+    let dp: u64 = 0x20100u64
+    let mp: u64 = 0x20200u64
+    let tp: u64 = 0x20300u64
+    mem.store_u64(sp, 0x1122334455667788u64)
+    mem.store_u64(sp + 8u64, 0xaabbccddeeff0011u64)
+    mem.store_u64(sp + 16u64, 0x0f0e0d0c0b0a0908u64)
+    mem.store_u64(sp + 24u64, 0x9988776655443322u64)
+    mem.store_u64(dp, 1u64); mem.store_u64(dp + 8u64, 2u64); mem.store_u64(dp + 16u64, 3u64); mem.store_u64(dp + 24u64, 4u64)
+    mem.store_u64(mp, 0xffff_ffff_ffff_ffffu64); mem.store_u64(mp + 8u64, 0u64); mem.store_u64(mp + 16u64, 0xffff_ffff_ffff_ffffu64); mem.store_u64(mp + 24u64, 0u64)
+    let h = {maskmov_and_sse4a}(mut mem, sp, dp, mp, 0u64, 0u64, 0u64)
+    mem.xmm0 = std.f64.to_bits(9.0f64)
+    mem.xmm1 = std.f64.to_bits(16.0f64)
+    h = fear_xor(h, {x87_and_flags}(mut mem, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+    mem.init_bytes(tp, b"hello_flex\0")
+    h = fear_xor(h, {str_scan}(mut mem, tp, 32u64, 0u64, 0u64, 0u64, 0u64))
+    print_hex64(h)
+""",
+    },
 }
 
 DRIVER_PREFIX = r"""namespace fear_out
@@ -1009,8 +1226,9 @@ def run_test(flex_bin: Path, name: str, spec: dict, opt: str, workdir: Path, ver
     funcs_src.write_text(spec["funcs"])
     driver_src.write_text(spec["c_driver"])
 
+    extra_flags = spec.get("cflags", [])
     r = subprocess.run(
-        [cc, f"-{opt}", "-fPIC", "-shared", "-fno-stack-protector", "-fno-semantic-interposition",
+        [cc, f"-{opt}", *extra_flags, "-fPIC", "-shared", "-fno-stack-protector", "-fno-semantic-interposition",
          str(funcs_src), "-o", str(unstripped_so)],
         capture_output=True, text=True,
     )

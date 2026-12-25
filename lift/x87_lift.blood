@@ -1,0 +1,374 @@
+namespace lift
+
+// x87 FPU lifter targeting the deterministic 8-slot stack model in `fear_out::Mem`.
+// Uses `ir.INTR_X87_VOID` (160) for stack/memory mutations and `ir.INTR_X87_VAL` (161)
+// for ops returning a scalar value (`fst`/`fist`/`fnstsw`/`fnstcw`/`fcomi`).
+
+// Operation codes passed as `sub` (u8) to `fear_x87_op(mut mem, op, arg0, arg1)`.
+const X87_NOP: u8 = 0u8
+const X87_FNINIT: u8 = 1u8
+const X87_FNCLEX: u8 = 2u8
+const X87_FNSTCW: u8 = 3u8
+const X87_FLDCW: u8 = 4u8
+const X87_FNSTSW: u8 = 5u8
+const X87_FNSTENV: u8 = 6u8
+const X87_FLDENV: u8 = 7u8
+const X87_FDECSTP: u8 = 8u8
+const X87_FINCSTP: u8 = 9u8
+const X87_FFREE: u8 = 10u8
+const X87_FXCH: u8 = 11u8
+
+const X87_FLD_F32: u8 = 16u8
+const X87_FLD_F64: u8 = 17u8
+const X87_FLD_F80: u8 = 18u8
+const X87_FLD_ST: u8 = 19u8
+const X87_FILD: u8 = 20u8     // arg0=val, arg1=bits
+const X87_FLD_CONST: u8 = 21u8 // arg0=const_id (0=0, 1=1, 2=l2t, 3=l2e, 4=pi, 5=lg2, 6=ln2)
+
+const X87_FST_F32: u8 = 24u8  // arg0=pop(0/1) -> returns f32 bits
+const X87_FST_F64: u8 = 25u8  // arg0=pop(0/1) -> returns f64 bits
+const X87_FSTP_F80: u8 = 26u8 // arg0=addr, arg1=pop(0/1)
+const X87_FST_ST: u8 = 27u8   // arg0=st_idx, arg1=pop(0/1)
+const X87_FIST: u8 = 28u8     // arg0=bits, arg1=flags (bit0=pop, bit1=trunc) -> returns int bits
+
+// Binary arithmetic: arg0=rhs_kind (0=st_idx, 1=f32, 2=f64), arg1=idx_or_bits
+// Packed flags in code: 32..43
+const X87_FADD: u8 = 32u8
+const X87_FSUB: u8 = 33u8
+const X87_FSUBR: u8 = 34u8
+const X87_FMUL: u8 = 35u8
+const X87_FDIV: u8 = 36u8
+const X87_FDIVR: u8 = 37u8
+const X87_FADDP: u8 = 38u8
+const X87_FSUBP: u8 = 39u8
+const X87_FSUBRP: u8 = 40u8
+const X87_FMULP: u8 = 41u8
+const X87_FDIVP: u8 = 42u8
+const X87_FDIVRP: u8 = 43u8
+
+const X87_FADD_ST: u8 = 44u8  // arg0=dst_idx, arg1=pop(0/1) (st(dst) += st(0))
+const X87_FSUB_ST: u8 = 45u8
+const X87_FSUBR_ST: u8 = 46u8
+const X87_FMUL_ST: u8 = 47u8
+const X87_FDIV_ST: u8 = 48u8
+const X87_FDIVR_ST: u8 = 49u8
+
+// Unary & transcendental
+const X87_FCHS: u8 = 52u8
+const X87_FABS: u8 = 53u8
+const X87_FSQRT: u8 = 54u8
+const X87_FRNDINT: u8 = 55u8
+const X87_FPREM: u8 = 56u8
+const X87_FPREM1: u8 = 57u8
+const X87_FYL2X: u8 = 58u8
+const X87_FYL2XP1: u8 = 59u8
+const X87_F2XM1: u8 = 60u8
+const X87_FSCALE: u8 = 61u8
+const X87_FPTAN: u8 = 62u8
+const X87_FPATAN: u8 = 63u8
+const X87_FSIN: u8 = 64u8
+const X87_FCOS: u8 = 65u8
+const X87_FSINCOS: u8 = 66u8
+const X87_FXAM: u8 = 67u8
+const X87_FTST: u8 = 68u8
+
+// Compare: arg0=val_f64_bits_or_st_idx, arg1=flags (bit0=is_st, bit1=pop_count_lo, bit2=pop_count_hi)
+const X87_FCOM: u8 = 72u8
+const X87_FCOMI: u8 = 73u8 // returns cmp_code: 0=GT, 1=LT, 2=EQ, 3=UNORD
+const X87_FCMOV: u8 = 74u8 // arg0=st_idx, arg1=cond_flag(0/1)
+
+fn x87_st_idx(op: core.Operand) -> u64 {
+    if op.kind == core.OP_REG && op.reg >= core.XREG_ST && op.reg < core.XREG_ST + 8u8 {
+        (op.reg - core.XREG_ST).to_u64()
+    } else {
+        1u64
+    }
+}
+
+fn x87_void(mut f: ir.Function, mut s: LiftScratch, sub: u8, a0: u32, a1: u32, va: u64) {
+    let args: [u32; 2] = [a0, a1]
+    let _r = f.push_variadic(s.ssa.cur_blk, ir.OP_INTRINSIC, sub, ir.TY_VOID, args, ir.INTR_X87_VOID, va)
+}
+
+fn x87_val(mut f: ir.Function, mut s: LiftScratch, sub: u8, ty: u16, a0: u32, a1: u32, va: u64) -> u32 {
+    let args: [u32; 2] = [a0, a1]
+    f.push_variadic(s.ssa.cur_blk, ir.OP_INTRINSIC, sub, ty, args, ir.INTR_X87_VAL, va)
+}
+
+fn x87_mem_as_f64(mut f: ir.Function, mut s: LiftScratch, op: core.Operand, va: u64) -> u32 {
+    let blk = s.ssa.cur_blk
+    let v = read_op(mut f, mut s, op)
+    if v == core.NONE { return core.NONE }
+    let sz = op.size
+    if sz == 4u8 {
+        emit_pure(mut f, mut s.gvn, blk, ir.OP_FCONVERT, 0u8, 64u16, v, 0u32, 0u32, va)
+    } else if sz == 8u8 {
+        v
+    } else if sz == 2u8 {
+        let se = emit_sext(mut f, mut s.gvn, blk, 64u16, v, va)
+        emit_pure(mut f, mut s.gvn, blk, ir.OP_SITOF, 0u8, 64u16, se, 0u32, 0u32, va)
+    } else {
+        v
+    }
+}
+
+pub fn lift_x87_insn(mut f: ir.Function, mut s: LiftScratch, ins: core.Insn) -> bool {
+    let blk = s.ssa.cur_blk
+    let va = ins.va
+    let op = ins.op
+    let z = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, 0u64, va)
+    let one = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, 1u64, va)
+
+    match op {
+        x86.OP_FNINIT => { x87_void(mut f, mut s, X87_FNINIT, z, z, va); true },
+        x86.OP_FNCLEX => { x87_void(mut f, mut s, X87_FNCLEX, z, z, va); true },
+        x86.OP_WAIT | x86.OP_FNOP => true,
+        x86.OP_FDECSTP => { x87_void(mut f, mut s, X87_FDECSTP, z, z, va); true },
+        x86.OP_FINCSTP => { x87_void(mut f, mut s, X87_FINCSTP, z, z, va); true },
+        x86.OP_FFREE => {
+            let idx = if ins.op_count >= 1u8 { x87_st_idx(ins.ops[0]) } else { 0u64 }
+            let iv = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, idx, va)
+            x87_void(mut f, mut s, X87_FFREE, iv, z, va)
+            true
+        },
+        x86.OP_FNSTCW => {
+            if ins.op_count < 1u8 { return false }
+            let v = x87_val(mut f, mut s, X87_FNSTCW, ir.TY_I16, z, z, va)
+            write_op(mut f, mut s, ins.ops[0], v)
+        },
+        x86.OP_FLDCW => {
+            if ins.op_count < 1u8 { return false }
+            let v = read_op(mut f, mut s, ins.ops[0])
+            if v == core.NONE { return false }
+            x87_void(mut f, mut s, X87_FLDCW, v, z, va)
+            true
+        },
+        x86.OP_FNSTSW => {
+            if ins.op_count < 1u8 { return false }
+            let v = x87_val(mut f, mut s, X87_FNSTSW, ir.TY_I16, z, z, va)
+            write_op(mut f, mut s, ins.ops[0], v)
+        },
+        x86.OP_FNSTENV | x86.OP_FLDENV | x86.OP_FNSAVE => {
+            if ins.op_count < 1u8 || ins.ops[0].kind != core.OP_MEM { return false }
+            let ea = calc_ea(mut f, mut s, ins.ops[0], false)
+            let code = if op == x86.OP_FLDENV { X87_FLDENV } else { X87_FNSTENV }
+            x87_void(mut f, mut s, code, ea, z, va)
+            true
+        },
+        x86.OP_FXCH => {
+            let idx = if ins.op_count >= 1u8 {
+                let i0 = x87_st_idx(ins.ops[0])
+                if i0 == 0u64 && ins.op_count >= 2u8 { x87_st_idx(ins.ops[1]) } else { i0 }
+            } else { 1u64 }
+            let iv = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, idx, va)
+            x87_void(mut f, mut s, X87_FXCH, iv, z, va)
+            true
+        },
+        x86.OP_FLDZ | x86.OP_FLD1 | x86.OP_FLDL2T | x86.OP_FLDL2E | x86.OP_FLDPI | x86.OP_FLDLG2 | x86.OP_FLDLN2 => {
+            let cid: u64 = if op == x86.OP_FLDZ { 0u64 }
+                else if op == x86.OP_FLD1 { 1u64 }
+                else if op == x86.OP_FLDL2T { 2u64 }
+                else if op == x86.OP_FLDL2E { 3u64 }
+                else if op == x86.OP_FLDPI { 4u64 }
+                else if op == x86.OP_FLDLG2 { 5u64 }
+                else { 6u64 }
+            let cv = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, cid, va)
+            x87_void(mut f, mut s, X87_FLD_CONST, cv, z, va)
+            true
+        },
+        x86.OP_FLD => {
+            if ins.op_count < 1u8 { return false }
+            let src = ins.ops[0]
+            if src.kind == core.OP_REG {
+                let iv = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, x87_st_idx(src), va)
+                x87_void(mut f, mut s, X87_FLD_ST, iv, z, va)
+                return true
+            }
+            if src.kind == core.OP_MEM && src.size == 10u8 {
+                let ea = calc_ea(mut f, mut s, src, false)
+                x87_void(mut f, mut s, X87_FLD_F80, ea, z, va)
+                return true
+            }
+            let v = read_op(mut f, mut s, src)
+            if v == core.NONE { return false }
+            let code = if src.size == 4u8 { X87_FLD_F32 } else { X87_FLD_F64 }
+            x87_void(mut f, mut s, code, v, z, va)
+            true
+        },
+        x86.OP_FILD => {
+            if ins.op_count < 1u8 { return false }
+            let v = read_op(mut f, mut s, ins.ops[0])
+            if v == core.NONE { return false }
+            let b = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, op_bits(ins.ops[0]).to_u64(), va)
+            x87_void(mut f, mut s, X87_FILD, v, b, va)
+            true
+        },
+        x86.OP_FST | x86.OP_FSTP => {
+            if ins.op_count < 1u8 { return false }
+            let is_pop = if op == x86.OP_FSTP { one } else { z }
+            let dst = ins.ops[0]
+            if dst.kind == core.OP_REG {
+                let iv = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, x87_st_idx(dst), va)
+                x87_void(mut f, mut s, X87_FST_ST, iv, is_pop, va)
+                return true
+            }
+            if dst.kind == core.OP_MEM && dst.size == 10u8 {
+                let ea = calc_ea(mut f, mut s, dst, false)
+                x87_void(mut f, mut s, X87_FSTP_F80, ea, is_pop, va)
+                return true
+            }
+            let is_32 = dst.size == 4u8
+            let code = if is_32 { X87_FST_F32 } else { X87_FST_F64 }
+            let ty = if is_32 { ir.TY_I32 } else { ir.TY_I64 }
+            let rv = x87_val(mut f, mut s, code, ty, is_pop, z, va)
+            write_op(mut f, mut s, dst, rv)
+        },
+        x86.OP_FIST | x86.OP_FISTP | x86.OP_FISTTP => {
+            if ins.op_count < 1u8 { return false }
+            let bits = op_bits(ins.ops[0])
+            let ty = if bits == 0u16 { 32u16 } else { bits }
+            let flags: u64 = (if op == x86.OP_FIST { 0u64 } else { 1u64 }) | (if op == x86.OP_FISTTP { 2u64 } else { 0u64 })
+            let bv = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, ty.to_u64(), va)
+            let fv = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, flags, va)
+            let rv = x87_val(mut f, mut s, X87_FIST, ty, bv, fv, va)
+            write_op(mut f, mut s, ins.ops[0], rv)
+        },
+        x86.OP_FCHS | x86.OP_FABS | x86.OP_FSQRT | x86.OP_FRNDINT
+        | x86.OP_FPREM | x86.OP_FPREM1 | x86.OP_FYL2X | x86.OP_FYL2XP1
+        | x86.OP_F2XM1 | x86.OP_FSCALE | x86.OP_FPTAN | x86.OP_FPATAN
+        | x86.OP_FSIN | x86.OP_FCOS | x86.OP_FSINCOS | x86.OP_FXAM | x86.OP_FTST => {
+            let code = match op {
+                x86.OP_FCHS => X87_FCHS,
+                x86.OP_FABS => X87_FABS,
+                x86.OP_FSQRT => X87_FSQRT,
+                x86.OP_FRNDINT => X87_FRNDINT,
+                x86.OP_FPREM => X87_FPREM,
+                x86.OP_FPREM1 => X87_FPREM1,
+                x86.OP_FYL2X => X87_FYL2X,
+                x86.OP_FYL2XP1 => X87_FYL2XP1,
+                x86.OP_F2XM1 => X87_F2XM1,
+                x86.OP_FSCALE => X87_FSCALE,
+                x86.OP_FPTAN => X87_FPTAN,
+                x86.OP_FPATAN => X87_FPATAN,
+                x86.OP_FSIN => X87_FSIN,
+                x86.OP_FCOS => X87_FCOS,
+                x86.OP_FSINCOS => X87_FSINCOS,
+                x86.OP_FXAM => X87_FXAM,
+                _ => X87_FTST,
+            }
+            x87_void(mut f, mut s, code, z, z, va)
+            true
+        },
+        x86.OP_FADD | x86.OP_FSUB | x86.OP_FSUBR | x86.OP_FMUL | x86.OP_FDIV | x86.OP_FDIVR
+        | x86.OP_FADDP | x86.OP_FSUBP | x86.OP_FSUBRP | x86.OP_FMULP | x86.OP_FDIVP | x86.OP_FDIVRP => {
+            let is_pop = op == x86.OP_FADDP || op == x86.OP_FSUBP || op == x86.OP_FSUBRP
+                || op == x86.OP_FMULP || op == x86.OP_FDIVP || op == x86.OP_FDIVRP
+            let base_st = match op {
+                x86.OP_FADD | x86.OP_FADDP => X87_FADD_ST,
+                x86.OP_FSUB | x86.OP_FSUBP => X87_FSUB_ST,
+                x86.OP_FSUBR | x86.OP_FSUBRP => X87_FSUBR_ST,
+                x86.OP_FMUL | x86.OP_FMULP => X87_FMUL_ST,
+                x86.OP_FDIV | x86.OP_FDIVP => X87_FDIV_ST,
+                _ => X87_FDIVR_ST,
+            }
+            let base_mem = match op {
+                x86.OP_FADD | x86.OP_FADDP => X87_FADD,
+                x86.OP_FSUB | x86.OP_FSUBP => X87_FSUB,
+                x86.OP_FSUBR | x86.OP_FSUBRP => X87_FSUBR,
+                x86.OP_FMUL | x86.OP_FMULP => X87_FMUL,
+                x86.OP_FDIV | x86.OP_FDIVP => X87_FDIV,
+                _ => X87_FDIVR,
+            }
+            if ins.op_count == 0u8 {
+                x87_void(mut f, mut s, base_st, one, if is_pop { one } else { z }, va)
+                return true
+            }
+            if ins.op_count == 1u8 {
+                if ins.ops[0].kind == core.OP_MEM {
+                    let rhs = x87_mem_as_f64(mut f, mut s, ins.ops[0], va)
+                    if rhs == core.NONE { return false }
+                    let code_p = base_mem + (if is_pop { 6u8 } else { 0u8 })
+                    x87_void(mut f, mut s, code_p, rhs, z, va)
+                } else {
+                    let iv = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, x87_st_idx(ins.ops[0]), va)
+                    x87_void(mut f, mut s, base_st, iv, if is_pop { one } else { z }, va)
+                }
+                return true
+            }
+            // 2-operand reg, reg form: `fadd st(0), st(i)` or `fadd st(i), st(0)`
+            let d = x87_st_idx(ins.ops[0])
+            let sr = x87_st_idx(ins.ops[1])
+            if d == 0u64 {
+                let code_p = base_mem + (if is_pop { 6u8 } else { 0u8 })
+                let sv = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, sr, va)
+                x87_void(mut f, mut s, code_p, sv, one, va)
+            } else {
+                let dv = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, d, va)
+                x87_void(mut f, mut s, base_st, dv, if is_pop { one } else { z }, va)
+            }
+            true
+        },
+        x86.OP_FCOM | x86.OP_FCOMP | x86.OP_FCOMPP | x86.OP_FUCOM | x86.OP_FUCOMP | x86.OP_FUCOMPP => {
+            let pops: u64 = if op == x86.OP_FCOMPP || op == x86.OP_FUCOMPP { 2u64 }
+                else if op == x86.OP_FCOMP || op == x86.OP_FUCOMP { 1u64 }
+                else { 0u64 }
+            if ins.op_count == 0u8 {
+                let fl = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, 1u64 | (pops << 1u64), va)
+                x87_void(mut f, mut s, X87_FCOM, one, fl, va)
+            } else if ins.ops[0].kind == core.OP_MEM {
+                let rhs = x87_mem_as_f64(mut f, mut s, ins.ops[0], va)
+                if rhs == core.NONE { return false }
+                let fl = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, pops << 1u64, va)
+                x87_void(mut f, mut s, X87_FCOM, rhs, fl, va)
+            } else {
+                let idx = if ins.op_count >= 2u8 && x87_st_idx(ins.ops[0]) == 0u64 { x87_st_idx(ins.ops[1]) } else { x87_st_idx(ins.ops[0]) }
+                let iv = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, idx, va)
+                let fl = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, 1u64 | (pops << 1u64), va)
+                x87_void(mut f, mut s, X87_FCOM, iv, fl, va)
+            }
+            true
+        },
+        x86.OP_FCOMI | x86.OP_FCOMIP | x86.OP_FUCOMI | x86.OP_FUCOMIP => {
+            let pop = if op == x86.OP_FCOMIP || op == x86.OP_FUCOMIP { one } else { z }
+            let idx = if ins.op_count >= 2u8 { x87_st_idx(ins.ops[1]) } else if ins.op_count == 1u8 { x87_st_idx(ins.ops[0]) } else { 1u64 }
+            let iv = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, idx, va)
+            let cc = x87_val(mut f, mut s, X87_FCOMI, ir.TY_I64, iv, pop, va)
+            let two = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, 2u64, va)
+            let three = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, 3u64, va)
+            let cf_b = emit_binary(mut f, mut s.gvn, blk, ir.OP_AND, ir.TY_I64, cc, one, va)
+            let zf_b = emit_binary(mut f, mut s.gvn, blk, ir.OP_AND, ir.TY_I64, cc, two, va)
+            let cf = emit_icmp(mut f, mut s.gvn, blk, ir.ICC_NE, cf_b, z, va)
+            let zf = emit_icmp(mut f, mut s.gvn, blk, ir.ICC_NE, zf_b, z, va)
+            let pf = emit_icmp(mut f, mut s.gvn, blk, ir.ICC_EQ, cc, three, va)
+            s.ssa.set_reg(core.RREG_CF, cf)
+            s.ssa.set_reg(core.RREG_ZF, zf)
+            s.ssa.set_reg(core.RREG_PF, pf)
+            set_flag_const(mut f, mut s, core.FL_OF, core.RREG_OF, false)
+            set_flag_const(mut f, mut s, core.FL_SF, core.RREG_SF, false)
+            set_flag_const(mut f, mut s, core.FL_AF, core.RREG_AF, false)
+            true
+        },
+        x86.OP_FCMOVB | x86.OP_FCMOVE | x86.OP_FCMOVBE | x86.OP_FCMOVU
+        | x86.OP_FCMOVNB | x86.OP_FCMOVNE | x86.OP_FCMOVNBE | x86.OP_FCMOVNU => {
+            let cond = match op {
+                x86.OP_FCMOVB => s.ssa.get_reg(mut f, core.RREG_CF),
+                x86.OP_FCMOVE => s.ssa.get_reg(mut f, core.RREG_ZF),
+                x86.OP_FCMOVU => s.ssa.get_reg(mut f, core.RREG_PF),
+                x86.OP_FCMOVBE => emit_binary(mut f, mut s.gvn, blk, ir.OP_OR, ir.TY_I1, s.ssa.get_reg(mut f, core.RREG_CF), s.ssa.get_reg(mut f, core.RREG_ZF), va),
+                x86.OP_FCMOVNB => emit_unary(mut f, mut s.gvn, blk, ir.OP_NOT, ir.TY_I1, s.ssa.get_reg(mut f, core.RREG_CF), va),
+                x86.OP_FCMOVNE => emit_unary(mut f, mut s.gvn, blk, ir.OP_NOT, ir.TY_I1, s.ssa.get_reg(mut f, core.RREG_ZF), va),
+                x86.OP_FCMOVNU => emit_unary(mut f, mut s.gvn, blk, ir.OP_NOT, ir.TY_I1, s.ssa.get_reg(mut f, core.RREG_PF), va),
+                _ => {
+                    let cz = emit_binary(mut f, mut s.gvn, blk, ir.OP_OR, ir.TY_I1, s.ssa.get_reg(mut f, core.RREG_CF), s.ssa.get_reg(mut f, core.RREG_ZF), va)
+                    emit_unary(mut f, mut s.gvn, blk, ir.OP_NOT, ir.TY_I1, cz, va)
+                },
+            }
+            let idx = if ins.op_count >= 2u8 { x87_st_idx(ins.ops[1]) } else { 1u64 }
+            let iv = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, idx, va)
+            let cz = emit_zext(mut f, mut s.gvn, blk, ir.TY_I64, cond, va)
+            x87_void(mut f, mut s, X87_FCMOV, iv, cz, va)
+            true
+        },
+        _ => false,
+    }
+}

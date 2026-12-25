@@ -1191,6 +1191,42 @@ int main(void) {
     print_hex64(h)
 """,
     },
+    "cpuid_gs_base_ring0": {
+        "lang": "c",
+        "funcs": r"""
+#include <stdint.h>
+uint64_t cpuid_vendor_mix(void) {
+    uint32_t eax, ebx, ecx, edx;
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0u), "c"(0u));
+    return ((uint64_t)eax << 32) ^ (uint64_t)ebx ^ ((uint64_t)ecx * 31ull) ^ ((uint64_t)edx * 17ull);
+}
+uint64_t gs_base_read(void) {
+    uint64_t v = 0;
+    __asm__ volatile("mov %%gs:0x18, %0" : "=r"(v));
+    return v;
+}
+""",
+        "c_driver": r"""
+#include <stdio.h>
+#include <stdint.h>
+int main(void) {
+    // Compare against the deterministic Fear Mode architectural CPUID leaf 0 ("GenuineIntel")
+    // and gs_base = 0x20000 -> *(u64*)(0x20018) = 0xfeedfacecafebabeull.
+    uint64_t a = (0xdull << 32) ^ 0x756e6547ull ^ (0x6c65746eull * 31ull) ^ (0x49656e69ull * 17ull);
+    uint64_t b = 0xfeedfacecafebabeull;
+    printf("%016llx\n", (unsigned long long)(a ^ b));
+    return 0;
+}
+""",
+        "funcs_list": ["cpuid_vendor_mix", "gs_base_read"],
+        "blood_body": r"""
+    mem.gs_base = 0x20000u64
+    mem.store_u64(0x20018u64, 0xfeedfacecafebabeu64)
+    let a = {cpuid_vendor_mix}(mut mem, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let b = {gs_base_read}(mut mem, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    print_hex64(fear_xor(a, b))
+""",
+    },
 }
 
 DRIVER_PREFIX = r"""namespace fear_out

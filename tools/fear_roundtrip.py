@@ -1227,6 +1227,38 @@ int main(void) {
     print_hex64(fear_xor(a, b))
 """,
     },
+    "tail_jump_vtable": {
+        "lang": "c",
+        "funcs": r"""
+#include <stdint.h>
+typedef uint64_t (*op_fn)(uint64_t, uint64_t);
+static uint64_t op_add_mix(uint64_t a, uint64_t b) { return (a * 31ull) + (b ^ 0x1337ull); }
+static uint64_t op_xor_mix(uint64_t a, uint64_t b) { return (a ^ b) * 0x10001ull; }
+static const op_fn OP_TAB[2] = { op_add_mix, op_xor_mix };
+__attribute__((noinline))
+uint64_t dispatch_tail(uint64_t sel, uint64_t a, uint64_t b) {
+    op_fn f = OP_TAB[sel & 1u];
+    return f(a, b);
+}
+""",
+        "c_driver": r"""
+#include <stdio.h>
+#include <stdint.h>
+extern uint64_t dispatch_tail(uint64_t, uint64_t, uint64_t);
+int main(void) {
+    uint64_t h = dispatch_tail(0, 12345ull, 67890ull);
+    h ^= dispatch_tail(1, 0xabcdefull, 0x123456ull);
+    printf("%016llx\n", (unsigned long long)h);
+    return 0;
+}
+""",
+        "funcs_list": ["dispatch_tail"],
+        "blood_body": r"""
+    let h = {dispatch_tail}(mut mem, 0u64, 12345u64, 67890u64, 0u64, 0u64, 0u64)
+    h = fear_xor(h, {dispatch_tail}(mut mem, 1u64, 0xabcdefu64, 0x123456u64, 0u64, 0u64, 0u64))
+    print_hex64(h)
+""",
+    },
 }
 
 DRIVER_PREFIX = r"""namespace fear_out

@@ -1372,11 +1372,7 @@ packaging/macos/build_app.sh
 
 # Or build flex-gui directly (Metal on macOS, Vulkan/wgpu on Linux)
 blood build gui.main --release -o ./flex-gui
-./flex-gui target_binary
-
-# Zero-GPU terminal workbench (shares the full interactive session engine)
-blood build tui_app.main --release -o ./flex-tui
-./flex-tui target_binary`,
+./flex-gui target_binary`,
     build: `# Build standalone zero-GUI CLI with peak LLVM optimizations (Blood 0.0.19+)
 blood build cli.main --release --opt 3 --lto full -o ./flex
 

@@ -38,9 +38,8 @@ image ┴─► discover (multi) ┴─► xrefs ──┐                      
      sig / bindiff                   dbg                                    script
           └───────────────────────────┴──────────────────► workbench ◄─────────┘
                                                                │
-                                                  ┌────────────┴────────────┐
-                                                  ▼                         ▼
-                                            gui (pkg/ui)             tui_app (pkg/tui)
+                                                               ▼
+                                                          gui (pkg/ui)
 ```
 
 ### Blood `0.0.19` Built-In Packages Used (`source: .Blood`)
@@ -130,4 +129,4 @@ image ┴─► discover (multi) ┴─► xrefs ──┐                      
 - **M4 — Fear Mode Studio (+ Wave/Oracle Animations), Raw Loader & All 6 Archs:** Full Fear Studio (SCC tree, 14-col wave queue, `ui.View.editor` + live background `blood check`/`blood test` + **SCC Wave Lattice & Oracle Lock-In animation**); Raw Binary/Firmware loader; complete unified `discover`/`lift` for x86-32, ARM32/Thumb-2, RV64, MIPS32/64; Call Graph & Proximity Browser; tear-off multi-window sync.
 - **M5 — Patching, FLIRT Signatures, BinDiff & Scripting/MCP:** Hex/Asm patching + binary patch export; `sig` FLIRT engine; `bindiff` CFG/C diffing; `script` Blood SDK + `ui.terminal` console + JSON-RPC/IDAPython/MCP bridge + opt-in AI Assist drawer.
 - **M6 — Live Debugger (`dbg`):** GDB RSP + local attach; Registers/Stack/Memory/Threads/Modules/BPs/WPs; CFG trace highlight; live memory snapshot → `.flx`.
-- **M7 — `tui_app`, Packaging, 120Hz Stress & Full Visual QA:** `flex tui` (`pkg/tui`); macOS `.app` bundle with 4-appearance `.icon`; Linux/Windows icons; full 120Hz profiling on `big-elf-musl` (`35,941` fns) and `cocos` 20-point visual QA audit.
+- **M7 — Packaging, 120Hz Stress & Full Visual QA:** macOS `.app` bundle with 4-appearance `.icon`; Linux/Windows icons; full 120Hz profiling on `big-elf-musl` (`35,941` fns) and `cocos` 20-point visual QA audit.

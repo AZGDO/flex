@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Full drop-in replacement for IDA Pro with a native desktop GUI, written in pure Blood.</strong><br>
-  Native Metal/Vulkan IDE (<code>flex-gui</code>) · Zero-GPU TUI (<code>flex-tui</code>) · Standalone CLI (<code>flex</code>) · ACID <code>.flx</code> DB · Fear Mode workspaces
+  Native Metal/Vulkan IDE (<code>flex-gui</code>) · Standalone CLI (<code>flex</code>) · ACID <code>.flx</code> DB · Fear Mode workspaces
 </p>
 
 <p align="center">
@@ -27,7 +27,7 @@
 
 ---
 
-`flex` is a self-contained **full drop-in replacement for IDA Pro** written in **Blood (`0.0.19`)** — combining a native 120Hz desktop IDE (`flex-gui`), a zero-GPU terminal workbench (`flex-tui`), and a standalone zero-dependency CLI decompiler (`flex`). Every binary loader, decoder, SSA lifter, region structurer, ACID database, smart patcher, debugger, and GUI renderer lives inside a **25-package acyclic Blood workspace** (`231` `.blood` files, `116,575` lines) with zero Electron or JVM overhead.
+`flex` is a self-contained **full drop-in replacement for IDA Pro** written in **Blood (`0.0.19`)** — combining a native 120Hz desktop IDE (`flex-gui`) and a standalone zero-dependency CLI decompiler (`flex`). Every binary loader, decoder, SSA lifter, region structurer, ACID database, smart patcher, debugger, and GUI renderer lives inside a **24-package acyclic Blood workspace** (`227` `.blood` files, `115,487` lines) with zero Electron or JVM overhead.
 
 <p align="center">
   <img src="docs/assets/gui-workbench-dark.jpg" alt="flex-gui native desktop workbench showing synchronized disassembly, Pseudo-C decompilation, xrefs inspector, and problems dock" width="960">
@@ -55,7 +55,6 @@
 | **ACID `.flx` Database** | Single-file pure-Blood SQLite 3 (`bsqlite`, WAL mode) persisting renames, comments, structs, enums, operand formats, bookmarks, patches, snapshots, and transactional undo/redo history. |
 | **Inspector Suite** | Functions, Strings, Imports, Segments, Xrefs, Local Types, Structures, Enumerations, Stack Frame, Call Graph, Search Results, and Problems dock. |
 | **Signatures, Diff & Debug** | FLIRT library signatures, structural BinDiff, GDB RSP remote & local attach debugger (registers, threads, breakpoints), Script / IDC REPL console, TOML config, and JSON-RPC / MCP server. |
-| **Terminal Companion** | Zero-GPU `flex-tui` sharing the exact same interactive `session` engine for SSH and headless workflows. |
 
 <p align="center">
   <img src="docs/assets/gui-cfg-dark.jpg" alt="flex-gui interactive Sugiyama CFG graph with floating zoom HUD and minimap" width="48%">
@@ -78,12 +77,9 @@ Requires **Blood `0.0.19+`** (macOS 14+ for `.app` packaging).
 # 1. Build & bundle the native desktop GUI on macOS (outputs dist/flex.app)
 packaging/macos/build_app.sh
 
-# Or build flex-gui / flex-tui directly (Metal on macOS, Vulkan/wgpu on Linux)
+# Or build flex-gui directly (Metal on macOS, Vulkan/wgpu on Linux)
 blood build gui.main --release -o ./flex-gui
 ./flex-gui target_binary
-
-blood build tui_app.main --release -o ./flex-tui
-./flex-tui target_binary
 
 # 2. Build the standalone zero-GUI CLI (~2.0–3.5 MiB, all 6 architectures + Fear Mode)
 blood build cli.main --release --opt 3 --lto full -o ./flex
@@ -229,7 +225,7 @@ All parsers and lifters are implemented in pure Blood with zero external tooling
 
 ## Architecture
 
-`flex` is organized as a **25-package acyclic Blood workspace** (`231` `.blood` files, `116,575` lines) split cleanly into a **15-package zero-GUI decompiler core** (see [`ARCHITECTURE.md`](ARCHITECTURE.md)) and a **10-package interactive IDE & GUI stack** (see [`docs/GUI_ARCHITECTURE_PLAN.md`](docs/GUI_ARCHITECTURE_PLAN.md)):
+`flex` is organized as a **24-package acyclic Blood workspace** (`227` `.blood` files, `115,487` lines) split cleanly into a **15-package zero-GUI decompiler core** (see [`ARCHITECTURE.md`](ARCHITECTURE.md)) and a **9-package interactive IDE & GUI stack** (see [`docs/GUI_ARCHITECTURE_PLAN.md`](docs/GUI_ARCHITECTURE_PLAN.md)):
 
 ```text
 core ─────────┬──► ir ─────────┬──► lift ──► opt ──┐
@@ -248,12 +244,12 @@ image ────────┴───────────────�
                   sig (FLIRT/BinDiff) · dbg · script (REPL/MCP)
                                                 │
                                            workbench
-                                         ┌──────┴──────┐
-                                   gui (flex-gui)  tui_app (flex-tui)
+                                               │
+                                         gui (flex-gui)
 ```
 
 <details>
-<summary>Interactive IDE stack breakdown (10 packages · 86 files · 42,224 lines)</summary>
+<summary>Interactive IDE stack breakdown (9 packages · 82 files · 41,136 lines)</summary>
 
 | Package | Files / Lines | Responsibility |
 | :--- | ---: | :--- |
@@ -266,7 +262,6 @@ image ────────┴───────────────�
 | [`script`](script/) | 8 · 1,831 | REPL SDK, TOML config, JSON-RPC, and MCP automation bridge |
 | [`workbench`](workbench/) | 11 · 6,510 | Dock layout, Sugiyama CFG router, nav history, and IDA Pro keymap |
 | [`gui`](gui/) | 25 · 17,701 | Native `flex-gui` (`blood-ui`, Metal/Vulkan), menus, patch modal, and macOS bridge |
-| [`tui_app`](tui_app/) | 4 · 1,088 | Zero-GPU `flex-tui` terminal workbench sharing the full `session` engine |
 
 </details>
 

@@ -1579,24 +1579,41 @@ python3 tools/roundtrip.py --flex ./flex`,
     cmdkList.querySelector(".cmdk-row.is-active")?.scrollIntoView({ block: "nearest" });
   }
 
+  let cmdkCloseTimer = 0;
+
   function openCmdk() {
     if (!cmdkScrim || !cmdkInput) return;
+    if (cmdkCloseTimer) {
+      clearTimeout(cmdkCloseTimer);
+      cmdkCloseTimer = 0;
+    }
     prevFocus = document.activeElement;
     cmdkOpen = true;
     cmdkActive = 0;
     pointerParked = true;
     cmdkInput.value = "";
+    cmdkScrim.dataset.open = "false";
     cmdkScrim.hidden = false;
     renderCmdkList();
+    // Force initial closed pose before flipping to open so entrance transition always plays.
+    void cmdkScrim.offsetWidth;
+    cmdkScrim.dataset.open = "true";
     cmdkInput.focus();
   }
 
   function closeCmdk() {
     if (!cmdkScrim) return;
     cmdkOpen = false;
-    cmdkScrim.hidden = true;
-    if (prevFocus && typeof prevFocus.focus === "function") prevFocus.focus();
+    cmdkScrim.dataset.open = "false";
+    if (cmdkCloseTimer) clearTimeout(cmdkCloseTimer);
+    const delay = matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 120;
+    const focusTarget = prevFocus;
     prevFocus = null;
+    cmdkCloseTimer = setTimeout(() => {
+      cmdkCloseTimer = 0;
+      if (!cmdkOpen) cmdkScrim.hidden = true;
+    }, delay);
+    if (focusTarget && typeof focusTarget.focus === "function") focusTarget.focus();
   }
 
   cmdkTrigger?.addEventListener("click", openCmdk);

@@ -736,7 +736,58 @@ fn read_le_u64_slice(bytes: [u8], off: u64) -> u64 {
 // pointer slots (`R_X86_64_RELATIVE`, `RELR`, defined `R_X86_64_64`) for live execution.
 // Large binaries are capped at 1 MiB of emitted non-zero data / 32,768 relocs so huge
 // workspaces (e.g. Chromium) remain compact and fast to `blood check`.
-pub fn emit_fear_rodata_init(img: image.Image, names: emit.NameTable, mut out: std.bytes.Bytes) {
+fn is_pad_byte(b: u8) -> bool {
+    b == 0u8 || b == 0xccu8 || b == 0x90u8
+}
+
+fn is_all_pad_u64(bytes: [u8], off: u64) -> bool {
+    for i in 0u64..8u64 {
+        if !is_pad_byte(bytes[off + i]) { return false }
+    }
+    true
+}
+
+fn mark_code_span(mut bits: Vec<u8>, start_rva: u64, end_rva: u64, max_rva: u64) {
+    let s = start_rva
+    let e = if end_rva < max_rva { end_rva } else { max_rva }
+    if s >= e { return }
+    let i = s
+    while i < e && (i & 7u64) != 0u64 {
+        let bi = i >> 3u64
+        bits[bi] = bits[bi] | (1u8 << (i & 7u64).to_u8())
+        i = i + 1u64
+    }
+    while i + 8u64 <= e {
+        bits[i >> 3u64] = 0xffu8
+        i = i + 8u64
+    }
+    while i < e {
+        let bi = i >> 3u64
+        bits[bi] = bits[bi] | (1u8 << (i & 7u64).to_u8())
+        i = i + 1u64
+    }
+}
+
+fn span_has_uncovered_byte(bits: [u8], rva: u64, len: u64, max_rva: u64) -> bool {
+    let e = if rva + len < max_rva { rva + len } else { max_rva }
+    if rva >= e { return true }
+    if len == 8u64 && (rva & 7u64) == 0u64 && rva + 8u64 <= max_rva {
+        return bits[rva >> 3u64] != 0xffu8
+    }
+    for i in rva..e {
+        if (bits[i >> 3u64] & (1u8 << (i & 7u64).to_u8())) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn emit_fear_rodata_init(
+    img: image.Image,
+    prog: discover.Program,
+    names: emit.NameTable,
+    mut out: std.bytes.Bytes,
+) {
     out.push_str("namespace ")
     out.push_str(FEAR_PKG_NAME)
     out.push_str("\n\n// Extracted .rodata string index (see fear_strings.tsv for cross-references)\n")
@@ -867,6 +918,121 @@ pub fn emit_fear_rodata_init(img: image.Image, names: emit.NameTable, mut out: s
                 }
             },
             _ => {},
+        }
+    }
+
+    // Also emit non-code embedded data/strings/constants/jump-tables residing inside
+    // executable sections (e.g. Win11 `ntoskrnl.exe` `PAGELK` `"GenuineIntel"` / `PAGE` / `INIT`),
+    // skipping pure function-body bytes and pure 0x00/0xcc/0x90 padding runs.
+    let base_va = img.image_base()
+    let max_code_rva: u64 = 0u64
+    for sec in secs {
+        if (sec.kind is .Code) && sec.file_size > 0u64 && sec.va >= base_va {
+            let er = (sec.va - base_va) + sec.file_size
+            if er > max_code_rva { max_code_rva = er }
+        }
+    }
+    if max_code_rva > 0u64 && max_code_rva <= 268435456u64 && emitted_bytes < max_bytes {
+        let code_bits = std.Vec.zeroed_u8((max_code_rva >> 3u64) + 1u64)
+        for blk in prog.blocks {
+            mark_code_span(mut code_bits, blk.start.to_u64(), blk.end().to_u64(), max_code_rva)
+        }
+        let code_bits_v = code_bits.view_of()
+        for sec in secs {
+            if !(sec.kind is .Code) || sec.file_size == 0u64 || sec.va < base_va {
+                continue
+            }
+            if section_skip_for_init(sec.name) {
+                continue
+            }
+            if emitted_bytes >= max_bytes {
+                truncated = true
+                break
+            }
+            let sec_rva = sec.va - base_va
+            let sec_hdr_written = false
+            match img.bytes_at(sec.va, sec.file_size) {
+                .Mapped(bytes) => {
+                    let n = bytes.len()
+                    let off: u64 = 0u64
+                    while off + 8u64 <= n {
+                        let w = read_le_u64_slice(bytes, off)
+                        if w != 0u64
+                            && span_has_uncovered_byte(code_bits_v, sec_rva + off, 8u64, max_code_rva)
+                            && !is_all_pad_u64(bytes, off)
+                        {
+                            if emitted_bytes + 8u64 > max_bytes {
+                                truncated = true
+                                break
+                            }
+                            if chunk_stmts >= chunk_limit {
+                                chunk_buf.push_str("}\n\n")
+                                chunk_id = chunk_id + 1u64
+                                chunk_stmts = 0u64
+                            }
+                            if chunk_stmts == 0u64 {
+                                chunk_buf.push_str("fn fear_init_c")
+                                chunk_buf.push_u64(chunk_id)
+                                chunk_buf.push_str("(mut mem: Mem) {\n")
+                            }
+                            if !sec_hdr_written {
+                                chunk_buf.push_str("    // ")
+                                chunk_buf.push_str(sec.name)
+                                chunk_buf.push_str(" (embedded non-code data) @ ")
+                                core.push_hex_0x(mut chunk_buf, sec.va)
+                                chunk_buf.push_str("\n")
+                                sec_hdr_written = true
+                            }
+                            chunk_buf.push_str("    mem.store_u64(")
+                            core.push_hex_0x(mut chunk_buf, sec.va + off)
+                            chunk_buf.push_str("u64, ")
+                            core.push_hex_0x(mut chunk_buf, w)
+                            chunk_buf.push_str("u64)\n")
+                            emitted_bytes = emitted_bytes + 8u64
+                            emitted_stmts = emitted_stmts + 1u64
+                            chunk_stmts = chunk_stmts + 1u64
+                        }
+                        off = off + 8u64
+                    }
+                    while off < n {
+                        let b = bytes[off]
+                        if !is_pad_byte(b) && span_has_uncovered_byte(code_bits_v, sec_rva + off, 1u64, max_code_rva) {
+                            if emitted_bytes + 1u64 > max_bytes {
+                                truncated = true
+                                break
+                            }
+                            if chunk_stmts >= chunk_limit {
+                                chunk_buf.push_str("}\n\n")
+                                chunk_id = chunk_id + 1u64
+                                chunk_stmts = 0u64
+                            }
+                            if chunk_stmts == 0u64 {
+                                chunk_buf.push_str("fn fear_init_c")
+                                chunk_buf.push_u64(chunk_id)
+                                chunk_buf.push_str("(mut mem: Mem) {\n")
+                            }
+                            if !sec_hdr_written {
+                                chunk_buf.push_str("    // ")
+                                chunk_buf.push_str(sec.name)
+                                chunk_buf.push_str(" (embedded non-code data) @ ")
+                                core.push_hex_0x(mut chunk_buf, sec.va)
+                                chunk_buf.push_str("\n")
+                                sec_hdr_written = true
+                            }
+                            chunk_buf.push_str("    mem.store_u8(")
+                            core.push_hex_0x(mut chunk_buf, sec.va + off)
+                            chunk_buf.push_str("u64, ")
+                            core.push_hex_0x(mut chunk_buf, b.to_u64())
+                            chunk_buf.push_str("u8)\n")
+                            emitted_bytes = emitted_bytes + 1u64
+                            emitted_stmts = emitted_stmts + 1u64
+                            chunk_stmts = chunk_stmts + 1u64
+                        }
+                        off = off + 1u64
+                    }
+                },
+                _ => {},
+            }
         }
     }
 

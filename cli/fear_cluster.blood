@@ -10,6 +10,7 @@ namespace cli
 // `fear_rodata.blood`).
 
 pub const FEAR_PKG_NAME: str = "fear_out"
+pub const FEAR_SYNTH_IMPORT_BASE: u64 = 0xffff_ff00_0000_0000u64
 
 // Soft sizing budgets for each emitted `mod_NNNN.blood` file.
 // An individual SCC larger than these budgets stays intact in its own module.
@@ -827,6 +828,87 @@ pub fn emit_fear_rodata_init(
     let chunk_buf = std.bytes.Bytes.with_capacity(65536u64)
 
     let secs = img.sections()
+    // Emit PE DOS/NT/section headers at image_base so PE loaders (RtlImageNtHeaderEx, MmInitSystem)
+    // can inspect SizeOfImage, EntryPoint, and section headers directly from Fear memory.
+    let base_va = img.image_base()
+    if img.format() is .Pe {
+        let lowest_sec_va: u64 = 0u64
+        for sec in secs {
+            if sec.va > base_va && (lowest_sec_va == 0u64 || sec.va < lowest_sec_va) {
+                lowest_sec_va = sec.va
+            }
+        }
+        let hdr_sz: u64 = if lowest_sec_va > base_va { lowest_sec_va - base_va } else { 0x1000u64 }
+        if hdr_sz > 0x10000u64 { hdr_sz = 0x10000u64 }
+        match img.bytes_at(base_va, hdr_sz) {
+            .Mapped(bytes) => {
+                let sec_hdr_written = false
+                let n = bytes.len()
+                let off: u64 = 0u64
+                while off + 8u64 <= n {
+                    let w = read_le_u64_slice(bytes, off)
+                    if w != 0u64 {
+                        if chunk_stmts >= chunk_limit {
+                            chunk_buf.push_str("}\n\n")
+                            chunk_id = chunk_id + 1u64
+                            chunk_stmts = 0u64
+                        }
+                        if chunk_stmts == 0u64 {
+                            chunk_buf.push_str("fn fear_init_c")
+                            chunk_buf.push_u64(chunk_id)
+                            chunk_buf.push_str("(mut mem: Mem) {\n")
+                        }
+                        if !sec_hdr_written {
+                            chunk_buf.push_str("    // PE headers @ ")
+                            core.push_hex_0x(mut chunk_buf, base_va)
+                            chunk_buf.push_str("\n")
+                            sec_hdr_written = true
+                        }
+                        chunk_buf.push_str("    mem.store_u64(")
+                        core.push_hex_0x(mut chunk_buf, base_va + off)
+                        chunk_buf.push_str("u64, ")
+                        core.push_hex_0x(mut chunk_buf, w)
+                        chunk_buf.push_str("u64)\n")
+                        emitted_bytes = emitted_bytes + 8u64
+                        emitted_stmts = emitted_stmts + 1u64
+                        chunk_stmts = chunk_stmts + 1u64
+                    }
+                    off = off + 8u64
+                }
+                while off < n {
+                    let b = bytes[off]
+                    if b != 0u8 {
+                        if chunk_stmts >= chunk_limit {
+                            chunk_buf.push_str("}\n\n")
+                            chunk_id = chunk_id + 1u64
+                            chunk_stmts = 0u64
+                        }
+                        if chunk_stmts == 0u64 {
+                            chunk_buf.push_str("fn fear_init_c")
+                            chunk_buf.push_u64(chunk_id)
+                            chunk_buf.push_str("(mut mem: Mem) {\n")
+                        }
+                        if !sec_hdr_written {
+                            chunk_buf.push_str("    // PE headers @ ")
+                            core.push_hex_0x(mut chunk_buf, base_va)
+                            chunk_buf.push_str("\n")
+                            sec_hdr_written = true
+                        }
+                        chunk_buf.push_str("    mem.store_u8(")
+                        core.push_hex_0x(mut chunk_buf, base_va + off)
+                        chunk_buf.push_str("u64, ")
+                        core.push_hex_0x(mut chunk_buf, b.to_u64())
+                        chunk_buf.push_str("u8)\n")
+                        emitted_bytes = emitted_bytes + 1u64
+                        emitted_stmts = emitted_stmts + 1u64
+                        chunk_stmts = chunk_stmts + 1u64
+                    }
+                    off = off + 1u64
+                }
+            },
+            _ => {},
+        }
+    }
     for sec in secs {
         let is_data = (sec.kind is .ReadOnlyData) || (sec.kind is .Data)
         if !is_data || sec.file_size == 0u64 || sec.va == 0u64 {
@@ -924,7 +1006,6 @@ pub fn emit_fear_rodata_init(
     // Also emit non-code embedded data/strings/constants/jump-tables residing inside
     // executable sections (e.g. Win11 `ntoskrnl.exe` `PAGELK` `"GenuineIntel"` / `PAGE` / `INIT`),
     // skipping pure function-body bytes and pure 0x00/0xcc/0x90 padding runs.
-    let base_va = img.image_base()
     let max_code_rva: u64 = 0u64
     for sec in secs {
         if (sec.kind is .Code) && sec.file_size > 0u64 && sec.va >= base_va {
@@ -1110,9 +1191,10 @@ pub fn emit_fear_rodata_init(
     }
 
     // Bind unresolved PE IAT / external GOT slots to their emitted `f_*` import stub VAs
-    // so indirect calls (`call [__imp_Sleep]`, `mov rax, [__imp_HeapAlloc]; call rax`)
-    // route through `fear_dispatch` into `fear_win32_*` / libc shims instead of raw hint/name RVAs.
+    // (or synthetic dispatch VAs for direct-IAT imports without a 6-byte thunk, e.g. `__imp_HeapReAlloc`)
+    // so indirect calls route through `fear_dispatch` into `fear_win32_*` / libc shims instead of raw hint/name RVAs.
     let iat_hdr = false
+    let bound_slots = core.U64Map.with_capacity(img.import_count() + 16u64)
     let nf_iat = prog.num_functions()
     for id in 0u64..nf_iat {
         let f = prog.funcs[id]
@@ -1124,6 +1206,7 @@ pub fn emit_fear_rodata_init(
         match img.import_by_index(f.thunk) {
             .Some(imp) => {
                 if !(imp.defined_at is .Some(_)) && imp.slot != 0u64 {
+                    if !bound_slots.insert(imp.slot, 1u32) { continue }
                     if chunk_stmts >= chunk_limit {
                         chunk_buf.push_str("}\n\n")
                         chunk_id = chunk_id + 1u64
@@ -1150,6 +1233,41 @@ pub fn emit_fear_rodata_init(
                 }
             }
             .None => {},
+        }
+    }
+    let all_imps = img.imports()
+    let synth_hdr = false
+    for ii in 0u64..all_imps.len() {
+        let imp = all_imps[ii]
+        if !(imp.defined_at is .Some(_)) && imp.slot != 0u64 {
+            if !bound_slots.insert(imp.slot, 1u32) { continue }
+            if reloc_count >= max_relocs {
+                truncated = true
+                break
+            }
+            if chunk_stmts >= chunk_limit {
+                chunk_buf.push_str("}\n\n")
+                chunk_id = chunk_id + 1u64
+                chunk_stmts = 0u64
+            }
+            if chunk_stmts == 0u64 {
+                chunk_buf.push_str("fn fear_init_c")
+                chunk_buf.push_u64(chunk_id)
+                chunk_buf.push_str("(mut mem: Mem) {\n")
+            }
+            if !synth_hdr {
+                chunk_buf.push_str("    // Direct-IAT external imports (no 6-byte thunk) -> synthetic dispatch VAs\n")
+                synth_hdr = true
+            }
+            let synth_va = FEAR_SYNTH_IMPORT_BASE + ii
+            chunk_buf.push_str("    mem.store_u64(")
+            core.push_hex_0x(mut chunk_buf, imp.slot)
+            chunk_buf.push_str("u64, ")
+            core.push_hex_0x(mut chunk_buf, synth_va)
+            chunk_buf.push_str("u64)\n")
+            reloc_count = reloc_count + 1u64
+            emitted_stmts = emitted_stmts + 1u64
+            chunk_stmts = chunk_stmts + 1u64
         }
     }
 
@@ -1212,6 +1330,76 @@ pub fn emit_fear_dispatch(
 ) {
     let nf = prog.num_functions()
     let base = prog.image_base
+    // Collect direct-IAT external imports that have no 6-byte thunk in `prog.funcs`.
+    let thunked_slots = core.U64Map.with_capacity(img.import_count() + 16u64)
+    for id in 0u64..nf {
+        let f = prog.funcs[id]
+        if f.thunk == core.NONE { continue }
+        match img.import_by_index(f.thunk) {
+            .Some(imp) => {
+                if !(imp.defined_at is .Some(_)) && imp.slot != 0u64 {
+                    let _ = thunked_slots.insert(imp.slot, 1u32)
+                }
+            }
+            .None => {},
+        }
+    }
+    let all_imps = img.imports()
+    let has_synth_imps = false
+    let synth_idx = Vec.new<u64>()
+    for ii in 0u64..all_imps.len() {
+        let imp = all_imps[ii]
+        if !(imp.defined_at is .Some(_)) && imp.slot != 0u64 {
+            if thunked_slots.insert(imp.slot, 1u32) {
+                synth_idx.push(ii)
+                has_synth_imps = true
+            }
+        }
+    }
+    if has_synth_imps {
+        let imp_bucket: u64 = 512u64
+        let n_syn = synth_idx.len()
+        let n_ib = (n_syn + imp_bucket - 1u64) / imp_bucket
+        for bi in 0u64..n_ib {
+            let s0 = bi * imp_bucket
+            let e0 = if s0 + imp_bucket < n_syn { s0 + imp_bucket } else { n_syn }
+            out.push_str("\nfn fear_dispatch_imp_b")
+            out.push_u64(bi)
+            out.push_str("(mut mem: Mem, target: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {\n")
+            out.push_str("    let _ = a0\n    let _ = a1\n    let _ = a2\n    let _ = a3\n    let _ = a4\n    let _ = a5\n")
+            out.push_str("    match target {\n")
+            for k in s0..e0 {
+                let ii = synth_idx[k]
+                let imp = all_imps[ii]
+                let raw_name: [u8] = imp.name
+                let shim = emit.libc_shim_call(raw_name)
+                out.push_str("        ")
+                core.push_hex_0x(mut out, FEAR_SYNTH_IMPORT_BASE + ii)
+                out.push_str("u64 => ")
+                if shim.len() > 0u64 {
+                    out.push_str(shim)
+                } else {
+                    out.push_str("fear_import_stub(mut mem, ")
+                    emit.push_blood_str_lit(mut out, raw_name)
+                    out.push_str(")")
+                }
+                out.push_str(",\n")
+            }
+            out.push_str("        _ => fear_indirect_call(mut mem, target, a0, a1, a2, a3, a4, a5),\n")
+            out.push_str("    }\n}\n")
+        }
+        out.push_str("\nfn fear_dispatch_imports(mut mem: Mem, target: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {\n")
+        for bi in 0u64..n_ib {
+            let e0 = if (bi + 1u64) * imp_bucket < n_syn { (bi + 1u64) * imp_bucket } else { n_syn }
+            let hi_va = FEAR_SYNTH_IMPORT_BASE + synth_idx[e0 - 1u64]
+            out.push_str("    if target <= ")
+            core.push_hex_0x(mut out, hi_va)
+            out.push_str("u64 { return fear_dispatch_imp_b")
+            out.push_u64(bi)
+            out.push_str("(mut mem, target, a0, a1, a2, a3, a4, a5) }\n")
+        }
+        out.push_str("    fear_indirect_call(mut mem, target, a0, a1, a2, a3, a4, a5)\n}\n")
+    }
     let flat_limit: u64 = 4096u64
     let bucket_sz: u64 = 512u64
     if nf <= flat_limit {
@@ -1226,6 +1414,11 @@ pub fn emit_fear_dispatch(
         out.push_str("    a4: u64,\n")
         out.push_str("    a5: u64,\n")
         out.push_str(") -> u64 {\n")
+        if has_synth_imps {
+            out.push_str("    if target >= ")
+            core.push_hex_0x(mut out, FEAR_SYNTH_IMPORT_BASE)
+            out.push_str("u64 { return fear_dispatch_imports(mut mem, target, a0, a1, a2, a3, a4, a5) }\n")
+        }
         out.push_str("    match target {\n")
         for id in 0u64..nf {
             let f = prog.funcs[id]
@@ -1308,6 +1501,11 @@ pub fn emit_fear_dispatch(
         out.push_str(" buckets).\n")
         out.push_str("pub fn fear_dispatch(\n")
         out.push_str("    mut mem: Mem,\n    target: u64,\n    a0: u64,\n    a1: u64,\n    a2: u64,\n    a3: u64,\n    a4: u64,\n    a5: u64,\n) -> u64 {\n")
+        if has_synth_imps {
+            out.push_str("    if target >= ")
+            core.push_hex_0x(mut out, FEAR_SYNTH_IMPORT_BASE)
+            out.push_str("u64 { return fear_dispatch_imports(mut mem, target, a0, a1, a2, a3, a4, a5) }\n")
+        }
         for b in 0u64..n_buckets {
             let e0 = if (b + 1u64) * bucket_sz < nt { (b + 1u64) * bucket_sz } else { nt }
             let hi_va = tgts[e0 - 1u64]

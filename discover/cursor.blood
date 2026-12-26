@@ -1,0 +1,718 @@
+namespace discover
+
+// Single bridge to package x86 decoder (updated to exact x86.decode signature once @decoder posts).
+// Returns instruction length in bytes, or 0 for invalid.
+pub fn decode_one(bytes: [u8], off: u64, va: u64, mut insn: core.Insn) -> u32 {
+    if off >= bytes.len() {
+        insn = core.Insn.invalid(va)
+        return 0u32
+    }
+    x86.decode_into(bytes, off, va, mut insn)
+    if insn.flow == core.FLOW_INVALID { 0u32 } else { insn.len.to_u32() }
+}
+
+// Tracked GPR index for constant propagation: rax=0, rcx=1, rdx=2, else -1.
+fn tracked_gpr_idx(xreg: u8) -> i32 {
+    let g = xreg_gpr64_num(xreg)
+    if g >= 0i32 && g <= 2i32 { g } else { -1i32 }
+}
+
+fn narrow_val(xreg: u8, val: u64) -> Option<u64> {
+    let sz = xreg_size(xreg)
+    if sz == 8u8 {
+        .Some(val)
+    } else if sz == 4u8 {
+        .Some(val & 0xffff_ffffu64)
+    } else {
+        .None
+    }
+}
+
+pub fn is_op_mem_write(insn: core.Insn) -> bool {
+    insn.has_flag(core.IF_MEM_WRITE)
+}
+
+pub fn is_op_imm(kind: u8) -> bool {
+    kind == core.OP_IMM
+}
+
+pub fn is_op_reg(kind: u8) -> bool {
+    kind == core.OP_REG
+}
+
+pub fn is_op_mem(kind: u8) -> bool {
+    kind == core.OP_MEM
+}
+
+pub fn op_imm_u64(op: core.Operand) -> u64 {
+    std.i64.cast_unsigned(op.disp)
+}
+
+pub fn op_mem_disp_u64(op: core.Operand) -> u64 {
+    std.i64.cast_unsigned(op.disp)
+}
+
+pub fn op_size_bytes(op: core.Operand) -> u8 {
+    if op.kind == core.OP_REG { xreg_size(op.reg) } else { op.size }
+}
+
+// Decoding cursor over one executable range (mirrors crates/fd-discover/src/x86.rs::X86Cursor).
+pub struct Cursor {
+    pub va_base: u64,
+    pub off: u64,
+    pub insn: core.Insn,
+    pub scratch: bool,
+    pub has_loaded: bool,
+    pub loaded_reg: u8,
+    pub loaded_slot: u64,
+    pub has_call_slot: bool,
+    pub call_slot: u64,
+    pub const_has: [bool; 3],
+    pub const_val: [u64; 3],
+    pub const_at: [u64; 3],
+    pub after_call: bool,
+}
+
+pub fn Cursor.new(va_base: u64) -> Cursor {
+    Cursor {
+        va_base,
+        off: 0u64,
+        insn: core.Insn.invalid(va_base),
+        scratch: false,
+        has_loaded: false,
+        loaded_reg: core.XREG_NONE,
+        loaded_slot: 0u64,
+        has_call_slot: false,
+        call_slot: 0u64,
+        const_has: [false, false, false],
+        const_val: [0u64, 0u64, 0u64],
+        const_at: [0u64, 0u64, 0u64],
+        after_call: false,
+    }
+}
+
+pub fn Cursor.seek(mut c: Cursor, offset: u64) {
+    c.off = offset
+    c.scratch = false
+    c.has_loaded = false
+    c.loaded_reg = core.XREG_NONE
+    c.loaded_slot = 0u64
+    c.has_call_slot = false
+    c.call_slot = 0u64
+    c.const_has = [false, false, false]
+    c.const_val = [0u64, 0u64, 0u64]
+    c.const_at = [0u64, 0u64, 0u64]
+    c.after_call = false
+}
+
+fn Cursor.clear_constants(mut c: Cursor) {
+    c.const_has[0] = false
+    c.const_has[1] = false
+    c.const_has[2] = false
+}
+
+fn Cursor.track_constants(mut c: Cursor) {
+    let op = c.insn.op
+    let any_known = c.const_has[0] || c.const_has[1] || c.const_has[2]
+    if !any_known && op != x86.OP_MOV && op != x86.OP_XOR && op != x86.OP_OR {
+        return
+    }
+    let has_dest = c.insn.op_count >= 1u8 && c.insn.ops[0].kind == core.OP_REG
+    let dest_reg = if has_dest { c.insn.ops[0].reg } else { core.XREG_NONE }
+    let slot = if has_dest { tracked_gpr_idx(dest_reg) } else { -1i32 }
+    let at = c.insn.va
+
+    if op == x86.OP_MOV {
+        if slot < 0i32 { return }
+        let si = slot.to_u64()
+        if c.insn.op_count >= 2u8 && c.insn.ops[1].kind == core.OP_IMM {
+            match narrow_val(dest_reg, op_imm_u64(c.insn.ops[1])) {
+                .Some(v) => {
+                    c.const_has[si] = true
+                    c.const_val[si] = v
+                    c.const_at[si] = at
+                }
+                .None => { c.const_has[si] = false }
+            }
+        } else if c.insn.op_count >= 2u8 && c.insn.ops[1].kind == core.OP_REG
+            && xreg_size(c.insn.ops[1].reg) == xreg_size(dest_reg)
+        {
+            let from = tracked_gpr_idx(c.insn.ops[1].reg)
+            if from >= 0i32 && c.const_has[from.to_u64()] {
+                match narrow_val(dest_reg, c.const_val[from.to_u64()]) {
+                    .Some(v) => {
+                        c.const_has[si] = true
+                        c.const_val[si] = v
+                        c.const_at[si] = c.const_at[from.to_u64()]
+                    }
+                    .None => { c.const_has[si] = false }
+                }
+            } else {
+                c.const_has[si] = false
+            }
+        } else {
+            c.const_has[si] = false
+        }
+    } else if op == x86.OP_XOR && slot >= 0i32 && c.insn.op_count >= 2u8 && c.insn.ops[1].kind == core.OP_REG {
+        let si = slot.to_u64()
+        if c.insn.ops[1].reg == dest_reg {
+            match narrow_val(dest_reg, 0u64) {
+                .Some(v) => {
+                    c.const_has[si] = true
+                    c.const_val[si] = v
+                    c.const_at[si] = at
+                }
+                .None => { c.const_has[si] = false }
+            }
+        } else {
+            c.const_has[si] = false
+        }
+    } else if op == x86.OP_OR && slot >= 0i32 && xreg_size(dest_reg) == 8u8 {
+        let si = slot.to_u64()
+        let all_ones = c.insn.op_count >= 2u8
+            && c.insn.ops[1].kind == core.OP_IMM
+            && op_imm_u64(c.insn.ops[1]) == 0xffff_ffff_ffff_ffffu64
+        if all_ones {
+            c.const_has[si] = true
+            c.const_val[si] = 0xffff_ffff_ffff_ffffu64
+            c.const_at[si] = at
+        } else {
+            c.const_has[si] = false
+        }
+    } else if op == x86.OP_LEA || op == x86.OP_MOVZX || op == x86.OP_MOVSX || op == x86.OP_MOVSXD
+        || op == x86.OP_XOR || op == x86.OP_OR || op == x86.OP_AND || op == x86.OP_ADD || op == x86.OP_SUB
+    {
+        if slot >= 0i32 {
+            c.const_has[slot.to_u64()] = false
+        }
+    } else if op == x86.OP_CMP || op == x86.OP_TEST || op == x86.OP_PUSH || op == x86.OP_NOP {
+        // preserved
+    } else {
+        c.clear_constants()
+    }
+}
+
+fn Cursor.track_loads(mut c: Cursor) {
+    c.has_call_slot = false
+    let fl = c.insn.flow
+    if (fl == core.FLOW_ICALL || fl == core.FLOW_IJMP)
+        && c.insn.op_count >= 1u8
+        && c.insn.ops[0].kind == core.OP_REG
+        && c.has_loaded
+        && c.insn.ops[0].reg == c.loaded_reg
+    {
+        c.has_call_slot = true
+        c.call_slot = c.loaded_slot
+    }
+    if c.insn.op == x86.OP_MOV
+        && c.insn.op_count >= 2u8
+        && c.insn.ops[0].kind == core.OP_REG
+        && xreg_is_gpr64(c.insn.ops[0].reg)
+        && c.insn.ops[1].kind == core.OP_MEM
+    {
+        if insn_constant_address(c.insn, 1u64) is .Some(slot) {
+            c.has_loaded = true
+            c.loaded_reg = c.insn.ops[0].reg
+            c.loaded_slot = slot
+            return
+        }
+    }
+    if !c.has_loaded { return }
+    let loaded_num = xreg_gpr64_num(c.loaded_reg)
+    let w0 = c.insn.op_count >= 1u8
+        && c.insn.ops[0].kind == core.OP_REG
+        && xreg_gpr64_num(c.insn.ops[0].reg) == loaded_num
+    let w1 = c.insn.op_count >= 2u8
+        && c.insn.ops[1].kind == core.OP_REG
+        && xreg_gpr64_num(c.insn.ops[1].reg) == loaded_num
+    let op = c.insn.op
+    let reads_only = op == x86.OP_PUSH || op == x86.OP_CMP || op == x86.OP_TEST || op == x86.OP_BT
+    let exchange = (op == x86.OP_XCHG || op == x86.OP_XADD) && w1
+    if fl == core.FLOW_CALL || fl == core.FLOW_ICALL
+        || (w0 && !reads_only && fl != core.FLOW_IJMP)
+        || exchange
+    {
+        c.has_loaded = false
+    }
+}
+
+@overflow(wrap)
+pub fn Cursor.step(mut c: Cursor, bytes: [u8]) -> Step {
+    if c.after_call {
+        c.clear_constants()
+        c.after_call = false
+    }
+    let va = c.va_base + c.off
+    let len = decode_one(bytes, c.off, va, mut c.insn)
+    if len == 0u32 || c.insn.flow == core.FLOW_INVALID {
+        return Step { len: 0u32, flow: DFLOW_INVALID, target: 0u64 }
+    }
+    let fl = c.insn.flow
+    let op = c.insn.op
+    let dflow = DFLOW_NEXT
+    let target: u64 = 0u64
+
+    if fl == core.FLOW_NEXT {
+        if op == x86.OP_HLT {
+            dflow = DFLOW_TRAP_BREAK
+        } else {
+            dflow = DFLOW_NEXT
+        }
+    } else if fl == core.FLOW_CALL {
+        dflow = DFLOW_CALL
+        target = c.insn.target
+    } else if fl == core.FLOW_SYSCALL {
+        // Windows __fastfail (int 0x29) is a noreturn abort trap, even though OP_INT uses FLOW_SYSCALL.
+        if op == x86.OP_INT && c.insn.op_count >= 1u8 && c.insn.ops[0].kind == core.OP_IMM && op_imm_u64(c.insn.ops[0]) == 0x29u64 {
+            dflow = DFLOW_TRAP_UNDEF
+        } else {
+            dflow = DFLOW_NEXT
+        }
+    } else if fl == core.FLOW_ICALL {
+        if c.insn.has_flag(core.IF_FAR) {
+            dflow = DFLOW_ICALL_FALLBACK
+        } else {
+            dflow = DFLOW_CALL_INDIRECT
+        }
+    } else if fl == core.FLOW_JMP {
+        if c.insn.has_flag(core.IF_FAR) {
+            dflow = DFLOW_STOP
+        } else {
+            dflow = DFLOW_JUMP
+            target = c.insn.target
+        }
+    } else if fl == core.FLOW_IJMP {
+        if c.insn.has_flag(core.IF_FAR) {
+            dflow = DFLOW_STOP
+        } else {
+            dflow = DFLOW_JUMP_INDIRECT
+        }
+    } else if fl == core.FLOW_JCC {
+        dflow = DFLOW_COND_JUMP
+        target = c.insn.target
+    } else if fl == core.FLOW_RET {
+        if op == x86.OP_RET {
+            dflow = DFLOW_RETURN
+        } else {
+            dflow = DFLOW_STOP
+        }
+    } else if fl == core.FLOW_TRAP {
+        // Distinguish TrapUndefined (ud2/ud0/ud1/int 0x29) vs TrapBreak (int3/int1/hlt).
+        if op == x86.OP_UD2 || op == x86.OP_UD1 || op == x86.OP_UD0 {
+            dflow = DFLOW_TRAP_UNDEF
+        } else if op == x86.OP_INT3 || op == x86.OP_INT1 || op == x86.OP_HLT {
+            dflow = DFLOW_TRAP_BREAK
+        } else if op == x86.OP_INT && c.insn.op_count >= 1u8 && c.insn.ops[0].kind == core.OP_IMM && op_imm_u64(c.insn.ops[0]) == 0x29u64 {
+            dflow = DFLOW_TRAP_UNDEF
+        } else if is_trap_undef_bytes(bytes[c.off..bytes.len()]) {
+            dflow = DFLOW_TRAP_UNDEF
+        } else {
+            dflow = DFLOW_TRAP_BREAK
+        }
+    } else {
+        dflow = DFLOW_STOP
+    }
+
+    c.off = c.off + len.to_u64()
+    c.track_loads()
+    if dflow == DFLOW_CALL || dflow == DFLOW_CALL_INDIRECT {
+        c.after_call = true
+    } else if dflow == DFLOW_NEXT {
+        c.track_constants()
+    }
+    Step { len, flow: dflow, target }
+}
+
+const DFLOW_ICALL_FALLBACK: u8 = DFLOW_CALL_INDIRECT
+
+pub fn Cursor.argument_constant(c: Cursor, index: u64) -> Option<(u64, u64)> {
+    // Win64: rcx (slot 1), rdx (slot 2).
+    let slot = index + 1u64
+    if slot >= 3u64 || !c.const_has[slot] { return .None }
+    .Some((c.const_val[slot], c.const_at[slot]))
+}
+
+pub fn Cursor.set_result(mut c: Cursor, value: u64) {
+    c.const_has[0] = true
+    c.const_val[0] = value
+    c.const_at[0] = c.insn.va
+    c.const_has[1] = false
+    c.const_has[2] = false
+    c.after_call = false
+}
+
+pub fn Cursor.constant_slot(c: Cursor) -> Option<u64> {
+    if c.insn.flow != core.FLOW_IJMP && c.insn.flow != core.FLOW_ICALL {
+        return .None
+    }
+    if c.insn.has_flag(core.IF_FAR) {
+        return .None
+    }
+    insn_constant_address(c.insn, 0u64)
+}
+
+pub fn Cursor.register_slot(c: Cursor) -> Option<u64> {
+    if c.has_call_slot { .Some(c.call_slot) } else { .None }
+}
+
+pub fn Cursor.address_operand(c: Cursor, immediates: bool) -> Option<u64> {
+    if c.insn.has_flag(core.IF_RIP_REL) {
+        if c.insn.op == x86.OP_LEA {
+            return .Some(c.insn.target)
+        }
+        return .None
+    }
+    if !immediates { return .None }
+    if c.insn.op != x86.OP_MOV && c.insn.op != x86.OP_PUSH {
+        return .None
+    }
+    if c.insn.op_count == 0u8 { return .None }
+    let last = (c.insn.op_count - 1u8).to_u64()
+    if c.insn.ops[last].kind == core.OP_IMM {
+        .Some(op_imm_u64(c.insn.ops[last]))
+    } else {
+        .None
+    }
+}
+
+pub fn Cursor.suspicious(c: Cursor, relaxed: bool) -> bool {
+    let op = c.insn.op
+    if op == x86.OP_IN || op == x86.OP_OUT
+        || op == x86.OP_INSB || op == x86.OP_INSW || op == x86.OP_INSD
+        || op == x86.OP_OUTSB || op == x86.OP_OUTSW || op == x86.OP_OUTSD
+        || op == x86.OP_HLT || op == x86.OP_CLI || op == x86.OP_STI
+        || op == x86.OP_IRET || op == x86.OP_IRETD || op == x86.OP_IRETQ || op == x86.OP_RETF
+        || op == x86.OP_LGDT || op == x86.OP_LIDT || op == x86.OP_LLDT
+        || op == x86.OP_LTR || op == x86.OP_LMSW || op == x86.OP_CLTS
+        || op == x86.OP_INVLPG || op == x86.OP_INVD || op == x86.OP_WBINVD
+        || op == x86.OP_WRMSR || op == x86.OP_RDMSR
+        || op == x86.OP_SYSRET || op == x86.OP_SYSRETQ
+        || op == x86.OP_SYSEXIT || op == x86.OP_SYSEXITQ || op == x86.OP_SWAPGS
+        || op == x86.OP_VMCALL || op == x86.OP_VMLAUNCH || op == x86.OP_VMRESUME
+        || op == x86.OP_VMXOFF || op == x86.OP_VMMCALL
+        || op == x86.OP_INT || op == x86.OP_INT1
+        || op == x86.OP_FNSTENV || op == x86.OP_FISUB || op == x86.OP_FISUBR
+        || op == x86.OP_FIDIV || op == x86.OP_FIDIVR
+    {
+        return true
+    }
+    if op == x86.OP_RET && c.insn.op_count >= 1u8 && c.insn.ops[0].kind == core.OP_IMM && op_imm_u64(c.insn.ops[0]) >= 0x1000u64 {
+        return true
+    }
+    if (op == x86.OP_SCASB || op == x86.OP_SCASW || op == x86.OP_SCASD || op == x86.OP_SCASQ)
+        && !c.insn.has_flag(core.IF_REP) && !c.insn.has_flag(core.IF_REPNE)
+    {
+        return true
+    }
+    if (op == x86.OP_JMP || op == x86.OP_CALL) && c.insn.has_flag(core.IF_FAR) {
+        return true
+    }
+    if op == x86.OP_MOV {
+        for i in 0u64..c.insn.op_count.to_u64() {
+            if c.insn.ops[i].kind == core.OP_REG && xreg_is_seg(c.insn.ops[i].reg) {
+                return true
+            }
+        }
+    }
+    // `00 xx`: 2-byte `add [reg], reg8` with disp 0.
+    if op == x86.OP_ADD && c.insn.len == 2u8 && c.insn.op_count >= 2u8
+        && c.insn.ops[0].kind == core.OP_MEM && c.insn.ops[0].size == 1u8 && c.insn.ops[0].disp == 0i64
+        && c.insn.ops[1].kind == core.OP_REG && xreg_size(c.insn.ops[1].reg) == 1u8
+    {
+        if !relaxed { return true }
+        return c.insn.ops[0].base == 0u8 // RAX
+            && c.insn.ops[0].index == core.XREG_NONE
+            && c.insn.ops[1].reg == 48u8 // AL
+    }
+    false
+}
+
+fn insn_stack_op_plain(insn: core.Insn) -> Option<StackOp> {
+    let op = insn.op
+    let op0_is_reg = insn.op_count >= 1u8 && insn.ops[0].kind == core.OP_REG
+    let op0_reg = if op0_is_reg { insn.ops[0].reg } else { core.XREG_NONE }
+    let op0_full = if op0_is_reg { xreg_gpr64_num(op0_reg) } else { -1i32 }
+    let op1_is_reg = insn.op_count >= 2u8 && insn.ops[1].kind == core.OP_REG
+    let op1_reg = if op1_is_reg { insn.ops[1].reg } else { core.XREG_NONE }
+    let op1_full = if op1_is_reg { xreg_gpr64_num(op1_reg) } else { -1i32 }
+
+    let implicit = op == x86.OP_PUSH || op == x86.OP_PUSHF || op == x86.OP_PUSHFQ
+        || op == x86.OP_POP || op == x86.OP_POPF || op == x86.OP_POPFQ
+        || op == x86.OP_LEAVE || op == x86.OP_ENTER
+        || op == x86.OP_XCHG || op == x86.OP_XADD
+
+    if !implicit && op0_full != 4i32 && op0_full != 5i32 {
+        return .None
+    }
+
+    if op == x86.OP_PUSH || op == x86.OP_PUSHF || op == x86.OP_PUSHFQ {
+        let sz: i32 = if op == x86.OP_PUSHF && insn.has_flag(core.IF_OPSIZE) { 2i32 } else { 8i32 }
+        if op == x86.OP_PUSH && insn.op_count >= 1u8 && insn.ops[0].size == 2u8 {
+            sz = 2i32
+        }
+        return .Some(StackOp.grow(sz))
+    }
+    if op == x86.OP_POPF || op == x86.OP_POPFQ {
+        let sz: i32 = if op == x86.OP_POPF && insn.has_flag(core.IF_OPSIZE) { -2i32 } else { -8i32 }
+        return .Some(StackOp.grow(sz))
+    }
+    if op == x86.OP_POP {
+        let sz: i32 = if insn.op_count >= 1u8 && insn.ops[0].size == 2u8 { -2i32 } else { -8i32 }
+        if op0_full == 4i32 { return .Some(StackOp.lost()) }
+        if op0_full == 5i32 { return .Some(StackOp.pop_frame(sz)) }
+        return .Some(StackOp.grow(sz))
+    }
+    if op == x86.OP_LEAVE {
+        if insn.has_flag(core.IF_OPSIZE) { return .Some(StackOp.lost()) }
+        return .Some(StackOp.leave())
+    }
+    if op == x86.OP_ENTER {
+        if !insn.has_flag(core.IF_OPSIZE) && insn.op_count >= 2u8
+            && insn.ops[0].kind == core.OP_IMM && insn.ops[1].kind == core.OP_IMM
+            && op_imm_u64(insn.ops[1]) == 0u64
+        {
+            return .Some(StackOp.enter((op_imm_u64(insn.ops[0]) & 0xffffu64).to_i32()))
+        }
+        return .Some(StackOp.lost())
+    }
+    if op == x86.OP_CALL || op == x86.OP_RET || op == x86.OP_JMP
+        || op == x86.OP_CMP || op == x86.OP_TEST || op == x86.OP_BT || op == x86.OP_NOP
+    {
+        return .None
+    }
+    if op == x86.OP_XCHG || op == x86.OP_XADD {
+        if op0_full == 4i32 || op1_full == 4i32 { return .Some(StackOp.lost()) }
+        if op0_full == 5i32 || op1_full == 5i32 { return .Some(StackOp.clobber_frame()) }
+        return .None
+    }
+
+    if op0_full == 4i32 {
+        // rsp write
+        if op0_reg != 4u8 {
+            return .Some(StackOp.lost())
+        }
+        if (op == x86.OP_SUB || op == x86.OP_ADD) && insn.op_count >= 2u8 && insn.ops[1].kind == core.OP_IMM {
+            let imm = insn.ops[1].disp
+            if imm >= -2147483647i64 && imm <= 2147483647i64 {
+                let n = imm.to_i32()
+                if op == x86.OP_SUB { return .Some(StackOp.grow(n)) }
+                else { return .Some(StackOp.grow(0i32 - n)) }
+            }
+            return .Some(StackOp.lost())
+        }
+        if op == x86.OP_LEA && insn.op_count >= 2u8 && insn.ops[1].kind == core.OP_MEM && insn.ops[1].index == core.XREG_NONE {
+            let disp = insn.ops[1].disp
+            if disp >= -2147483647i64 && disp <= 2147483647i64 {
+                let d = disp.to_i32()
+                if insn.ops[1].base == 4u8 { return .Some(StackOp.grow(0i32 - d)) }
+                if insn.ops[1].base == 5u8 { return .Some(StackOp.from_frame(d)) }
+            }
+            return .Some(StackOp.lost())
+        }
+        if op == x86.OP_MOV && op1_reg == 5u8 {
+            return .Some(StackOp.from_frame(0i32))
+        }
+        return .Some(StackOp.lost())
+    }
+    if op0_full == 5i32 {
+        // rbp write
+        if op0_reg != 5u8 {
+            return .Some(StackOp.clobber_frame())
+        }
+        if op == x86.OP_MOV && op1_reg == 4u8 {
+            return .Some(StackOp.set_frame(0i32))
+        }
+        if op == x86.OP_LEA && insn.op_count >= 2u8 && insn.ops[1].kind == core.OP_MEM
+            && insn.ops[1].base == 4u8 && insn.ops[1].index == core.XREG_NONE
+        {
+            let disp = insn.ops[1].disp
+            if disp >= -2147483648i64 && disp <= 2147483647i64 {
+                return .Some(StackOp.set_frame(disp.to_i32()))
+            }
+        }
+        return .Some(StackOp.clobber_frame())
+    }
+    .None
+}
+
+pub fn Cursor.stack_op(mut c: Cursor) -> Option<StackOp> {
+    let insn = c.insn
+    let op = insn.op
+    let op0_r11 = insn.op_count >= 1u8 && insn.ops[0].kind == core.OP_REG && xreg_gpr64_num(insn.ops[0].reg) == 11i32
+    let op1_r11 = insn.op_count >= 2u8 && insn.ops[1].kind == core.OP_REG && xreg_gpr64_num(insn.ops[1].reg) == 11i32
+
+    if op0_r11 && op != x86.OP_PUSH && op != x86.OP_CMP && op != x86.OP_TEST && op != x86.OP_BT {
+        if op == x86.OP_LEA && insn.ops[0].reg == 11u8 && insn.op_count >= 2u8
+            && insn.ops[1].kind == core.OP_MEM && insn.ops[1].base == 4u8 && insn.ops[1].index == core.XREG_NONE
+        {
+            let disp = insn.ops[1].disp
+            if disp >= -2147483648i64 && disp <= 2147483647i64 {
+                c.scratch = true
+                return .Some(StackOp.set_scratch(disp.to_i32()))
+            }
+        }
+        if c.scratch {
+            c.scratch = false
+            match insn_stack_op_plain(insn) {
+                .None => { return .Some(StackOp.clobber_scratch()) }
+                .Some(_) => { return .Some(StackOp.lost()) }
+            }
+        }
+    } else if c.scratch && (insn.flow == core.FLOW_CALL || insn.flow == core.FLOW_ICALL
+        || ((op == x86.OP_XCHG || op == x86.OP_XADD) && op1_r11))
+    {
+        c.scratch = false
+        match insn_stack_op_plain(insn) {
+            .None => { return .Some(StackOp.clobber_scratch()) }
+            .Some(_) => { return .Some(StackOp.lost()) }
+        }
+    }
+    if op == x86.OP_MOV && insn.op_count >= 2u8
+        && insn.ops[0].kind == core.OP_REG && insn.ops[0].reg == 4u8
+        && insn.ops[1].kind == core.OP_REG && insn.ops[1].reg == 11u8
+    {
+        return .Some(StackOp.from_scratch())
+    }
+    insn_stack_op_plain(insn)
+}
+
+// What is known about GPR `reg` after `insn` wrote it unconditionally.
+pub fn written_fact(insn: core.Insn, reg_num: u8) -> RegFact {
+    if insn.op_count < 1u8 || insn.ops[0].kind != core.OP_REG {
+        return .Unknown
+    }
+    let dest = insn.ops[0].reg
+    if xreg_gpr64_num(dest) != reg_num.to_i32() {
+        return .Unknown
+    }
+    if !(xreg_is_gpr64(dest) || xreg_is_gpr32(dest)) {
+        return .Unknown
+    }
+    let op = insn.op
+    if op == x86.OP_LEA && insn.has_flag(core.IF_RIP_REL) && xreg_is_gpr64(dest) {
+        return .Const { value: insn.target }
+    }
+    if op == x86.OP_MOV && insn.op_count >= 2u8 && insn.ops[1].kind == core.OP_IMM {
+        return .Const { value: op_imm_u64(insn.ops[1]) }
+    }
+    if op == x86.OP_XOR && insn.op_count >= 2u8 && insn.ops[1].kind == core.OP_REG && insn.ops[1].reg == dest {
+        return .Const { value: 0u64 }
+    }
+    if op == x86.OP_MOVZX && insn.op_count >= 2u8 {
+        let bits = op_size_bytes(insn.ops[1]) * 8u8
+        return .Zext { bits }
+    }
+    if op == x86.OP_MOVSXD && xreg_is_gpr64(dest) {
+        return .Sext { bits: 32u8 }
+    }
+    if op == x86.OP_MOVSX && xreg_is_gpr64(dest) && insn.op_count >= 2u8 {
+        let bits = op_size_bytes(insn.ops[1]) * 8u8
+        if bits > 0u8 && bits < 64u8 {
+            return .Sext { bits }
+        }
+    }
+    if op == x86.OP_BSF || op == x86.OP_BSR {
+        return .Unknown
+    }
+    if xreg_is_gpr32(dest) {
+        return .Zext { bits: 32u8 }
+    }
+    .Unknown
+}
+
+// Forward effect of a block's bytes on GPR `reg_num` (0..15).
+@overflow(wrap)
+pub fn block_effect(bytes: [u8], va: u64, reg_num: u8, win64: bool) -> RegEffect {
+    let n = bytes.len()
+    let off: u64 = 0u64
+    let insn = core.Insn.invalid(va)
+    let effect = RegEffect.Keep
+    let reg_bit = 1u64 << reg_num.to_u64()
+    let clobbered: u16 = 0u16
+    while off < n {
+        let len = decode_one(bytes, off, va + off, mut insn)
+        if len == 0u32 || insn.flow == core.FLOW_INVALID {
+            return RegEffect.Set { fact: .Unknown }
+        }
+        off = off + len.to_u64()
+        if insn.flow == core.FLOW_CALL || insn.flow == core.FLOW_ICALL {
+            if !call_preserves(reg_num, win64) {
+                effect = RegEffect.Set { fact: .Unknown }
+            }
+            for k in 0u8..16u8 {
+                if !call_preserves(k, win64) {
+                    clobbered = clobbered | (1u16 << k.to_u16())
+                }
+            }
+            continue
+        }
+        if (insn.reg_writes & reg_bit) != 0u64 {
+            if insn.has_flag(core.IF_COND_EXEC) {
+                effect = RegEffect.Set { fact: .Unknown }
+            } else if insn.op == x86.OP_MOV && insn.op_count == 2u8
+                && insn.ops[0].kind == core.OP_REG && xreg_is_gpr64(insn.ops[0].reg)
+                && insn.ops[1].kind == core.OP_REG && xreg_is_gpr64(insn.ops[1].reg)
+            {
+                let src = xreg_gpr64_num(insn.ops[1].reg).to_u8()
+                if src == reg_num {
+                    // Self-move `mov r, r` preserves previous effect.
+                } else if ((clobbered >> src.to_u16()) & 1u16) == 0u16 {
+                    effect = RegEffect.Copy { src }
+                } else {
+                    effect = RegEffect.Set { fact: .Unknown }
+                }
+            } else {
+                effect = RegEffect.Set { fact: written_fact(insn, reg_num) }
+            }
+        }
+        clobbered = clobbered | (insn.reg_writes & 0xffffu64).to_u16()
+    }
+    effect
+}
+
+// Full padding length at start of `bytes` (raw fast path + multi-byte nop / ud2 / lea r, [r+0]).
+pub fn padding_len(bytes: [u8], mut tmp: core.Insn) -> u64 {
+    let raw = padding_len_raw(bytes)
+    if raw > 0u64 { return raw }
+    if bytes.len() == 0u64 { return 0u64 }
+    let len = decode_one(bytes, 0u64, 0u64, mut tmp)
+    if len == 0u32 || tmp.flow == core.FLOW_INVALID { return 0u64 }
+    if tmp.op == x86.OP_NOP || tmp.op == x86.OP_UD2 {
+        return len.to_u64()
+    }
+    if tmp.op == x86.OP_LEA && tmp.op_count >= 2u8
+        && tmp.ops[0].kind == core.OP_REG && xreg_is_gpr64(tmp.ops[0].reg)
+        && tmp.ops[1].kind == core.OP_MEM
+        && tmp.ops[1].base == tmp.ops[0].reg
+        && tmp.ops[1].index == core.XREG_NONE
+        && tmp.ops[1].disp == 0i64
+    {
+        return len.to_u64()
+    }
+    0u64
+}
+
+pub fn only_padding(bytes: [u8], mut tmp: core.Insn) -> bool {
+    let off: u64 = 0u64
+    let n = bytes.len()
+    while off < n {
+        let p = padding_len(bytes[off..n], mut tmp)
+        if p == 0u64 { return false }
+        off = off + p
+    }
+    true
+}
+
+// Whether straight decode from `start` reaches `target` on an instruction boundary.
+@overflow(wrap)
+pub fn is_boundary(bytes: [u8], va_base: u64, start: u32, target: u32, mut tmp: core.Insn) -> bool {
+    let off: u64 = 0u64
+    let at = start
+    while at < target {
+        let len = decode_one(bytes, off, va_base + off, mut tmp)
+        if len == 0u32 || tmp.flow == core.FLOW_INVALID { return false }
+        off = off + len.to_u64()
+        at = at + len
+    }
+    at == target
+}

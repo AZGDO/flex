@@ -1,0 +1,213 @@
+namespace opt
+
+// Fast interprocedural Summary computation (sound over-approximation for callers +
+// presentation parameter/result shape).
+// Mirrors crates/fd-analysis/src/interface/mod.rs invariants:
+// - unknowns stay explicit; no invented prototypes;
+// - status flags always clobbered at return (premise P1);
+// - RSP omitted from reads (always read).
+
+@overflow(wrap)
+pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summary {
+    let abi_id = f.abi_id
+    if f.entry == core.NONE || f.num_blocks() == 0u64 || cfg.rpo.len() == 0u64 {
+        return ir.Summary.unknown(abi_id)
+    }
+
+    let reads = core.RegSet.empty()
+    let writes = core.RegSet.empty()
+    let clobbers = core.RegSet.empty()
+    // Status flags are always clobbered across calls (no convention preserves them).
+    clobbers.add(core.RREG_CF)
+    clobbers.add(core.RREG_PF)
+    clobbers.add(core.RREG_AF)
+    clobbers.add(core.RREG_ZF)
+    clobbers.add(core.RREG_SF)
+    clobbers.add(core.RREG_OF)
+
+    let has_return = false
+    let has_tail = false
+    let has_opaque_call = false
+    let ni = f.num_insts()
+    let abi_clob = ir.abi_call_clobbers(abi_id)
+    let abi_res = ir.abi_call_results(abi_id)
+    let callee_saved = ir.abi_callee_saved_set(abi_id)
+    let int_arg_cnt = ir.abi_int_arg_count(abi_id)
+    let vec_arg_cnt: u32 = if abi_id == ir.ABI_WIN64 { 4u32 } else { 8u32 }
+
+    // 1. Collect entry registers actually read by reachable live instructions.
+    // 2. Collect registers written/preserved/clobbered at OP_RETURN sites.
+    let ret_val_inst = core.NONE
+    let ret_reg_found: u16 = 0xffffu16
+    let ret_bits_found: u16 = 0u16
+    let ret_float = false
+    let any_ret_rax_modified = false
+    let any_ret_xmm0_modified = false
+
+    for blk in cfg.rpo {
+        let cur = f.blk_first[blk.to_u64()]
+        loop (id: u32 = cur) {
+            if id == core.NONE { break () }
+            let ii = id.to_u64()
+            let next = f.inst_next[ii]
+            let op = f.inst_op[ii]
+
+            if op == ir.OP_ENTRY_REG {
+                let r = f.inst_c[ii]
+                if r != core.RREG_RSP && f.inst_uses[ii] > 0u32 {
+                    reads.add(r)
+                }
+            } else if op == ir.OP_CALL || op == ir.OP_TAIL_CALL {
+                let site_id = f.inst_c[ii].to_u64()
+                if site_id < f.site_has_target.len() && !f.site_has_target[site_id] {
+                    has_opaque_call = true
+                }
+                if op == ir.OP_TAIL_CALL {
+                    let is_nr = site_id < f.site_noreturn.len() && f.site_noreturn[site_id]
+                    if !is_nr {
+                        has_tail = true
+                        has_return = true
+                        // Tail call can return whatever its target returns.
+                        if site_id < f.site_writes.len() {
+                            writes = core.RegSet.union(writes, core.RegSet.diff(f.site_writes[site_id], callee_saved))
+                            let tc_clob = core.RegSet.diff(f.site_clobbers[site_id], callee_saved)
+                            clobbers = core.RegSet.union(clobbers, tc_clob)
+                        } else {
+                            writes = core.RegSet.union(writes, abi_res)
+                            clobbers = core.RegSet.union(clobbers, core.RegSet.diff(abi_clob, abi_res))
+                        }
+                    }
+                }
+            } else if op == ir.OP_RETURN {
+                has_return = true
+                let ps = f.inst_a[ii].to_u64()
+                let pn = f.inst_b[ii].to_u64()
+                let site_id = f.inst_c[ii].to_u64()
+                if site_id < f.site_reads.len() {
+                    let rref = f.site_reads[site_id]
+                    for k in 0u32..rref.len {
+                        let r = f.site_reg_pool[(rref.start + k).to_u64()].to_u32()
+                        if r == core.RREG_RSP { continue }
+                        if k.to_u64() < pn {
+                            let val = f.pool[ps + k.to_u64()]
+                            let vi = val.to_u64()
+                            let is_same_entry = vi < ni && f.inst_op[vi] == ir.OP_ENTRY_REG && f.inst_c[vi] == r
+                            let is_clob = vi < ni && f.inst_op[vi] == ir.OP_UNDEF && ir.sub_kind(f.inst_sub[vi]) == ir.UNDEF_CLOBBER
+                            if is_clob {
+                                // Never let inherited UNDEF_CLOBBER pollute ABI callee-saved registers.
+                                if !callee_saved.has(r) {
+                                    clobbers.add(r)
+                                }
+                            } else if !is_same_entry {
+                                writes.add(r)
+                                if r == core.RREG_RAX {
+                                    any_ret_rax_modified = true
+                                    ret_val_inst = val
+                                    ret_reg_found = core.RREG_RAX.to_u16()
+                                    ret_bits_found = if vi < ni { f.inst_ty[vi] } else { 64u16 }
+                                } else if r == core.RREG_XMM0 {
+                                    any_ret_xmm0_modified = true
+                                    if !any_ret_rax_modified {
+                                        ret_reg_found = core.RREG_XMM0.to_u16()
+                                        ret_bits_found = 64u16
+                                        ret_float = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if op == ir.OP_INDIRECT_JUMP {
+                // Unresolved indirect jump: conservative reads/writes.
+                has_return = true
+                writes = core.RegSet.union(writes, abi_res)
+                clobbers = core.RegSet.union(clobbers, core.RegSet.diff(abi_clob, abi_res))
+            }
+            continue(next)
+        }
+    }
+
+    // Callee-saved registers are preserved by standard ABI-conforming functions (P1);
+    // strip them from writes so split epilogues / tail calls cannot infect callers.
+    if abi_id == ir.ABI_SYSV || abi_id == ir.ABI_WIN64 {
+        writes = core.RegSet.diff(writes, callee_saved)
+    }
+    // Untouched volatile regs on normal return are omitted from writes (matching fast-decomp).
+    clobbers = core.RegSet.diff(clobbers, writes)
+    // Strictly saved-and-restored callee-saved registers (e.g. push rbx; ...; pop rbx; ret)
+    // and TLS segment bases (fs_base, gs_base) are never incoming ABI parameters.
+    let saved_only = core.RegSet.diff(callee_saved, core.RegSet.union(writes, clobbers))
+    reads = core.RegSet.diff(reads, saved_only)
+    let seg_regs = core.RegSet.empty()
+    seg_regs.add(core.RREG_FS_BASE)
+    seg_regs.add(core.RREG_GS_BASE)
+    reads = core.RegSet.diff(reads, seg_regs)
+    let _ = ret_val_inst
+
+    let noreturn = !has_return && !has_tail
+
+    // Build compact param_mask (int args in bits 0..int_arg_cnt, vec args in bits int_arg_cnt..).
+    let param_mask: u16 = 0u16
+    let param_likely: u16 = 0u16
+    let read_widths: u32 = 0u32
+
+    let max_int_idx: i32 = -1i32
+    for i in 0u32..int_arg_cnt {
+        let reg = ir.abi_int_arg(abi_id, i)
+        if reads.has(reg) {
+            max_int_idx = i.to_i32()
+        }
+    }
+    if max_int_idx >= 0i32 {
+        for i in 0u32..(max_int_idx.to_u32() + 1u32) {
+            param_mask = param_mask | (1u16 << i.to_u16())
+            if !reads.has(ir.abi_int_arg(abi_id, i)) {
+                param_likely = param_likely | (1u16 << i.to_u16())
+            }
+        }
+    }
+
+    let max_vec_idx: i32 = -1i32
+    for i in 0u32..vec_arg_cnt {
+        let reg = core.RREG_XMM0 + i
+        if reads.has(reg) {
+            max_vec_idx = i.to_i32()
+        }
+    }
+    if max_vec_idx >= 0i32 {
+        for i in 0u32..(max_vec_idx.to_u32() + 1u32) {
+            let slot = int_arg_cnt + i
+            param_mask = param_mask | (1u16 << slot.to_u16())
+            if !reads.has(core.RREG_XMM0 + i) {
+                param_likely = param_likely | (1u16 << slot.to_u16())
+            }
+        }
+    }
+
+    // Refine return shape.
+    let ret_void = noreturn || (!any_ret_rax_modified && !any_ret_xmm0_modified)
+    let ret_likely = has_opaque_call || has_tail
+    if ret_void {
+        ret_reg_found = 0xffffu16
+        ret_bits_found = 0u16
+    }
+
+    ir.Summary {
+        known: true,
+        reads,
+        writes,
+        clobbers,
+        noreturn,
+        balanced: frame.balanced,
+        variadic: false,
+        stack_bytes: frame.stack_bytes,
+        read_widths,
+        param_mask,
+        param_likely,
+        ret_reg: ret_reg_found,
+        ret_bits: ret_bits_found,
+        ret_likely,
+        ret_void,
+        ret_float,
+    }
+}

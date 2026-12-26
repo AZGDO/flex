@@ -1,0 +1,472 @@
+namespace emu
+
+// Copy-on-Write paged virtual memory (4 KiB pages) with 1-slot TLB cache,
+// W^X self-modifying code detection, read/write event logging, dirty range diffing,
+// and microsecond epoch-based checkpoint/rollback.
+
+pub const PAGE_SIZE: u64 = 4096u64
+pub const PAGE_MASK: u64 = 0xffff_ffff_ffff_f000u64
+
+pub const PERM_X: u8 = 1u8
+pub const PERM_W: u8 = 2u8
+pub const PERM_R: u8 = 4u8
+pub const PERM_RW: u8 = 6u8
+pub const PERM_RX: u8 = 5u8
+pub const PERM_RWX: u8 = 7u8
+
+pub struct EmuPage {
+    pub base_va: u64,
+    pub perm: u8,
+    pub name: str,
+    pub data: Vec<u8>,
+    pub orig: Vec<u8>,       // baseline bytes for diff_dirty_ranges (empty if identical to zeros)
+    pub written: bool,
+    pub exec_after_write: bool,
+    pub cp_epoch: u32,       // last checkpoint epoch backed up
+}
+
+pub struct PageBackup {
+    pub epoch: u32,
+    pub page_idx: u64,
+    pub data: Vec<u8>,
+    pub written: bool,
+    pub exec_after_write: bool,
+}
+
+pub struct MemEvent {
+    pub pc: u64,
+    pub va: u64,
+    pub val: u64,
+    pub size: u8,
+    pub is_write: bool,
+}
+
+pub struct EmuMem {
+    pub pages: Vec<EmuPage>,
+    pub page_map: core.U64Map, // base_va -> page_idx
+    pub tlb_base: u64,
+    pub tlb_idx: u64,
+    pub tlb_valid: bool,
+    pub written_pages: Vec<u64>,
+    pub self_mod_pages: Vec<u64>,
+    pub track_events: bool,
+    pub events: Vec<MemEvent>,
+    pub max_events: u64,
+    pub cp_epoch: u32,
+    pub backups: Vec<PageBackup>,
+    pub strict_perm: bool,
+}
+
+pub fn EmuMem.new() -> EmuMem {
+    EmuMem {
+        pages: Vec.new<EmuPage>(),
+        page_map: core.U64Map.with_capacity(64u64),
+        tlb_base: 0u64,
+        tlb_idx: 0u64,
+        tlb_valid: false,
+        written_pages: Vec.new<u64>(),
+        self_mod_pages: Vec.new<u64>(),
+        track_events: false,
+        events: Vec.new<MemEvent>(),
+        max_events: 16384u64,
+        cp_epoch: 0u32,
+        backups: Vec.new<PageBackup>(),
+        strict_perm: false,
+    }
+}
+
+priv fn zero_page_vec() -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(PAGE_SIZE)
+    for _i in 0u64..PAGE_SIZE {
+        v.push(0u8)
+    }
+    v
+}
+
+priv fn clone_u8_vec(src: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len())
+    for b in src {
+        out.push(b)
+    }
+    out
+}
+
+pub fn EmuMem.find_page_idx(mut m: EmuMem, base_va: u64) -> Option<u64> {
+    if m.tlb_valid && m.tlb_base == base_va {
+        return .Some(m.tlb_idx)
+    }
+    let idx = m.page_map.get_or_none(base_va)
+    if idx == core.NONE {
+        return .None
+    }
+    let i64v = idx.to_u64()
+    m.tlb_base = base_va
+    m.tlb_idx = i64v
+    m.tlb_valid = true
+    .Some(i64v)
+}
+
+pub fn EmuMem.map_page(mut m: EmuMem, base_va: u64, perm: u8, name: str) -> u64 {
+    let aligned = base_va & PAGE_MASK
+    if m.find_page_idx(aligned) is .Some(existing) {
+        m.pages[existing].perm = m.pages[existing].perm | perm
+        return existing
+    }
+    let idx = m.pages.len()
+    let data = zero_page_vec()
+    m.pages.push(EmuPage {
+        base_va: aligned,
+        perm,
+        name: name.clone(),
+        data,
+        orig: Vec.new<u8>(),
+        written: false,
+        exec_after_write: false,
+        cp_epoch: 0u32,
+    })
+    let _ = m.page_map.insert(aligned, idx.to_u32())
+    m.tlb_base = aligned
+    m.tlb_idx = idx
+    m.tlb_valid = true
+    idx
+}
+
+pub fn EmuMem.map_region(mut m: EmuMem, start_va: u64, size: u64, perm: u8, name: str) {
+    if size == 0u64 { return }
+    let first = start_va & PAGE_MASK
+    let last = ((start_va + size - 1u64) & PAGE_MASK)
+    let cur = first
+    loop {
+        let _ = m.map_page(cur, perm, name)
+        if cur >= last { break }
+        cur = cur + PAGE_SIZE
+    }
+}
+
+pub fn EmuMem.protect_region(mut m: EmuMem, start_va: u64, size: u64, perm: u8) {
+    if size == 0u64 { return }
+    let first = start_va & PAGE_MASK
+    let last = ((start_va + size - 1u64) & PAGE_MASK)
+    let cur = first
+    loop {
+        if m.find_page_idx(cur) is .Some(idx) {
+            m.pages[idx].perm = perm
+        }
+        if cur >= last { break }
+        cur = cur + PAGE_SIZE
+    }
+}
+
+// Write initial image bytes (does NOT mark pages as dirty/written or self-modified).
+pub fn EmuMem.load_bytes(mut m: EmuMem, start_va: u64, bytes: [u8], perm: u8, name: str) {
+    let n = bytes.len()
+    let off: u64 = 0u64
+    while off < n {
+        let va = start_va + off
+        let page_base = va & PAGE_MASK
+        let page_off = va & (PAGE_SIZE - 1u64)
+        let idx = m.map_page(page_base, perm, name)
+        let take = PAGE_SIZE - page_off
+        let rem = n - off
+        let count = if rem < take { rem } else { take }
+        for k in 0u64..count {
+            m.pages[idx].data[page_off + k] = bytes[off + k]
+        }
+        off = off + count
+    }
+}
+
+// Snapshot current pages as the clean baseline for diff_dirty_ranges().
+pub fn EmuMem.freeze_baseline(mut m: EmuMem) {
+    for p in mut m.pages {
+        p.orig = clone_u8_vec(p.data.view_of())
+        p.written = false
+        p.exec_after_write = false
+    }
+    m.written_pages.clear()
+    m.self_mod_pages.clear()
+}
+
+priv fn push_unique_u64(mut v: Vec<u64>, val: u64) {
+    for x in v {
+        if x == val { return }
+    }
+    v.push(val)
+}
+
+priv fn backup_page_if_needed(mut m: EmuMem, idx: u64) {
+    if m.cp_epoch == 0u32 { return }
+    if m.pages[idx].cp_epoch == m.cp_epoch { return }
+    m.backups.push(PageBackup {
+        epoch: m.cp_epoch,
+        page_idx: idx,
+        data: clone_u8_vec(m.pages[idx].data.view_of()),
+        written: m.pages[idx].written,
+        exec_after_write: m.pages[idx].exec_after_write,
+    })
+    m.pages[idx].cp_epoch = m.cp_epoch
+}
+
+pub fn EmuMem.checkpoint(mut m: EmuMem) -> u32 {
+    m.cp_epoch = m.cp_epoch + 1u32
+    m.cp_epoch
+}
+
+pub fn EmuMem.restore(mut m: EmuMem, epoch: u32) {
+    // Unwind all backups from epochs >= `epoch` in reverse order.
+    while m.backups.len() > 0u64 {
+        let top_idx = m.backups.len() - 1u64
+        if m.backups[top_idx].epoch < epoch {
+            break
+        }
+        let bk_opt = (try m.backups.pop()).ok()
+        if bk_opt is .Some(bk) {
+            let pidx = bk.page_idx
+            m.pages[pidx].data = bk.data
+            m.pages[pidx].written = bk.written
+            m.pages[pidx].exec_after_write = bk.exec_after_write
+            m.pages[pidx].cp_epoch = if bk.epoch > 0u32 { bk.epoch - 1u32 } else { 0u32 }
+        }
+    }
+    if epoch <= m.cp_epoch {
+        m.cp_epoch = if epoch > 0u32 { epoch - 1u32 } else { 0u32 }
+    }
+    m.tlb_valid = false
+}
+
+pub fn EmuMem.read_u8(mut m: EmuMem, va: u64) -> Option<u8> {
+    let page_base = va & PAGE_MASK
+    let .Some(idx) = m.find_page_idx(page_base) else { return .None }
+    if m.strict_perm && (m.pages[idx].perm & PERM_R) == 0u8 { return .None }
+    let off = va & (PAGE_SIZE - 1u64)
+    .Some(m.pages[idx].data[off])
+}
+
+pub fn EmuMem.write_u8(mut m: EmuMem, va: u64, val: u8) -> bool {
+    let page_base = va & PAGE_MASK
+    let .Some(idx) = m.find_page_idx(page_base) else { return false }
+    if m.strict_perm && (m.pages[idx].perm & PERM_W) == 0u8 { return false }
+    backup_page_if_needed(mut m, idx)
+    if !m.pages[idx].written {
+        m.pages[idx].written = true
+        push_unique_u64(mut m.written_pages, page_base)
+    }
+    let off = va & (PAGE_SIZE - 1u64)
+    m.pages[idx].data[off] = val
+    true
+}
+
+@overflow(wrap)
+pub fn EmuMem.read_u16(mut m: EmuMem, va: u64) -> Option<u16> {
+    let off = va & (PAGE_SIZE - 1u64)
+    if off <= PAGE_SIZE - 2u64 {
+        let .Some(idx) = m.find_page_idx(va & PAGE_MASK) else { return .None }
+        if m.strict_perm && (m.pages[idx].perm & PERM_R) == 0u8 { return .None }
+        let d = m.pages[idx].data.view_of()
+        return .Some(d[off].to_u16() | (d[off + 1u64].to_u16() << 8u16))
+    }
+    let b0 = m.read_u8(va)?
+    let b1 = m.read_u8(va + 1u64)?
+    .Some(b0.to_u16() | (b1.to_u16() << 8u16))
+}
+
+@overflow(wrap)
+pub fn EmuMem.read_u32(mut m: EmuMem, va: u64) -> Option<u32> {
+    let off = va & (PAGE_SIZE - 1u64)
+    if off <= PAGE_SIZE - 4u64 {
+        let .Some(idx) = m.find_page_idx(va & PAGE_MASK) else { return .None }
+        if m.strict_perm && (m.pages[idx].perm & PERM_R) == 0u8 { return .None }
+        return .Some(std.bytes.load_u32_le(m.pages[idx].data.view_of(), off))
+    }
+    let b0 = m.read_u8(va)?.to_u32()
+    let b1 = m.read_u8(va + 1u64)?.to_u32()
+    let b2 = m.read_u8(va + 2u64)?.to_u32()
+    let b3 = m.read_u8(va + 3u64)?.to_u32()
+    .Some(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+}
+
+@overflow(wrap)
+pub fn EmuMem.read_u64(mut m: EmuMem, va: u64) -> Option<u64> {
+    let off = va & (PAGE_SIZE - 1u64)
+    if off <= PAGE_SIZE - 8u64 {
+        let .Some(idx) = m.find_page_idx(va & PAGE_MASK) else { return .None }
+        if m.strict_perm && (m.pages[idx].perm & PERM_R) == 0u8 { return .None }
+        return .Some(std.bytes.load_u64_le(m.pages[idx].data.view_of(), off))
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..8u64 {
+        let b = m.read_u8(va + i)?
+        acc = acc | (b.to_u64() << (i * 8u64))
+    }
+    .Some(acc)
+}
+
+@overflow(wrap)
+pub fn EmuMem.read_sized(mut m: EmuMem, va: u64, size: u8) -> Option<u64> {
+    if size == 1u8 {
+        return match m.read_u8(va) { .Some(b) => .Some(b.to_u64()), .None => .None }
+    }
+    if size == 2u8 {
+        return match m.read_u16(va) { .Some(w) => .Some(w.to_u64()), .None => .None }
+    }
+    if size == 4u8 {
+        return match m.read_u32(va) { .Some(d) => .Some(d.to_u64()), .None => .None }
+    }
+    m.read_u64(va)
+}
+
+@overflow(wrap)
+pub fn EmuMem.write_u16(mut m: EmuMem, va: u64, val: u16) -> bool {
+    let ok0 = m.write_u8(va, (val & 0xffu16).to_u8())
+    let ok1 = m.write_u8(va + 1u64, ((val >> 8u16) & 0xffu16).to_u8())
+    ok0 && ok1
+}
+
+@overflow(wrap)
+pub fn EmuMem.write_u32(mut m: EmuMem, va: u64, val: u32) -> bool {
+    let off = va & (PAGE_SIZE - 1u64)
+    if off <= PAGE_SIZE - 4u64 {
+        let page_base = va & PAGE_MASK
+        let .Some(idx) = m.find_page_idx(page_base) else { return false }
+        if m.strict_perm && (m.pages[idx].perm & PERM_W) == 0u8 { return false }
+        backup_page_if_needed(mut m, idx)
+        if !m.pages[idx].written {
+            m.pages[idx].written = true
+            push_unique_u64(mut m.written_pages, page_base)
+        }
+        m.pages[idx].data[off] = (val & 0xffu32).to_u8()
+        m.pages[idx].data[off + 1u64] = ((val >> 8u32) & 0xffu32).to_u8()
+        m.pages[idx].data[off + 2u64] = ((val >> 16u32) & 0xffu32).to_u8()
+        m.pages[idx].data[off + 3u64] = ((val >> 24u32) & 0xffu32).to_u8()
+        return true
+    }
+    let ok = true
+    for i in 0u64..4u64 {
+        if !m.write_u8(va + i, ((val >> (i * 8u64).to_u32()) & 0xffu32).to_u8()) { ok = false }
+    }
+    ok
+}
+
+@overflow(wrap)
+pub fn EmuMem.write_u64(mut m: EmuMem, va: u64, val: u64) -> bool {
+    let off = va & (PAGE_SIZE - 1u64)
+    if off <= PAGE_SIZE - 8u64 {
+        let page_base = va & PAGE_MASK
+        let .Some(idx) = m.find_page_idx(page_base) else { return false }
+        if m.strict_perm && (m.pages[idx].perm & PERM_W) == 0u8 { return false }
+        backup_page_if_needed(mut m, idx)
+        if !m.pages[idx].written {
+            m.pages[idx].written = true
+            push_unique_u64(mut m.written_pages, page_base)
+        }
+        for i in 0u64..8u64 {
+            m.pages[idx].data[off + i] = ((val >> (i * 8u64)) & 0xffu64).to_u8()
+        }
+        return true
+    }
+    let ok = true
+    for i in 0u64..8u64 {
+        if !m.write_u8(va + i, ((val >> (i * 8u64)) & 0xffu64).to_u8()) { ok = false }
+    }
+    ok
+}
+
+pub fn EmuMem.write_sized(mut m: EmuMem, va: u64, size: u8, val: u64) -> bool {
+    if size == 1u8 { return m.write_u8(va, (val & 0xffu64).to_u8()) }
+    if size == 2u8 { return m.write_u16(va, (val & 0xffffu64).to_u16()) }
+    if size == 4u8 { return m.write_u32(va, (val & 0xffff_ffffu64).to_u32()) }
+    m.write_u64(va, val)
+}
+
+pub fn EmuMem.read_bytes(mut m: EmuMem, va: u64, len: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    for i in 0u64..len {
+        let .Some(b) = m.read_u8(va + i) else { break }
+        out.push(b)
+    }
+    out
+}
+
+pub fn EmuMem.write_bytes(mut m: EmuMem, va: u64, data: [u8]) -> u64 {
+    let written: u64 = 0u64
+    for i in 0u64..data.len() {
+        if !m.write_u8(va + i, data[i]) { break }
+        written = written + 1u64
+    }
+    written
+}
+
+pub fn EmuMem.read_cstring(mut m: EmuMem, va: u64, max_len: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..max_len {
+        let .Some(b) = m.read_u8(va + i) else { break }
+        if b == 0u8 { break }
+        buf.push_byte(b)
+    }
+    (try buf.to_str()).ok() ?? ""
+}
+
+pub fn EmuMem.record_mem_event(mut m: EmuMem, pc: u64, va: u64, val: u64, size: u8, is_write: bool) {
+    if !m.track_events || m.events.len() >= m.max_events { return }
+    m.events.push(MemEvent { pc, va, val, size, is_write })
+}
+
+// Check if executing `va` hits a page that was written during emulation (W^X / self-modify).
+pub fn EmuMem.check_exec_self_mod(mut m: EmuMem, va: u64) -> bool {
+    let page_base = va & PAGE_MASK
+    let .Some(idx) = m.find_page_idx(page_base) else { return false }
+    if m.pages[idx].written && !m.pages[idx].exec_after_write {
+        m.pages[idx].exec_after_write = true
+        push_unique_u64(mut m.self_mod_pages, page_base)
+        return true
+    }
+    false
+}
+
+// Diff current memory pages against their clean baseline captured by freeze_baseline().
+pub fn EmuMem.diff_dirty_ranges(m: EmuMem) -> Vec<dbg.MemDiffRange> {
+    let diffs = Vec.new<dbg.MemDiffRange>()
+    for p in m.pages {
+        if !p.written { continue }
+        let has_orig = p.orig.len() == PAGE_SIZE
+        let i: u64 = 0u64
+        while i < PAGE_SIZE {
+            let ob = if has_orig { p.orig[i] } else { 0u8 }
+            if p.data[i] != ob {
+                let start = i
+                while i < PAGE_SIZE {
+                    let ob2 = if has_orig { p.orig[i] } else { 0u8 }
+                    if p.data[i] == ob2 { break }
+                    i = i + 1u64
+                }
+                let len = i - start
+                let bef = Vec.with_capacity<u8>(len)
+                let aft = Vec.with_capacity<u8>(len)
+                for k in start..i {
+                    bef.push(if has_orig { p.orig[k] } else { 0u8 })
+                    aft.push(p.data[k])
+                }
+                diffs.push(dbg.MemDiffRange {
+                    va: p.base_va + start,
+                    len,
+                    region_name: p.name.clone(),
+                    perm: p.perm,
+                    before: bef,
+                    after: aft,
+                })
+            } else {
+                i = i + 1u64
+            }
+        }
+    }
+    diffs
+}
+
+pub fn EmuMem.to_memory_snapshot(m: EmuMem, arch: u8, entry_va: u64) -> dbg.MemorySnapshot {
+    let darch = if arch == session.ARCH_ARM64 { dbg.ARCH_AARCH64 } else { dbg.ARCH_X86_64 }
+    let snap = dbg.MemorySnapshot.new(darch, entry_va)
+    for p in m.pages {
+        snap.add_region(p.base_va, p.perm, p.name, p.data.view_of())
+    }
+    snap
+}

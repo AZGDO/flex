@@ -1,0 +1,247 @@
+namespace vm
+
+// VM handler clustering, trace-to-IR simplification (with MBA + opaque predicate
+// removal), bytecode encryption key detection, and semantic fingerprinting.
+
+pub const VOP_NOP: u8 = 0u8
+pub const VOP_LOAD_CONST: u8 = 1u8
+pub const VOP_LOAD_VAR: u8 = 2u8
+pub const VOP_STORE_VAR: u8 = 3u8
+pub const VOP_PUSH: u8 = 4u8
+pub const VOP_POP: u8 = 5u8
+pub const VOP_ADD: u8 = 6u8
+pub const VOP_SUB: u8 = 7u8
+pub const VOP_MUL: u8 = 8u8
+pub const VOP_XOR: u8 = 9u8
+pub const VOP_AND: u8 = 10u8
+pub const VOP_OR: u8 = 11u8
+pub const VOP_SHL: u8 = 12u8
+pub const VOP_SHR: u8 = 13u8
+pub const VOP_CMP: u8 = 14u8
+pub const VOP_JMP: u8 = 15u8
+pub const VOP_JNZ: u8 = 16u8
+pub const VOP_JZ: u8 = 17u8
+pub const VOP_CALL: u8 = 18u8
+pub const VOP_RET: u8 = 19u8
+pub const VOP_CUSTOM: u8 = 20u8
+
+pub fn vop_name(vop: u8) -> str {
+    match vop {
+        0u8 => "NOP"
+        1u8 => "LOAD_CONST"
+        2u8 => "LOAD_VAR"
+        3u8 => "STORE_VAR"
+        4u8 => "PUSH"
+        5u8 => "POP"
+        6u8 => "ADD"
+        7u8 => "SUB"
+        8u8 => "MUL"
+        9u8 => "XOR"
+        10u8 => "AND"
+        11u8 => "OR"
+        12u8 => "SHL"
+        13u8 => "SHR"
+        14u8 => "CMP"
+        15u8 => "JMP"
+        16u8 => "JNZ"
+        17u8 => "JZ"
+        18u8 => "CALL"
+        19u8 => "RET"
+        _ => "CUSTOM"
+    }
+}
+
+pub struct HandlerCluster {
+    pub id: u32,
+    pub entry_va: u64,
+    pub dispatch_va: u64,
+    pub hit_count: u32,
+    pub insn_count: u32,
+    pub semantic_op: u8,
+    pub semantic_name: str,
+    pub expr_template: str,
+    pub simplified_ir: str,
+    pub mba_rewrites: u32,
+    pub uses_encryption: bool,
+    pub has_branch: bool,
+    pub load_count: u32,
+    pub store_count: u32,
+    pub confidence: u8,
+}
+
+priv fn emu_op_to_trace_op(ti: emu.TraceInsn, arch: u8) -> opt.TraceOp {
+    let kind = opt.TOP_NOP
+    let has_imm = false
+    let imm: u64 = std.i64.cast_unsigned(ti.imm)
+    if arch == session.ARCH_ARM64 {
+        match ti.opcode {
+            arm64.OP_MOVZ | arm64.OP_MOVN => { kind = opt.TOP_CONST; has_imm = true }
+            arm64.OP_ADD_IMM => { kind = opt.TOP_ADD; has_imm = true }
+            arm64.OP_SUB_IMM => { kind = opt.TOP_SUB; has_imm = true }
+            arm64.OP_AND_IMM => { kind = opt.TOP_AND; has_imm = true }
+            arm64.OP_ORR_IMM => { kind = opt.TOP_OR; has_imm = true }
+            arm64.OP_EOR_IMM => { kind = opt.TOP_XOR; has_imm = true }
+            arm64.OP_ADD_REG | arm64.OP_ADD_EXT => kind = opt.TOP_ADD
+            arm64.OP_SUB_REG | arm64.OP_SUB_EXT => kind = opt.TOP_SUB
+            arm64.OP_MUL | arm64.OP_MADD => kind = opt.TOP_MUL
+            arm64.OP_AND_REG => kind = opt.TOP_AND
+            arm64.OP_ORR_REG => kind = opt.TOP_OR
+            arm64.OP_EOR_REG => kind = opt.TOP_XOR
+            arm64.OP_LSLV => kind = opt.TOP_SHL
+            arm64.OP_LSRV | arm64.OP_ASRV => kind = opt.TOP_SHR
+            arm64.OP_LDR_IMM | arm64.OP_LDR_REG | arm64.OP_LDR_LIT | arm64.OP_LDP => kind = opt.TOP_LOAD
+            arm64.OP_STR_IMM | arm64.OP_STR_REG | arm64.OP_STP => kind = opt.TOP_STORE
+            arm64.OP_RET => kind = opt.TOP_RET
+            arm64.OP_BR | arm64.OP_B | arm64.OP_B_COND | arm64.OP_CBZ | arm64.OP_CBNZ => kind = opt.TOP_BRANCH
+            _ => {}
+        }
+    } else if arch == session.ARCH_X86_64 {
+        match ti.opcode {
+            x86.OP_MOV => kind = opt.TOP_MOV
+            x86.OP_ADD => kind = opt.TOP_ADD
+            x86.OP_SUB => kind = opt.TOP_SUB
+            x86.OP_IMUL | x86.OP_MUL => kind = opt.TOP_MUL
+            x86.OP_AND => kind = opt.TOP_AND
+            x86.OP_OR => kind = opt.TOP_OR
+            x86.OP_XOR => kind = opt.TOP_XOR
+            x86.OP_SHL | x86.OP_SAL => kind = opt.TOP_SHL
+            x86.OP_SHR | x86.OP_SAR => kind = opt.TOP_SHR
+            x86.OP_NOT => kind = opt.TOP_NOT
+            x86.OP_NEG => kind = opt.TOP_NEG
+            x86.OP_RET => kind = opt.TOP_RET
+            _ => {}
+        }
+    }
+    opt.TraceOp {
+        pc: ti.pc,
+        kind,
+        dst_reg: if ti.dst_reg < 32u8 { ti.dst_reg } else { 0u8 },
+        src_a: if ti.src_a < 32u8 { ti.src_a } else { 0u8 },
+        src_b: if ti.src_b < 32u8 { ti.src_b } else { 0u8 },
+        has_imm,
+        imm,
+        mem_addr: ti.mem_addr,
+        mem_size: ti.mem_size,
+        is_indirect: ti.is_indirect,
+    }
+}
+
+priv fn classify_handler_ir(
+    f: ir.Function,
+    loads: u32,
+    stores: u32,
+    has_branch: bool,
+    is_ret: bool,
+    mba_hits: u32,
+) -> (u8, str, u8) {
+    let has_add = false
+    let has_sub = false
+    let has_mul = false
+    let has_xor = false
+    let has_and = false
+    let has_or = false
+    let has_shl = false
+    let has_shr = false
+    for i in 0u64..f.num_insts() {
+        let op = f.inst_op[i]
+        if op == ir.OP_ADD { has_add = true }
+        else if op == ir.OP_SUB { has_sub = true }
+        else if op == ir.OP_MUL { has_mul = true }
+        else if op == ir.OP_XOR { has_xor = true }
+        else if op == ir.OP_AND { has_and = true }
+        else if op == ir.OP_OR { has_or = true }
+        else if op == ir.OP_SHL { has_shl = true }
+        else if op == ir.OP_LSHR || op == ir.OP_ASHR { has_shr = true }
+    }
+    let conf: u8 = if mba_hits > 0u32 { 90u8 } else { 75u8 }
+    if has_mul { return (VOP_MUL, "a * b", conf) }
+    if has_add && !has_xor && !has_and { return (VOP_ADD, "a + b", conf) }
+    if has_sub && !has_xor { return (VOP_SUB, "a - b", conf) }
+    if has_xor && !has_add { return (VOP_XOR, "a ^ b", conf) }
+    if has_and && !has_or { return (VOP_AND, "a & b", conf) }
+    if has_or { return (VOP_OR, "a | b", conf) }
+    if has_shl { return (VOP_SHL, "a << b", conf) }
+    if has_shr { return (VOP_SHR, "a >> b", conf) }
+    if is_ret && loads == 0u32 && stores == 0u32 { return (VOP_RET, "return", 90u8) }
+    if has_branch { return (VOP_JNZ, "if (cond) goto target", 70u8) }
+    if loads > stores && stores > 0u32 { return (VOP_STORE_VAR, "var[idx] = val", 65u8) }
+    if loads > 0u32 && stores == 0u32 { return (VOP_LOAD_CONST, "push imm/var", 65u8) }
+    if stores > 0u32 && loads == 0u32 { return (VOP_PUSH, "push val", 65u8) }
+    if is_ret { return (VOP_RET, "return", 80u8) }
+    (VOP_CUSTOM, "custom_op", 40u8)
+}
+
+pub fn cluster_handlers_from_trace(
+    trace: emu.EmuTrace,
+    disp: DispatcherCandidate,
+    arch: u8,
+) -> Vec<HandlerCluster> {
+    let clusters = Vec.new<HandlerCluster>()
+    let entry_map = core.U64Map.with_capacity(32u64)
+
+    let n = trace.insns.len()
+    let slice_start: u64 = 0u64
+    let in_handler = false
+
+    for i in 0u64..n {
+        let ti = trace.insns[i]
+        if ti.pc == disp.hub_va {
+            if in_handler && i > slice_start {
+                let entry_va = trace.insns[slice_start].pc
+                let existing = entry_map.get_or_none(entry_va)
+                if existing != core.NONE {
+                    clusters[existing.to_u64()].hit_count = clusters[existing.to_u64()].hit_count + 1u32
+                } else {
+                    let tops = Vec.with_capacity<opt.TraceOp>(i - slice_start)
+                    let loads: u32 = 0u32
+                    let stores: u32 = 0u32
+                    let has_branch = false
+                    let is_ret = false
+                    let saw_load = false
+                    let saw_xor_after_load = false
+                    let last_dst: u8 = 0u8
+                    for k in slice_start..i {
+                        let ins = trace.insns[k]
+                        if ins.is_load { loads += 1u32; saw_load = true }
+                        if ins.is_store { stores += 1u32 }
+                        if ins.is_branch && !ins.is_indirect { has_branch = true }
+                        if ins.is_ret { is_ret = true }
+                        let t_op = emu_op_to_trace_op(ins, arch)
+                        if saw_load && (t_op.kind == opt.TOP_XOR || t_op.kind == opt.TOP_SUB) {
+                            saw_xor_after_load = true
+                        }
+                        if t_op.dst_reg < 32u8 && t_op.kind != opt.TOP_NOP { last_dst = t_op.dst_reg }
+                        tops.push(t_op)
+                    }
+                    let ir_fn = opt.lift_trace_to_ir(tops.view_of(), entry_va, last_dst)
+                    let st = opt.SimplifyStats.new()
+                    let mba_hits = opt.simplify_mba_ir(mut ir_fn, mut st)
+                    let _ = opt.dead_store_elim_trace(mut ir_fn)
+                    let (sem_op, expr_t, conf) = classify_handler_ir(ir_fn, loads, stores, has_branch, is_ret, mba_hits)
+                    let cid = clusters.len().to_u32()
+                    let _ = entry_map.insert(entry_va, cid)
+                    clusters.push(HandlerCluster {
+                        id: cid,
+                        entry_va,
+                        dispatch_va: disp.hub_va,
+                        hit_count: 1u32,
+                        insn_count: (i - slice_start).to_u32(),
+                        semantic_op: sem_op,
+                        semantic_name: vop_name(sem_op),
+                        expr_template: expr_t,
+                        simplified_ir: opt.format_ir_function(ir_fn),
+                        mba_rewrites: mba_hits,
+                        uses_encryption: saw_xor_after_load,
+                        has_branch,
+                        load_count: loads,
+                        store_count: stores,
+                        confidence: conf,
+                    })
+                }
+            }
+            slice_start = i + 1u64
+            in_handler = true
+        }
+    }
+    clusters
+}

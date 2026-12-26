@@ -1,0 +1,769 @@
+namespace opt
+
+// Fast O(N) stack-frame analysis and slot promotion.
+// Classifies values derived from entry RSP, detects non-escaping local slots and
+// saved callee-saved register slots, promotes safe slots to SSA values, checks
+// return stack balance, and records incoming stack arguments read.
+// Uses O(1) U64Map (off -> slot) and single-pass per-slot arrays (zero O(N^2) loops!).
+
+pub const MAX_STACK_OFF: i64 = 16777216i64 // 1 << 24
+
+// Value class tags (parallel SoA arrays inside StackScratch).
+pub const VCLASS_TOP: u8 = 0u8
+pub const VCLASS_NONE: u8 = 1u8
+pub const VCLASS_FRAME: u8 = 2u8
+pub const VCLASS_INDEXED: u8 = 3u8
+pub const VCLASS_BELOW: u8 = 4u8
+pub const VCLASS_DERIVED: u8 = 5u8
+
+pub const SLOT_PROMOTED: u8 = 0u8
+pub const SLOT_SAVED: u8 = 1u8
+pub const SLOT_MEM_ALIGNED: u8 = 2u8
+pub const SLOT_MEM_RETADDR: u8 = 3u8
+pub const SLOT_MEM_SHAPE: u8 = 4u8
+pub const SLOT_MEM_ENTRY_LOOP: u8 = 5u8
+pub const SLOT_MEM_BELOW_CALL: u8 = 6u8
+pub const SLOT_MEM_ESCAPED: u8 = 7u8
+
+@derive(Copy, Eq)
+pub struct StackSlot {
+    pub lo: i64,          // offset relative to entry_sp (negative for locals)
+    pub hi: i64,
+    pub base: u8,         // 0 = entry_sp, >0 = aligned base
+    pub kind: u8,         // SLOT_*
+    pub saved_reg: u16,   // core.RREG_* when kind == SLOT_SAVED, else 0xffff
+    pub loads: u32,
+    pub stores: u32,
+}
+
+@derive(Copy, Eq)
+pub struct StackAccess {
+    pub inst: u32,
+    pub lo: i64,
+    pub hi: i64,
+    pub base: u8,
+    pub is_store: bool,
+    pub slot: u32,
+}
+
+pub struct FrameInfo {
+    pub slots: Vec<StackSlot>,
+    pub frame_size: u64,
+    pub balanced: bool,
+    pub dynamic: bool,
+    pub escaped: bool,
+    pub stack_bytes: u32,
+    pub promoted_loads: u32,
+    pub promoted_stores: u32,
+    pub saved_slots: u32,
+    pub changed: bool,
+}
+
+pub fn FrameInfo.new() -> FrameInfo {
+    FrameInfo {
+        slots: Vec.new<StackSlot>(),
+        frame_size: 0u64,
+        balanced: true,
+        dynamic: false,
+        escaped: false,
+        stack_bytes: 0u32,
+        promoted_loads: 0u32,
+        promoted_stores: 0u32,
+        saved_slots: 0u32,
+        changed: false,
+    }
+}
+
+pub fn FrameInfo.clear(mut fi: FrameInfo) {
+    fi.slots.clear()
+    fi.frame_size = 0u64
+    fi.balanced = true
+    fi.dynamic = false
+    fi.escaped = false
+    fi.stack_bytes = 0u32
+    fi.promoted_loads = 0u32
+    fi.promoted_stores = 0u32
+    fi.saved_slots = 0u32
+    fi.changed = false
+}
+
+pub struct StackScratch {
+    pub vclass: Vec<u8>,
+    pub vbase: Vec<u8>,
+    pub voff: Vec<i64>,
+    pub accesses: Vec<StackAccess>,
+    pub call_min_sp: i64,
+    pub has_unknown_call_sp: bool,
+    pub below_max_hi: i64,
+    pub has_below_write: bool,
+    pub has_unsafe_dynamic: bool,
+    pub has_non_below_call_sp: bool,
+    pub fwd: Vec<u32>,
+    pub slot_val: Vec<u32>,
+    pub dirty_slots: Vec<u32>,
+    pub slot_map: core.U64Map,
+    pub slot_uniform: Vec<bool>,
+    pub slot_saved_ok: Vec<bool>,
+    pub slot_saved_reg: Vec<u16>,
+    pub slot_has_live_load: Vec<bool>,
+    pub slot_first_store: Vec<u32>,
+}
+
+pub fn StackScratch.new() -> StackScratch {
+    StackScratch {
+        vclass: Vec.new<u8>(),
+        vbase: Vec.new<u8>(),
+        voff: Vec.new<i64>(),
+        accesses: Vec.new<StackAccess>(),
+        call_min_sp: 0i64,
+        has_unknown_call_sp: false,
+        below_max_hi: 0i64,
+        has_below_write: false,
+        has_unsafe_dynamic: false,
+        has_non_below_call_sp: false,
+        fwd: Vec.new<u32>(),
+        slot_val: Vec.new<u32>(),
+        dirty_slots: Vec.new<u32>(),
+        slot_map: core.U64Map.new(),
+        slot_uniform: Vec.new<bool>(),
+        slot_saved_ok: Vec.new<bool>(),
+        slot_saved_reg: Vec.new<u16>(),
+        slot_has_live_load: Vec.new<bool>(),
+        slot_first_store: Vec.new<u32>(),
+    }
+}
+
+@overflow(wrap)
+fn abs_i64(x: i64) -> i64 {
+    if x < 0i64 { 0i64 - x } else { x }
+}
+
+@overflow(wrap)
+fn slot_key(base: u8, lo: i64) -> u64 {
+    (base.to_u64() << 48u64) | (std.i64.cast_unsigned(lo) & 0x0000_ffff_ffff_ffffu64)
+}
+
+@overflow(wrap)
+fn classify_values(f: ir.Function, cfg: ir.Cfg, mut s: StackScratch) {
+    let ni = f.num_insts()
+    let cur_len = s.vclass.len()
+    let keep = if ni < cur_len { ni } else { cur_len }
+    if keep > 0u64 {
+        let vc = s.vclass.slice_mut(0u64, keep)
+        for x in mut vc { x = VCLASS_TOP }
+        let vb = s.vbase.slice_mut(0u64, keep)
+        for x in mut vb { x = 0u8 }
+        let vo = s.voff.slice_mut(0u64, keep)
+        for x in mut vo { x = 0i64 }
+    }
+    if ni > cur_len {
+        for _i in cur_len..ni {
+            s.vclass.push(VCLASS_TOP)
+            s.vbase.push(0u8)
+            s.voff.push(0i64)
+        }
+    }
+    let sp_reg = core.RREG_RSP
+    let has_params = false
+    for blk in cfg.rpo {
+        if f.blk_params[blk.to_u64()] > 0u32 { has_params = true }
+    }
+    let max_sweeps: u32 = if has_params { 4u32 } else { 1u32 }
+    for _sw in 0u32..max_sweeps {
+        let changed = false
+        for blk in cfg.rpo {
+            let ps = cfg.preds_view(blk)
+            let pe = cfg.pred_edges_view(blk)
+            let cur = f.blk_first[blk.to_u64()]
+            loop (id: u32 = cur, pk: u32 = 0u32) {
+                if id == core.NONE { break () }
+                let ii = id.to_u64()
+                let next = f.inst_next[ii]
+                let op = f.inst_op[ii]
+                let nc: u8 = VCLASS_NONE
+                let nb: u8 = 0u8
+                let no: i64 = 0i64
+
+                if op == ir.OP_ENTRY_REG && f.inst_c[ii] == sp_reg {
+                    nc = VCLASS_FRAME
+                    nb = 0u8
+                    no = 0i64
+                } else if (op == ir.OP_CALL_DEF || op == ir.OP_EFFECT_DEF) && f.inst_c[ii] == sp_reg {
+                    nc = VCLASS_DERIVED
+                } else if op == ir.OP_PARAM {
+                    let mc: u8 = VCLASS_TOP
+                    let mb: u8 = 0u8
+                    let mo: i64 = 0i64
+                    for j in 0u64..ps.len() {
+                        let e = pe[j].to_u64()
+                        if pk < f.edge_arg_len[e] {
+                            let arg = f.pool[(f.edge_arg_start[e] + pk).to_u64()].to_u64()
+                            if arg < ni {
+                                let ac = s.vclass[arg]
+                                let ab = s.vbase[arg]
+                                let ao = s.voff[arg]
+                                if mc == VCLASS_TOP {
+                                    mc = ac; mb = ab; mo = ao
+                                } else if ac != VCLASS_TOP && (mc != ac || mb != ab || mo != ao) {
+                                    if mb == ab && (mc == VCLASS_BELOW || ac == VCLASS_BELOW) && (mc == VCLASS_FRAME || mc == VCLASS_BELOW) && (ac == VCLASS_FRAME || ac == VCLASS_BELOW) {
+                                        let hi_o = if ao > mo { ao } else { mo }
+                                        if s.vclass[ii] == VCLASS_BELOW && hi_o > s.voff[ii] {
+                                            mc = VCLASS_DERIVED
+                                        } else {
+                                            mc = VCLASS_BELOW
+                                            mo = hi_o
+                                        }
+                                    } else {
+                                        mc = VCLASS_DERIVED
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    nc = if mc == VCLASS_TOP { VCLASS_NONE } else { mc }
+                    nb = mb
+                    no = mo
+                    if nc != s.vclass[ii] || nb != s.vbase[ii] || no != s.voff[ii] {
+                        s.vclass[ii] = nc
+                        s.vbase[ii] = nb
+                        s.voff[ii] = no
+                        changed = true
+                    }
+                    continue(next, pk + 1u32)
+                } else if f.inst_ty[ii] == 64u16 && ir.sub_lane(f.inst_sub[ii]) == ir.LANE_SCALAR {
+                    let a = f.inst_a[ii]
+                    let b = f.inst_b[ii]
+                    if (op == ir.OP_ADD || op == ir.OP_SUB) && a.to_u64() < ni && b.to_u64() < ni {
+                        let ac = s.vclass[a.to_u64()]
+                        let bc = s.vclass[b.to_u64()]
+                        let a_const = f.inst_op[a.to_u64()] == ir.OP_CONST
+                        let b_const = f.inst_op[b.to_u64()] == ir.OP_CONST
+                        if ac == VCLASS_FRAME && b_const {
+                            let d = std.u64.cast_signed(f.const_u64(b))
+                            let off2 = if op == ir.OP_SUB { s.voff[a.to_u64()] - d } else { s.voff[a.to_u64()] + d }
+                            if abs_i64(off2) <= MAX_STACK_OFF {
+                                nc = VCLASS_FRAME; nb = s.vbase[a.to_u64()]; no = off2
+                            } else {
+                                nc = VCLASS_DERIVED
+                            }
+                        } else if op == ir.OP_ADD && bc == VCLASS_FRAME && a_const {
+                            let d = std.u64.cast_signed(f.const_u64(a))
+                            let off2 = s.voff[b.to_u64()] + d
+                            if abs_i64(off2) <= MAX_STACK_OFF {
+                                nc = VCLASS_FRAME; nb = s.vbase[b.to_u64()]; no = off2
+                            } else {
+                                nc = VCLASS_DERIVED
+                            }
+                        } else if ac == VCLASS_FRAME && bc == VCLASS_NONE && op == ir.OP_ADD {
+                            nc = VCLASS_INDEXED; nb = s.vbase[a.to_u64()]; no = s.voff[a.to_u64()]
+                        } else if ac == VCLASS_NONE && bc == VCLASS_FRAME && op == ir.OP_ADD {
+                            nc = VCLASS_INDEXED; nb = s.vbase[b.to_u64()]; no = s.voff[b.to_u64()]
+                        } else if (ac == VCLASS_INDEXED || ac == VCLASS_BELOW) && b_const {
+                            let d = std.u64.cast_signed(f.const_u64(b))
+                            let off2 = if op == ir.OP_SUB { s.voff[a.to_u64()] - d } else { s.voff[a.to_u64()] + d }
+                            if abs_i64(off2) <= MAX_STACK_OFF {
+                                nc = ac; nb = s.vbase[a.to_u64()]; no = off2
+                            } else {
+                                nc = VCLASS_DERIVED
+                            }
+                        } else if op == ir.OP_SUB && (ac == VCLASS_FRAME || ac == VCLASS_BELOW) && bc == VCLASS_NONE {
+                            nc = VCLASS_BELOW; nb = s.vbase[a.to_u64()]; no = s.voff[a.to_u64()]
+                        } else if ac >= VCLASS_FRAME || bc >= VCLASS_FRAME {
+                            nc = VCLASS_DERIVED
+                        }
+                    } else if op == ir.OP_AND && a.to_u64() < ni && b.to_u64() < ni {
+                        let ac = s.vclass[a.to_u64()]
+                        if ac == VCLASS_FRAME || ac == VCLASS_BELOW {
+                            if f.inst_op[b.to_u64()] == ir.OP_CONST {
+                                let m = std.u64.cast_signed(f.const_u64(b))
+                                if m < 0i64 {
+                                    nc = VCLASS_BELOW; nb = s.vbase[a.to_u64()]; no = s.voff[a.to_u64()]
+                                } else {
+                                    nc = VCLASS_DERIVED
+                                }
+                            } else {
+                                nc = VCLASS_DERIVED
+                            }
+                        }
+                    }
+                }
+
+                if nc != s.vclass[ii] || nb != s.vbase[ii] || no != s.voff[ii] {
+                    s.vclass[ii] = nc
+                    s.vbase[ii] = nb
+                    s.voff[ii] = no
+                    changed = true
+                }
+                continue(next, pk)
+            }
+        }
+        if !changed { break }
+    }
+    for i in 0u64..ni {
+        if s.vclass[i] == VCLASS_TOP { s.vclass[i] = VCLASS_NONE }
+    }
+}
+
+@overflow(wrap)
+fn find_or_add_slot_fast(
+    mut slots: Vec<StackSlot>,
+    mut slot_map: core.U64Map,
+    base: u8,
+    lo: i64,
+    hi: i64,
+    is_store: bool,
+) -> u32 {
+    let key = slot_key(base, lo)
+    let existing = slot_map.get_or_none(key)
+    if existing != core.NONE {
+        let idx = existing.to_u64()
+        if lo < slots[idx].lo { slots[idx].lo = lo }
+        if hi > slots[idx].hi { slots[idx].hi = hi }
+        if is_store {
+            slots[idx].stores = slots[idx].stores + 1u32
+        } else {
+            slots[idx].loads = slots[idx].loads + 1u32
+        }
+        return existing
+    }
+    let id = slots.len().to_u32()
+    slots.push(StackSlot {
+        lo,
+        hi,
+        base,
+        kind: SLOT_MEM_SHAPE,
+        saved_reg: 0xffffu16,
+        loads: if is_store { 0u32 } else { 1u32 },
+        stores: if is_store { 1u32 } else { 0u32 },
+    })
+    let _ = slot_map.insert(key, id)
+    id
+}
+
+@overflow(wrap)
+pub fn analyze_stack(mut f: ir.Function, cfg: ir.Cfg, dom: ir.DomTree, mut out: FrameInfo, mut s: StackScratch) {
+    out.clear()
+    if f.entry == core.NONE || f.num_blocks() == 0u64 { return }
+    let abi_id = f.abi_id
+    let shadow = ir.abi_shadow_space(abi_id).to_i64()
+    let rab: i64 = 8i64
+    let callee_saved = ir.abi_callee_saved_set(abi_id)
+
+    classify_values(f, cfg, mut s)
+
+    s.accesses.clear()
+    s.slot_map.clear()
+    s.call_min_sp = 0i64
+    s.has_unknown_call_sp = false
+    s.below_max_hi = 0i64
+    s.has_below_write = false
+    s.has_unsafe_dynamic = false
+    s.has_non_below_call_sp = false
+    let lowest: i64 = 0i64
+    let ni = f.num_insts()
+    let has_calls = false
+    let max_incoming: i64 = rab + shadow
+
+    // Single O(N) scan of loads, stores, calls, escapes, and return SP balance.
+    for blk in cfg.rpo {
+        let cur = f.blk_first[blk.to_u64()]
+        loop (id: u32 = cur) {
+            if id == core.NONE { break () }
+            let ii = id.to_u64()
+            let next = f.inst_next[ii]
+            let op = f.inst_op[ii]
+            if op == ir.OP_LOAD || op == ir.OP_STORE {
+                let is_store = op == ir.OP_STORE
+                let addr = f.inst_a[ii].to_u64()
+                if addr < ni {
+                    let ac = s.vclass[addr]
+                    if ac == VCLASS_FRAME {
+                        let base = s.vbase[addr]
+                        let off = s.voff[addr]
+                        let sz_bits: u16 = if is_store {
+                            let val = f.inst_b[ii].to_u64()
+                            if val < ni { f.inst_ty[val] } else { 0u16 }
+                        } else {
+                            f.inst_ty[ii]
+                        }
+                        let sz = (sz_bits / 8u16).to_i64()
+                        if sz > 0i64 {
+                            let hi = off + sz
+                            let sl = find_or_add_slot_fast(mut out.slots, mut s.slot_map, base, off, hi, is_store)
+                            s.accesses.push(StackAccess {
+                                inst: id,
+                                lo: off,
+                                hi,
+                                base,
+                                is_store,
+                                slot: sl,
+                            })
+                            if base == 0u8 && off < lowest { lowest = off }
+                            if base == 0u8 && !is_store && hi > max_incoming { max_incoming = hi }
+                        } else if is_store {
+                            s.has_unsafe_dynamic = true
+                            out.escaped = true
+                        }
+                    } else if ac == VCLASS_BELOW && s.vbase[addr] == 0u8 {
+                        out.dynamic = true
+                        out.escaped = true
+                        if is_store {
+                            let val = f.inst_b[ii].to_u64()
+                            let sz_bits: u16 = if val < ni { f.inst_ty[val] } else { 0u16 }
+                            let sz = (sz_bits / 8u16).to_i64()
+                            if sz > 0i64 {
+                                let hi = s.voff[addr] + sz
+                                if !s.has_below_write || hi > s.below_max_hi {
+                                    s.below_max_hi = hi
+                                    s.has_below_write = true
+                                }
+                            } else {
+                                s.has_unsafe_dynamic = true
+                            }
+                        }
+                    } else if ac >= VCLASS_INDEXED {
+                        out.dynamic = true
+                        out.escaped = true
+                        if is_store {
+                            s.has_unsafe_dynamic = true
+                        }
+                    }
+                    if is_store {
+                        let val = f.inst_b[ii].to_u64()
+                        if val < ni && s.vclass[val] >= VCLASS_FRAME {
+                            out.escaped = true
+                        }
+                    }
+                }
+            } else if op == ir.OP_CALL || op == ir.OP_TAIL_CALL {
+                has_calls = true
+                let ps = f.inst_a[ii].to_u64()
+                let pn = f.inst_b[ii].to_u64()
+                let site_id = f.inst_c[ii].to_u64()
+                if site_id < f.site_reads.len() {
+                    let rref = f.site_reads[site_id]
+                    for k in 0u32..rref.len {
+                        let reg = f.site_reg_pool[(rref.start + k).to_u64()].to_u32()
+                        if 1u64 + k.to_u64() < pn {
+                            let opv = f.pool[ps + 1u64 + k.to_u64()].to_u64()
+                            if opv < ni && s.vclass[opv] >= VCLASS_FRAME {
+                                if reg == core.RREG_RSP {
+                                    if s.vclass[opv] == VCLASS_FRAME && s.vbase[opv] == 0u8 {
+                                        let sp_off = s.voff[opv]
+                                        if sp_off < s.call_min_sp { s.call_min_sp = sp_off }
+                                        if sp_off < lowest { lowest = sp_off }
+                                    } else if s.vclass[opv] == VCLASS_BELOW && s.vbase[opv] == 0u8 {
+                                        let sp_hi = s.voff[opv] + rab + shadow
+                                        if !s.has_below_write || sp_hi > s.below_max_hi {
+                                            s.below_max_hi = sp_hi
+                                            s.has_below_write = true
+                                        }
+                                        s.has_unknown_call_sp = true
+                                    } else {
+                                        s.has_unknown_call_sp = true
+                                        s.has_non_below_call_sp = true
+                                        s.has_unsafe_dynamic = true
+                                    }
+                                } else {
+                                    out.escaped = true
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if op == ir.OP_RETURN {
+                let ps = f.inst_a[ii].to_u64()
+                let pn = f.inst_b[ii].to_u64()
+                let site_id = f.inst_c[ii].to_u64()
+                let found_sp = false
+                if site_id < f.site_reads.len() {
+                    let rref = f.site_reads[site_id]
+                    for k in 0u32..rref.len {
+                        let reg = f.site_reg_pool[(rref.start + k).to_u64()].to_u32()
+                        if reg == core.RREG_RSP && k.to_u64() < pn {
+                            found_sp = true
+                            let opv = f.pool[ps + k.to_u64()].to_u64()
+                            if opv >= ni || s.vclass[opv] != VCLASS_FRAME || s.vbase[opv] != 0u8 || s.voff[opv] < rab {
+                                out.balanced = false
+                            }
+                        }
+                    }
+                }
+                if !found_sp {
+                    out.balanced = false
+                }
+            } else if op == ir.OP_SELECT {
+                let b = f.inst_b[ii].to_u64()
+                let c = f.inst_c[ii].to_u64()
+                if (b < ni && s.vclass[b] >= VCLASS_FRAME) || (c < ni && s.vclass[c] >= VCLASS_FRAME) {
+                    out.escaped = true
+                }
+            }
+            continue(next)
+        }
+    }
+
+    if max_incoming > rab + shadow {
+        out.stack_bytes = (max_incoming - (rab + shadow)).to_u32()
+    }
+    out.frame_size = abs_i64(lowest).to_u64()
+
+    let nslots = out.slots.len()
+    if nslots == 0u64 { return }
+
+    // Single O(A) pass to compute uniform & saved-reg properties per slot!
+    s.slot_uniform.clear()
+    s.slot_saved_ok.clear()
+    s.slot_saved_reg.clear()
+    s.slot_has_live_load.clear()
+    s.slot_first_store.clear()
+    for si in 0u64..nslots {
+        s.slot_uniform.push(true)
+        s.slot_saved_ok.push(out.slots[si].stores > 0u32)
+        s.slot_saved_reg.push(0xffffu16)
+        s.slot_has_live_load.push(false)
+        s.slot_first_store.push(core.NONE)
+    }
+    for a in s.accesses {
+        if a.is_store {
+            let si = a.slot.to_u64()
+            let sl = out.slots[si]
+            if a.lo != sl.lo || a.hi != sl.hi {
+                s.slot_uniform[si] = false
+                s.slot_saved_ok[si] = false
+            }
+            if s.slot_first_store[si] == core.NONE {
+                s.slot_first_store[si] = a.inst
+            }
+            if s.slot_saved_ok[si] {
+                let vi = f.inst_b[a.inst.to_u64()].to_u64()
+                if vi < ni && f.inst_op[vi] == ir.OP_ENTRY_REG {
+                    let r = f.inst_c[vi]
+                    let prev = s.slot_saved_reg[si]
+                    if callee_saved.has(r) && (prev == 0xffffu16 || prev.to_u32() == r) {
+                        s.slot_saved_reg[si] = r.to_u16()
+                    } else {
+                        s.slot_saved_ok[si] = false
+                    }
+                } else {
+                    s.slot_saved_ok[si] = false
+                }
+            }
+        }
+    }
+
+    // Mark any slots whose [lo, hi) byte ranges overlap another slot of the same base
+    // as non-promotable `SLOT_MEM_SHAPE` (fixes e.g. 16B `movaps [rsp+0x10], xmm0` being
+    // dropped as "dead" when `movzwl [rsp+0x18]` reads inside the middle of the slot).
+    let slot_overlaps = Vec.with_capacity<bool>(nslots)
+    let slot_order = Vec.with_capacity<u64>(nslots)
+    for si in 0u64..nslots {
+        slot_overlaps.push(false)
+        slot_order.push(si)
+    }
+    if nslots > 1u64 {
+        // Shell sort by (base ASC, lo ASC, hi DESC).
+        let gap: u64 = nslots / 2u64
+        while gap > 0u64 {
+            for i in gap..nslots {
+                let key = slot_order[i]
+                let kb = out.slots[key].base
+                let kl = out.slots[key].lo
+                let kh = out.slots[key].hi
+                let j: u64 = i
+                while j >= gap {
+                    let prev = slot_order[j - gap]
+                    let pb = out.slots[prev].base
+                    let pl = out.slots[prev].lo
+                    let ph = out.slots[prev].hi
+                    let greater = pb > kb || (pb == kb && (pl > kl || (pl == kl && ph < kh)))
+                    if !greater { break }
+                    slot_order[j] = prev
+                    j = j - gap
+                }
+                slot_order[j] = key
+            }
+            gap = gap / 2u64
+        }
+        let cur_base = out.slots[slot_order[0u64]].base
+        let max_hi = out.slots[slot_order[0u64]].hi
+        let max_hi_idx = slot_order[0u64]
+        for k in 1u64..nslots {
+            let si = slot_order[k]
+            let sl = out.slots[si]
+            if sl.base != cur_base {
+                cur_base = sl.base
+                max_hi = sl.hi
+                max_hi_idx = si
+            } else {
+                if sl.lo < max_hi {
+                    slot_overlaps[si] = true
+                    slot_overlaps[max_hi_idx] = true
+                }
+                if sl.hi > max_hi {
+                    max_hi = sl.hi
+                    max_hi_idx = si
+                }
+            }
+        }
+    }
+
+    // Decide each slot's classification in O(S).
+    let entry_loop = cfg.preds_view(f.entry).len() > 0u64
+    for si in 0u64..nslots {
+        let sl = out.slots[si]
+        let sz = sl.hi - sl.lo
+        if sl.base != 0u8 {
+            out.slots[si].kind = SLOT_MEM_ALIGNED
+        } else if sl.lo < rab && sl.hi > 0i64 {
+            out.slots[si].kind = SLOT_MEM_RETADDR
+        } else if sz <= 0i64 || (sz > 8i64 && sz != 16i64) {
+            out.slots[si].kind = SLOT_MEM_SHAPE
+        } else if slot_overlaps[si] {
+            out.slots[si].kind = SLOT_MEM_SHAPE
+        } else if entry_loop {
+            out.slots[si].kind = SLOT_MEM_ENTRY_LOOP
+        } else if !s.slot_uniform[si] {
+            out.slots[si].kind = SLOT_MEM_SHAPE
+        } else if s.slot_saved_ok[si] && s.slot_saved_reg[si] != 0xffffu16 && ir.reg_bits(s.slot_saved_reg[si].to_u32()).to_i64() == sz * 8i64 {
+            out.slots[si].kind = SLOT_SAVED
+            out.slots[si].saved_reg = s.slot_saved_reg[si]
+            out.saved_slots = out.saved_slots + 1u32
+        } else if has_calls && (s.has_unknown_call_sp || sl.lo < 0i64) {
+            out.slots[si].kind = SLOT_MEM_BELOW_CALL
+        } else if out.escaped {
+            out.slots[si].kind = SLOT_MEM_ESCAPED
+        } else {
+            out.slots[si].kind = SLOT_PROMOTED
+        }
+    }
+
+    // O(N) forwarding using O(1) slot_map lookup!
+    let fwd_len = s.fwd.len()
+    let fwd_keep = if ni < fwd_len { ni } else { fwd_len }
+    if fwd_keep > 0u64 {
+        let fs = s.fwd.slice_mut(0u64, fwd_keep)
+        for x in mut fs { x = core.NONE }
+    }
+    if ni > fwd_len {
+        for _i in fwd_len..ni { s.fwd.push(core.NONE) }
+    }
+    let sv_len = s.slot_val.len()
+    let sv_keep = if nslots < sv_len { nslots } else { sv_len }
+    if sv_keep > 0u64 {
+        let svs = s.slot_val.slice_mut(0u64, sv_keep)
+        for x in mut svs { x = core.NONE }
+    }
+    if nslots > sv_len {
+        for _si in sv_len..nslots { s.slot_val.push(core.NONE) }
+    }
+
+    s.dirty_slots.clear()
+    let any_promoted = false
+    for blk in cfg.rpo {
+        // O(stores_in_blk) reset instead of O(blocks * slots) memset!
+        if s.dirty_slots.len() > 0u64 {
+            for ds in s.dirty_slots {
+                s.slot_val[ds.to_u64()] = core.NONE
+            }
+            s.dirty_slots.clear()
+        }
+        let cur = f.blk_first[blk.to_u64()]
+        loop (id: u32 = cur) {
+            if id == core.NONE { break () }
+            let ii = id.to_u64()
+            let next = f.inst_next[ii]
+            let op = f.inst_op[ii]
+            if op == ir.OP_STORE {
+                let addr = f.inst_a[ii].to_u64()
+                if addr < ni && s.vclass[addr] == VCLASS_FRAME && s.vbase[addr] == 0u8 {
+                    let off = s.voff[addr]
+                    let sid = s.slot_map.get_or_none(slot_key(0u8, off))
+                    if sid != core.NONE {
+                        let si = sid.to_u64()
+                        let sl = out.slots[si]
+                        if sl.kind == SLOT_PROMOTED || sl.kind == SLOT_SAVED {
+                            let val = f.inst_b[ii]
+                            let sz = (f.inst_ty[val.to_u64()] / 8u16).to_i64()
+                            if sl.lo == off && sl.hi == off + sz {
+                                if s.slot_val[si] == core.NONE {
+                                    s.dirty_slots.push(sid)
+                                }
+                                s.slot_val[si] = val
+                            }
+                        }
+                    }
+                }
+            } else if op == ir.OP_LOAD {
+                let addr = f.inst_a[ii].to_u64()
+                if addr < ni && s.vclass[addr] == VCLASS_FRAME && s.vbase[addr] == 0u8 {
+                    let off = s.voff[addr]
+                    let sid = s.slot_map.get_or_none(slot_key(0u8, off))
+                    if sid != core.NONE {
+                        let si = sid.to_u64()
+                        let sl = out.slots[si]
+                        if sl.kind == SLOT_PROMOTED || sl.kind == SLOT_SAVED {
+                            let sz = (f.inst_ty[ii] / 8u16).to_i64()
+                            if sl.lo == off && sl.hi == off + sz {
+                                let cached = s.slot_val[si]
+                                if cached != core.NONE {
+                                    s.fwd[ii] = cached
+                                    out.promoted_loads = out.promoted_loads + 1u32
+                                    any_promoted = true
+                                } else if sl.kind == SLOT_SAVED && !s.has_non_below_call_sp && (!s.has_below_write || s.below_max_hi <= sl.lo) {
+                                    let st_inst = s.slot_first_store[si]
+                                    if st_inst != core.NONE {
+                                        let sblk = f.inst_block[st_inst.to_u64()]
+                                        if sblk != core.NONE && dom.dominates(sblk, blk) {
+                                            s.fwd[ii] = f.inst_b[st_inst.to_u64()]
+                                            out.promoted_loads = out.promoted_loads + 1u32
+                                            any_promoted = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue(next)
+        }
+    }
+
+    if any_promoted {
+        apply_forwarding(mut f, s.fwd.view_of())
+        out.changed = true
+    }
+
+    // Single O(A) pass to detect live loads per slot, then single O(A) pass to drop dead stores!
+    for a in s.accesses {
+        if !a.is_store {
+            let ai = a.inst.to_u64()
+            if f.inst_op[ai] == ir.OP_LOAD && s.fwd[ai] == core.NONE {
+                s.slot_has_live_load[a.slot.to_u64()] = true
+            }
+        }
+    }
+    for a in s.accesses {
+        if a.is_store {
+            let si = a.slot.to_u64()
+            let sl = out.slots[si]
+            if sl.kind != SLOT_SAVED && sl.kind != SLOT_PROMOTED { continue }
+            if sl.kind == SLOT_SAVED && (s.has_non_below_call_sp || s.has_unsafe_dynamic || (s.has_below_write && s.below_max_hi > sl.lo)) { continue }
+            if !s.slot_has_live_load[si] && (sl.kind == SLOT_SAVED || !out.escaped) {
+                f.unlink_inst(a.inst)
+                out.promoted_stores = out.promoted_stores + 1u32
+                out.changed = true
+            }
+        }
+    }
+    // Also unlink forwarded loads.
+    for a in s.accesses {
+        if !a.is_store {
+            let ai = a.inst.to_u64()
+            if s.fwd[ai] != core.NONE && f.inst_op[ai] == ir.OP_LOAD {
+                f.unlink_inst(a.inst)
+            }
+        }
+    }
+}

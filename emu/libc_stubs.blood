@@ -1,0 +1,321 @@
+namespace emu
+
+// Built-in pure-Blood libc/runtime call stubs & minimal syscall emulation for both
+// AAPCS64 (macOS/Linux ARM64) and SysV AMD64 calling conventions.
+
+priv fn strip_leading_underscore(name: str) -> str {
+    if name.starts_with("_") && name.len() > 1u64 {
+        return name[1u64..name.len()]
+    }
+    name.clone()
+}
+
+priv fn get_arg(cpu: EmuCpu, idx: u64) -> u64 {
+    if cpu.arch == session.ARCH_ARM64 {
+        if idx < 8u64 { return cpu.xregs[idx] }
+        return 0u64
+    }
+    if cpu.arch == session.ARCH_X86_64 {
+        let map: [u64; 6] = [7u64, 6u64, 2u64, 1u64, 8u64, 9u64]
+        if idx < 6u64 { return cpu.xregs[map[idx]] }
+        return 0u64
+    }
+    if cpu.arch == session.ARCH_RISCV64 {
+        if idx < 8u64 { return cpu.xregs[10u64 + idx] }
+        return 0u64
+    }
+    if idx < 4u64 { return cpu.xregs[idx] }
+    0u64
+}
+
+priv fn finish_stub_call(mut cpu: EmuCpu, ret_val: u64) {
+    if cpu.arch == session.ARCH_ARM64 {
+        cpu.xregs[0] = ret_val
+        cpu.pc = cpu.xregs[30]
+    } else if cpu.arch == session.ARCH_X86_64 {
+        cpu.xregs[0] = ret_val
+        let ret_pc = cpu.mem.read_u64(cpu.xregs[4]) ?? cpu.ret_sentinel
+        cpu.xregs[4] = cpu.xregs[4] + 8u64
+        cpu.pc = ret_pc
+    } else if cpu.arch == session.ARCH_RISCV64 {
+        cpu.xregs[10] = ret_val
+        cpu.pc = cpu.xregs[1]
+    } else if cpu.arch == session.ARCH_ARM32 {
+        cpu.xregs[0] = ret_val & 0xffff_ffffu64
+        cpu.pc = cpu.xregs[14]
+    } else {
+        cpu.xregs[2] = ret_val
+        cpu.pc = cpu.xregs[31]
+    }
+}
+
+priv fn parse_c_int(s: str) -> i64 {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8) { i += 1u64 }
+    let neg = false
+    if i < b.len() && b[i] == 45u8 { neg = true; i += 1u64 }
+    else if i < b.len() && b[i] == 43u8 { i += 1u64 }
+    let acc: i64 = 0i64
+    while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+        acc = acc * 10i64 + (b[i] - 48u8).to_i64()
+        i += 1u64
+    }
+    if neg { 0i64 - acc } else { acc }
+}
+
+@overflow(wrap)
+pub fn try_emulate_libc(mut cpu: EmuCpu, raw_name: str) -> bool {
+    let nm = strip_leading_underscore(raw_name)
+    let a0 = get_arg(cpu, 0u64)
+    let a1 = get_arg(cpu, 1u64)
+    let a2 = get_arg(cpu, 2u64)
+    let a3 = get_arg(cpu, 3u64)
+
+    if nm == "strlen" {
+        let len: u64 = 0u64
+        while len < 65536u64 {
+            let .Some(b) = cpu.mem.read_u8(a0 + len) else { break }
+            if b == 0u8 { break }
+            len += 1u64
+        }
+        finish_stub_call(mut cpu, len)
+        return true
+    }
+    if nm == "strcmp" || nm == "strncmp" {
+        let limit = if nm == "strncmp" { a2 } else { 65536u64 }
+        let res: i64 = 0i64
+        for i in 0u64..limit {
+            let b0 = cpu.mem.read_u8(a0 + i) ?? 0u8
+            let b1 = cpu.mem.read_u8(a1 + i) ?? 0u8
+            if b0 != b1 {
+                res = b0.to_i64() - b1.to_i64()
+                break
+            }
+            if b0 == 0u8 { break }
+        }
+        finish_stub_call(mut cpu, std.i64.cast_unsigned(res))
+        return true
+    }
+    if nm == "strchr" {
+        let target = (a1 & 0xffu64).to_u8()
+        let found: u64 = 0u64
+        for i in 0u64..65536u64 {
+            let .Some(b) = cpu.mem.read_u8(a0 + i) else { break }
+            if b == target { found = a0 + i; break }
+            if b == 0u8 { break }
+        }
+        finish_stub_call(mut cpu, found)
+        return true
+    }
+    if nm == "strcpy" || nm == "strncpy" {
+        let limit = if nm == "strncpy" { a2 } else { 65536u64 }
+        let i: u64 = 0u64
+        while i < limit {
+            let b = cpu.mem.read_u8(a1 + i) ?? 0u8
+            let _ = cpu.mem.write_u8(a0 + i, b)
+            i += 1u64
+            if b == 0u8 { break }
+        }
+        if nm == "strncpy" {
+            while i < limit {
+                let _ = cpu.mem.write_u8(a0 + i, 0u8)
+                i += 1u64
+            }
+        }
+        finish_stub_call(mut cpu, a0)
+        return true
+    }
+    if nm == "memcpy" || nm == "memmove" || nm == "_memcpy_chk" || nm == "memmove_chk" {
+        let buf = cpu.mem.read_bytes(a1, a2)
+        let _ = cpu.mem.write_bytes(a0, buf.view_of())
+        finish_stub_call(mut cpu, a0)
+        return true
+    }
+    if nm == "memset" || nm == "_memset_chk" || nm == "bzero" {
+        let val = if nm == "bzero" { 0u8 } else { (a1 & 0xffu64).to_u8() }
+        let n = if nm == "bzero" { a1 } else { a2 }
+        for i in 0u64..n {
+            if !cpu.mem.write_u8(a0 + i, val) { break }
+        }
+        finish_stub_call(mut cpu, a0)
+        return true
+    }
+    if nm == "memcmp" {
+        let res: i64 = 0i64
+        for i in 0u64..a2 {
+            let b0 = cpu.mem.read_u8(a0 + i) ?? 0u8
+            let b1 = cpu.mem.read_u8(a1 + i) ?? 0u8
+            if b0 != b1 { res = b0.to_i64() - b1.to_i64(); break }
+        }
+        finish_stub_call(mut cpu, std.i64.cast_unsigned(res))
+        return true
+    }
+    if nm == "malloc" {
+        let p = cpu.heap_alloc(a0)
+        finish_stub_call(mut cpu, p)
+        return true
+    }
+    if nm == "calloc" {
+        let total = a0 * a1
+        let p = cpu.heap_alloc(total)
+        if p != 0u64 {
+            for i in 0u64..total { let _ = cpu.mem.write_u8(p + i, 0u8) }
+        }
+        finish_stub_call(mut cpu, p)
+        return true
+    }
+    if nm == "free" {
+        finish_stub_call(mut cpu, 0u64)
+        return true
+    }
+    if nm == "mmap" {
+        let sz = if a1 == 0u64 { PAGE_SIZE } else { a1 }
+        let p = if a0 != 0u64 {
+            cpu.mem.map_region(a0, sz, PERM_RWX, "[mmap]")
+            a0
+        } else {
+            cpu.heap_alloc(sz)
+        }
+        finish_stub_call(mut cpu, p)
+        return true
+    }
+    if nm == "mprotect" {
+        let perm: u8 = 0u8
+        if (a2 & 1u64) != 0u64 { perm = perm | PERM_R }
+        if (a2 & 2u64) != 0u64 { perm = perm | PERM_W }
+        if (a2 & 4u64) != 0u64 { perm = perm | PERM_X }
+        cpu.mem.protect_region(a0, a1, perm)
+        finish_stub_call(mut cpu, 0u64)
+        return true
+    }
+    if nm == "brk" {
+        if a0 > cpu.heap_ptr && a0 < cpu.heap_limit {
+            cpu.mem.map_region(cpu.heap_ptr, a0 - cpu.heap_ptr, PERM_RW, "[brk]")
+            cpu.heap_ptr = a0
+        }
+        finish_stub_call(mut cpu, cpu.heap_ptr)
+        return true
+    }
+    if nm == "putchar" {
+        cpu.trace.stdout_buf.push_byte((a0 & 0xffu64).to_u8())
+        finish_stub_call(mut cpu, a0 & 0xffu64)
+        return true
+    }
+    if nm == "puts" {
+        let s = cpu.mem.read_cstring(a0, 4096u64)
+        cpu.trace.stdout_buf.push_str(s)
+        cpu.trace.stdout_buf.push_byte(10u8)
+        finish_stub_call(mut cpu, s.len() + 1u64)
+        return true
+    }
+    if nm == "printf" || nm == "snprintf" {
+        let fmt_va = if nm == "snprintf" { a2 } else { a0 }
+        let out_va = if nm == "snprintf" { a0 } else { 0u64 }
+        let out_cap = if nm == "snprintf" { a1 } else { 0u64 }
+        let first_arg: u64 = if nm == "snprintf" { 3u64 } else { 1u64 }
+        let fmt_s = cpu.mem.read_cstring(fmt_va, 4096u64)
+        let fb: [u8] = fmt_s
+        let rendered = std.bytes.Bytes.with_capacity(fb.len() + 32u64)
+        let i: u64 = 0u64
+        let ai = first_arg
+        while i < fb.len() {
+            if fb[i] == 37u8 && i + 1u64 < fb.len() { // '%'
+                i += 1u64
+                if fb[i] == 37u8 { rendered.push_byte(37u8); i += 1u64; continue }
+                while i < fb.len() && (fb[i] == 48u8 || fb[i] == 45u8 || (fb[i] >= 49u8 && fb[i] <= 57u8) || fb[i] == 108u8 || fb[i] == 122u8) {
+                    i += 1u64
+                }
+                if i >= fb.len() { break }
+                let spec = fb[i]
+                let v = get_arg(cpu, ai)
+                ai += 1u64
+                if spec == 100u8 || spec == 105u8 { // %d, %i
+                    rendered.push_i64(std.u64.cast_signed(v))
+                } else if spec == 117u8 { // %u
+                    rendered.push_u64(v)
+                } else if spec == 120u8 || spec == 88u8 || spec == 112u8 { // %x, %X, %p
+                    if spec == 112u8 { rendered.push_str("0x") }
+                    core.push_hex_u64(mut rendered, v)
+                } else if spec == 115u8 { // %s
+                    rendered.push_str(cpu.mem.read_cstring(v, 4096u64))
+                } else if spec == 99u8 { // %c
+                    rendered.push_byte((v & 0xffu64).to_u8())
+                }
+                i += 1u64
+            } else {
+                rendered.push_byte(fb[i])
+                i += 1u64
+            }
+        }
+        let rv = rendered.view_of()
+        if nm == "snprintf" && out_va != 0u64 && out_cap > 0u64 {
+            let take = if rv.len() < out_cap - 1u64 { rv.len() } else { out_cap - 1u64 }
+            let _ = cpu.mem.write_bytes(out_va, rv[0..take])
+            let _ = cpu.mem.write_u8(out_va + take, 0u8)
+        } else {
+            cpu.trace.stdout_buf.push_bytes(rv)
+        }
+        let _ = a3
+        finish_stub_call(mut cpu, rv.len())
+        return true
+    }
+    if nm == "atoi" || nm == "strtol" || nm == "strtoul" {
+        let s = cpu.mem.read_cstring(a0, 128u64)
+        let v = parse_c_int(s)
+        finish_stub_call(mut cpu, std.i64.cast_unsigned(v))
+        return true
+    }
+    if nm == "_stack_chk_fail" || nm == "stack_chk_fail" {
+        finish_stub_call(mut cpu, 0u64)
+        return true
+    }
+    false
+}
+
+pub fn handle_syscall_or_stop(mut cpu: EmuCpu, num: u64, pc: u64) -> Option<StopReason> {
+    if !cpu.handle_syscalls {
+        return .Some(.Syscall { num, pc })
+    }
+    // Linux x86-64: write=1, exit=60, exit_group=231, mmap=9, mprotect=10, brk=12
+    // macOS ARM64: exit=1, write=4, mmap=197, mprotect=74
+    if cpu.arch == session.ARCH_X86_64 {
+        if num == 1u64 && cpu.xregs[7] == 1u64 { // write(1, buf, len)
+            let buf = cpu.mem.read_bytes(cpu.xregs[6], cpu.xregs[2])
+            cpu.trace.stdout_buf.push_bytes(buf.view_of())
+            cpu.xregs[0] = buf.len()
+            return .None
+        }
+        if num == 60u64 || num == 231u64 {
+            return .Some(.Returned { ret_val: cpu.xregs[7] })
+        }
+        if num == 9u64 { // mmap
+            let sz = if cpu.xregs[6] == 0u64 { PAGE_SIZE } else { cpu.xregs[6] }
+            cpu.xregs[0] = cpu.heap_alloc(sz)
+            return .None
+        }
+        if num == 10u64 { // mprotect
+            cpu.xregs[0] = 0u64
+            return .None
+        }
+        if num == 12u64 { // brk
+            cpu.xregs[0] = cpu.heap_ptr
+            return .None
+        }
+    } else if cpu.arch == session.ARCH_ARM64 {
+        if num == 4u64 && cpu.xregs[0] == 1u64 { // write(1, buf, len)
+            let buf = cpu.mem.read_bytes(cpu.xregs[1], cpu.xregs[2])
+            cpu.trace.stdout_buf.push_bytes(buf.view_of())
+            cpu.xregs[0] = buf.len()
+            return .None
+        }
+        if num == 1u64 || num == 93u64 || num == 94u64 { // macOS exit / Linux exit / exit_group
+            return .Some(.Returned { ret_val: cpu.xregs[0] })
+        }
+        if num == 74u64 || num == 226u64 { // mprotect
+            cpu.xregs[0] = 0u64
+            return .None
+        }
+    }
+    .Some(.Syscall { num, pc })
+}

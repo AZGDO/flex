@@ -1,0 +1,378 @@
+namespace mcp
+
+fn call_tool_json(
+    mut st: McpServerState,
+    id: i64,
+    tool: str,
+    args_json: str,
+) -> (bool, std.json.Value) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } fails { std.json.Bad } {
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"tools/call\",\"params\":{\"name\":\"${tool}\",\"arguments\":${args_json}}}"
+    let resp_str = handle_jsonrpc_line(mut st, req) ?? "{}"
+    let resp = std.json.Value.parse(resp_str)?
+    let is_err: bool = false
+    let txt = "{}"
+    if resp.get_view("result") is .Some(res_v) {
+        if res_v.get_view("isError") is .Some(v) {
+            is_err = v.as_bool() ?? false
+        }
+        if res_v.get_view("content") is .Some(content) {
+            if content.at_view(0u64) is .Some(c0) {
+                if c0.get_view("text") is .Some(tv) {
+                    txt = tv.as_str() ?? "{}"
+                }
+            }
+        }
+    }
+    let parsed = std.json.Value.parse(txt)?
+    (is_err, parsed)
+}
+
+test "mcp_protocol_handshake_tools_resources_prompts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let st = McpServerState.new()
+        defer { st.close() }
+
+        // 1. Initialize
+        let init_r = handle_jsonrpc_line(mut st, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1.0\"}}}") ?? ""
+        let init_v = std.json.Value.parse(init_r)?
+        assert init_v.get_view("result") is .Some(res)
+            && (res.get_view("protocolVersion") is .Some(pv) && (pv.as_str() ?? "") == "2025-03-26")
+            && (res.get_view("instructions") is .Some(iv) && (iv.as_str() ?? "").contains("flex_open"))
+
+        // 2. Notification produces no response
+        assert handle_jsonrpc_line(mut st, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") is .None
+
+        // 3. Ping
+        let ping_r = handle_jsonrpc_line(mut st, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}") ?? ""
+        assert ping_r.contains("\"result\":{}")
+
+        // 4. tools/list — verify all 36 tools exist with valid JSON schema and type: "object"
+        let tl_r = handle_jsonrpc_line(mut st, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}") ?? ""
+        let tl_v = std.json.Value.parse(tl_r)?
+        let found_tools: u64 = 0u64
+        if tl_v.get_view("result") is .Some(tl_res) {
+            if tl_res.get_view("tools") is .Some(tools) {
+                found_tools = tools.len()
+                for i in 0u64..tools.len() {
+                    assert tools.at_view(i) is .Some(t)
+                        && (t.get_view("name") is .Some(nm) && (nm.as_str() ?? "").starts_with("flex_"))
+                        && (t.get_view("inputSchema") is .Some(sc) && sc.get_view("type") is .Some(tv) && (tv.as_str() ?? "") == "object")
+                }
+            }
+        }
+        assert found_tools == 39u64
+
+        // 5. resources/list & prompts/list & prompts/get
+        let rl_r = handle_jsonrpc_line(mut st, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/list\"}") ?? ""
+        assert rl_r.contains("flex://sessions")
+        let pl_r = handle_jsonrpc_line(mut st, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"prompts/list\"}") ?? ""
+        assert pl_r.contains("reconstruct-binary")
+        let pg_r = handle_jsonrpc_line(mut st, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"prompts/get\",\"params\":{\"name\":\"reconstruct-binary\",\"arguments\":{\"binary_path\":\"/tmp/x\"}}}") ?? ""
+        assert pg_r.contains("/tmp/x")
+
+        // 6. Tool call with no session returns isError: true cleanly
+        let (is_err, err_obj) = call_tool_json(mut st, 7i64, "flex_info", "{}")?
+        assert is_err
+        assert err_obj.get_view("error") is .Some(_)
+    }
+}
+
+test "mcp_raw_arm64_decompile_remap_patch_flxm_and_emit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("flex-mcp-raw-")?
+        defer { let _ = try tmp.close() }
+        let base = tmp.path()
+        let flxm = "${base}/raw.flxm"
+
+        let st = McpServerState.new()
+        defer { st.close() }
+
+        // ARM64: add w0, w0, w1 (0x0b010000); add w0, w0, #7 (0x11001c00); ret (0xd65f03c0)
+        // LE hex: 0000010b 001c0011 c0035fd6
+        let (e1, r1) = call_tool_json(mut st, 1i64, "flex_open_raw", "{\"arch\":\"arm64\",\"base_va\":\"0x1000\",\"entry_va\":\"0x1000\",\"hex_bytes\":\"0000010b001c0011c0035fd6\",\"flxm_path\":\"${flxm}\",\"session_id\":\"raw1\"}")?
+        assert !e1
+        assert r1.get_view("ok") is .Some(ov) && (ov.as_bool() ?? false)
+
+        // Inspect function (disasm + decompile)
+        let (e2, r2) = call_tool_json(mut st, 2i64, "flex_inspect_function", "{\"target\":\"0x1000\",\"include_disasm\":true,\"include_c\":true}")?
+        assert !e2
+        assert r2.get_view("decompile_c") is .Some(cv) && (cv.as_str() ?? "").len() > 0u64
+
+        // Batch decompile
+        let (e2b, r2b) = call_tool_json(mut st, 20i64, "flex_batch_decompile", "{\"targets\":[\"0x1000\"]}")?
+        assert !e2b
+        assert r2b.get_view("count") is .Some(cnt) && (cnt.as_u64() ?? 0u64) == 1u64
+
+        // Types + Remap + DB save/compact + reload
+        let (e3, _) = call_tool_json(mut st, 3i64, "flex_types", "{\"action\":\"define\",\"name\":\"Pair\",\"kind\":\"struct\",\"c_decl\":\"typedef struct Pair { int a; int b; } Pair;\",\"blood_decl\":\"pub struct Pair { pub a: i32, pub b: i32 }\"}")?
+        assert !e3
+
+        let (e4, _) = call_tool_json(mut st, 4i64, "flex_remap_function", "{\"target\":\"0x1000\",\"mapped_name\":\"add_plus_seven\",\"proto\":\"int add_plus_seven(int a, int b)\",\"module\":\"math\",\"status\":\"verified\",\"lang\":\"c\",\"clean_code\":\"int add_plus_seven(int a, int b) { return a + b + 7; }\",\"vars\":[{\"orig_name\":\"w0\",\"new_name\":\"a\",\"slot_kind\":\"param\",\"var_type\":\"int\"}]}")?
+        assert !e4
+
+        let (e5, r5) = call_tool_json(mut st, 5i64, "flex_db", "{\"action\":\"compact\"}")?
+        assert !e5
+        assert r5.get_view("snapshot_bytes") is .Some(sb) && (sb.as_u64() ?? 0u64) > 64u64
+
+        // Patch preview, apply NOP at 0x1004, list, revert
+        let (e6, r6) = call_tool_json(mut st, 6i64, "flex_patch_preview", "{\"va\":\"0x1004\",\"op\":\"nop\"}")?
+        assert !e6
+        assert r6.get_view("ok") is .Some(pvo) && (pvo.as_bool() ?? false)
+
+        let (e7, _) = call_tool_json(mut st, 7i64, "flex_patch_apply", "{\"va\":\"0x1004\",\"op\":\"nop\",\"note\":\"drop +7\"}")?
+        assert !e7
+        let (e8, r8) = call_tool_json(mut st, 8i64, "flex_patch_list_revert", "{\"action\":\"list\"}")?
+        assert !e8
+        assert r8.get_view("count") is .Some(pb) && (pb.as_u64() ?? 0u64) > 0u64
+        let (e9, _) = call_tool_json(mut st, 9i64, "flex_patch_list_revert", "{\"action\":\"revert_all\"}")?
+        assert !e9
+
+        // Emit C & Blood projects
+        let (e10, r10) = call_tool_json(mut st, 10i64, "flex_emit_project", "{\"out_dir\":\"${base}/proj_c\",\"lang\":\"c\",\"single_file\":true,\"project_name\":\"demo\"}")?
+        assert !e10
+        assert r10.get_view("mapped_funcs") is .Some(mf) && (mf.as_u64() ?? 0u64) == 1u64
+        let c_txt = std.sys.Fs.read_text("${base}/proj_c/demo.c")?
+        assert c_txt.contains("int add_plus_seven(int a, int b)")
+
+        let (e11, _) = call_tool_json(mut st, 11i64, "flex_emit_project", "{\"out_dir\":\"${base}/proj_blood\",\"lang\":\"blood\",\"project_name\":\"demo\"}")?
+        assert !e11
+        assert (try std.sys.Fs.exists("${base}/proj_blood/package.blood")) is .Ok(true)
+
+        // REPL + Wave plan + BinDiff (self)
+        let (e12, r12) = call_tool_json(mut st, 12i64, "flex_wave_plan", "{}")?
+        assert !e12
+        assert r12.get_view("total_funcs") is .Some(tf) && (tf.as_u64() ?? 0u64) >= 1u64
+
+        let (e13, _) = call_tool_json(mut st, 13i64, "flex_repl", "{\"command\":\"info\"}")?
+        assert !e13
+
+        let (e14, r14) = call_tool_json(mut st, 14i64, "flex_bindiff", "{\"session_a\":\"raw1\",\"session_b\":\"raw1\"}")?
+        assert !e14
+        assert r14.get_view("matched") is .Some(mc) && (mc.as_u64() ?? 0u64) >= 1u64
+    }
+}
+
+test "mcp_real_stripped_macho_end_to_end_and_verify_code" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("flex-mcp-e2e-")?
+        defer { let _ = try tmp.close() }
+        let base = tmp.path()
+
+        // Compile and strip a tiny native binary
+        let src_path = "${base}/orig.c"
+        let bin_path = "${base}/orig_bin"
+        let orig_c = "#include <stdio.h>\nstatic int tri(int n) { int s = 0; for (int i = 1; i <= n; i++) s += i; return s; }\nint main(void) { int n = 0; if (scanf(\"%d\", &n) != 1) return 1; printf(\"tri=%d\\n\", tri(n)); return 0; }\n"
+        std.sys.Fs.write_atomic(src_path, std.bytes.of_str(orig_c))?
+        let cc_cmd = std.sys.command("cc")
+        cc_cmd.args.push("-O2")
+        cc_cmd.args.push("-o")
+        cc_cmd.args.push(bin_path.clone())
+        cc_cmd.args.push(src_path)
+        let cc_out = std.sys.run_bytes(cc_cmd, 65536u64)?
+        assert cc_out.status is .Code { code: 0u8 }
+        let st_cmd = std.sys.command("strip")
+        st_cmd.args.push(bin_path.clone())
+        let _ = try std.sys.run_bytes(st_cmd, 65536u64)
+
+        let st = McpServerState.new()
+        defer { st.close() }
+
+        let flxm = "${base}/orig.flxm"
+        let (e1, r1) = call_tool_json(mut st, 1i64, "flex_open", "{\"path\":\"${bin_path}\",\"flxm_path\":\"${flxm}\"}")?
+        assert !e1
+        assert r1.get_view("ok") is .Some(ov) && (ov.as_bool() ?? false)
+
+        // List functions & strings
+        let (e2, r2) = call_tool_json(mut st, 2i64, "flex_list_functions", "{\"limit\":20}")?
+        assert !e2
+        assert r2.get_view("total_matched") is .Some(tv) && (tv.as_u64() ?? 0u64) >= 1u64
+
+        let (e3, r3) = call_tool_json(mut st, 3i64, "flex_list_strings", "{\"filter\":\"tri=\"}")?
+        assert !e3
+        assert r3.get_view("total_matched") is .Some(sm) && (sm.as_u64() ?? 0u64) >= 1u64
+
+        // Verify code with batch differential testing against the original binary!
+        let rec_path = "${base}/rebuilt.c"
+        let rec_c = "#include <stdio.h>\nint main(void) { int n = 0; if (scanf(\"%d\", &n) != 1) return 1; printf(\"tri=%d\\n\", n * (n + 1) / 2); return 0; }\n"
+        std.sys.Fs.write_atomic(rec_path, std.bytes.of_str(rec_c))?
+        let (e4, r4) = call_tool_json(mut st, 4i64, "flex_verify_code", "{\"lang\":\"c\",\"source_path\":\"${rec_path}\",\"tests\":[{\"stdin\":\"10\\n\"},{\"stdin\":\"100\\n\"}]}")?
+        assert !e4
+        assert r4.get_view("compile_ok") is .Some(cv) && (cv.as_bool() ?? false)
+        assert r4.get_view("all_passed") is .Some(pv) && (pv.as_bool() ?? false)
+    }
+}
+
+test "mcp_emu_dbg_deobf_and_vm_tools_end_to_end" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let st = McpServerState.new()
+        defer { st.close() }
+
+        // Open raw ARM64: add x0, x0, x1 (0x8b010000); ret (0xd65f03c0)
+        let (e0, _) = call_tool_json(mut st, 1i64, "flex_open_raw", "{\"arch\":\"arm64\",\"base_va\":\"0x10000\",\"entry_va\":\"0x10000\",\"hex_bytes\":\"00 00 01 8b c0 03 5f d6\",\"label\":\"dyn_test\"}")?
+        assert !e0
+
+        // flex_dbg auto-backend detection (macOS debugserver check)
+        let (e1, dbg_info) = call_tool_json(mut st, 2i64, "flex_dbg", "{\"action\":\"backend_info\"}")?
+        assert !e1
+        assert dbg_info.get_view("auto_backend") is .Some(_)
+
+        // flex_deobf MBA expression simplification + differential verification
+        let (e2, deobf) = call_tool_json(mut st, 3i64, "flex_deobf", "{\"action\":\"expr\",\"expr\":\"(x ^ y) + 2*(x & y) + ((x * (x + 1)) & 1)\"}")?
+        assert !e2
+        assert deobf.get_view("verified") is .Some(vv) && (vv.as_bool() ?? false)
+        assert deobf.get_view("simplified") is .Some(sv) && (sv.as_str() ?? "") == "x + y"
+
+        // flex_emu init -> run -> checkpoint/restore -> diff/trace
+        let (e3, _) = call_tool_json(mut st, 4i64, "flex_emu", "{\"action\":\"init\",\"entry_va\":\"0x10000\",\"call_args\":[\"19\",\"23\"]}")?
+        assert !e3
+        let (e4, run_res) = call_tool_json(mut st, 5i64, "flex_emu", "{\"action\":\"run\",\"max_steps\":100}")?
+        assert !e4
+        assert run_res.get_view("stop_reason") is .Some(sr) && (sr.as_str() ?? "") == "returned"
+        assert run_res.get_view("ret_val_dec") is .Some(rv) && (rv.as_u64() ?? 0u64) == 42u64
+
+        // flex_vm static dispatcher scan
+        let (e5, vm_res) = call_tool_json(mut st, 6i64, "flex_vm", "{\"action\":\"detect_dispatchers\"}")?
+        assert !e5
+        assert vm_res.get_view("ok") is .Some(ov) && (ov.as_bool() ?? false)
+
+        // REPL mba command
+        let (e6, repl_res) = call_tool_json(mut st, 7i64, "flex_repl", "{\"command\":\"mba (a | b) - (a ^ b)\"}")?
+        assert !e6
+        assert repl_res.get_view("output") is .Some(ov) && (ov.as_str() ?? "").contains("a & b")
+    }
+}
+
+test "mcp_rebase_rekeys_read_memory_and_xrefs_native" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("flex-mcp-rebase-")?
+        defer { let _ = try tmp.close() }
+        let base = tmp.path()
+
+        let src_path = "${base}/rebase_probe.c"
+        let bin_path = "${base}/rebase_probe"
+        let src = "int helper(int x) { return x * 3 + 1; }\nint main(void) { return helper(13); }\n"
+        std.sys.Fs.write_atomic(src_path, std.bytes.of_str(src))?
+        let cc_cmd = std.sys.command("cc")
+        cc_cmd.args.push("-O2")
+        cc_cmd.args.push("-o")
+        cc_cmd.args.push(bin_path.clone())
+        cc_cmd.args.push(src_path)
+        let cc_out = std.sys.run_bytes(cc_cmd, 65536u64)?
+        assert cc_out.status is .Code { code: 0u8 }
+
+        let st = McpServerState.new()
+        defer { st.close() }
+
+        let (e1, r1) = call_tool_json(mut st, 1i64, "flex_open", "{\"path\":\"${bin_path}\"}")?
+        assert !e1
+        let orig_base_s = if r1.get_view("session") is .Some(sv) {
+            if sv.get_view("image_base") is .Some(bv) { bv.as_str() ?? "0x0" } else { "0x0" }
+        } else { "0x0" }
+        let orig_entry_s = if r1.get_view("session") is .Some(sv) {
+            if sv.get_view("entry_va") is .Some(ev) { ev.as_str() ?? "0x0" } else { "0x0" }
+        } else { "0x0" }
+        let orig_base = parse_u64_str(orig_base_s) ?? 0u64
+        let orig_entry = parse_u64_str(orig_entry_s) ?? 0u64
+        assert orig_entry > 0u64
+
+        // Read 16 bytes at original entry VA
+        let (e2, m_orig) = call_tool_json(mut st, 2i64, "flex_read_memory", "{\"va\":\"${format_hex_va(orig_entry)}\",\"len\":16}")?
+        assert !e2
+        let orig_bytes_read = if m_orig.get_view("bytes_read") is .Some(v) { v.as_u64() ?? 0u64 } else { 0u64 }
+        let orig_hex = if m_orig.get_view("hex") is .Some(v) { v.as_str() ?? "" } else { "" }
+        assert orig_bytes_read == 16u64
+
+        // Add user xref at original VAs
+        let orig_to = orig_entry + 8u64
+        let (e3, _) = call_tool_json(mut st, 3i64, "flex_xrefs", "{\"direction\":\"add\",\"path_from\":\"${format_hex_va(orig_entry)}\",\"path_to\":\"${format_hex_va(orig_to)}\",\"kind\":\"read\"}")?
+        assert !e3
+
+        // Rebase to high kernel canonical address (0xfffff80000000000)
+        let new_base: u64 = 0xffff_f800_0000_0000u64
+        let delta: u64 = new_base - orig_base
+        let new_entry: u64 = orig_entry + delta
+        let new_to: u64 = orig_to + delta
+        let (e4, rb) = call_tool_json(mut st, 4i64, "flex_rebase", "{\"new_base\":\"0xfffff80000000000\"}")?
+        assert !e4
+        assert rb.get_view("ok") is .Some(ov) && (ov.as_bool() ?? false)
+        assert rb.get_view("image_base") is .Some(bv) && (bv.as_str() ?? "") == "0xfffff80000000000"
+        assert rb.get_view("xrefs_rebased") is .Some(xv) && (xv.as_u64() ?? 0u64) >= 1u64
+
+        // flex_read_memory works at rebased VA and returns 0 bytes at old VA
+        let (e5, m_new) = call_tool_json(mut st, 5i64, "flex_read_memory", "{\"va\":\"${format_hex_va(new_entry)}\",\"len\":16}")?
+        assert !e5
+        assert m_new.get_view("bytes_read") is .Some(v) && (v.as_u64() ?? 0u64) == 16u64
+        assert m_new.get_view("hex") is .Some(v) && (v.as_str() ?? "") == orig_hex
+
+        let (e6, m_stale) = call_tool_json(mut st, 6i64, "flex_read_memory", "{\"va\":\"${format_hex_va(orig_entry)}\",\"len\":16}")?
+        assert !e6
+        assert m_stale.get_view("bytes_read") is .Some(v) && (v.as_u64() ?? 99u64) == 0u64
+
+        // flex_xrefs finds rebased target VA and returns empty for old VA
+        let (e7, x_new) = call_tool_json(mut st, 7i64, "flex_xrefs", "{\"direction\":\"to\",\"target\":\"${format_hex_va(new_to)}\"}")?
+        assert !e7
+        let hit_new: u64 = 0u64
+        if x_new.get_view("xrefs_to") is .Some(arr) {
+            hit_new = arr.len()
+            if arr.at_view(0u64) is .Some(x0) {
+                assert x0.get_view("from_va") is .Some(fv) && (fv.as_str() ?? "") == format_hex_va(new_entry)
+                assert x0.get_view("to_va") is .Some(tv) && (tv.as_str() ?? "") == format_hex_va(new_to)
+            }
+        }
+        assert hit_new >= 1u64
+
+        let (e8, x_stale) = call_tool_json(mut st, 8i64, "flex_xrefs", "{\"direction\":\"to\",\"target\":\"${format_hex_va(orig_to)}\"}")?
+        assert !e8
+        assert x_stale.get_view("xrefs_to") is .Some(arr) && arr.len() == 0u64
+
+        // Rebase back to original base and verify symmetry
+        let (e9, rb2) = call_tool_json(mut st, 9i64, "flex_rebase", "{\"new_base\":\"${format_hex_va(orig_base)}\"}")?
+        assert !e9
+        assert rb2.get_view("ok") is .Some(ov) && (ov.as_bool() ?? false)
+        let (e10, m_back) = call_tool_json(mut st, 10i64, "flex_read_memory", "{\"va\":\"${format_hex_va(orig_entry)}\",\"len\":16}")?
+        assert !e10
+        assert m_back.get_view("bytes_read") is .Some(v) && (v.as_u64() ?? 0u64) == 16u64
+        assert m_back.get_view("hex") is .Some(v) && (v.as_str() ?? "") == orig_hex
+        let (e11, x_back) = call_tool_json(mut st, 11i64, "flex_xrefs", "{\"direction\":\"to\",\"target\":\"${format_hex_va(orig_to)}\"}")?
+        assert !e11
+        assert x_back.get_view("xrefs_to") is .Some(arr) && arr.len() >= 1u64
+    }
+}
+
+test "mcp_fear_workspace_kernel_closure_and_exports_table" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("flex-mcp-fear-kern-")?
+        defer { let _ = try tmp.close() }
+        let base = tmp.path()
+        let ws = "${base}/kern_ws"
+
+        let st = McpServerState.new()
+        defer { st.close() }
+
+        // Raw ARM64: mov w0, #42; ret
+        let (e0, _) = call_tool_json(mut st, 1i64, "flex_open_raw", "{\"arch\":\"arm64\",\"base_va\":\"0x10000\",\"entry_va\":\"0x10000\",\"hex_bytes\":\"40 05 80 52 c0 03 5f d6\",\"label\":\"kern_raw\"}")?
+        assert !e0
+
+        let (e1, r1) = call_tool_json(mut st, 2i64, "flex_fear_workspace", "{\"action\":\"export\",\"out_dir\":\"${ws}\",\"kernel_mode\":true,\"exports_table\":true,\"export_closure\":true,\"roots\":[\"0x10000\"]}")?
+        assert !e1
+        assert r1.get_view("ok") is .Some(ov) && (ov.as_bool() ?? false)
+        assert r1.get_view("kernel_mode") is .Some(kv) && (kv.as_bool() ?? false)
+        assert r1.get_view("freestanding") is .Some(fv) && (fv.as_bool() ?? false)
+        assert r1.get_view("exports_table") is .Some(tv) && (tv.as_bool() ?? false)
+        assert r1.get_view("export_closure") is .Some(cv) && (cv.as_bool() ?? false)
+        assert r1.get_view("exported_funcs") is .Some(ev) && (ev.as_u64() ?? 0u64) == 1u64
+
+        assert (try std.sys.Fs.exists("${ws}/package.blood")) is .Ok(true)
+        assert (try std.sys.Fs.exists("${ws}/fear_prelude.blood")) is .Ok(true)
+        assert (try std.sys.Fs.exists("${ws}/mod_0000.blood")) is .Ok(true)
+        assert (try std.sys.Fs.exists("${ws}/exports_table.blood")) is .Ok(true)
+
+        let prelude = std.sys.Fs.read_text("${ws}/fear_prelude.blood")?
+        assert prelude.contains("extern service Hal")
+        assert !prelude.contains("std.sys.")
+
+        let etbl = std.sys.Fs.read_text("${ws}/exports_table.blood")?
+        assert etbl.contains("EXPORT_COUNT")
+        assert etbl.contains("fear_export_dispatch")
+    }
+}

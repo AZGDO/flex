@@ -1,0 +1,126 @@
+namespace sig
+
+// Bindings connecting sig (FLIRT signatures & BinDiff) directly to session.Session.
+
+priv fn is_auto_func_name(name: str) -> bool {
+    let b: [u8] = name
+    if b.len() == 0u64 { return true }
+    if b.len() >= 4u64 && b[0] == 115u8 && b[1] == 117u8 && b[2] == 98u8 && b[3] == 95u8 { return true } // "sub_"
+    if b.len() >= 5u64 && b[0] == 102u8 && b[1] == 117u8 && b[2] == 110u8 && b[3] == 99u8 && b[4] == 95u8 { return true } // "func_"
+    if b.len() >= 4u64 && b[0] == 70u8 && b[1] == 85u8 && b[2] == 78u8 && b[3] == 95u8 { return true } // "FUN_"
+    false
+}
+
+// Run FLIRT signature matching over all unnamed/auto-named functions in `s`.
+// Matched functions (confidence >= 0.50, covering short exact stubs like memcpy)
+// are renamed in-place and annotated with a repeatable comment ("FLIRT: <library>::<name>").
+pub fn apply_flirt_to_session(mut s: session.Session, db: FlirtDb) -> u32 {
+    apply_flirt_to_session_min_conf(mut s, db, 0.50f32)
+}
+
+pub fn apply_flirt_to_session_min_conf(mut s: session.Session, db: FlirtDb, min_conf: f32) -> u32 {
+    let applied: u32 = 0u32
+    let buf = Vec.with_capacity<u8>(128u64)
+    let nf = s.funcs.len()
+    for i in 0u64..nf {
+        let fid = s.funcs[i].id
+        let entry_va = s.funcs[i].entry_va
+        let is_un = s.funcs[i].is_user_named
+        let fname = s.funcs[i].name.clone()
+        if is_un || s.user_names.contains(entry_va) {
+            continue
+        }
+        if !is_auto_func_name(fname) {
+            continue
+        }
+        buf.clear()
+        s.read_bytes(entry_va, 128u64, mut buf)
+        if buf.len() == 0u64 {
+            continue
+        }
+        let fg = s.func_graph(fid)
+        let cfg_h = CfgSig.from_func_graph(fg).compute_hash()
+        let hit = db.match_function(buf.view_of(), cfg_h)
+        if hit is .Some(m) {
+            if m.confidence >= min_conf {
+                s.rename_at(entry_va, m.name.clone())
+                let cmt = std.bytes.Bytes.with_capacity(64u64)
+                cmt.push_str("FLIRT: ")
+                cmt.push_str(m.library)
+                cmt.push_str("::")
+                cmt.push_str(m.name)
+                let cmt_str = (try cmt.to_str()).ok() ?? "FLIRT match"
+                s.set_comment(entry_va, 1u8, cmt_str) // CMT_REPEATABLE = 1
+                applied = applied + 1u32
+            }
+        }
+    }
+    applied
+}
+
+// Build BinDiff FuncSummary descriptors from a live session.Session.
+@overflow(wrap)
+pub fn func_summaries_from_session(s: session.Session) -> Vec<FuncSummary> {
+    let nf = s.funcs.len()
+    let out = Vec.with_capacity<FuncSummary>(nf)
+    let byte_buf = Vec.with_capacity<u8>(64u64)
+    let callers_buf = Vec.new<u32>()
+    let callees_buf = Vec.new<u32>()
+
+    for i in 0u64..nf {
+        let f = s.funcs[i]
+        let fg = s.func_graph(f.id)
+        let cs = CfgSig.from_func_graph(fg)
+        let cfg_h = cs.compute_hash()
+
+        byte_buf.clear()
+        let read_len: u64 = if f.size > 0u32 && f.size.to_u64() < 64u64 { f.size.to_u64() } else { 64u64 }
+        s.read_bytes(f.entry_va, read_len, mut byte_buf)
+        let ops = Vec.with_capacity<u16>(byte_buf.len())
+        for b in byte_buf {
+            ops.push(b.to_u16())
+        }
+        let ph = prime_product_hist(ops.view_of())
+
+        callers_buf.clear()
+        callees_buf.clear()
+        s.xrefs.callers_of(f.id, mut callers_buf)
+        s.xrefs.callees_of(f.id, mut callees_buf)
+
+        let callers = Vec.with_capacity<u32>(callers_buf.len())
+        for c in callers_buf { callers.push(c) }
+        let callees = Vec.with_capacity<u32>(callees_buf.len())
+        for c in callees_buf { callees.push(c) }
+
+        let code_sz = if f.size > 0u32 {
+            f.size
+        } else if f.end_va > f.entry_va {
+            (f.end_va - f.entry_va).to_u32()
+        } else {
+            0u32
+        }
+        let name = s.display_name_at(f.entry_va)
+        out.push(FuncSummary {
+            id: f.id,
+            va: f.entry_va,
+            name,
+            code_size: code_sz,
+            block_count: cs.block_count,
+            edge_count: cs.edge_count,
+            loop_count: cs.loop_count,
+            call_count: cs.call_degree,
+            cfg_hash: cfg_h,
+            prime_hist: ph,
+            callees,
+            callers,
+        })
+    }
+    out
+}
+
+// Structural 4-pass BinDiff directly across two analyzed session.Session instances.
+pub fn bindiff_sessions(a: session.Session, b: session.Session) -> BinDiffReport {
+    let sa = func_summaries_from_session(a)
+    let sb = func_summaries_from_session(b)
+    bindiff_functions(sa.view_of(), sb.view_of())
+}

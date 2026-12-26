@@ -1,0 +1,147 @@
+namespace db
+
+test "flx_db_roundtrip_crud_and_snapshots" {
+    provide { std.sys.MemFs } {
+        let path = "/proj.flx"
+        let database = FlxDb.open_or_create(path)?
+        let res = try {
+            database.set_meta("arch", "aarch64")?
+            assert (database.get_meta("arch")?) is .Some(a) && a == "aarch64"
+            assert (database.get_meta("schema_version")?) is .Some(sv) && sv == SCHEMA_VERSION
+
+            database.put_segment(SegmentRow { id: 1i64, name: ".text", start_va: 0x1000u64, end_va: 0x2000u64, file_off: 0u64, perm: 5u8, seg_class: "CODE" })?
+            database.put_item(ItemRow { va: 0x1000u64, len: 4u32, kind: ITEM_CODE, flags: 0u16, op_repr: REPR_HEX })?
+            database.put_function(FuncDbRow { id: 0u32, entry_va: 0x1000u64, end_va: 0x1040u64, flags: 0u16, source: 0u8, scc_id: 0u32, wave: 0u32, proto_id: 0u32, frame_id: 0u32 })?
+            database.put_name(NameRow { va: 0x1000u64, name: "entry_fn", demangled: "entry_fn", is_user: true, scope_fn: 0u32 })?
+            database.put_comment(CommentRow { va: 0x1000u64, kind: CMT_REPEATABLE, text: "main loop" })?
+            database.put_patch(PatchByte { va: 0x1004u64, orig: 0x90u8, patched: 0xccu8, note: "bp" })?
+            database.put_bookmark(BookmarkRow { id: 1i64, va: 0x1000u64, slot: 1u8, label: "start", created_ns: 42u64 })?
+
+            let snap_id = database.save_snapshot("before-rename", 1u64, 100u64)?
+            assert snap_id == 1i64
+            let snaps = database.list_snapshots()?
+            assert snaps.len() == 1u64 && snaps[0u64].label == "before-rename"
+
+            // Mutate then restore
+            database.put_name(NameRow { va: 0x1000u64, name: "mutated_fn", demangled: "mutated_fn", is_user: true, scope_fn: 0u32 })?
+            database.delete_patch(0x1004u64)?
+            assert database.restore_snapshot(snap_id)?
+
+            let names = database.load_names()?
+            assert names.len() == 1u64 && names[0u64].name == "entry_fn"
+            let patches = database.load_patches()?
+            assert patches.len() == 1u64 && patches[0u64].patched == 0xccu8
+            let cmts = database.load_comments()?
+            assert cmts.len() == 1u64 && cmts[0u64].text == "main loop"
+            let bms = database.load_bookmarks()?
+            assert bms.len() == 1u64 && bms[0u64].label == "start"
+            let segs = database.load_segments()?
+            assert segs.len() == 1u64 && segs[0u64].name == ".text"
+            let items = database.load_items()?
+            assert items.len() == 1u64 && items[0u64].op_repr == REPR_HEX
+            let fns = database.load_functions()?
+            assert fns.len() == 1u64 && fns[0u64].entry_va == 0x1000u64
+
+            database.append_undo(UndoEntry {
+                seq: 1u64,
+                tx_id: 1u64,
+                ts_ns: 100u64,
+                op: UndoOp.Rename { va: 0x1000u64, old_name: "sub_1000", new_name: "entry_fn" },
+            })?
+            let ulog = database.load_undo_log()?
+            assert ulog.len() == 1u64 && ulog[0u64].op_kind == OP_RENAME
+        }
+        database.close()
+        res?
+    }
+}
+
+test "undo_stack_and_patch_overlay" {
+    let st = UndoStack.new()
+    assert !st.can_undo() && !st.can_redo()
+    let tx = st.begin_tx()
+    let _ = st.push_in_tx(tx, UndoOp.Rename { va: 0x100u64, old_name: "a", new_name: "b" }, 1u64)
+    let _ = st.push_in_tx(tx, UndoOp.SetComment { va: 0x100u64, kind: CMT_REGULAR, old_text: "", new_text: "hi" }, 2u64)
+    assert st.can_undo()
+
+    let inv = st.undo()
+    assert inv.len() == 2u64
+    assert !st.can_undo() && st.can_redo()
+
+    let fwd = st.redo()
+    assert fwd.len() == 2u64
+    assert st.can_undo() && !st.can_redo()
+
+    let ov = PatchOverlay.new()
+    ov.patch_byte(0x1002u64, 0x90u8, 0xccu8, "int3")
+    assert ov.len() == 1u64
+    assert ov.read_byte(.Some(0x90u8), 0x1002u64) is .Some(b) && b == 0xccu8
+    let src: Vec<u8> = [0x90u8, 0x90u8, 0x90u8, 0x90u8]
+    let dst: Vec<u8> = []
+    let n = ov.apply_to_file(src.view_of(), mut dst, { va => if va >= 0x1000u64 { .Some(va - 0x1000u64) } else { .None } })
+    assert n == 1u64 && dst[2u64] == 0xccu8
+    assert ov.revert_patch(0x1002u64)
+    assert ov.len() == 0u64
+}
+
+test "patch_overlay_sorted_range_revert_and_clear" {
+    let ov = PatchOverlay.new()
+    assert ov.sorted_entries().len() == 0u64
+    assert !ov.has_in_range(0x1000u64, 0x2000u64)
+
+    ov.patch_byte(0x1010u64, 0x00u8, 0xaau8, "c")
+    ov.patch_byte(0x1002u64, 0x00u8, 0xbbu8, "a")
+    ov.patch_byte(0x1005u64, 0x00u8, 0xccu8, "b")
+    ov.patch_byte(0x2000u64, 0x00u8, 0xddu8, "d")
+    assert ov.len() == 4u64
+
+    let sorted = ov.sorted_entries()
+    assert sorted.len() == 4u64
+    assert sorted[0u64].va == 0x1002u64 && sorted[0u64].note == "a"
+    assert sorted[1u64].va == 0x1005u64 && sorted[1u64].note == "b"
+    assert sorted[2u64].va == 0x1010u64 && sorted[2u64].note == "c"
+    assert sorted[3u64].va == 0x2000u64 && sorted[3u64].note == "d"
+
+    // Range checks (half-open [start, end))
+    assert ov.has_in_range(0x1000u64, 0x1003u64)
+    assert !ov.has_in_range(0x1000u64, 0x1002u64)
+    assert !ov.has_in_range(0x1006u64, 0x1010u64)
+    assert ov.has_in_range(0x1010u64, 0x1011u64)
+    assert !ov.has_in_range(0x1010u64, 0x1010u64)
+    assert !ov.has_in_range(0x2001u64, 0x3000u64)
+
+    // Revert empty range does not bump rev
+    let rev_before = ov.rev
+    let none_removed = ov.revert_range(0x1006u64, 0x0au64)
+    assert none_removed.len() == 0u64
+    assert ov.rev == rev_before
+    let zero_len = ov.revert_range(0x1002u64, 0u64)
+    assert zero_len.len() == 0u64
+    assert ov.rev == rev_before
+
+    // Revert [0x1002, 0x1010) removes 0x1002 and 0x1005 sorted ascending and bumps rev
+    let removed = ov.revert_range(0x1002u64, 0x0eu64)
+    assert removed.len() == 2u64
+    assert removed[0u64].va == 0x1002u64 && removed[1u64].va == 0x1005u64
+    assert ov.rev == rev_before + 1u64
+    assert ov.len() == 2u64
+    assert !ov.is_patched(0x1002u64) && !ov.is_patched(0x1005u64)
+    assert ov.is_patched(0x1010u64) && ov.is_patched(0x2000u64)
+
+    // Revert overflow-safe near u64::MAX
+    let _ = ov.revert_range(0xffff_ffff_ffff_fff0u64, 0x100u64)
+    assert ov.len() == 2u64
+
+    // Clear removes all remaining entries sorted ascending and bumps rev
+    let rev_pre_clear = ov.rev
+    let cleared = ov.clear()
+    assert cleared.len() == 2u64
+    assert cleared[0u64].va == 0x1010u64 && cleared[1u64].va == 0x2000u64
+    assert ov.len() == 0u64
+    assert ov.rev == rev_pre_clear + 1u64
+
+    // Clear on empty still bumps rev and returns empty vec
+    let cleared_empty = ov.clear()
+    assert cleared_empty.len() == 0u64
+    assert ov.rev == rev_pre_clear + 2u64
+}

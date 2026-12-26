@@ -1,0 +1,596 @@
+namespace structure
+
+// Normative constants matching fast-decomp's crates/fd-structure
+pub const NONE: u32 = 0xffff_ffffu32
+pub const PENDING: u32 = 0xffff_fffeu32
+pub const UNREACHABLE: u32 = 0xffff_ffffu32
+
+pub const MAX_COND_DEPTH: u8 = 24u8
+pub const CASE_CLIMB_LIMIT: u32 = 256u32
+pub const TAIL_BLOCKS: u32 = 6u32
+pub const TAIL_EFFECTS: u32 = 1u32
+pub const TAIL_INSTS: u32 = 40u32
+pub const GUARDED_BODY: u32 = 4u32
+pub const ADOPT_SCAN: u64 = 64u64
+pub const DEFAULT_MAX_DEPTH: u32 = 96u32
+
+// Terminator kinds for Graph.term
+pub const TERM_NONE: u8 = 0u8
+pub const TERM_JUMP: u8 = 1u8
+pub const TERM_BRANCH: u8 = 2u8
+pub const TERM_SWITCH: u8 = 3u8
+pub const TERM_RETURN: u8 = 4u8
+pub const TERM_TAIL_CALL: u8 = 5u8
+pub const TERM_INDIRECT_JUMP: u8 = 6u8
+pub const TERM_TRAP: u8 = 7u8
+pub const TERM_UNREACHABLE: u8 = 8u8
+
+// Dense reusable bitset backed by Vec<u64>. Zero allocation on reset when capacity suffices.
+pub struct BitSet {
+    pub words: Vec<u64>,
+    pub nbits: u64,
+}
+
+pub fn BitSet.new() -> BitSet {
+    BitSet { words: Vec.new(), nbits: 0u64 }
+}
+
+@overflow(wrap)
+pub fn BitSet.reset(mut me: BitSet, n: u64) {
+    me.nbits = n
+    let nw = (n + 63u64) >> 6u64
+    let cur = me.words.len()
+    let common = if cur < nw { cur } else { nw }
+    if common > 0u64 {
+        let sl = me.words.slice_mut(0u64, common)
+        for i in 0u64..common {
+            sl[i] = 0u64
+        }
+    }
+    if cur < nw {
+        for _ in cur..nw { me.words.push(0u64) }
+    } else if cur > nw {
+        me.words.truncate(nw)
+    }
+}
+
+@overflow(wrap)
+pub fn BitSet.clear(mut me: BitSet) {
+    let nw = (me.nbits + 63u64) >> 6u64
+    let limit = if nw < me.words.len() { nw } else { me.words.len() }
+    if limit > 0u64 {
+        let sl = me.words.slice_mut(0u64, limit)
+        for i in 0u64..limit {
+            sl[i] = 0u64
+        }
+    }
+}
+
+pub fn BitSet.insert(mut me: BitSet, idx: u32) {
+    let i = idx.to_u64()
+    let w = i >> 6u64
+    let b = i & 63u64
+    me.words[w] = me.words[w] | (1u64 << b)
+}
+
+pub fn BitSet.remove(mut me: BitSet, idx: u32) {
+    let i = idx.to_u64()
+    let w = i >> 6u64
+    let b = i & 63u64
+    me.words[w] = me.words[w] & (0xffff_ffff_ffff_ffffu64 ^ (1u64 << b))
+}
+
+pub fn BitSet.contains(me: BitSet, idx: u32) -> bool {
+    let i = idx.to_u64()
+    if i >= me.nbits {
+        return false
+    }
+    let w = i >> 6u64
+    let b = i & 63u64
+    ((me.words[w] >> b) & 1u64) != 0u64
+}
+
+// SoA CFG input graph, decoupled from the IR.
+// Per block (0..n): live, term, first_edge, num_edges, params, insts, effects, cond, va.
+// Edges of one terminator are consecutive: Branch = taken then not-taken; Switch = cases then default last.
+// Per edge (0..m): target, arg_start, arg_len into args pool of SSA value ids, case_value.
+pub struct Graph {
+    pub live: Vec<bool>,
+    pub term: Vec<u8>,
+    pub first_edge: Vec<u32>,
+    pub num_edges: Vec<u32>,
+    pub params: Vec<u32>,
+    pub insts: Vec<u32>,
+    pub effects: Vec<u32>,
+    pub cond: Vec<bool>,
+    pub va: Vec<u64>,
+
+    pub target: Vec<u32>,
+    pub arg_start: Vec<u32>,
+    pub arg_len: Vec<u32>,
+    pub args: Vec<u32>,
+    pub case_value: Vec<u64>,
+
+    pub entry: u32,
+}
+
+pub fn Graph.new() -> Graph {
+    Graph {
+        live: Vec.new(),
+        term: Vec.new(),
+        first_edge: Vec.new(),
+        num_edges: Vec.new(),
+        params: Vec.new(),
+        insts: Vec.new(),
+        effects: Vec.new(),
+        cond: Vec.new(),
+        va: Vec.new(),
+        target: Vec.new(),
+        arg_start: Vec.new(),
+        arg_len: Vec.new(),
+        args: Vec.new(),
+        case_value: Vec.new(),
+        entry: NONE,
+    }
+}
+
+pub fn Graph.clear(mut me: Graph) {
+    me.live.clear()
+    me.term.clear()
+    me.first_edge.clear()
+    me.num_edges.clear()
+    me.params.clear()
+    me.insts.clear()
+    me.effects.clear()
+    me.cond.clear()
+    me.va.clear()
+    me.target.clear()
+    me.arg_start.clear()
+    me.arg_len.clear()
+    me.args.clear()
+    me.case_value.clear()
+    me.entry = NONE
+}
+
+pub fn Graph.num_blocks(me: Graph) -> u64 {
+    me.live.len()
+}
+
+pub fn Graph.num_edges(me: Graph) -> u64 {
+    me.target.len()
+}
+
+pub fn Graph.is_live(me: Graph, b: u32) -> bool {
+    let i = b.to_u64()
+    i < me.live.len() && me.live[i]
+}
+
+pub fn Graph.num_live_blocks(me: Graph) -> u64 {
+    let n = me.live.len()
+    loop (i: u64 = 0u64, c: u64 = 0u64) {
+        if i >= n { break c }
+        let inc = if me.live[i] { 1u64 } else { 0u64 }
+        continue(i + 1u64, c + inc)
+    }
+}
+
+pub fn Graph.edge_args_eq(me: Graph, e1: u32, e2: u32) -> bool {
+    let i1 = e1.to_u64()
+    let i2 = e2.to_u64()
+    let l1 = me.arg_len[i1]
+    if l1 != me.arg_len[i2] {
+        return false
+    }
+    let s1 = me.arg_start[i1].to_u64()
+    let s2 = me.arg_start[i2].to_u64()
+    let len = l1.to_u64()
+    loop (k: u64 = 0u64) {
+        if k >= len { break true }
+        if me.args[s1 + k] != me.args[s2 + k] { break false }
+        continue(k + 1u64)
+    }
+}
+
+// Total instructions in a block (params + body + terminator), matching fd-ir block_insts.count().
+pub fn Graph.total_insts(me: Graph, b: u32) -> u32 {
+    let i = b.to_u64()
+    let has_term = if me.term[i] != TERM_NONE { 1u32 } else { 0u32 }
+    me.insts[i] + me.params[i] + has_term
+}
+
+pub fn Graph.push_block(
+    mut me: Graph,
+    live: bool,
+    term_kind: u8,
+    first_edge: u32,
+    num_edges: u32,
+    params: u32,
+    insts: u32,
+    effects: u32,
+    is_cond: bool,
+    va: u64,
+) -> u32 {
+    let id = me.live.len().to_u32()
+    me.live.push(live)
+    me.term.push(term_kind)
+    me.first_edge.push(first_edge)
+    me.num_edges.push(num_edges)
+    me.params.push(params)
+    me.insts.push(insts)
+    me.effects.push(effects)
+    me.cond.push(is_cond)
+    me.va.push(va)
+    id
+}
+
+pub fn Graph.push_edge(mut me: Graph, target: u32, arg_start: u32, arg_len: u32, case_value: u64) -> u32 {
+    let id = me.target.len().to_u32()
+    me.target.push(target)
+    me.arg_start.push(arg_start)
+    me.arg_len.push(arg_len)
+    me.case_value.push(case_value)
+    id
+}
+
+@derive(Copy, Eq)
+pub struct Options {
+    pub max_depth: u32,
+    pub max_blocks: u64,
+    pub short_circuit: bool,
+    pub tail_copies: bool,
+}
+
+pub fn Options.default() -> Options {
+    Options {
+        max_depth: DEFAULT_MAX_DEPTH,
+        max_blocks: 0xffff_ffff_ffff_ffffu64,
+        short_circuit: true,
+        tail_copies: true,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Node {
+    Block { block: u32 },
+    If { head: u32, cond: u32, then_body: u32, else_body: u32 },
+    Switch { head: u32, first_case: u32, num_cases: u32 },
+    Loop { index: u32, body: u32 },
+}
+
+@derive(Copy, Eq)
+pub enum Cond {
+    Leaf { block: u32, negated: bool },
+    Not { inner: u32 },
+    And { first: u32, second: u32 },
+    Or { first: u32, second: u32 },
+}
+
+@derive(Copy, Eq)
+pub enum CondExit {
+    Then,
+    Else,
+    Operand { block: u32 },
+}
+
+@derive(Copy, Eq)
+pub struct CondExitEntry {
+    pub edge: u32,
+    pub exit: CondExit,
+}
+
+@derive(Copy, Eq)
+pub struct Case {
+    pub first_edge: u32,
+    pub num_edges: u32,
+    pub body: u32,
+    pub falls_through: bool,
+}
+
+@derive(Copy, Eq)
+pub enum Transfer {
+    Unset,
+    Next,
+    Break { node: u32 },
+    Continue { node: u32 },
+    Goto,
+    Operand,
+}
+
+@derive(Copy, Eq)
+pub enum LoopForm {
+    Endless,
+    While,
+    DoWhile,
+}
+
+@derive(Copy, Eq)
+pub struct LoopInfo {
+    pub node: u32,
+    pub header: u32,
+    pub form: LoopForm,
+    pub continue_target: u32,
+    pub step: u32,
+}
+
+pub struct Regions {
+    pub nodes: Vec<Node>,
+    pub next: Vec<u32>,
+    pub copy: Vec<bool>,
+    pub conds: Vec<Cond>,
+    pub cases: Vec<Case>,
+    pub case_edges: Vec<u32>,
+    pub loops: Vec<LoopInfo>,
+    pub transfers: Vec<Transfer>,
+    pub labels: BitSet,
+    pub block_node: Vec<u32>,
+    pub root: u32,
+    pub unreachable_root: u32,
+    pub is_flat: bool,
+}
+
+pub fn Regions.new() -> Regions {
+    Regions {
+        nodes: Vec.new(),
+        next: Vec.new(),
+        copy: Vec.new(),
+        conds: Vec.new(),
+        cases: Vec.new(),
+        case_edges: Vec.new(),
+        loops: Vec.new(),
+        transfers: Vec.new(),
+        labels: BitSet.new(),
+        block_node: Vec.new(),
+        root: NONE,
+        unreachable_root: NONE,
+        is_flat: false,
+    }
+}
+
+pub fn Regions.clear(mut me: Regions) {
+    me.nodes.clear()
+    me.next.clear()
+    me.copy.clear()
+    me.conds.clear()
+    me.cases.clear()
+    me.case_edges.clear()
+    me.loops.clear()
+    me.transfers.clear()
+    me.labels.reset(0u64)
+    me.block_node.clear()
+    me.root = NONE
+    me.unreachable_root = NONE
+    me.is_flat = false
+}
+
+pub fn Regions.reset(mut me: Regions, num_blocks: u64, num_edges: u64) {
+    me.clear()
+    reset_vec_transfer(mut me.transfers, num_edges, Transfer.Unset)
+    me.labels.reset(num_blocks)
+    reset_vec_u32(mut me.block_node, num_blocks, NONE)
+}
+
+pub fn Regions.num_nodes(me: Regions) -> u64 {
+    me.nodes.len()
+}
+
+pub fn Regions.node(me: Regions, id: u32) -> Node {
+    me.nodes[id.to_u64()]
+}
+
+pub fn Regions.next_of(me: Regions, id: u32) -> u32 {
+    me.next[id.to_u64()]
+}
+
+pub fn Regions.cond(me: Regions, id: u32) -> Cond {
+    me.conds[id.to_u64()]
+}
+
+pub fn Regions.transfer(me: Regions, edge: u32) -> Transfer {
+    let i = edge.to_u64()
+    if i < me.transfers.len() { me.transfers[i] } else { Transfer.Unset }
+}
+
+pub fn Regions.has_label(me: Regions, block: u32) -> bool {
+    me.labels.contains(block)
+}
+
+pub fn Regions.is_copy(me: Regions, node: u32) -> bool {
+    let i = node.to_u64()
+    if i < me.copy.len() { me.copy[i] } else { false }
+}
+
+pub fn Regions.node_of(me: Regions, block: u32) -> u32 {
+    let i = block.to_u64()
+    if i < me.block_node.len() { me.block_node[i] } else { NONE }
+}
+
+pub fn Regions.entry_block(me: Regions, start: u32) -> u32 {
+    loop (node: u32 = start) {
+        if node == NONE { break NONE }
+        match me.nodes[node.to_u64()] {
+            .Block { block } => break block,
+            .If { head, .. } => break head,
+            .Switch { head, .. } => break head,
+            .Loop { body, .. } => continue(body),
+        }
+    }
+}
+
+pub fn Regions.cond_head(me: Regions, start: u32) -> u32 {
+    loop (cid: u32 = start) {
+        match me.conds[cid.to_u64()] {
+            .Leaf { block, .. } => break block,
+            .Not { inner } => continue(inner),
+            .And { first, .. } => continue(first),
+            .Or { first, .. } => continue(first),
+        }
+    }
+}
+
+pub fn Regions.fill_cond_exits(me: Regions, g: Graph, cond: u32, mut out: Vec<CondExitEntry>) {
+    me.cond_exits_rec(g, cond, CondExit.Then, CondExit.Else, mut out)
+}
+
+fn Regions.cond_exits_rec(me: Regions, g: Graph, cond: u32, on_true: CondExit, on_false: CondExit, mut out: Vec<CondExitEntry>) {
+    match me.conds[cond.to_u64()] {
+        .Leaf { block, negated } => {
+            let bi = block.to_u64()
+            if g.term[bi] != TERM_BRANCH || g.num_edges[bi] != 2u32 {
+                return
+            }
+            let taken = g.first_edge[bi]
+            let not_taken = taken + 1u32
+            if negated {
+                out.push(CondExitEntry { edge: taken, exit: on_false })
+                out.push(CondExitEntry { edge: not_taken, exit: on_true })
+            } else {
+                out.push(CondExitEntry { edge: taken, exit: on_true })
+                out.push(CondExitEntry { edge: not_taken, exit: on_false })
+            }
+        }
+        .Not { inner } => {
+            me.cond_exits_rec(g, inner, on_false, on_true, mut out)
+        }
+        .And { first, second } => {
+            let op_head = me.cond_head(second)
+            me.cond_exits_rec(g, first, CondExit.Operand { block: op_head }, on_false, mut out)
+            me.cond_exits_rec(g, second, on_true, on_false, mut out)
+        }
+        .Or { first, second } => {
+            let op_head = me.cond_head(second)
+            me.cond_exits_rec(g, first, on_true, CondExit.Operand { block: op_head }, mut out)
+            me.cond_exits_rec(g, second, on_true, on_false, mut out)
+        }
+    }
+}
+
+pub fn Regions.push_node(mut me: Regions, node: Node) -> u32 {
+    let id = me.nodes.len().to_u32()
+    me.nodes.push(node)
+    me.next.push(NONE)
+    me.copy.push(false)
+    id
+}
+
+pub fn Regions.push_cond(mut me: Regions, cond: Cond) -> u32 {
+    let id = me.conds.len().to_u32()
+    me.conds.push(cond)
+    id
+}
+
+@derive(Copy, Eq)
+pub struct ListBuilder {
+    pub first: u32,
+    pub last: u32,
+}
+
+pub fn ListBuilder.new() -> ListBuilder {
+    ListBuilder { first: NONE, last: NONE }
+}
+
+pub fn ListBuilder.push(mut me: ListBuilder, mut r: Regions, node: u32) {
+    if me.last != NONE {
+        r.next[me.last.to_u64()] = node
+    } else {
+        me.first = node
+    }
+    me.last = node
+}
+
+// Reusable buffer reset helpers (keep capacity; slice_mut hoists cap guard out of loop).
+@overflow(wrap)
+pub fn reset_vec_u32(mut v: Vec<u32>, n: u64, val: u32) {
+    let cur = v.len()
+    let common = if cur < n { cur } else { n }
+    if common > 0u64 {
+        let sl = v.slice_mut(0u64, common)
+        for i in 0u64..common { sl[i] = val }
+    }
+    if cur < n {
+        for _ in cur..n { v.push(val) }
+    } else if cur > n {
+        v.truncate(n)
+    }
+}
+
+@overflow(wrap)
+pub fn reset_vec_u8(mut v: Vec<u8>, n: u64, val: u8) {
+    let cur = v.len()
+    let common = if cur < n { cur } else { n }
+    if common > 0u64 {
+        let sl = v.slice_mut(0u64, common)
+        for i in 0u64..common { sl[i] = val }
+    }
+    if cur < n {
+        for _ in cur..n { v.push(val) }
+    } else if cur > n {
+        v.truncate(n)
+    }
+}
+
+@overflow(wrap)
+pub fn reset_vec_u16(mut v: Vec<u16>, n: u64, val: u16) {
+    let cur = v.len()
+    let common = if cur < n { cur } else { n }
+    if common > 0u64 {
+        let sl = v.slice_mut(0u64, common)
+        for i in 0u64..common { sl[i] = val }
+    }
+    if cur < n {
+        for _ in cur..n { v.push(val) }
+    } else if cur > n {
+        v.truncate(n)
+    }
+}
+
+@overflow(wrap)
+pub fn reset_vec_bool(mut v: Vec<bool>, n: u64, val: bool) {
+    let cur = v.len()
+    let common = if cur < n { cur } else { n }
+    if common > 0u64 {
+        let sl = v.slice_mut(0u64, common)
+        for i in 0u64..common { sl[i] = val }
+    }
+    if cur < n {
+        for _ in cur..n { v.push(val) }
+    } else if cur > n {
+        v.truncate(n)
+    }
+}
+
+pub fn reset_vec_transfer(mut v: Vec<Transfer>, n: u64, val: Transfer) {
+    let cur = v.len()
+    let common = if cur < n { cur } else { n }
+    for i in 0u64..common { v[i] = val }
+    if cur < n {
+        for _ in cur..n { v.push(val) }
+    } else if cur > n {
+        v.truncate(n)
+    }
+}
+
+pub fn clone_regions(src: Regions) -> Regions {
+    let dst = Regions.new()
+    let nn = src.nodes.len()
+    for i in 0u64..nn {
+        dst.nodes.push(src.nodes[i])
+        dst.next.push(src.next[i])
+        dst.copy.push(src.copy[i])
+    }
+    for i in 0u64..src.conds.len() { dst.conds.push(src.conds[i]) }
+    for i in 0u64..src.cases.len() { dst.cases.push(src.cases[i]) }
+    for i in 0u64..src.case_edges.len() { dst.case_edges.push(src.case_edges[i]) }
+    for i in 0u64..src.loops.len() { dst.loops.push(src.loops[i]) }
+    for i in 0u64..src.transfers.len() { dst.transfers.push(src.transfers[i]) }
+    dst.labels.reset(src.labels.nbits)
+    for i in 0u64..src.labels.words.len() {
+        if i < dst.labels.words.len() {
+            dst.labels.words[i] = src.labels.words[i]
+        }
+    }
+    for i in 0u64..src.block_node.len() { dst.block_node.push(src.block_node[i]) }
+    dst.root = src.root
+    dst.unreachable_root = src.unreachable_root
+    dst.is_flat = src.is_flat
+    dst
+}

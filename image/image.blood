@@ -1,0 +1,767 @@
+namespace image
+
+/// A loaded PE32+ x86-64, ELF64 x86-64, or Mach-O 64 (x86-64, AArch64) image: zero-copy mmap plus compact sorted tables.
+pub linear struct Image {
+    priv data: std.ReadMap
+    priv t: Tables
+}
+
+fn describe_unknown(data: [u8]) -> str {
+    if data.len() == 0u64 { return "empty file" }
+    if data.len() >= 8u64 && bytes_eq(data[0u64..8u64], b"!<arch>\n") { return "ar archive (static library)" }
+    if data.len() >= 8u64 && bytes_eq(data[0u64..8u64], b"!<thin>\n") { return "thin ar archive" }
+    if data.len() >= 4u64 && bytes_eq(data[0u64..4u64], b"\0asm") { return "WebAssembly module" }
+    if data.len() >= 4u64 && bytes_eq(data[0u64..4u64], b"PK\x03\x04") { return "zip archive" }
+    if data.len() >= 2u64 && bytes_eq(data[0u64..2u64], b"\x1f\x8b") { return "gzip stream" }
+    if data.len() >= 2u64 && bytes_eq(data[0u64..2u64], b"#!") { return "script" }
+    if data.len() >= 4u64 && bytes_eq(data[0u64..4u64], b"dex\n") { return "Android DEX file" }
+    if data.len() >= 2u64 && bytes_eq(data[0u64..2u64], b"\x64\x86") { return "COFF object file (x86-64), not a linked image" }
+    if data.len() >= 4u64 {
+        let m = std.bytes.load_u32_le(data, 0u64)
+        if m == 0xfeedfaceu32 || m == 0xcefaedfeu32 || m == 0xcffaedfeu32 {
+            return "non-64-bit or big-endian Mach-O image"
+        }
+        let out = std.bytes.Bytes.with_capacity(48u64)
+        out.push_str("unknown format (magic ")
+        for i in 0u64..4u64 {
+            if i > 0u64 { out.push_byte(' ') }
+            out.push_hex(data[i].to_u64(), 2u64, std.enc.Case.Lower)
+        }
+        out.push_byte(')')
+        return out.to_str() ?? "unknown format"
+    }
+    "unknown format (${data.len()} bytes)"
+}
+
+fn load_tables(data: [u8]) -> Tables fails { LoadError } {
+    let b = if data.len() >= 2u64 && data[0u64] == 'M' && data[1u64] == 'Z' {
+        load_pe(data)?
+    } else if data.len() >= 4u64 && data[0u64] == 0x7fu8 && data[1u64] == 'E' && data[2u64] == 'L' && data[3u64] == 'F' {
+        load_elf(data)?
+    } else if data.len() >= 4u64 && {
+        let m = std.bytes.load_u32_le(data, 0u64)
+        m == 0xfeedfacfu32 || m == 0xbebafecau32 || m == 0xbfbafecau32
+    } {
+        load_macho(data)?
+    } else {
+        fail LoadError.Unsupported { found: describe_unknown(data) }
+    }
+    b.finish()
+}
+
+pub fn Image.open(path: str) -> Image needs { std.sys.Fs } fails { LoadError } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            fail LoadError.Io { message: path.clone() }
+        }
+    }
+    if pe_apply_dvrt_bytes(map.view_of()) is .Some(patched) {
+        try { map.close()? } catch { std.os.Errno { code: _ } => {} }
+        return Image.parse_raw(move patched)?
+    }
+    let tables = try {
+        load_tables(map.view_of())?
+    } catch {
+        e => {
+            try { map.close()? } catch { std.os.Errno { code: _ } => {} }
+            fail e
+        }
+    }
+    Image { data: map, t: tables }
+}
+
+pub fn Image.open_with_base(path: str, base_va: u64) -> Image needs { std.sys.Fs } fails { LoadError } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            fail LoadError.Io { message: path.clone() }
+        }
+    }
+    if pe_rebase_bytes(map.view_of(), base_va) is .Some(rebased) {
+        try { map.close()? } catch { std.os.Errno { code: _ } => {} }
+        return Image.parse_raw(move rebased)?
+    }
+    let tables = try {
+        load_tables(map.view_of())?
+    } catch {
+        e => {
+            try { map.close()? } catch { std.os.Errno { code: _ } => {} }
+            fail e
+        }
+    }
+    Image { data: map, t: tables }
+}
+
+fn Image.parse_raw(move bytes: Vec<u8>) -> Image fails { LoadError } {
+    let map = std.ReadMap.from_vec(bytes)
+    let tables = try {
+        load_tables(map.view_of())?
+    } catch {
+        e => {
+            try { map.close()? } catch { std.os.Errno { code: _ } => {} }
+            fail e
+        }
+    }
+    Image { data: map, t: tables }
+}
+
+pub fn Image.parse(move bytes: Vec<u8>) -> Image fails { LoadError } {
+    if pe_apply_dvrt_bytes(bytes.view_of()) is .Some(patched) {
+        return Image.parse_raw(move patched)?
+    }
+    Image.parse_raw(move bytes)?
+}
+
+pub fn Image.close(move img: Image) fails { std.os.Errno } {
+    let Image { data, t: _ } = img
+    data.close()?
+}
+
+pub fn Image.close_quiet(move img: Image) {
+    let Image { data, t: _ } = img
+    try { data.close()? } catch { std.os.Errno { code: _ } => {} }
+}
+
+// ---- identity ----
+
+pub fn Image.data(img: Image) -> [u8] { img.data.view_of() }
+pub fn Image.dvrt_reloc_rvas(img: Image) -> Vec<u64> { pe_dvrt_reloc_rvas(img.data.view_of()) }
+pub fn Image.dvrt_va_reloc_rvas(img: Image) -> Vec<u64> { pe_dvrt_va_reloc_rvas(img.data.view_of()) }
+pub fn Image.guard_cf_helper_rvas(img: Image) -> Vec<u64> { pe_guard_cf_helper_rvas(img.data.view_of()) }
+pub fn Image.guard_cf_dispatch_rvas(img: Image) -> Vec<u64> { pe_guard_cf_dispatch_rvas(img.data.view_of()) }
+pub fn Image.format(img: Image) -> Format { img.t.format }
+pub fn Image.arch(img: Image) -> Arch { img.t.arch }
+pub fn Image.abi(img: Image) -> Abi { img.t.abi }
+pub fn Image.toolchain(img: Image) -> Toolchain { identify_toolchain(img) }
+pub fn Image.image_base(img: Image) -> u64 { img.t.image_base }
+pub fn Image.warnings(img: Image) -> [LoadWarning] { img.t.warnings.view_of() }
+pub fn Image.entry_points(img: Image) -> [EntryPoint] { img.t.entries.view_of() }
+
+pub fn Image.entry(img: Image) -> Option<u64> {
+    for i in 0u64..img.t.entries.len() {
+        if img.t.entries[i].kind is .Main {
+            return .Some(img.t.entries[i].va)
+        }
+    }
+    .None
+}
+
+// ---- address space ----
+
+pub fn Image.mappings(img: Image) -> [Mapping] { img.t.map.maps.view_of() }
+pub fn Image.mapping_at(img: Image, va: u64) -> Option<Mapping> { img.t.map.find(va) }
+pub fn Image.is_executable(img: Image, va: u64) -> bool { img.t.map.is_executable(va) }
+pub fn Image.bytes_at(img: Image, va: u64, len: u64) -> Bytes { img.t.map.bytes(img.data.view_of(), va, len) }
+pub fn Image.bytes_from(img: Image, va: u64) -> Option<[u8]> { img.t.map.tail(img.data.view_of(), va) }
+pub fn Image.read_u8(img: Image, va: u64) -> Option<u8> { img.t.map.read_u8(img.data.view_of(), va) }
+pub fn Image.read_u16(img: Image, va: u64) -> Option<u16> { img.t.map.read_u16(img.data.view_of(), va) }
+pub fn Image.read_u32(img: Image, va: u64) -> Option<u32> { img.t.map.read_u32(img.data.view_of(), va) }
+pub fn Image.read_u64(img: Image, va: u64) -> Option<u64> { img.t.map.read_u64(img.data.view_of(), va) }
+
+pub fn Image.read_pointer(img: Image, va: u64) -> Option<u64> {
+    if img.t.import_index_by_slot(va).is_some() { return .None }
+    let ifunc_s = img.t.ifunc_slots.view_of()
+    let ii = std.slice.partition_point(ifunc_s) { p => p.slot < va }
+    if ii < ifunc_s.len() && ifunc_s[ii].slot == va { return .None }
+    match img.t.pointer_slot(va) {
+        .Some(target) => .Some(target)
+        .None => img.read_u64(va)
+    }
+}
+
+pub fn Image.executable_ranges(img: Image) -> Vec<ExecRange> {
+    let out: Vec<ExecRange> = []
+    let d = img.data.view_of()
+    for i in 0u64..img.t.map.maps.len() {
+        let m = img.t.map.maps[i]
+        if m.perm.executable() && m.file_size > 0u64 {
+            if img.t.map.tail(d, m.va) is .Some(bytes) {
+                out.push(ExecRange { va: m.va, bytes })
+            }
+        }
+    }
+    out
+}
+
+pub fn Image.va_to_file_offset(img: Image, va: u64) -> Option<u64> {
+    img.t.map.file_offset(va)
+}
+
+pub fn Image.file_offset_to_va(img: Image, off: u64) -> Option<u64> {
+    for i in 0u64..img.t.map.maps.len() {
+        let m = img.t.map.maps[i]
+        if off >= m.file_off && (off - m.file_off) < m.file_size {
+            return .Some(m.va + (off - m.file_off))
+        }
+    }
+    .None
+}
+
+// ---- sections ----
+
+fn Image.row_to_section(img: Image, row: SectionRow) -> Section {
+    let d = img.data.view_of()
+    Section {
+        name: img.t.name(d, row.name),
+        segment: img.t.name(d, row.segment),
+        va: row.va,
+        size: row.size,
+        file_off: row.file_off,
+        file_size: row.file_size,
+        kind: row.kind,
+        perm: row.perm,
+        flags: row.flags,
+    }
+}
+
+pub fn Image.section_count(img: Image) -> u64 { img.t.sections.len() }
+
+pub fn Image.section(img: Image, idx: u64) -> Option<Section> {
+    if idx < img.t.sections.len() { .Some(img.row_to_section(img.t.sections[idx])) } else { .None }
+}
+
+pub fn Image.sections(img: Image) -> Vec<Section> {
+    let out: Vec<Section> = Vec.with_capacity(img.t.sections.len())
+    for i in 0u64..img.t.sections.len() {
+        out.push(img.row_to_section(img.t.sections[i]))
+    }
+    out
+}
+
+pub fn Image.section_at(img: Image, va: u64) -> Option<Section> {
+    let pos = std.slice.partition_point(img.t.sections_by_va.view_of()) { idx =>
+        let i = idx.to_u64()
+        let start = if i < img.t.sections.len() { img.t.sections[i].va } else { NO_ADDR }
+        start <= va
+    }
+    if pos == 0u64 { return .None }
+    let idx = img.t.sections_by_va[pos - 1u64].to_u64()
+    if idx >= img.t.sections.len() { return .None }
+    let row = img.t.sections[idx]
+    if (va - row.va) < row.size { .Some(img.row_to_section(row)) } else { .None }
+}
+
+pub fn Image.section_by_name(img: Image, name: str) -> Option<Section> {
+    let d = img.data.view_of()
+    let nb: [u8] = name
+    for i in 0u64..img.t.sections.len() {
+        let row = img.t.sections[i]
+        if bytes_eq(img.t.name_bytes(d, row.name), nb) {
+            return .Some(img.row_to_section(row))
+        }
+    }
+    .None
+}
+
+// ---- symbols ----
+
+fn Image.row_to_symbol(img: Image, row: SymbolRow) -> Symbol {
+    Symbol {
+        va: row.va,
+        size: row.size,
+        name: img.t.name(img.data.view_of(), row.name),
+        kind: row.kind,
+        binding: row.binding,
+        source: row.source,
+    }
+}
+
+pub fn Image.symbol_count(img: Image) -> u64 { img.t.symbols.len() }
+pub fn Image.symbol_rows(img: Image) -> [SymbolRow] { img.t.symbols.view_of() }
+pub fn Image.symbol_name_bytes(img: Image, row: SymbolRow) -> [u8] { img.t.name_bytes(img.data.view_of(), row.name) }
+
+pub fn Image.symbols(img: Image) -> Vec<Symbol> {
+    let out: Vec<Symbol> = Vec.with_capacity(img.t.symbols.len())
+    for i in 0u64..img.t.symbols.len() {
+        out.push(img.row_to_symbol(img.t.symbols[i]))
+    }
+    out
+}
+
+pub fn Image.symbols_at(img: Image, va: u64) -> Vec<Symbol> {
+    let lo = std.slice.partition_point(img.t.symbols.view_of()) { s => s.va < va }
+    let hi = std.slice.partition_point(img.t.symbols.view_of()) { s => s.va <= va }
+    let out: Vec<Symbol> = Vec.with_capacity(if hi > lo { hi - lo } else { 0u64 })
+    for i in lo..hi {
+        out.push(img.row_to_symbol(img.t.symbols[i]))
+    }
+    out
+}
+
+pub fn Image.symbol_at(img: Image, va: u64) -> Option<Symbol> {
+    let lo = std.slice.partition_point(img.t.symbols.view_of()) { s => s.va < va }
+    if lo < img.t.symbols.len() && img.t.symbols[lo].va == va {
+        .Some(img.row_to_symbol(img.t.symbols[lo]))
+    } else {
+        .None
+    }
+}
+
+pub fn Image.symbols_in(img: Image, range: Range) -> Vec<Symbol> {
+    let lo = std.slice.partition_point(img.t.symbols.view_of()) { s => s.va < range.start }
+    let hi = std.slice.partition_point(img.t.symbols.view_of()) { s => s.va < range.end }
+    if hi <= lo { return [] }
+    let out: Vec<Symbol> = Vec.with_capacity(hi - lo)
+    for i in lo..hi {
+        out.push(img.row_to_symbol(img.t.symbols[i]))
+    }
+    out
+}
+
+pub fn Image.tls_symbol_count(img: Image) -> u64 { img.t.tls_symbols.len() }
+
+pub fn Image.tls_symbols(img: Image) -> Vec<Symbol> {
+    let out: Vec<Symbol> = Vec.with_capacity(img.t.tls_symbols.len())
+    for i in 0u64..img.t.tls_symbols.len() {
+        out.push(img.row_to_symbol(img.t.tls_symbols[i]))
+    }
+    out
+}
+
+// ---- imports and exports ----
+
+pub fn Image.library_count(img: Image) -> u64 { img.t.libraries.len() }
+
+pub fn Image.libraries(img: Image) -> Vec<str> {
+    let d = img.data.view_of()
+    let out: Vec<str> = Vec.with_capacity(img.t.libraries.len())
+    for i in 0u64..img.t.libraries.len() {
+        out.push(img.t.name(d, img.t.libraries[i]))
+    }
+    out
+}
+
+fn Image.row_to_import(img: Image, row: ImportRow) -> Import {
+    let d = img.data.view_of()
+    Import {
+        library: img.t.name(d, row.library),
+        name: img.t.name(d, row.name),
+        version: img.t.name(d, row.version),
+        ordinal: if row.ordinal != NO_INDEX { .Some(row.ordinal) } else { .None },
+        slot: row.slot,
+        stub: if row.stub != NO_ADDR { .Some(row.stub) } else { .None },
+        defined_at: if row.defined_at != NO_ADDR { .Some(row.defined_at) } else { .None },
+        addend: row.addend,
+        weak: (row.flags & IMPORT_WEAK) != 0u8,
+        delay: (row.flags & IMPORT_DELAY) != 0u8,
+        data_copy: (row.flags & IMPORT_COPY) != 0u8,
+    }
+}
+
+pub fn Image.import_count(img: Image) -> u64 { img.t.imports.len() }
+pub fn Image.import_stub_count(img: Image) -> u64 { img.t.import_stubs.len() }
+pub fn Image.import_stubs_raw(img: Image) -> [StubEntry] { img.t.import_stubs.view_of() }
+
+pub fn Image.imports(img: Image) -> Vec<Import> {
+    let out: Vec<Import> = Vec.with_capacity(img.t.imports.len())
+    for i in 0u64..img.t.imports.len() {
+        out.push(img.row_to_import(img.t.imports[i]))
+    }
+    out
+}
+
+pub fn Image.import_by_index(img: Image, index: u32) -> Option<Import> {
+    let i = index.to_u64()
+    if i < img.t.imports.len() { .Some(img.row_to_import(img.t.imports[i])) } else { .None }
+}
+
+pub fn Image.import_by_slot(img: Image, va: u64) -> Option<Import> {
+    let idx = img.t.import_index_by_slot(va)?
+    img.import_by_index(idx)
+}
+
+pub fn Image.import_by_stub(img: Image, va: u64) -> Option<Import> {
+    let s = img.t.import_stubs.view_of()
+    let i = std.slice.partition_point(s) { e => e.stub < va }
+    if i < s.len() && s[i].stub == va { img.import_by_index(s[i].import_idx) } else { .None }
+}
+
+pub struct ImportStub {
+    pub stub: u64
+    pub import_info: Import
+}
+
+pub fn Image.import_stubs(img: Image) -> Vec<ImportStub> {
+    let out: Vec<ImportStub> = Vec.with_capacity(img.t.import_stubs.len())
+    for i in 0u64..img.t.import_stubs.len() {
+        let e = img.t.import_stubs[i]
+        let idx = e.import_idx.to_u64()
+        if idx < img.t.imports.len() {
+            out.push(ImportStub { stub: e.stub, import_info: img.row_to_import(img.t.imports[idx]) })
+        }
+    }
+    out
+}
+
+pub fn Image.export_count(img: Image) -> u64 { img.t.exports.len() }
+
+pub fn Image.exports(img: Image) -> Vec<Export> {
+    let d = img.data.view_of()
+    let out: Vec<Export> = Vec.with_capacity(img.t.exports.len())
+    for i in 0u64..img.t.exports.len() {
+        let row = img.t.exports[i]
+        let fwd: Option<str> = match row.forwarder {
+            .Some(n) => .Some(img.t.name(d, n))
+            .None => .None
+        }
+        out.push(Export {
+            name: img.t.name(d, row.name),
+            va: if row.va != NO_ADDR { .Some(row.va) } else { .None },
+            ordinal: if row.ordinal != NO_INDEX { .Some(row.ordinal) } else { .None },
+            forwarder: fwd,
+            kind: row.kind,
+        })
+    }
+    out
+}
+
+// ---- relocated pointers ----
+
+pub fn Image.pointer_slots(img: Image) -> [PointerSlot] { img.t.pointer_slots.view_of() }
+pub fn Image.pointer_slot(img: Image, va: u64) -> Option<u64> { img.t.pointer_slot(va) }
+pub fn Image.is_pointer_slot(img: Image, va: u64) -> bool { img.t.pointer_slot(va).is_some() }
+
+pub fn Image.pointer_slots_in(img: Image, range: Range) -> [PointerSlot] {
+    let s = img.t.pointer_slots.view_of()
+    let lo = std.slice.partition_point(s) { p => p.slot < range.start }
+    let hi = std.slice.partition_point(s) { p => p.slot < range.end }
+    if hi <= lo { s[0u64..0u64] } else { s[lo..hi] }
+}
+
+pub fn Image.ifunc_slots(img: Image) -> [PointerSlot] { img.t.ifunc_slots.view_of() }
+
+// ---- function and data hints ----
+
+pub fn Image.function_hints(img: Image) -> [FuncHint] { img.t.hints.view_of() }
+
+pub fn Image.function_hints_in(img: Image, range: Range) -> [FuncHint] {
+    let s = img.t.hints.view_of()
+    let lo = std.slice.partition_point(s) { h => h.start < range.start }
+    let hi = std.slice.partition_point(s) { h => h.start < range.end }
+    if hi <= lo { s[0u64..0u64] } else { s[lo..hi] }
+}
+
+pub fn Image.unwind_info(img: Image, hint: FuncHint) -> Option<UnwindInfo> {
+    let idx = hint.unwind.to_u64()
+    if idx < img.t.unwind.len() { .Some(img.t.unwind[idx]) } else { .None }
+}
+
+pub fn Image.data_ranges(img: Image) -> [DataRange] { img.t.data_ranges.view_of() }
+
+// ---- debug, TLS, EH, guard ----
+
+pub fn Image.debug_info(img: Image) -> DebugInfo {
+    let d = img.data.view_of()
+    let cv: Option<CodeView> = match img.t.debug.codeview {
+        .Some(c) => .Some(CodeView { pdb_path: img.t.name(d, c.pdb_path), guid: c.guid, age: c.age })
+        .None => .None
+    }
+    let bid: Option<[u8]> = match img.t.debug.build_id {
+        .Some(b) => rd_slice(d, b.off, b.len)
+        .None => .None
+    }
+    let dl: Option<DebugLink> = match img.t.debug.debuglink {
+        .Some(l) => .Some(DebugLink { file: img.t.name(d, l.file), crc32: l.crc32 })
+        .None => .None
+    }
+    DebugInfo {
+        codeview: cv,
+        build_id: bid,
+        debuglink: dl,
+        has_dwarf: img.t.debug.has_dwarf,
+        uuid: img.t.debug.uuid,
+    }
+}
+
+pub fn Image.tls(img: Image) -> Option<Tls> { img.t.tls }
+pub fn Image.exception_handlers(img: Image) -> [ExceptionHandler] { img.t.exception_handlers.view_of() }
+pub fn Image.funclets(img: Image) -> [Funclet] { img.t.funclets.view_of() }
+
+pub fn Image.funclet_at(img: Image, va: u64) -> Option<Funclet> {
+    let s = img.t.funclets.view_of()
+    let at = std.slice.partition_point(s) { f => f.start < va }
+    if at < s.len() && s[at].start == va { .Some(s[at]) } else { .None }
+}
+
+pub fn Image.guard_slots(img: Image) -> [Option<u64>; 2] {
+    [img.t.guard_slot_check, img.t.guard_slot_dispatch]
+}
+
+pub fn Image.security_cookie(img: Image) -> Option<u64> {
+    img.t.security_cookie
+}
+
+// ---- exact image_info-compatible dumper ----
+
+fn push_hex_prefixed(mut out: std.bytes.Bytes, x: u64, width: u64) {
+    out.push_str("0x")
+    out.push_hex(x, width, std.enc.Case.Lower)
+}
+
+fn push_pad_hex(mut out: std.bytes.Bytes, x: u64, min_width: u64) {
+    let tmp = std.bytes.Bytes.with_capacity(20u64)
+    tmp.push_str("0x")
+    tmp.push_hex(x, 0u64, std.enc.Case.Lower)
+    let len = tmp.len()
+    while len < min_width {
+        out.push_byte(' ')
+        len += 1u64
+    }
+    out.push_bytes(tmp.view_of())
+}
+
+fn push_pad_str(mut out: std.bytes.Bytes, s: str, min_width: u64) {
+    let len = s.len()
+    while len < min_width {
+        out.push_byte(' ')
+        len += 1u64
+    }
+    out.push_str(s)
+}
+
+fn push_pad_0x(mut out: std.bytes.Bytes, x: u64, total_width: u64) {
+    // Mirrors Rust `{:#014x}`: "0x" + zero-padded hex of width total_width - 2.
+    let hex_w = if total_width > 2u64 { total_width - 2u64 } else { 0u64 }
+    out.push_str("0x")
+    out.push_hex(x, hex_w, std.enc.Case.Lower)
+}
+
+pub fn Image.dump_table(img: Image, table: str, mut out: std.bytes.Bytes) {
+    let d = img.data.view_of()
+    out.push_str(table)
+    out.push_str(":\n")
+    if table == "mappings" {
+        for i in 0u64..img.t.map.maps.len() {
+            let m = img.t.map.maps[i]
+            out.push_str("  ")
+            push_pad_0x(mut out, m.va, 14u64)
+            out.push_byte(' ')
+            push_pad_hex(mut out, m.mem_size, 10u64)
+            out.push_str(" file ")
+            push_pad_hex(mut out, m.file_off, 10u64)
+            out.push_byte('+')
+            push_hex_prefixed(mut out, m.file_size, 0u64)
+            out.push_byte(' ')
+            m.perm.push_display(mut out)
+            out.push_byte('\n')
+        }
+    } else if table == "sections" {
+        for i in 0u64..img.t.sections.len() {
+            let row = img.t.sections[i]
+            let sname = img.t.name(d, row.name)
+            let seg = img.t.name(d, row.segment)
+            out.push_str("  ")
+            push_pad_0x(mut out, row.va, 14u64)
+            out.push_byte(' ')
+            push_pad_hex(mut out, row.size, 10u64)
+            out.push_byte(' ')
+            row.perm.push_display(mut out)
+            out.push_byte(' ')
+            out.push_str(row.kind.name())
+            out.push_byte(' ')
+            if seg.len() > 0u64 {
+                out.push_str(seg)
+                out.push_byte(',')
+            }
+            out.push_str(sname)
+            out.push_byte('\n')
+        }
+    } else if table == "symbols" {
+        for i in 0u64..img.t.symbols.len() {
+            let s = img.t.symbols[i]
+            out.push_str("  ")
+            push_pad_0x(mut out, s.va, 14u64)
+            out.push_byte(' ')
+            push_pad_hex(mut out, s.size, 8u64)
+            out.push_byte(' ')
+            out.push_str(s.kind.name())
+            out.push_byte(' ')
+            out.push_str(s.binding.name())
+            out.push_byte(' ')
+            out.push_str(s.source.name())
+            out.push_byte(' ')
+            out.push_str(img.t.name(d, s.name))
+            out.push_byte('\n')
+        }
+    } else if table == "imports" {
+        for i in 0u64..img.t.imports.len() {
+            let imp = img.row_to_import(img.t.imports[i])
+            out.push_str("  slot ")
+            push_pad_0x(mut out, imp.slot, 14u64)
+            out.push_str(" stub ")
+            match imp.stub {
+                .Some(sv) => push_pad_hex(mut out, sv, 14u64)
+                .None => push_pad_str(mut out, "-", 14u64)
+            }
+            out.push_byte(' ')
+            match imp.ordinal {
+                .Some(ord) => {
+                    out.push_byte('#')
+                    out.push_u64(ord.to_u64())
+                }
+                .None => out.push_str(imp.name)
+            }
+            out.push_str(" [")
+            out.push_str(imp.library)
+            out.push_byte(' ')
+            out.push_str(imp.version)
+            out.push_byte(']')
+            if imp.weak { out.push_str(" weak") }
+            if imp.delay { out.push_str(" delay") }
+            if imp.data_copy { out.push_str(" copy") }
+            if imp.defined_at is .Some(dv) {
+                out.push_str(" defined@")
+                push_hex_prefixed(mut out, dv, 0u64)
+            }
+            if imp.addend != 0i64 {
+                out.push_str(" addend ")
+                out.push_i64(imp.addend)
+            }
+            out.push_byte('\n')
+        }
+    } else if table == "stubs" {
+        for i in 0u64..img.t.import_stubs.len() {
+            let e = img.t.import_stubs[i]
+            let row = img.t.imports[e.import_idx.to_u64()]
+            out.push_str("  ")
+            push_pad_0x(mut out, e.stub, 14u64)
+            out.push_byte(' ')
+            out.push_str(img.t.name(d, row.name))
+            out.push_str(" (slot ")
+            push_hex_prefixed(mut out, row.slot, 0u64)
+            out.push_str(")\n")
+        }
+    } else if table == "exports" {
+        for i in 0u64..img.t.exports.len() {
+            let e = img.t.exports[i]
+            out.push_str("  ")
+            if e.va != NO_ADDR {
+                push_pad_hex(mut out, e.va, 14u64)
+            } else {
+                push_pad_str(mut out, "-", 14u64)
+            }
+            out.push_byte(' ')
+            out.push_str(e.kind.name())
+            if e.ordinal != NO_INDEX {
+                out.push_str(" #")
+                out.push_u64(e.ordinal.to_u64())
+            }
+            out.push_byte(' ')
+            out.push_str(img.t.name(d, e.name))
+            if e.forwarder is .Some(fn_name) {
+                out.push_str(" -> ")
+                out.push_str(img.t.name(d, fn_name))
+            }
+            out.push_byte('\n')
+        }
+    } else if table == "pointers" {
+        for i in 0u64..img.t.pointer_slots.len() {
+            let p = img.t.pointer_slots[i]
+            out.push_str("  ")
+            push_pad_0x(mut out, p.slot, 14u64)
+            out.push_str(" -> ")
+            push_hex_prefixed(mut out, p.target, 0u64)
+            out.push_byte('\n')
+        }
+        for i in 0u64..img.t.ifunc_slots.len() {
+            let p = img.t.ifunc_slots[i]
+            out.push_str("  ")
+            push_pad_0x(mut out, p.slot, 14u64)
+            out.push_str(" ifunc resolver ")
+            push_hex_prefixed(mut out, p.target, 0u64)
+            out.push_byte('\n')
+        }
+    } else if table == "eh" {
+        for i in 0u64..img.t.exception_handlers.len() {
+            let h = img.t.exception_handlers[i]
+            out.push_str("  handler ")
+            push_pad_0x(mut out, h.va, 14u64)
+            out.push_byte(' ')
+            out.push_str(h.kind.name())
+            out.push_str(" for ")
+            out.push_u64(h.functions.to_u64())
+            out.push_str(" functions\n")
+        }
+        for i in 0u64..img.t.funclets.len() {
+            let f = img.t.funclets[i]
+            out.push_str("  funclet ")
+            push_pad_0x(mut out, f.start, 14u64)
+            out.push_byte(' ')
+            out.push_str(f.kind.name())
+            out.push_str(" of ")
+            push_hex_prefixed(mut out, f.parent, 0u64)
+            out.push_byte('\n')
+        }
+    } else if table == "hints" {
+        for i in 0u64..img.t.hints.len() {
+            let h = img.t.hints[i]
+            out.push_str("  ")
+            push_pad_0x(mut out, h.start, 14u64)
+            out.push_byte(' ')
+            if h.end != 0u64 {
+                push_pad_hex(mut out, h.end, 14u64)
+            } else {
+                push_pad_str(mut out, "-", 14u64)
+            }
+            out.push_byte(' ')
+            out.push_str(h.source.name())
+            out.push_byte(' ')
+            h.flags.push_display(mut out)
+            if img.unwind_info(h) is .Some(u) {
+                out.push_str(" unwind ")
+                push_hex_prefixed(mut out, u.record, 0u64)
+                if u.handler != 0u64 {
+                    out.push_str(" handler ")
+                    push_hex_prefixed(mut out, u.handler, 0u64)
+                }
+                if u.lsda != 0u64 {
+                    out.push_str(" lsda ")
+                    push_hex_prefixed(mut out, u.lsda, 0u64)
+                }
+                if u.chain_root != 0u64 {
+                    out.push_str(" chain root ")
+                    push_hex_prefixed(mut out, u.chain_root, 0u64)
+                }
+                if u.version != 0u8 {
+                    out.push_str(" prolog ")
+                    out.push_u64(u.prolog_size.to_u64())
+                    out.push_str(" frame reg ")
+                    match u.frame_reg {
+                        .Some(r) => {
+                            out.push_str("Some(")
+                            out.push_u64(r.to_u64())
+                            out.push_byte(')')
+                        }
+                        .None => out.push_str("None")
+                    }
+                    out.push_byte('+')
+                    out.push_u64(u.frame_offset.to_u64())
+                }
+            }
+            out.push_byte('\n')
+        }
+    } else if table == "entries" {
+        for i in 0u64..img.t.entries.len() {
+            let e = img.t.entries[i]
+            out.push_str("  ")
+            push_pad_0x(mut out, e.va, 14u64)
+            out.push_byte(' ')
+            out.push_str(e.kind.name())
+            out.push_byte('\n')
+        }
+    } else if table == "data" {
+        for i in 0u64..img.t.data_ranges.len() {
+            let r = img.t.data_ranges[i]
+            out.push_str("  ")
+            push_pad_0x(mut out, r.va, 14u64)
+            out.push_byte(' ')
+            push_pad_hex(mut out, r.size, 8u64)
+            out.push_byte(' ')
+            out.push_str(r.kind.name())
+            out.push_byte('\n')
+        }
+    } else {
+        out.push_str("  unknown table ")
+        out.push_str(table)
+        out.push_byte('\n')
+    }
+}

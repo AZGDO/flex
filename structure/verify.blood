@@ -1,0 +1,640 @@
+namespace structure
+
+// Exact port of fast-decomp's crates/fd-structure/src/verify.rs
+// Proves that a Regions tree represents Graph's CFG exactly.
+
+@derive(Copy, Eq)
+pub enum RegionErrorKind {
+    Ok,
+    BadNode,
+    BadBlock,
+    MissingBlock,
+    WrongTerminator,
+    BadCondition,
+    BadOperand,
+    BadTransfer,
+    WrongTarget,
+    MixedArm,
+    BodyNotEntered,
+    BadCases,
+    BadJumpScope,
+    BadLabel,
+    BadLoopInfo,
+    BadFallthrough,
+}
+
+@derive(Copy, Eq)
+pub struct RegionError {
+    pub kind: RegionErrorKind,
+    pub node: u32,
+    pub block: u32,
+    pub edge: u32,
+    pub reached: u32,
+}
+
+pub fn RegionError.ok() -> RegionError {
+    RegionError { kind: RegionErrorKind.Ok, node: NONE, block: NONE, edge: NONE, reached: NONE }
+}
+
+pub fn RegionError.is_ok(me: RegionError) -> bool {
+    me.kind == RegionErrorKind.Ok
+}
+
+pub fn RegionError.err(kind: RegionErrorKind, node: u32, block: u32, edge: u32) -> RegionError {
+    RegionError { kind: kind, node: node, block: block, edge: edge, reached: NONE }
+}
+
+pub struct VerifyScratch {
+    parent: Vec<u32>,
+    follow: Vec<u32>,
+    node_seen: Vec<bool>,
+    block_seen: Vec<bool>,
+    edge_seen: Vec<bool>,
+    operand_in: Vec<u32>,
+    goto_target: Vec<bool>,
+    loop_seen: Vec<bool>,
+    // Exits buffer (SoA)
+    ex_block: Vec<u32>,
+    ex_edge: Vec<u32>,
+    // dest_kind: 0=Then, 1=Else, 2=Operand(cond_id)
+    ex_dest_kind: Vec<u8>,
+    ex_dest_cond: Vec<u32>,
+    // Walk stack (SoA)
+    stk_first: Vec<u32>,
+    stk_parent: Vec<u32>,
+    stk_after: Vec<u32>,
+    loop_exits: Vec<CondExitEntry>,
+}
+
+pub fn VerifyScratch.new() -> VerifyScratch {
+    VerifyScratch {
+        parent: Vec.new(),
+        follow: Vec.new(),
+        node_seen: Vec.new(),
+        block_seen: Vec.new(),
+        edge_seen: Vec.new(),
+        operand_in: Vec.new(),
+        goto_target: Vec.new(),
+        loop_seen: Vec.new(),
+        ex_block: Vec.new(),
+        ex_edge: Vec.new(),
+        ex_dest_kind: Vec.new(),
+        ex_dest_cond: Vec.new(),
+        stk_first: Vec.new(),
+        stk_parent: Vec.new(),
+        stk_after: Vec.new(),
+        loop_exits: Vec.new(),
+    }
+}
+
+pub fn verify_regions(g: Graph, cfg: Cfg, r: Regions) -> RegionError {
+    let s = VerifyScratch.new()
+    verify_regions_with(g, cfg, r, mut s)
+}
+
+pub fn verify_regions_with(g: Graph, cfg: Cfg, r: Regions, mut s: VerifyScratch) -> RegionError {
+    let nn = r.num_nodes()
+    let nb = g.num_blocks()
+    let ne = g.num_edges()
+    let nl = r.loops.len()
+    reset_vec_u32(mut s.parent, nn, NONE)
+    reset_vec_u32(mut s.follow, nn, NONE)
+    reset_vec_bool(mut s.node_seen, nn, false)
+    reset_vec_bool(mut s.block_seen, nb, false)
+    reset_vec_bool(mut s.edge_seen, ne, false)
+    reset_vec_u32(mut s.operand_in, nb, 0u32)
+    reset_vec_bool(mut s.goto_target, nb, false)
+    reset_vec_bool(mut s.loop_seen, nl, false)
+    s.ex_block.clear()
+    s.ex_edge.clear()
+    s.ex_dest_kind.clear()
+    s.ex_dest_cond.clear()
+
+    let e1 = ver_walk(g, cfg, r, r.root, true, mut s)
+    if !e1.is_ok() { return e1 }
+    let e2 = ver_walk(g, cfg, r, r.unreachable_root, false, mut s)
+    if !e2.is_ok() { return e2 }
+    for bi in 0u64..nb {
+        if !g.live[bi] { continue }
+        let b = bi.to_u32()
+        if !s.block_seen[bi] {
+            return RegionError.err(RegionErrorKind.MissingBlock, NONE, b, NONE)
+        }
+        if s.goto_target[bi] != r.has_label(b) {
+            return RegionError.err(RegionErrorKind.BadLabel, NONE, b, NONE)
+        }
+    }
+    for li in 0u64..nl {
+        if !s.loop_seen[li] {
+            return RegionError.err(RegionErrorKind.BadLoopInfo, NONE, NONE, NONE)
+        }
+    }
+    verify_loop_info(g, r, mut s.loop_exits)
+}
+
+fn ver_entry(r: Regions, start: u32) -> u32 {
+    let nn = r.num_nodes()
+    loop (node: u32 = start, steps: u64 = 0u64) {
+        if steps > nn || node.to_u64() >= nn { break NONE }
+        match r.nodes[node.to_u64()] {
+            .Block { block } => break block,
+            .If { head, .. } => break head,
+            .Switch { head, .. } => break head,
+            .Loop { body, .. } => continue(body, steps + 1u64),
+        }
+    }
+}
+
+fn ver_walk(g: Graph, cfg: Cfg, r: Regions, first: u32, reachable: bool, mut s: VerifyScratch) -> RegionError {
+    let nn = r.num_nodes()
+    s.stk_first.clear()
+    s.stk_parent.clear()
+    s.stk_after.clear()
+    s.stk_first.push(first)
+    s.stk_parent.push(NONE)
+    s.stk_after.push(NONE)
+    loop {
+        let sl = s.stk_first.len()
+        if sl == 0u64 { break RegionError.ok() }
+        let f = s.stk_first[sl - 1u64]
+        let par = s.stk_parent[sl - 1u64]
+        let after = s.stk_after[sl - 1u64]
+        s.stk_first.truncate(sl - 1u64)
+        s.stk_parent.truncate(sl - 1u64)
+        s.stk_after.truncate(sl - 1u64)
+        let err = loop (at: u32 = f) {
+            if at == NONE { break RegionError.ok() }
+            let ni = at.to_u64()
+            if ni >= nn || s.node_seen[ni] {
+                break RegionError.err(RegionErrorKind.BadNode, at, NONE, NONE)
+            }
+            s.node_seen[ni] = true
+            let next_node = r.next[ni]
+            let follow = if next_node != NONE {
+                let ent = ver_entry(r, next_node)
+                if ent == NONE {
+                    break RegionError.err(RegionErrorKind.BadNode, next_node, NONE, NONE)
+                }
+                ent
+            } else {
+                after
+            }
+            s.parent[ni] = par
+            s.follow[ni] = follow
+            let ne = ver_node(g, cfg, r, at, follow, reachable, mut s)
+            if !ne.is_ok() { break ne }
+            continue(next_node)
+        }
+        if !err.is_ok() { break err }
+    }
+}
+
+fn ver_claim_block(g: Graph, cfg: Cfg, r: Regions, node: u32, block: u32, reachable: bool, expect_term: u8, mut s: VerifyScratch) -> RegionError {
+    let copy = r.is_copy(node)
+    let bi = block.to_u64()
+    let is_valid_copy_node = match r.nodes[node.to_u64()] {
+        .Block { .. } => true,
+        .If { .. } => true,
+        .Switch { .. } => false,
+        .Loop { .. } => false,
+    }
+    if !g.is_live(block)
+        || cfg.is_reachable(block) != reachable
+        || (copy && !is_valid_copy_node)
+        || (!copy && (s.block_seen[bi] || r.node_of(block) != node))
+    {
+        return RegionError.err(RegionErrorKind.BadBlock, node, block, NONE)
+    }
+    if !copy {
+        s.block_seen[bi] = true
+    }
+    let tk = g.term[bi]
+    let ok = if expect_term == TERM_NONE {
+        tk != TERM_BRANCH && tk != TERM_SWITCH
+    } else {
+        tk == expect_term
+    }
+    if ok {
+        RegionError.ok()
+    } else {
+        RegionError.err(RegionErrorKind.WrongTerminator, node, block, NONE)
+    }
+}
+
+fn ver_cond_head(r: Regions, start: u32, node: u32) -> u32 {
+    let nc = r.conds.len()
+    loop (cid: u32 = start, steps: u8 = 0u8) {
+        if steps > MAX_COND_DEPTH || cid.to_u64() >= nc { break NONE }
+        match r.conds[cid.to_u64()] {
+            .Leaf { block, .. } => break block,
+            .Not { inner } => continue(inner, steps + 1u8),
+            .And { first, .. } => continue(first, steps + 1u8),
+            .Or { first, .. } => continue(first, steps + 1u8),
+        }
+    }
+}
+
+fn ver_cond(g: Graph, r: Regions, cond: u32, on_true_k: u8, on_true_c: u32, on_false_k: u8, on_false_c: u32, depth: u8, node: u32, mut s: VerifyScratch) -> RegionError {
+    if depth > MAX_COND_DEPTH {
+        return RegionError.err(RegionErrorKind.BadCondition, node, NONE, NONE)
+    }
+    if cond.to_u64() >= r.conds.len() {
+        return RegionError.err(RegionErrorKind.BadCondition, node, NONE, NONE)
+    }
+    match r.conds[cond.to_u64()] {
+        .Leaf { block, negated } => {
+            if !g.is_live(block) || g.term[block.to_u64()] != TERM_BRANCH || g.num_edges[block.to_u64()] != 2u32 {
+                return RegionError.err(RegionErrorKind.WrongTerminator, node, block, NONE)
+            }
+            let taken = g.first_edge[block.to_u64()]
+            let not_taken = taken + 1u32
+            if negated {
+                s.ex_block.push(block); s.ex_edge.push(taken); s.ex_dest_kind.push(on_false_k); s.ex_dest_cond.push(on_false_c)
+                s.ex_block.push(block); s.ex_edge.push(not_taken); s.ex_dest_kind.push(on_true_k); s.ex_dest_cond.push(on_true_c)
+            } else {
+                s.ex_block.push(block); s.ex_edge.push(taken); s.ex_dest_kind.push(on_true_k); s.ex_dest_cond.push(on_true_c)
+                s.ex_block.push(block); s.ex_edge.push(not_taken); s.ex_dest_kind.push(on_false_k); s.ex_dest_cond.push(on_false_c)
+            }
+            RegionError.ok()
+        }
+        .Not { inner } => {
+            ver_cond(g, r, inner, on_false_k, on_false_c, on_true_k, on_true_c, depth + 1u8, node, mut s)
+        }
+        .And { first, second } => {
+            let e = ver_cond(g, r, first, 2u8, second, on_false_k, on_false_c, depth + 1u8, node, mut s)
+            if !e.is_ok() { return e }
+            ver_cond(g, r, second, on_true_k, on_true_c, on_false_k, on_false_c, depth + 1u8, node, mut s)
+        }
+        .Or { first, second } => {
+            let e = ver_cond(g, r, first, on_true_k, on_true_c, 2u8, second, depth + 1u8, node, mut s)
+            if !e.is_ok() { return e }
+            ver_cond(g, r, second, on_true_k, on_true_c, on_false_k, on_false_c, depth + 1u8, node, mut s)
+        }
+    }
+}
+
+fn ver_node(g: Graph, cfg: Cfg, r: Regions, node: u32, follow: u32, reachable: bool, mut s: VerifyScratch) -> RegionError {
+    match r.nodes[node.to_u64()] {
+        .Block { block } => {
+            let e = ver_claim_block(g, cfg, r, node, block, reachable, TERM_NONE, mut s)
+            if !e.is_ok() { return e }
+            let bi = block.to_u64()
+            if g.num_edges[bi] > 0u32 {
+                return ver_transfer(g, r, g.first_edge[bi], node, block, follow, false, mut s)
+            }
+            RegionError.ok()
+        }
+        .If { head, cond, then_body, else_body } => {
+            s.ex_block.clear()
+            s.ex_edge.clear()
+            s.ex_dest_kind.clear()
+            s.ex_dest_cond.clear()
+            let ce = ver_cond(g, r, cond, 0u8, NONE, 1u8, NONE, 1u8, node, mut s)
+            if !ce.is_ok() { return ce }
+            let elen = s.ex_block.len()
+            if elen == 0u64 || s.ex_block[0u64] != head {
+                return RegionError.err(RegionErrorKind.BadCondition, node, head, NONE)
+            }
+            let arm_first0 = NONE
+            let arm_first1 = NONE
+            for idx in 0u64..elen {
+                let blk = s.ex_block[idx]
+                let edge = s.ex_edge[idx]
+                let dk = s.ex_dest_kind[idx]
+                if (idx & 1u64) == 0u64 {
+                    let cb = ver_claim_block(g, cfg, r, node, blk, reachable, TERM_BRANCH, mut s)
+                    if !cb.is_ok() { return cb }
+                    if blk != head && (g.params[blk.to_u64()] != 0u32 || !g.cond[blk.to_u64()]) {
+                        return RegionError.err(RegionErrorKind.BadOperand, node, blk, NONE)
+                    }
+                }
+                let target = g.target[edge.to_u64()]
+                if dk == 2u8 {
+                    let op_c = s.ex_dest_cond[idx]
+                    let entered = ver_cond_head(r, op_c, node)
+                    if entered == NONE {
+                        return RegionError.err(RegionErrorKind.BadCondition, node, blk, edge)
+                    }
+                    if target != entered || r.transfer(edge) != Transfer.Operand || g.arg_len[edge.to_u64()] != 0u32 {
+                        return RegionError.err(RegionErrorKind.BadTransfer, node, blk, edge)
+                    }
+                    s.operand_in[entered.to_u64()] = s.operand_in[entered.to_u64()] + 1u32
+                } else {
+                    let body = if dk == 0u8 { then_body } else { else_body }
+                    let first = if dk == 0u8 { arm_first0 } else { arm_first1 }
+                    let ae = ver_arm_edge(g, r, edge, first, body, node, blk, follow, false, mut s)
+                    if !ae.is_ok() { return ae }
+                    if dk == 0u8 && arm_first0 == NONE { arm_first0 = edge }
+                    if dk == 1u8 && arm_first1 == NONE { arm_first1 = edge }
+                }
+            }
+            loop (idx: u64 = 0u64) {
+                if idx >= elen { break }
+                let blk = s.ex_block[idx]
+                let edge = s.ex_edge[idx]
+                if blk != head && s.operand_in[blk.to_u64()].to_u64() != cfg.num_preds(blk) {
+                    return RegionError.err(RegionErrorKind.BadOperand, node, blk, edge)
+                }
+                continue(idx + 2u64)
+            }
+            loop (idx: u64 = 0u64) {
+                if idx >= elen { break }
+                s.operand_in[s.ex_block[idx].to_u64()] = 0u32
+                continue(idx + 2u64)
+            }
+            s.stk_first.push(then_body); s.stk_parent.push(node); s.stk_after.push(follow)
+            s.stk_first.push(else_body); s.stk_parent.push(node); s.stk_after.push(follow)
+            RegionError.ok()
+        }
+        .Switch { head, first_case, num_cases } => {
+            let cb = ver_claim_block(g, cfg, r, node, head, reachable, TERM_SWITCH, mut s)
+            if !cb.is_ok() { return cb }
+            let hi = head.to_u64()
+            let low = g.first_edge[hi]
+            let count = g.num_edges[hi].to_u64()
+            let fc = first_case.to_u64()
+            let nc = num_cases.to_u64()
+            let covered: u64 = 0u64
+            for pos in 0u64..nc {
+                let c = r.cases[fc + pos]
+                let case_follow = if c.falls_through {
+                    let next_body = if pos + 1u64 < nc { r.cases[fc + pos + 1u64].body } else { NONE }
+                    if c.body == NONE || next_body == NONE {
+                        return RegionError.err(RegionErrorKind.BadFallthrough, node, head, NONE)
+                    }
+                    let entry = ver_entry(r, next_body)
+                    if entry == NONE {
+                        return RegionError.err(RegionErrorKind.BadNode, next_body, head, NONE)
+                    }
+                    if g.params[entry.to_u64()] != 0u32 {
+                        return RegionError.err(RegionErrorKind.BadFallthrough, node, head, NONE)
+                    }
+                    entry
+                } else {
+                    follow
+                }
+                if c.num_edges == 0u32 {
+                    return RegionError.err(RegionErrorKind.BadCases, node, head, NONE)
+                }
+                let arm_first = NONE
+                let ce = c.num_edges.to_u64()
+                for k in 0u64..ce {
+                    let edge = r.case_edges[c.first_edge.to_u64() + k]
+                    let in_range = edge >= low && (edge - low).to_u64() < count
+                    if !in_range || s.edge_seen[edge.to_u64()] {
+                        return RegionError.err(RegionErrorKind.BadCases, node, head, edge)
+                    }
+                    s.edge_seen[edge.to_u64()] = true
+                    covered = covered + 1u64
+                    let ae = ver_arm_edge(g, r, edge, arm_first, c.body, node, head, case_follow, true, mut s)
+                    if !ae.is_ok() { return ae }
+                    if arm_first == NONE { arm_first = edge }
+                }
+                s.stk_first.push(c.body); s.stk_parent.push(node); s.stk_after.push(case_follow)
+            }
+            if covered != count {
+                return RegionError.err(RegionErrorKind.BadCases, node, head, NONE)
+            }
+            RegionError.ok()
+        }
+        .Loop { index, body } => {
+            let li = index.to_u64()
+            if li >= r.loops.len() {
+                return RegionError.err(RegionErrorKind.BadLoopInfo, node, NONE, NONE)
+            }
+            let info = r.loops[li]
+            if body == NONE || info.node != node || s.loop_seen[li] {
+                return RegionError.err(RegionErrorKind.BadLoopInfo, node, NONE, NONE)
+            }
+            s.loop_seen[li] = true
+            let header = ver_entry(r, body)
+            if header == NONE {
+                return RegionError.err(RegionErrorKind.BadNode, body, NONE, NONE)
+            }
+            if info.header != header {
+                return RegionError.err(RegionErrorKind.BadLoopInfo, node, NONE, NONE)
+            }
+            s.stk_first.push(body); s.stk_parent.push(node); s.stk_after.push(header)
+            RegionError.ok()
+        }
+    }
+}
+
+fn ver_arm_edge(
+    g: Graph,
+    r: Regions,
+    edge: u32,
+    first: u32,
+    body: u32,
+    node: u32,
+    block: u32,
+    follow: u32,
+    in_switch: bool,
+    mut s: VerifyScratch,
+) -> RegionError {
+    if first != NONE {
+        if g.target[first.to_u64()] != g.target[edge.to_u64()] || !g.edge_args_eq(first, edge) {
+            return RegionError.err(RegionErrorKind.MixedArm, node, block, edge)
+        }
+    }
+    if body != NONE {
+        let ent = ver_entry(r, body)
+        if ent == NONE {
+            return RegionError.err(RegionErrorKind.BadNode, body, block, edge)
+        }
+        if r.transfer(edge) != Transfer.Next || ent != g.target[edge.to_u64()] {
+            return RegionError.err(RegionErrorKind.BodyNotEntered, node, block, edge)
+        }
+        return RegionError.ok()
+    }
+    ver_transfer(g, r, edge, node, block, follow, in_switch, mut s)
+}
+
+fn ver_transfer(
+    g: Graph,
+    r: Regions,
+    edge: u32,
+    node: u32,
+    block: u32,
+    follow: u32,
+    in_switch: bool,
+    mut s: VerifyScratch,
+) -> RegionError {
+    let target = g.target[edge.to_u64()]
+    let reached = match r.transfer(edge) {
+        .Next => follow,
+        .Break { node: scope } => {
+            let is_self = in_switch && scope == node
+            if !is_self && !ver_encloses(r, scope, node, s) {
+                return RegionError.err(RegionErrorKind.BadJumpScope, node, block, edge)
+            }
+            if scope != ver_innermost(r, node, in_switch, false, s) {
+                s.goto_target[target.to_u64()] = true
+            }
+            match r.nodes[scope.to_u64()] {
+                .Loop { .. } => s.follow[scope.to_u64()],
+                .Switch { .. } => s.follow[scope.to_u64()],
+                .Block { .. } => { return RegionError.err(RegionErrorKind.BadJumpScope, node, block, edge) }
+                .If { .. } => { return RegionError.err(RegionErrorKind.BadJumpScope, node, block, edge) }
+            }
+        }
+        .Continue { node: scope } => {
+            if !ver_encloses(r, scope, node, s) {
+                return RegionError.err(RegionErrorKind.BadJumpScope, node, block, edge)
+            }
+            if scope != ver_innermost(r, node, false, true, s) {
+                s.goto_target[target.to_u64()] = true
+            }
+            match r.nodes[scope.to_u64()] {
+                .Loop { index, .. } => {
+                    if index.to_u64() >= r.loops.len() {
+                        return RegionError.err(RegionErrorKind.BadJumpScope, node, block, edge)
+                    }
+                    r.loops[index.to_u64()].continue_target
+                }
+                .Block { .. } => { return RegionError.err(RegionErrorKind.BadJumpScope, node, block, edge) }
+                .If { .. } => { return RegionError.err(RegionErrorKind.BadJumpScope, node, block, edge) }
+                .Switch { .. } => { return RegionError.err(RegionErrorKind.BadJumpScope, node, block, edge) }
+            }
+        }
+        .Goto => {
+            s.goto_target[target.to_u64()] = true
+            target
+        }
+        .Operand => { return RegionError.err(RegionErrorKind.BadTransfer, node, block, edge) }
+        .Unset => { return RegionError.err(RegionErrorKind.BadTransfer, node, block, edge) }
+    }
+    if reached == target {
+        RegionError.ok()
+    } else {
+        RegionError { kind: RegionErrorKind.WrongTarget, node: node, block: block, edge: edge, reached: reached }
+    }
+}
+
+fn ver_innermost(r: Regions, node: u32, in_switch: bool, loops_only: bool, s: VerifyScratch) -> u32 {
+    if in_switch && !loops_only { return node }
+    loop (at: u32 = s.parent[node.to_u64()]) {
+        if at == NONE { break NONE }
+        match r.nodes[at.to_u64()] {
+            .Loop { .. } => break at,
+            .Switch { .. } => { if !loops_only { break at } }
+            .Block { .. } => {}
+            .If { .. } => {}
+        }
+        continue(s.parent[at.to_u64()])
+    }
+}
+
+fn ver_encloses(r: Regions, scope: u32, node: u32, s: VerifyScratch) -> bool {
+    if scope.to_u64() >= r.num_nodes() { return false }
+    loop (at: u32 = s.parent[node.to_u64()]) {
+        if at == NONE { break false }
+        if at == scope { break true }
+        continue(s.parent[at.to_u64()])
+    }
+}
+
+fn verify_loop_info(g: Graph, r: Regions, mut exits: Vec<CondExitEntry>) -> RegionError {
+    let nl = r.loops.len()
+    for li in 0u64..nl {
+        let info = r.loops[li]
+        let body = match r.nodes[info.node.to_u64()] {
+            .Loop { body, .. } => body,
+            .Block { .. } => { return RegionError.err(RegionErrorKind.BadLoopInfo, info.node, info.header, NONE) }
+            .If { .. } => { return RegionError.err(RegionErrorKind.BadLoopInfo, info.node, info.header, NONE) }
+            .Switch { .. } => { return RegionError.err(RegionErrorKind.BadLoopInfo, info.node, info.header, NONE) }
+        }
+        if body == NONE {
+            return RegionError.err(RegionErrorKind.BadLoopInfo, info.node, info.header, NONE)
+        }
+        let last = loop (cur: u32 = body) {
+            let nxt = r.next[cur.to_u64()]
+            if nxt == NONE { break cur }
+            continue(nxt)
+        }
+        let tail = match r.nodes[last.to_u64()] {
+            .Block { block } => block,
+            .If { head, .. } => head,
+            .Switch { head, .. } => head,
+            .Loop { .. } => NONE,
+        }
+        if info.continue_target != info.header && info.continue_target != tail {
+            return RegionError.err(RegionErrorKind.BadLoopInfo, info.node, info.header, NONE)
+        }
+        let leave = Transfer.Break { node: info.node }
+        let cnt = Transfer.Continue { node: info.node }
+        match info.form {
+            .Endless => {}
+            .While => {
+                let fa = ver_arm_transfers(g, r, body, mut exits)
+                let shape = fa.ok && fa.has0 && fa.has1
+                    && ((fa.a0 == leave && fa.a1 == Transfer.Next)
+                        || (fa.a1 == leave && fa.a0 == Transfer.Next))
+                if !shape || r.entry_block(body) != info.header || !g.cond[info.header.to_u64()] {
+                    return RegionError.err(RegionErrorKind.BadLoopInfo, info.node, info.header, NONE)
+                }
+            }
+            .DoWhile => {
+                let la = ver_arm_transfers(g, r, last, mut exits)
+                let rep0 = la.a0 == Transfer.Next || la.a0 == cnt
+                let rep1 = la.a1 == Transfer.Next || la.a1 == cnt
+                let shape = la.ok && la.has0 && la.has1
+                    && ((rep0 && la.a1 == leave) || (rep1 && la.a0 == leave))
+                if !shape {
+                    return RegionError.err(RegionErrorKind.BadLoopInfo, info.node, info.header, NONE)
+                }
+            }
+        }
+        if info.step != NONE {
+            let last_is_step = match r.nodes[last.to_u64()] {
+                .Block { block } => block == info.step,
+                .If { .. } => false,
+                .Switch { .. } => false,
+                .Loop { .. } => false,
+            }
+            if info.form != LoopForm.While || !last_is_step || info.continue_target != info.step {
+                return RegionError.err(RegionErrorKind.BadLoopInfo, info.node, info.header, NONE)
+            }
+        }
+    }
+    RegionError.ok()
+}
+
+fn ver_arm_transfers(g: Graph, r: Regions, node: u32, mut exits: Vec<CondExitEntry>) -> ArmTransfers {
+    let bad = ArmTransfers { ok: false, a0: Transfer.Unset, a1: Transfer.Unset, has0: false, has1: false }
+    let cond = match r.nodes[node.to_u64()] {
+        .If { cond, then_body, else_body, .. } => {
+            if then_body != NONE || else_body != NONE { return bad }
+            cond
+        }
+        .Block { .. } => { return bad }
+        .Switch { .. } => { return bad }
+        .Loop { .. } => { return bad }
+    }
+    exits.clear()
+    r.fill_cond_exits(g, cond, mut exits)
+    let a0 = Transfer.Unset
+    let a1 = Transfer.Unset
+    let has0 = false
+    let has1 = false
+    let agree = true
+    let elen = exits.len()
+    for i in 0u64..elen {
+        let entry = exits[i]
+        let tr = r.transfer(entry.edge)
+        match entry.exit {
+            .Then => {
+                if has0 && a0 != tr { agree = false }
+                a0 = tr
+                has0 = true
+            }
+            .Else => {
+                if has1 && a1 != tr { agree = false }
+                a1 = tr
+                has1 = true
+            }
+            .Operand { .. } => {}
+        }
+    }
+    ArmTransfers { ok: agree, a0: a0, a1: a1, has0: has0, has1: has1 }
+}

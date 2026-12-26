@@ -1,0 +1,777 @@
+namespace image
+
+// Mach-O 64-bit loader (thin MH_MAGIC_64 and Fat/Universal FAT_MAGIC / FAT_MAGIC_64).
+// Supports x86-64 and AArch64 (arm64 / arm64e) macOS/iOS binaries, zero-copy mmap.
+
+const MH_MAGIC_64: u32 = 0xfeedfacfu32
+const FAT_MAGIC_BE: u32 = 0xcafebabeu32
+const FAT_CIGAM_LE: u32 = 0xbebafecau32
+const FAT_MAGIC_64_BE: u32 = 0xcafebabfu32
+const FAT_CIGAM_64_LE: u32 = 0xbfbafecau32
+
+const CPU_TYPE_X86_64: u32 = 0x01000007u32
+const CPU_TYPE_ARM64: u32 = 0x0100000cu32
+
+const LC_SYMTAB: u32 = 0x02u32
+const LC_UNIXTHREAD: u32 = 0x05u32
+const LC_DYSYMTAB: u32 = 0x0bu32
+const LC_LOAD_DYLIB: u32 = 0x0cu32
+const LC_SEGMENT_64: u32 = 0x19u32
+const LC_UUID: u32 = 0x1bu32
+const LC_REEXPORT_DYLIB: u32 = 0x8000001fu32
+const LC_LOAD_WEAK_DYLIB: u32 = 0x80000018u32
+const LC_LAZY_LOAD_DYLIB: u32 = 0x20u32
+const LC_LOAD_UPWARD_DYLIB: u32 = 0x80000023u32
+const LC_DYLD_INFO: u32 = 0x22u32
+const LC_DYLD_INFO_ONLY: u32 = 0x80000022u32
+const LC_FUNCTION_STARTS: u32 = 0x26u32
+const LC_DATA_IN_CODE: u32 = 0x29u32
+const LC_MAIN: u32 = 0x80000028u32
+const LC_DYLD_CHAINED_FIXUPS: u32 = 0x80000034u32
+
+const VM_PROT_READ: u32 = 1u32
+const VM_PROT_WRITE: u32 = 2u32
+const VM_PROT_EXECUTE: u32 = 4u32
+
+const S_ZEROFILL: u32 = 0x1u32
+const S_GB_ZEROFILL: u32 = 0xcu32
+const S_THREAD_LOCAL_ZEROFILL: u32 = 0x12u32
+const S_SECTION_TYPE_MASK: u32 = 0xffu32
+const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x80000000u32
+const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x00000400u32
+
+const N_STAB: u8 = 0xe0u8
+const N_TYPE: u8 = 0x0eu8
+const N_EXT: u8 = 0x01u8
+const N_UNDF: u8 = 0x00u8
+const N_SECT: u8 = 0x0eu8
+const N_PEXT: u8 = 0x10u8
+
+const DICE_KIND_DATA: u16 = 1u16
+const DICE_KIND_JUMP_TABLE8: u16 = 2u16
+const DICE_KIND_JUMP_TABLE16: u16 = 3u16
+const DICE_KIND_JUMP_TABLE32: u16 = 4u16
+const DICE_KIND_ABS_JUMP_TABLE32: u16 = 5u16
+
+const DYLD_CHAINED_IMPORT: u32 = 1u32
+const DYLD_CHAINED_IMPORT_ADDEND: u32 = 2u32
+const DYLD_CHAINED_IMPORT_ADDEND64: u32 = 3u32
+
+const DYLD_CHAINED_PTR_ARM64E: u16 = 1u16
+const DYLD_CHAINED_PTR_64: u16 = 2u16
+const DYLD_CHAINED_PTR_64_OFFSET: u16 = 6u16
+const DYLD_CHAINED_PTR_ARM64E_KERNEL: u16 = 7u16
+const DYLD_CHAINED_PTR_ARM64E_USERLAND: u16 = 9u16
+const DYLD_CHAINED_PTR_ARM64E_USERLAND24: u16 = 12u16
+
+fn be32(d: [u8], off: u64) -> u32 {
+    (d[off].to_u32() << 24u32) |
+    (d[off + 1u64].to_u32() << 16u32) |
+    (d[off + 2u64].to_u32() << 8u32) |
+    d[off + 3u64].to_u32()
+}
+
+fn be64(d: [u8], off: u64) -> u64 {
+    (be32(d, off).to_u64() << 32u64) | be32(d, off + 4u64).to_u64()
+}
+
+fn macho_perm(prot: u32) -> Perm {
+    let p = PERM_NONE
+    if (prot & VM_PROT_READ) != 0u32 { p = p.union(PERM_R) }
+    if (prot & VM_PROT_WRITE) != 0u32 { p = p.union(PERM_W) }
+    if (prot & VM_PROT_EXECUTE) != 0u32 { p = p.union(PERM_X) }
+    p
+}
+
+fn macho_pick_fat_slice(data: [u8]) -> Option<(u64, u64)> {
+    if data.len() < 8u64 { return .None }
+    let magic_be = be32(data, 0u64)
+    let is_64 = magic_be == FAT_MAGIC_64_BE
+    if !is_64 && magic_be != FAT_MAGIC_BE { return .None }
+    let narch = be32(data, 4u64).to_u64()
+    if narch == 0u64 || narch > 64u64 { return .None }
+    let ent_size: u64 = if is_64 { 32u64 } else { 20u64 }
+    let best_off: u64 = 0u64
+    let best_size: u64 = 0u64
+    let best_prio: u32 = 0u32
+    for i in 0u64..narch {
+        let off = 8u64 + i * ent_size
+        if off + ent_size > data.len() { break }
+        let cputype = be32(data, off)
+        let slice_off: u64 = if is_64 { be64(data, off + 8u64) } else { be32(data, off + 8u64).to_u64() }
+        let slice_size: u64 = if is_64 { be64(data, off + 16u64) } else { be32(data, off + 12u64).to_u64() }
+        if slice_off >= data.len() || slice_size == 0u64 || checked_add(slice_off, slice_size) is .None {
+            continue
+        }
+        if slice_off + slice_size > data.len() { continue }
+        // Prefer x86-64 (prio 2) or arm64 (prio 3 on Apple Silicon host) — both supported cleanly.
+        let prio: u32 = if cputype == CPU_TYPE_ARM64 { 3u32 } else if cputype == CPU_TYPE_X86_64 { 2u32 } else { 0u32 }
+        if prio > best_prio {
+            best_prio = prio
+            best_off = slice_off
+            best_size = slice_size
+        }
+    }
+    if best_prio > 0u32 { .Some((best_off, best_size)) } else { .None }
+}
+
+fn macho_is_code_section(seg_bytes: [u8], flags: u32) -> bool {
+    if (flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) != 0u32 {
+        return true
+    }
+    bytes_eq(seg_bytes, b"__TEXT") && flags == 0u32
+}
+
+fn macho_section_kind(seg_bytes: [u8], sec_bytes: [u8], flags: u32, perm: Perm) -> SectionKind {
+    let stype = flags & S_SECTION_TYPE_MASK
+    if stype == S_ZEROFILL || stype == S_GB_ZEROFILL || stype == S_THREAD_LOCAL_ZEROFILL {
+        return .Bss
+    }
+    if (flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) != 0u32 || perm.executable() && bytes_eq(sec_bytes, b"__text") {
+        return .Code
+    }
+    if bytes_eq(seg_bytes, b"__DATA_CONST") || (bytes_eq(seg_bytes, b"__TEXT") && !bytes_eq(sec_bytes, b"__text")) {
+        return .ReadOnlyData
+    }
+    if bytes_eq(seg_bytes, b"__DATA") || perm.writable() {
+        return .Data
+    }
+    .Other
+}
+
+fn macho_read_chained_fixups(mut b: Builder, data: [u8], slice_off: u64, slice_len: u64, dataoff: u64, datasize: u64, image_base: u64) {
+    let base = slice_off + dataoff
+    if dataoff >= slice_len || datasize < 28u64 || base + 28u64 > data.len() { return }
+    let starts_off = le32(data, base + 4u64).to_u64()
+    let imports_off = le32(data, base + 8u64).to_u64()
+    let symbols_off = le32(data, base + 12u64).to_u64()
+    let imports_count = le32(data, base + 16u64).to_u64()
+    let imports_format = le32(data, base + 20u64)
+
+    // Parse imports table first so bind fixups can reference import index directly.
+    let imp_base_idx = b.t.imports.len()
+    let sym_pool_off = base + symbols_off
+    let imp_tbl_off = base + imports_off
+    let ent_sz: u64 = if imports_format == DYLD_CHAINED_IMPORT {
+        4u64
+    } else if imports_format == DYLD_CHAINED_IMPORT_ADDEND {
+        8u64
+    } else if imports_format == DYLD_CHAINED_IMPORT_ADDEND64 {
+        16u64
+    } else {
+        0u64
+    }
+    if ent_sz > 0u64 && imports_count <= 131072u64 && imports_off < datasize && symbols_off < datasize {
+        for i in 0u64..imports_count {
+            let eoff = imp_tbl_off + i * ent_sz
+            if eoff + ent_sz > base + datasize || eoff + ent_sz > data.len() { break }
+            let raw = le32(data, eoff)
+            let lib_ord = (raw & 0xffu32).to_u64()
+            let weak = ((raw >> 8u32) & 1u32) != 0u32
+            let name_off = ((raw >> 9u32) & 0x7fffffu32).to_u64()
+            let lib_name = if lib_ord > 0u64 && (lib_ord - 1u64) < b.t.libraries.len() {
+                b.t.libraries[lib_ord - 1u64]
+            } else {
+                NAME_EMPTY
+            }
+            let sym_name = match b.cstr_in(data, sym_pool_off + name_off, base + datasize) {
+                .Some(n) => n
+                .None => NAME_EMPTY
+            }
+            let row = ImportRow.new(lib_name, sym_name, NO_ADDR)
+            if weak { row.flags = IMPORT_WEAK }
+            b.t.imports.push(row)
+        }
+    }
+
+    // Walk segment chains for rebase pointer slots and import slot binding.
+    let sbase = base + starts_off
+    if starts_off >= datasize || sbase + 4u64 > data.len() { return }
+    let seg_count = le32(data, sbase).to_u64()
+    if seg_count > 64u64 { return }
+    let max_ptrs = Builder.max_pointers(slice_len)
+    for si in 0u64..seg_count {
+        let ptr_off = sbase + 4u64 + si * 4u64
+        if ptr_off + 4u64 > data.len() { break }
+        let seg_info_rel = le32(data, ptr_off).to_u64()
+        if seg_info_rel == 0u64 { continue }
+        let info_off = sbase + seg_info_rel
+        if info_off + 24u64 > data.len() { continue }
+        let page_size = le16(data, info_off + 4u64).to_u64()
+        let ptr_fmt = le16(data, info_off + 6u64)
+        let seg_offset = le64(data, info_off + 8u64)
+        let page_count = le16(data, info_off + 20u64).to_u64()
+        if page_size == 0u64 || page_count > 65536u64 { continue }
+        let is_arm64e = ptr_fmt == DYLD_CHAINED_PTR_ARM64E || ptr_fmt == DYLD_CHAINED_PTR_ARM64E_KERNEL || ptr_fmt == DYLD_CHAINED_PTR_ARM64E_USERLAND || ptr_fmt == DYLD_CHAINED_PTR_ARM64E_USERLAND24
+        let is_64 = ptr_fmt == DYLD_CHAINED_PTR_64 || ptr_fmt == DYLD_CHAINED_PTR_64_OFFSET
+        if !is_arm64e && !is_64 { continue }
+        let stride: u64 = if is_arm64e && ptr_fmt != DYLD_CHAINED_PTR_ARM64E_USERLAND && ptr_fmt != DYLD_CHAINED_PTR_ARM64E_USERLAND24 { 8u64 } else if is_arm64e { 8u64 } else { 4u64 }
+        for pi in 0u64..page_count {
+            let ps_off = info_off + 22u64 + pi * 2u64
+            if ps_off + 2u64 > data.len() { break }
+            let start = le16(data, ps_off)
+            if start == 0xffffu16 { continue }
+            if (start & 0x8000u16) != 0u16 { continue } // skip overflow multi-chain pages safely
+            let cur_rel = seg_offset + pi * page_size + start.to_u64()
+            let cur_file = slice_off + cur_rel
+            let steps: u64 = 0u64
+            while steps < 16384u64 && cur_file + 8u64 <= data.len() {
+                steps += 1u64
+                let slot_va = image_base + cur_rel
+                let val = le64(data, cur_file)
+                let is_bind = ((val >> 63u64) & 1u64) != 0u64
+                let next_skip = (val >> 51u64) & 0xfffu64
+                if is_bind {
+                    let ord_mask: u64 = if ptr_fmt == DYLD_CHAINED_PTR_ARM64E_USERLAND24 { 0xffffffu64 } else { 0xffffu64 }
+                    let ord = val & ord_mask
+                    let imp_idx = imp_base_idx + ord
+                    if imp_idx < b.t.imports.len() && b.t.imports[imp_idx].slot == NO_ADDR {
+                        b.t.imports[imp_idx].slot = slot_va
+                    }
+                } else {
+                    if b.t.pointer_slots.len() < max_ptrs {
+                        let target: u64 = if ptr_fmt == DYLD_CHAINED_PTR_64_OFFSET || is_arm64e {
+                            let is_auth = is_arm64e && ((val >> 62u64) & 1u64) != 0u64
+                            if is_auth {
+                                image_base + (val & 0xffffffffu64)
+                            } else {
+                                let tgt = val & 0x7ffffffffffu64
+                                if ptr_fmt == DYLD_CHAINED_PTR_64_OFFSET { image_base + tgt } else { image_base + tgt }
+                            }
+                        } else {
+                            let tgt = val & 0xfffffffffu64
+                            let high = (val >> 36u64) & 0xffu64
+                            tgt | (high << 56u64)
+                        }
+                        if target != 0u64 {
+                            b.t.pointer_slots.push(PointerSlot { slot: slot_va, target })
+                        }
+                    }
+                }
+                if next_skip == 0u64 { break }
+                let delta = next_skip * stride
+                cur_rel += delta
+                cur_file += delta
+            }
+        }
+    }
+}
+
+const REBASE_OPCODE_MASK: u8 = 0xf0u8
+const REBASE_IMMEDIATE_MASK: u8 = 0x0fu8
+const REBASE_OPCODE_DONE: u8 = 0x00u8
+const REBASE_OPCODE_SET_TYPE_IMM: u8 = 0x10u8
+const REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB: u8 = 0x20u8
+const REBASE_OPCODE_ADD_ADDR_ULEB: u8 = 0x30u8
+const REBASE_OPCODE_ADD_ADDR_IMM_SCALED: u8 = 0x40u8
+const REBASE_OPCODE_DO_REBASE_IMM_TIMES: u8 = 0x50u8
+const REBASE_OPCODE_DO_REBASE_ULEB_TIMES: u8 = 0x60u8
+const REBASE_OPCODE_DO_REBASE_ADD_ADDR_ULEB: u8 = 0x70u8
+const REBASE_OPCODE_DO_REBASE_ULEB_TIMES_SKIPPING_ULEB: u8 = 0x80u8
+
+const BIND_OPCODE_MASK: u8 = 0xf0u8
+const BIND_IMMEDIATE_MASK: u8 = 0x0fu8
+const BIND_OPCODE_DONE: u8 = 0x00u8
+const BIND_OPCODE_SET_DYLIB_ORDINAL_IMM: u8 = 0x10u8
+const BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB: u8 = 0x20u8
+const BIND_OPCODE_SET_DYLIB_SPECIAL_IMM: u8 = 0x30u8
+const BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM: u8 = 0x40u8
+const BIND_OPCODE_SET_TYPE_IMM: u8 = 0x50u8
+const BIND_OPCODE_SET_ADDEND_SLEB: u8 = 0x60u8
+const BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB: u8 = 0x70u8
+const BIND_OPCODE_ADD_ADDR_ULEB: u8 = 0x80u8
+const BIND_OPCODE_DO_BIND: u8 = 0x90u8
+const BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB: u8 = 0xa0u8
+const BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED: u8 = 0xb0u8
+const BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB: u8 = 0xc0u8
+
+@overflow(wrap)
+fn macho_add_off(base: u64, delta: u64) -> u64 {
+    base + delta
+}
+
+fn macho_walk_rebase_opcodes(mut b: Builder, data: [u8], slice_off: u64, off: u64, size: u64, seg_vas: [u64]) {
+    if size == 0u64 { return }
+    let .Some(bytes) = rd_slice(data, slice_off + off, size) else { return }
+    let c = Cursor.new(bytes)
+    let seg_idx: u64 = 0u64
+    let seg_off: u64 = 0u64
+    let steps: u64 = 0u64
+    let max_ptrs = Builder.max_pointers(data.len())
+    while c.pos < bytes.len() && steps < 262144u64 {
+        steps += 1u64
+        let .Some(raw) = c.u8() else { break }
+        let opc = raw & REBASE_OPCODE_MASK
+        let imm = (raw & REBASE_IMMEDIATE_MASK).to_u64()
+        if opc == REBASE_OPCODE_DONE { break }
+        else if opc == REBASE_OPCODE_SET_TYPE_IMM {}
+        else if opc == REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB {
+            seg_idx = imm
+            let .Some(o) = c.uleb() else { break }
+            seg_off = o
+        } else if opc == REBASE_OPCODE_ADD_ADDR_ULEB {
+            let .Some(d) = c.uleb() else { break }
+            seg_off = macho_add_off(seg_off, d)
+        } else if opc == REBASE_OPCODE_ADD_ADDR_IMM_SCALED {
+            seg_off = macho_add_off(seg_off, imm * 8u64)
+        } else if opc == REBASE_OPCODE_DO_REBASE_IMM_TIMES || opc == REBASE_OPCODE_DO_REBASE_ULEB_TIMES || opc == REBASE_OPCODE_DO_REBASE_ADD_ADDR_ULEB || opc == REBASE_OPCODE_DO_REBASE_ULEB_TIMES_SKIPPING_ULEB {
+            let count: u64 = if opc == REBASE_OPCODE_DO_REBASE_IMM_TIMES { imm }
+                else if opc == REBASE_OPCODE_DO_REBASE_ADD_ADDR_ULEB { 1u64 }
+                else { match c.uleb() { .Some(v) => v, .None => break } }
+            let skip: u64 = if opc == REBASE_OPCODE_DO_REBASE_ADD_ADDR_ULEB || opc == REBASE_OPCODE_DO_REBASE_ULEB_TIMES_SKIPPING_ULEB {
+                match c.uleb() { .Some(v) => v, .None => break }
+            } else { 0u64 }
+            let clamped = min_u64(count, 65536u64)
+            for _k in 0u64..clamped {
+                if seg_idx < seg_vas.len() && b.t.pointer_slots.len() < max_ptrs {
+                    let slot = macho_add_off(seg_vas[seg_idx], seg_off)
+                    if b.va_u64(data, slot) is .Some(tgt) {
+                        if tgt != 0u64 { b.t.pointer_slots.push(PointerSlot { slot, target: tgt }) }
+                    }
+                }
+                seg_off = macho_add_off(seg_off, 8u64 + skip)
+            }
+        }
+    }
+}
+
+fn macho_walk_bind_opcodes(mut b: Builder, data: [u8], slice_off: u64, off: u64, size: u64, seg_vas: [u64], is_lazy: bool) {
+    if size == 0u64 { return }
+    let .Some(bytes) = rd_slice(data, slice_off + off, size) else { return }
+    let c = Cursor.new(bytes)
+    let lib_ord: u64 = 0u64
+    let sym_name = NAME_EMPTY
+    let is_weak = false
+    let addend: i64 = 0i64
+    let seg_idx: u64 = 0u64
+    let seg_off: u64 = 0u64
+    let steps: u64 = 0u64
+    while c.pos < bytes.len() && steps < 262144u64 {
+        steps += 1u64
+        let .Some(raw) = c.u8() else { break }
+        let opc = raw & BIND_OPCODE_MASK
+        let imm = (raw & BIND_IMMEDIATE_MASK).to_u64()
+        if opc == BIND_OPCODE_DONE { if !is_lazy { break } }
+        else if opc == BIND_OPCODE_SET_DYLIB_ORDINAL_IMM { lib_ord = imm }
+        else if opc == BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB {
+            let .Some(o) = c.uleb() else { break }
+            lib_ord = o
+        } else if opc == BIND_OPCODE_SET_DYLIB_SPECIAL_IMM { lib_ord = 0u64 }
+        else if opc == BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM {
+            is_weak = (imm & 1u64) != 0u64
+            let s_start = slice_off + off + c.pos
+            let .Some(bs) = c.cstr() else { break }
+            sym_name = b.name_ref(data, s_start, bs.len())
+        } else if opc == BIND_OPCODE_SET_TYPE_IMM {}
+        else if opc == BIND_OPCODE_SET_ADDEND_SLEB {
+            let .Some(a) = c.sleb() else { break }
+            addend = a
+        } else if opc == BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB {
+            seg_idx = imm
+            let .Some(o) = c.uleb() else { break }
+            seg_off = o
+        } else if opc == BIND_OPCODE_ADD_ADDR_ULEB {
+            let .Some(d) = c.uleb() else { break }
+            seg_off = macho_add_off(seg_off, d)
+        } else if opc == BIND_OPCODE_DO_BIND || opc == BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB || opc == BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED || opc == BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB {
+            let count: u64 = if opc == BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB {
+                match c.uleb() { .Some(v) => min_u64(v, 65536u64), .None => break }
+            } else { 1u64 }
+            let skip: u64 = if opc == BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB || opc == BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB {
+                match c.uleb() { .Some(v) => v, .None => break }
+            } else if opc == BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED {
+                imm * 8u64
+            } else { 0u64 }
+            let lib_name = if lib_ord > 0u64 && (lib_ord - 1u64) < b.t.libraries.len() {
+                b.t.libraries[lib_ord - 1u64]
+            } else { NAME_EMPTY }
+            for _k in 0u64..count {
+                if seg_idx < seg_vas.len() && !sym_name.is_empty() {
+                    let slot = macho_add_off(seg_vas[seg_idx], seg_off)
+                    let row = ImportRow.new(lib_name, sym_name, slot)
+                    row.addend = addend
+                    if is_weak { row.flags = IMPORT_WEAK }
+                    if is_lazy { row.flags = row.flags | IMPORT_DELAY }
+                    b.t.imports.push(row)
+                }
+                seg_off = macho_add_off(seg_off, 8u64 + skip)
+            }
+        }
+    }
+}
+
+fn macho_read_function_starts(mut b: Builder, data: [u8], slice_off: u64, dataoff: u64, datasize: u64, text_vmaddr: u64) {
+    let start = slice_off + dataoff
+    let .Some(bytes) = rd_slice(data, start, datasize) else { return }
+    let c = Cursor.new(bytes)
+    let cur = text_vmaddr
+    let limit = datasize + 1u64
+    let count: u64 = 0u64
+    while count < limit {
+        let .Some(delta) = c.uleb() else { break }
+        if delta == 0u64 { break }
+        cur = sat_add(cur, delta)
+        if b.t.map.is_executable(cur) {
+            b.hint(cur, 0u64, .FunctionStarts, HINT_NONE)
+        }
+        count += 1u64
+    }
+}
+
+fn macho_read_data_in_code(mut b: Builder, data: [u8], slice_off: u64, dataoff: u64, datasize: u64, text_vmaddr: u64) {
+    let start = slice_off + dataoff
+    let count = datasize / 8u64
+    for i in 0u64..count {
+        let off = start + i * 8u64
+        if off + 8u64 > data.len() { break }
+        let entry_off = le32(data, off).to_u64()
+        let entry_len = le16(data, off + 4u64).to_u64()
+        let kind_id = le16(data, off + 6u64)
+        let kind: DataKind = match kind_id {
+            1u16 => .Data
+            2u16 => .JumpTable8
+            3u16 => .JumpTable16
+            4u16 => .JumpTable32
+            5u16 => .AbsJumpTable32
+            _ => .Data
+        }
+        let _ = DICE_KIND_DATA
+        let _ = DICE_KIND_JUMP_TABLE8
+        let _ = DICE_KIND_JUMP_TABLE16
+        let _ = DICE_KIND_JUMP_TABLE32
+        let _ = DICE_KIND_ABS_JUMP_TABLE32
+        b.data_in_code(sat_add(text_vmaddr, entry_off), entry_len, kind)
+    }
+}
+
+pub fn load_macho(data: [u8]) -> Builder fails { LoadError } {
+    let slice_off: u64 = 0u64
+    let slice_len: u64 = data.len()
+    if data.len() >= 8u64 {
+        let magic_be = be32(data, 0u64)
+        if magic_be == FAT_MAGIC_BE || magic_be == FAT_MAGIC_64_BE {
+            match macho_pick_fat_slice(data) {
+                .Some((off, sz)) => {
+                    slice_off = off
+                    slice_len = sz
+                }
+                .None => {
+                    fail LoadError.Unsupported { found: "fat Mach-O without x86-64 or AArch64 slice" }
+                }
+            }
+        }
+    }
+
+    let .Some(hdr) = rd_slice(data, slice_off, 32u64) else {
+        fail LoadError.Malformed { what: "Mach-O header truncated", at: slice_off }
+    }
+    let magic = le32(hdr, 0u64)
+    if magic != MH_MAGIC_64 {
+        fail LoadError.Unsupported { found: "non-64-bit or big-endian Mach-O" }
+    }
+    let cputype = le32(hdr, 4u64)
+    let arch: Arch = if cputype == CPU_TYPE_X86_64 {
+        .X86_64
+    } else if cputype == CPU_TYPE_ARM64 {
+        .Aarch64
+    } else {
+        fail LoadError.Unsupported { found: "Mach-O with unsupported CPU architecture" }
+    }
+    let ncmds = le32(hdr, 16u64).to_u64()
+    let sizeofcmds = le32(hdr, 20u64).to_u64()
+    if slice_off + 32u64 + sizeofcmds > data.len() {
+        fail LoadError.Malformed { what: "Mach-O load commands truncated", at: slice_off + 32u64 }
+    }
+
+    let b = Builder.new(slice_len, .MachO, arch, .Darwin)
+    let raw_maps: Vec<Mapping> = []
+    let sect_is_code: Vec<bool> = []
+    let text_vmaddr: u64 = 0u64
+    let has_text: bool = false
+    let symtab_cmd: Option<(u64, u64, u64, u64)> = .None
+    let func_starts_cmd: Option<(u64, u64)> = .None
+    let dice_cmd: Option<(u64, u64)> = .None
+    let chained_cmd: Option<(u64, u64)> = .None
+    let dyld_info_cmd: Option<(u64, u64, u64, u64, u64, u64)> = .None
+    let seg_vas: Vec<u64> = []
+    let main_entry_off: Option<u64> = .None
+    let thread_entry_va: Option<u64> = .None
+
+    let cmd_off = slice_off + 32u64
+    let cmds_end = cmd_off + sizeofcmds
+    for _ci in 0u64..ncmds {
+        if cmd_off + 8u64 > cmds_end { break }
+        let cmd = le32(data, cmd_off)
+        let cmdsize = le32(data, cmd_off + 4u64).to_u64()
+        if cmdsize < 8u64 || cmd_off + cmdsize > cmds_end {
+            b.warn(.Headers, "truncated Mach-O load command", cmd_off)
+            break
+        }
+        if cmd == LC_SEGMENT_64 && cmdsize >= 72u64 {
+            let segname = b.fixed_name(data, cmd_off + 8u64, 16u64)
+            let is_dwarf_seg = bytes_eq(b.name_bytes(data, segname), b"__DWARF")
+            let is_text_seg = bytes_eq(b.name_bytes(data, segname), b"__TEXT")
+            let is_pagezero_seg = bytes_eq(b.name_bytes(data, segname), b"__PAGEZERO")
+            let vmaddr = le64(data, cmd_off + 24u64)
+            let vmsize = le64(data, cmd_off + 32u64)
+            let fileoff = le64(data, cmd_off + 40u64)
+            let filesize = le64(data, cmd_off + 48u64)
+            let initprot = le32(data, cmd_off + 60u64)
+            let nsects = le32(data, cmd_off + 64u64).to_u64()
+            let perm = macho_perm(initprot)
+            seg_vas.push(vmaddr)
+            if is_dwarf_seg {
+                b.t.debug.has_dwarf = true
+            }
+            if is_text_seg && !has_text {
+                text_vmaddr = vmaddr
+                has_text = true
+                b.t.image_base = vmaddr
+            }
+            if vmsize > 0u64 && !is_pagezero_seg && !is_dwarf_seg {
+                let abs_foff = sat_add(slice_off, fileoff)
+                let clamped_fsz = if abs_foff <= data.len() { min_u64(filesize, data.len() - abs_foff) } else { 0u64 }
+                raw_maps.push(Mapping { va: vmaddr, mem_size: vmsize, file_off: abs_foff, file_size: clamped_fsz, perm })
+            }
+            let soff = cmd_off + 72u64
+            for _si in 0u64..nsects {
+                if soff + 80u64 > cmd_off + cmdsize { break }
+                let sname = b.fixed_name(data, soff, 16u64)
+                let sseg = b.fixed_name(data, soff + 16u64, 16u64)
+                let saddr = le64(data, soff + 32u64)
+                let ssize = le64(data, soff + 40u64)
+                let sfileoff = le32(data, soff + 48u64).to_u64()
+                let sflags = le32(data, soff + 64u64)
+                let sname_b = b.name_bytes(data, sname)
+                let sseg_b = b.name_bytes(data, sseg)
+                let stype = sflags & S_SECTION_TYPE_MASK
+                let is_zf = stype == S_ZEROFILL || stype == S_GB_ZEROFILL || stype == S_THREAD_LOCAL_ZEROFILL
+                let s_fsize = if is_zf { 0u64 } else { ssize }
+                let skind = macho_section_kind(sseg_b, sname_b, sflags, perm)
+                let is_sec_dwarf = bytes_eq(sseg_b, b"__DWARF")
+                let is_sec_code = macho_is_code_section(sseg_b, sflags) || (skind is .Code)
+                let abs_sfoff = sat_add(slice_off, sfileoff)
+                if is_sec_dwarf {
+                    b.t.debug.has_dwarf = true
+                }
+                b.t.sections.push(SectionRow {
+                    name: sname,
+                    segment: sseg,
+                    va: saddr,
+                    size: ssize,
+                    file_off: abs_sfoff,
+                    file_size: s_fsize,
+                    flags: sflags.to_u64(),
+                    kind: skind,
+                    perm,
+                    addressable: saddr != 0u64 && !is_sec_dwarf,
+                })
+                sect_is_code.push(is_sec_code)
+                soff += 80u64
+            }
+        } else if cmd == LC_SYMTAB && cmdsize >= 24u64 {
+            let symoff = le32(data, cmd_off + 8u64).to_u64()
+            let nsyms = le32(data, cmd_off + 12u64).to_u64()
+            let stroff = le32(data, cmd_off + 16u64).to_u64()
+            let strsize = le32(data, cmd_off + 20u64).to_u64()
+            symtab_cmd = .Some((symoff, nsyms, stroff, strsize))
+        } else if cmd == LC_MAIN && cmdsize >= 24u64 {
+            main_entry_off = .Some(le64(data, cmd_off + 8u64))
+        } else if cmd == LC_UNIXTHREAD && cmdsize >= 16u64 {
+            let flavor = le32(data, cmd_off + 8u64)
+            if arch is .X86_64 && flavor == 4u32 && cmdsize >= 16u64 + 16u64 * 8u64 + 8u64 {
+                thread_entry_va = .Some(le64(data, cmd_off + 16u64 + 16u64 * 8u64))
+            } else if arch is .Aarch64 && flavor == 6u32 && cmdsize >= 16u64 + 32u64 * 8u64 + 8u64 {
+                thread_entry_va = .Some(le64(data, cmd_off + 16u64 + 32u64 * 8u64))
+            }
+        } else if cmd == LC_UUID && cmdsize >= 24u64 {
+            let u: [u8; 16] = [
+                data[cmd_off + 8u64], data[cmd_off + 9u64], data[cmd_off + 10u64], data[cmd_off + 11u64],
+                data[cmd_off + 12u64], data[cmd_off + 13u64], data[cmd_off + 14u64], data[cmd_off + 15u64],
+                data[cmd_off + 16u64], data[cmd_off + 17u64], data[cmd_off + 18u64], data[cmd_off + 19u64],
+                data[cmd_off + 20u64], data[cmd_off + 21u64], data[cmd_off + 22u64], data[cmd_off + 23u64],
+            ]
+            b.t.debug.uuid = .Some(u)
+        } else if (cmd == LC_LOAD_DYLIB || cmd == LC_LOAD_WEAK_DYLIB || cmd == LC_REEXPORT_DYLIB || cmd == LC_LAZY_LOAD_DYLIB || cmd == LC_LOAD_UPWARD_DYLIB) && cmdsize >= 12u64 {
+            let name_off = le32(data, cmd_off + 8u64).to_u64()
+            if name_off < cmdsize {
+                if b.cstr_in(data, cmd_off + name_off, cmd_off + cmdsize) is .Some(lib) {
+                    b.t.libraries.push(lib)
+                }
+            }
+        } else if cmd == LC_FUNCTION_STARTS && cmdsize >= 16u64 {
+            func_starts_cmd = .Some((le32(data, cmd_off + 8u64).to_u64(), le32(data, cmd_off + 12u64).to_u64()))
+        } else if cmd == LC_DATA_IN_CODE && cmdsize >= 16u64 {
+            dice_cmd = .Some((le32(data, cmd_off + 8u64).to_u64(), le32(data, cmd_off + 12u64).to_u64()))
+        } else if cmd == LC_DYLD_CHAINED_FIXUPS && cmdsize >= 16u64 {
+            chained_cmd = .Some((le32(data, cmd_off + 8u64).to_u64(), le32(data, cmd_off + 12u64).to_u64()))
+        } else if (cmd == LC_DYLD_INFO || cmd == LC_DYLD_INFO_ONLY) && cmdsize >= 48u64 {
+            let reb_off = le32(data, cmd_off + 8u64).to_u64()
+            let reb_sz = le32(data, cmd_off + 12u64).to_u64()
+            let bnd_off = le32(data, cmd_off + 16u64).to_u64()
+            let bnd_sz = le32(data, cmd_off + 20u64).to_u64()
+            let lzy_off = le32(data, cmd_off + 32u64).to_u64()
+            let lzy_sz = le32(data, cmd_off + 36u64).to_u64()
+            dyld_info_cmd = .Some((reb_off, reb_sz, bnd_off, bnd_sz, lzy_off, lzy_sz))
+        } else if cmd == LC_DYSYMTAB {
+            // Recognized load command; symbols/fixups carry main metadata.
+        }
+        cmd_off += cmdsize
+    }
+
+    b.set_mappings(move raw_maps)
+
+    if main_entry_off is .Some(eo) {
+        if has_text {
+            b.entry(sat_add(text_vmaddr, eo), .Main)
+        }
+    } else if thread_entry_va is .Some(eva) {
+        b.entry(eva, .Main)
+    }
+
+    if chained_cmd is .Some((doff, dsz)) {
+        macho_read_chained_fixups(mut b, data, slice_off, slice_len, doff, dsz, b.t.image_base)
+        b.sort_pointer_slots()
+    } else if dyld_info_cmd is .Some((reb_off, reb_sz, bnd_off, bnd_sz, lzy_off, lzy_sz)) {
+        macho_walk_rebase_opcodes(mut b, data, slice_off, reb_off, reb_sz, seg_vas.view_of())
+        macho_walk_bind_opcodes(mut b, data, slice_off, bnd_off, bnd_sz, seg_vas.view_of(), false)
+        macho_walk_bind_opcodes(mut b, data, slice_off, lzy_off, lzy_sz, seg_vas.view_of(), true)
+        b.sort_pointer_slots()
+    }
+
+    if symtab_cmd is .Some((symoff, nsyms, stroff, strsize)) {
+        let abs_sym = slice_off + symoff
+        let abs_str = slice_off + stroff
+        let str_end = min_u64(abs_str + strsize, data.len())
+        let tbl = rd_table(data, abs_sym, nsyms, 16u64)
+        for i in 0u64..tbl.count {
+            let rec_off = i * 16u64
+            let strx = le32(tbl.bytes, rec_off).to_u64()
+            let n_type = tbl.bytes[rec_off + 4u64]
+            let n_sect = tbl.bytes[rec_off + 5u64]
+            let n_value = le64(tbl.bytes, rec_off + 8u64)
+            if (n_type & N_STAB) != 0u8 { continue }
+            let ntype = n_type & N_TYPE
+            let is_ext = (n_type & N_EXT) != 0u8
+            let is_pext = (n_type & N_PEXT) != 0u8
+            let name = if strx > 0u64 && abs_str + strx < str_end {
+                b.cstr_in(data, abs_str + strx, str_end) ?? NAME_EMPTY
+            } else {
+                NAME_EMPTY
+            }
+            if ntype == N_UNDF {
+                if is_ext && !name.is_empty() && chained_cmd is .None {
+                    b.t.imports.push(ImportRow.new(NAME_EMPTY, name, NO_ADDR))
+                }
+                continue
+            }
+            if ntype != N_SECT || n_value == 0u64 { continue }
+            let sect_idx = if n_sect > 0u8 { (n_sect - 1u8).to_u64() } else { 0u64 }
+            let in_code = sect_idx < sect_is_code.len() && sect_is_code[sect_idx]
+            let kind: SymbolKind = if in_code || b.t.map.is_executable(n_value) { .Function } else { .Object }
+            let binding: Binding = if is_ext && !is_pext { .Global } else { .Local }
+            b.t.symbols.push(SymbolRow {
+                va: n_value,
+                size: 0u64,
+                name,
+                kind,
+                binding,
+                source: .MachoSymtab,
+            })
+        }
+    }
+
+    if func_starts_cmd is .Some((doff, dsz)) {
+        macho_read_function_starts(mut b, data, slice_off, doff, dsz, text_vmaddr)
+    }
+    if dice_cmd is .Some((doff, dsz)) {
+        macho_read_data_in_code(mut b, data, slice_off, doff, dsz, text_vmaddr)
+    }
+
+    // Resolve __stubs / __auth_stubs thunks back to bound GOT/lazy-pointer import slots.
+    macho_resolve_stubs(mut b, data)
+
+    // Automatically recover Objective-C classes, metaclasses, categories, and method IMP names.
+    macho_load_objc_symbols(mut b, data)
+
+    let _ = FAT_CIGAM_LE
+    let _ = FAT_CIGAM_64_LE
+    b
+}
+
+@overflow(wrap)
+fn macho_sext(val: u64, bits: u32) -> i64 {
+    let sh = 64u32 - bits
+    ((val << sh).cast_signed()) >> sh.to_i64()
+}
+
+@overflow(wrap)
+fn macho_resolve_stubs(mut b: Builder, data: [u8]) {
+    if b.t.imports.len() == 0u64 { return }
+    b.index_import_slots()
+    let is_arm64 = b.t.arch is .Aarch64
+    let is_x64 = b.t.arch is .X86_64
+    let nsec = b.t.sections.len()
+    for si in 0u64..nsec {
+        let sec = b.t.sections[si]
+        let sname = b.name_bytes(data, sec.name)
+        let is_stub_sec = bytes_eq(sname, b"__stubs") || bytes_eq(sname, b"__auth_stubs")
+        if !is_stub_sec || sec.size == 0u64 || sec.file_size == 0u64 { continue }
+        let .Some(bytes) = rd_slice(data, sec.file_off, min_u64(sec.size, sec.file_size)) else { continue }
+        let n = bytes.len()
+        if is_arm64 {
+            let off: u64 = 0u64
+            while off + 12u64 <= n {
+                let stub_va = sec.va + off
+                let w0 = le32(bytes, off)
+                let w1 = le32(bytes, off + 4u64)
+                let w2 = le32(bytes, off + 8u64)
+                // Pattern 1 (standard 12-byte arm64 stub): ADRP x16, page; LDR x16, [x16, #off]; BR x16
+                if (w0 & 0x9f000000u32) == 0x90000000u32 {
+                    let immlo = ((w0 >> 29u32) & 0x3u32).to_u64()
+                    let immhi = ((w0 >> 5u32) & 0x7ffffu32).to_u64()
+                    let page_off = macho_sext((immhi << 2u64) | immlo, 21u32) << 12i64
+                    let page_va = (stub_va & 0xfffffffffffff000u64) + page_off.cast_unsigned()
+                    if (w1 & 0xffc00000u32) == 0xf9400000u32 && (w2 & 0xfffffc1fu32) == 0xd61f0000u32 {
+                        let imm12 = ((w1 >> 10u32) & 0xfffu32).to_u64()
+                        let slot_va = page_va + imm12 * 8u64
+                        if b.t.import_index_by_slot(slot_va) is .Some(imp_idx) {
+                            b.stub(stub_va, imp_idx)
+                        }
+                        off += 12u64
+                        continue
+                    }
+                    // Pattern 2 (16-byte arm64e __auth_stubs): ADRP x17, page; ADD x17, x17, #off; LDR x16, [x17]; BRAA x16, x17
+                    if off + 16u64 <= n && (w1 & 0xff800000u32) == 0x91000000u32 {
+                        let imm12 = ((w1 >> 10u32) & 0xfffu32).to_u64()
+                        let sh = ((w1 >> 22u32) & 1u32) != 0u32
+                        let add_off = if sh { imm12 << 12u64 } else { imm12 }
+                        let slot_va = page_va + add_off
+                        if b.t.import_index_by_slot(slot_va) is .Some(imp_idx) {
+                            b.stub(stub_va, imp_idx)
+                        }
+                        off += 16u64
+                        continue
+                    }
+                }
+                off += 4u64
+            }
+        } else if is_x64 {
+            let off: u64 = 0u64
+            while off + 6u64 <= n {
+                if bytes[off] == 0xffu8 && bytes[off + 1u64] == 0x25u8 {
+                    let disp = le32(bytes, off + 2u64)
+                    let sdisp = macho_sext(disp.to_u64(), 32u32)
+                    let stub_va = sec.va + off
+                    let slot_va = stub_va + 6u64 + sdisp.cast_unsigned()
+                    if b.t.import_index_by_slot(slot_va) is .Some(imp_idx) {
+                        b.stub(stub_va, imp_idx)
+                    }
+                    off += 6u64
+                    continue
+                }
+                off += 1u64
+            }
+        }
+    }
+}

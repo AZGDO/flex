@@ -1,0 +1,2225 @@
+namespace cli
+
+// End-to-end flex pipeline driver:
+//   image.Image.open -> discover.discover -> NameTable -> bottom-up SCC wave schedule
+//     -> per-worker (lift.lift_graph -> opt.optimize -> emit.structure_and_emit)
+//     -> deterministic address-ordered output (functions / disasm / decompile / export / bench)
+
+pub fn format_name(img: image.Image) -> str {
+    match img.format() {
+        .Pe => "Pe",
+        .Elf => "Elf",
+        .MachO => "MachO",
+    }
+}
+
+pub fn arch_name(img: image.Image) -> str {
+    match img.arch() {
+        .X86_64 => "X86_64",
+        .Aarch64 => "Aarch64",
+    }
+}
+
+pub fn abi_id_of(img: image.Image) -> u8 {
+    match img.abi() {
+        .Win64 => ir.ABI_WIN64,
+        .SysV => ir.ABI_SYSV,
+        .Darwin => ir.ABI_SYSV,
+    }
+}
+
+pub fn abi_name(img: image.Image) -> str {
+    match img.abi() {
+        .Win64 => "Win64",
+        .SysV => "SysV",
+        .Darwin => "Darwin",
+    }
+}
+
+// Writes the display name of function `id` into `out` (falls back to `sub_<hex>`).
+pub fn push_func_name(prog: discover.Program, id: u64, mut out: std.bytes.Bytes) {
+    let nb = prog.func_name_bytes(id)
+    if nb.len() > 0u64 {
+        out.push_bytes(nb)
+    } else {
+        let va = prog.image_base + prog.funcs[id].entry.to_u64()
+        out.push_str("sub_")
+        core.push_hex_u64(mut out, va)
+    }
+}
+
+// Writes the name source column matching fast-decomp `functions` TSV.
+pub fn func_source_col(prog: discover.Program, id: u64) -> str {
+    let f = prog.funcs[id]
+    if f.name_len == 0u32 { return "-" }
+    match f.source {
+        0u8 => "symbol",
+        2u8 => "pdb",
+        3u8 => "export",
+        4u8 => "symbol",
+        6u8 => "import",
+        _ => "symbol",
+    }
+}
+
+// Writes sanitized C identifier ('.' -> '_', etc.) or '-' for unnamed funcs.
+pub fn push_c_name(prog: discover.Program, id: u64, mut out: std.bytes.Bytes) {
+    let nb = prog.func_name_bytes(id)
+    if nb.len() == 0u64 {
+        out.push_byte(45u8) // '-'
+        return
+    }
+    for b in nb {
+        if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+}
+
+// Writes comma-joined flags column matching fast-decomp `functions` TSV.
+pub fn push_func_flags(prog: discover.Program, id: u64, mut out: std.bytes.Bytes) {
+    let f = prog.funcs[id]
+    let fl = f.flags
+    let first = true
+    if (fl & discover.FFLAG_NORETURN) != 0u16 {
+        out.push_str("noreturn")
+        first = false
+    }
+    if f.thunk != core.NONE {
+        if !first { out.push_byte(44u8) }
+        out.push_str("import-thunk")
+        first = false
+    }
+    if (fl & discover.FFLAG_INVALID) != 0u16 {
+        if !first { out.push_byte(44u8) }
+        out.push_str("invalid-code")
+        first = false
+    }
+    if (fl & discover.FFLAG_UNKNOWN) != 0u16 {
+        if !first { out.push_byte(44u8) }
+        out.push_str("unknown-flow")
+        first = false
+    }
+    if (fl & discover.FFLAG_UNRESOLVED) != 0u16 {
+        if !first { out.push_byte(44u8) }
+        out.push_str("unresolved-jump")
+        first = false
+    }
+    if (fl & discover.FFLAG_DANGLING) != 0u16 {
+        if !first { out.push_byte(44u8) }
+        out.push_str("dangling-exit")
+        first = false
+    }
+    if (fl & discover.FFLAG_TRUNCATED_TABLE) != 0u16 {
+        if !first { out.push_byte(44u8) }
+        out.push_str("unproven-table")
+        first = false
+    }
+    if (fl & discover.FFLAG_OVERLAP) != 0u16 {
+        if !first { out.push_byte(44u8) }
+        out.push_str("overlaps-other")
+        first = false
+    }
+}
+
+fn contains_ci(hay: [u8], needle: [u8]) -> bool {
+    let hn = hay.len()
+    let nn = needle.len()
+    if nn == 0u64 { return true }
+    if hn < nn { return false }
+    let lim = hn - nn + 1u64
+    for i in 0u64..lim {
+        let ok = true
+        for j in 0u64..nn {
+            let a = hay[i + j]
+            let b = needle[j]
+            let al = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+            let bl = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            if al != bl {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+// Writes `flex functions FILE` TSV into `out`.
+pub fn emit_functions_tsv(prog: discover.Program, filter: view str, has_filter: bool, mut out: std.bytes.Bytes) {
+    out.push_str(FUNCTIONS_HEADER)
+    let fnb: [u8] = filter
+    let name_buf = std.bytes.Bytes.with_capacity(128u64)
+    let cname_buf = std.bytes.Bytes.with_capacity(128u64)
+    let flag_buf = std.bytes.Bytes.with_capacity(64u64)
+    let nf = prog.num_functions()
+    for id in 0u64..nf {
+        name_buf.clear()
+        push_func_name(prog, id, mut name_buf)
+        let nv = name_buf.view_of()
+        if has_filter && !contains_ci(nv, fnb) {
+            continue
+        }
+        let f = prog.funcs[id]
+        let va = prog.image_base + f.entry.to_u64()
+        let sz = prog.func_code_size(id)
+        let src = func_source_col(prog, id)
+        flag_buf.clear()
+        push_func_flags(prog, id, mut flag_buf)
+        cname_buf.clear()
+        push_c_name(prog, id, mut cname_buf)
+        let fv = flag_buf.view_of()
+        let cv = cname_buf.view_of()
+        let dv: [u8] = if f.name_len == 0u32 { b"-" } else { prog.func_name_bytes(id) }
+        push_function_tsv_row_bytes(mut out, va, sz, f.insns.to_u64(), nv, fv, cv, dv, src, "-")
+    }
+}
+
+// Selects a function id by exact name or address (entry or interior block).
+pub fn select_function(prog: discover.Program, args: CliArgs) -> Option<u64> {
+    let nf = prog.num_functions()
+    if args.has_address {
+        let va = args.address
+        // Fast lookup by exact entry first.
+        match prog.function_at(va) {
+            .Some(fid) => { return .Some(fid.to_u64()) },
+            .None => {},
+        }
+        // Fallback: linear scan for block containing va.
+        if va >= prog.image_base {
+            let rva = (va - prog.image_base).to_u32()
+            for id in 0u64..nf {
+                let (bs, be) = prog.func_blocks_range(id)
+                for bi in bs..be {
+                    let b = prog.blocks[bi]
+                    if rva >= b.start && rva < b.end() {
+                        return .Some(id)
+                    }
+                }
+            }
+        }
+        return .None
+    }
+    let want: [u8] = args.func_name
+    let buf = std.bytes.Bytes.with_capacity(128u64)
+    for id in 0u64..nf {
+        buf.clear()
+        push_func_name(prog, id, mut buf)
+        if eq_bytes(buf.view_of(), want) {
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+// Formats exact `disasm` text matching fast-decomp (`verify/golden/disasm/*.txt`).
+pub fn emit_disasm(img: image.Image, prog: discover.Program, id: u64, mut out: std.bytes.Bytes) {
+    let g = core.FuncGraph.new()
+    prog.build_func_graph(id, mut g)
+    let name_buf = std.bytes.Bytes.with_capacity(128u64)
+    push_func_name(prog, id, mut name_buf)
+    let intel_buf = std.bytes.Bytes.with_capacity(128u64)
+    let cmt_buf = std.bytes.Bytes.with_capacity(128u64)
+
+    out.push_str("; ")
+    out.push_bytes(name_buf.view_of())
+    out.push_str(" @ ")
+    core.push_hex_0x(mut out, g.entry)
+    out.push_byte(10u8)
+
+    let nb = g.blocks.len()
+    for bi in 0u64..nb {
+        let blk = g.blocks[bi]
+        out.push_str("\nblock ")
+        core.push_hex_0x(mut out, blk.start)
+        out.push_str(" .. ")
+        core.push_hex_0x(mut out, blk.end)
+        out.push_str(":\n")
+
+        let blen = if blk.end > blk.start { blk.end - blk.start } else { 0u64 }
+        match img.bytes_at(blk.start, blen) {
+            .Mapped(bytes) => {
+                let pos: u64 = 0u64
+                while pos < bytes.len() {
+                    let va = blk.start + pos
+                    intel_buf.clear()
+                    let ins = x86.format_bytes(bytes, pos, va, mut intel_buf)
+                    let ilen = ins.len.to_u64()
+                    let end_p = if pos + ilen <= bytes.len() { pos + ilen } else { bytes.len() }
+                    let raw = bytes[pos..end_p]
+
+                    cmt_buf.clear()
+                    // Comment import name or direct call target name if known.
+                    match prog.import_at(va) {
+                        .Some(imp_idx) => {
+                            match img.import_by_index(imp_idx) {
+                                .Some(imp) => {
+                                    let inb: [u8] = imp.name
+                                    if inb.len() > 0u64 {
+                                        cmt_buf.push_bytes(inb)
+                                    }
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {
+                            let cs = blk.calls.start.to_u64()
+                            let ce = blk.calls.end()
+                            for ci in cs..ce {
+                                let call = g.calls[ci]
+                                if call.va == va && call.has_target {
+                                    match prog.function_at(call.target) {
+                                        .Some(tfid) => {
+                                            push_func_name(prog, tfid.to_u64(), mut cmt_buf)
+                                        },
+                                        .None => {},
+                                    }
+                                    break
+                                }
+                            }
+                        },
+                    }
+
+                    push_disasm_insn_line_bytes(mut out, va, raw, intel_buf.view_of(), cmt_buf.view_of())
+                    if ilen == 0u64 { break }
+                    pos = pos + ilen
+                }
+            },
+            _ => {
+                out.push_str("    (bytes not in the file)\n")
+            },
+        }
+
+        out.push_str("  end: ")
+        out.push_str(end_name(blk.end_kind, blk.has_end_target))
+        if blk.has_end_target && (
+            blk.end_kind == core.END_TAIL_CALL
+            || blk.end_kind == core.END_COND_TAIL_CALL
+            || blk.end_kind == core.END_FALL_OUT
+            || blk.end_kind == core.END_COND_FALL_OUT
+        ) {
+            out.push_byte(32u8)
+            core.push_hex_0x(mut out, blk.end_target)
+            match prog.function_at(blk.end_target) {
+                .Some(tfid) => {
+                    out.push_byte(32u8)
+                    push_func_name(prog, tfid.to_u64(), mut out)
+                },
+                .None => {},
+            }
+        }
+        out.push_byte(10u8)
+
+        if blk.edges.len > 0u32 {
+            out.push_str("  ->")
+            let es = blk.edges.start.to_u64()
+            let ee = blk.edges.end()
+            for ei in es..ee {
+                let edge = g.edges[ei]
+                let tva = g.blocks[edge.target.to_u64()].start
+                out.push_byte(32u8)
+                core.push_hex_0x(mut out, tva)
+                out.push_str(" (")
+                if edge.kind == core.EDGE_SWITCH_CASE {
+                    out.push_str("case ")
+                    out.push_u64(edge.case_index.to_u64())
+                } else {
+                    out.push_str(edge_kind_name(edge.kind))
+                }
+                out.push_byte(41u8)
+            }
+            out.push_byte(10u8)
+        }
+    }
+}
+
+// Lightweight immutable code/data mapping for lock-free parallel VA -> byte slice lookup.
+@derive(Copy, Eq)
+pub struct FlatMap {
+    pub va: u64,
+    pub end_va: u64,
+    pub file_off: u64,
+    pub file_size: u64,
+}
+
+pub fn build_flat_maps(img: image.Image) -> Vec<FlatMap> {
+    let ms = img.mappings()
+    let out = Vec.with_capacity<FlatMap>(ms.len())
+    for m in ms {
+        if m.file_size > 0u64 {
+            out.push(FlatMap {
+                va: m.va,
+                end_va: m.va + m.file_size,
+                file_off: m.file_off,
+                file_size: m.file_size,
+            })
+        }
+    }
+    out
+}
+
+pub fn flat_bytes_at(maps: [FlatMap], data: [u8], va: u64, len: u64) -> [u8] {
+    let end = va + len
+    for m in maps {
+        if va >= m.va && end <= m.end_va {
+            let off = m.file_off + (va - m.va)
+            if off + len <= data.len() {
+                return data[off..(off + len)]
+            }
+        }
+    }
+    data[0u64..0u64]
+}
+
+// Per-stage accumulated timing (nanoseconds, used by `bench`).
+@derive(Copy, Eq)
+pub struct BenchTimers {
+    pub graph_ns: u64,
+    pub decode_ns: u64,
+    pub lift_ns: u64,
+    pub opt_ns: u64,
+    pub emit_ns: u64,
+}
+
+pub fn BenchTimers.zero() -> BenchTimers {
+    BenchTimers { graph_ns: 0u64, decode_ns: 0u64, lift_ns: 0u64, opt_ns: 0u64, emit_ns: 0u64 }
+}
+
+// Builds emit.NameTable once from discovered functions, imports, data symbols, and .rodata strings.
+// Strictly deduplicates by VA and never lets a data symbol shadow a function entry.
+pub fn build_name_table(img: image.Image, prog: discover.Program) -> emit.NameTable {
+    let nt = emit.NameTable.new()
+    let base = prog.image_base
+    let nf = prog.num_functions()
+    let seen = core.U64Map.with_capacity(nf * 2u64 + 256u64)
+    let buf = std.bytes.Bytes.with_capacity(128u64)
+
+    for id in 0u64..nf {
+        let va = base + prog.funcs[id].entry.to_u64()
+        let _ = seen.insert(va, 1u32)
+        buf.clear()
+        push_func_name(prog, id, mut buf)
+        nt.add_bytes(va, emit.ADDR_CODE, buf.view_of())
+    }
+
+    let stubs = img.import_stubs_raw()
+    let nimp = img.import_count()
+    for st in stubs {
+        if st.import_idx.to_u64() < nimp {
+            if seen.insert(st.stub, 2u32) {
+                match img.import_by_index(st.import_idx) {
+                    .Some(imp) => {
+                        let nb: [u8] = imp.name
+                        if nb.len() > 0u64 {
+                            nt.add_bytes(st.stub, emit.ADDR_IMPORT, nb)
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+    }
+
+    let syms = img.symbol_rows()
+    for row in syms {
+        let nb = img.symbol_name_bytes(row)
+        if nb.len() > 0u64 && !seen.contains(row.va) {
+            let _ = seen.insert(row.va, 3u32)
+            nt.add_bytes(row.va, emit.ADDR_DATA, nb)
+        }
+    }
+
+    // Scan read-only data sections for null-terminated printable ASCII strings (len 2..4096).
+    let secs = img.sections()
+    for sec in secs {
+        if sec.kind is .ReadOnlyData && sec.file_size > 2u64 {
+            match img.bytes_at(sec.va, sec.file_size) {
+                .Mapped(bytes) => {
+                    let n = bytes.len()
+                    let i: u64 = 0u64
+                    while i < n {
+                        let b = bytes[i]
+                        if b >= 32u8 && b < 127u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                            let start = i
+                            let ok = true
+                            while i < n && bytes[i] != 0u8 {
+                                let c = bytes[i]
+                                if !((c >= 32u8 && c < 127u8) || c == 9u8 || c == 10u8 || c == 13u8) {
+                                    ok = false
+                                    break
+                                }
+                                if i - start > 4096u64 {
+                                    ok = false
+                                    break
+                                }
+                                i = i + 1u64
+                            }
+                            let slen = i - start
+                            if ok && i < n && bytes[i] == 0u8 && slen >= 2u64 {
+                                let sva = sec.va + start
+                                if seen.insert(sva, 4u32) {
+                                    nt.add_bytes(sva, emit.ADDR_STRING, bytes[start..i])
+                                }
+                            }
+                            while i < n && bytes[i] != 0u8 { i = i + 1u64 }
+                        }
+                        i = i + 1u64
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    nt.finalize()
+    nt
+}
+
+// Builds the bottom-up topological wave Schedule from Program's direct call graph.
+pub fn build_schedule(prog: discover.Program) -> Schedule {
+    let nf = prog.num_functions()
+    let c_len = Vec.with_capacity<u32>(nf)
+    let c_ids = Vec.with_capacity<u32>(prog.callees.len())
+    let c_start = Vec.with_capacity<u32>(nf)
+    for id in 0u64..nf {
+        let s = prog.callee_start[id].to_u64()
+        let e = prog.callee_start[id + 1u64].to_u64()
+        c_start.push(c_ids.len().to_u32())
+        let cnt: u32 = 0u32
+        for k in s..e {
+            let cid = prog.callees[k].function_id()
+            c_ids.push(cid)
+            cnt = cnt + 1u32
+        }
+        c_len.push(cnt)
+    }
+    Schedule.build(nf, c_start.view_of(), c_len.view_of(), c_ids.view_of())
+}
+
+// Per-worker reusable scratch for decompiling a function.
+pub struct Worker {
+    pub graph: core.FuncGraph,
+    pub func: ir.Function,
+    pub lift_s: lift.LiftScratch,
+    pub opt_s: opt.OptScratch,
+    pub emit_s: emit.PipelineScratch,
+    pub callees: lift.CalleeMap,
+    pub name_buf: std.bytes.Bytes,
+}
+
+pub fn Worker.new() -> Worker {
+    Worker {
+        graph: core.FuncGraph.new(),
+        func: ir.Function.new(),
+        lift_s: lift.LiftScratch.new(),
+        opt_s: opt.OptScratch.new(),
+        emit_s: emit.PipelineScratch.new(),
+        callees: lift.CalleeMap.new(),
+        name_buf: std.bytes.Bytes.with_capacity(128u64),
+    }
+}
+
+// Decodes each block's byte range into `g.insns` using decode_into (avoids 120B return-by-value copy).
+pub fn fill_graph_insns_raw(maps: [FlatMap], data: [u8], mut g: core.FuncGraph) {
+    g.insns.clear()
+    let nb = g.blocks.len()
+    let ins = core.Insn.invalid(0u64)
+    for bi in 0u64..nb {
+        let blk = g.blocks[bi]
+        if blk.insns.len > 0u32 {
+            continue
+        }
+        let start_idx = g.insns.len().to_u32()
+        let blen = if blk.end > blk.start { blk.end - blk.start } else { 0u64 }
+        if blen > 0u64 {
+            let bytes = flat_bytes_at(maps, data, blk.start, blen)
+            let b_len = bytes.len()
+            let pos: u64 = 0u64
+            while pos < b_len {
+                x86.decode_into(bytes, pos, blk.start + pos, mut ins)
+                let ilen = ins.len.to_u64()
+                g.insns.push(ins)
+                if ilen == 0u64 { break }
+                pos = pos + ilen
+            }
+        }
+        let count = g.insns.len().to_u32() - start_idx
+        g.blocks[bi].insns = core.ListRef.new(start_idx, count)
+    }
+}
+
+// Helper: emits a declaration stub for an import thunk (matches fast-decomp import-thunk output).
+fn emit_import_thunk(prog: discover.Program, abi_id: u8, id: u64, va: u64, sz: u64, insns: u64, mut name_buf: std.bytes.Bytes, mut out: std.bytes.Bytes) -> ir.Summary {
+    name_buf.clear()
+    push_func_name(prog, id, mut name_buf)
+    let nv = name_buf.view_of()
+    out.push_str("/* ")
+    out.push_bytes(nv)
+    out.push_str(" @ ")
+    core.push_hex_0x(mut out, va)
+    out.push_str("\n * ")
+    out.push_u64(sz)
+    out.push_str(" bytes, 1 blocks, ")
+    out.push_u64(insns)
+    out.push_str(" instructions; state ok\n * flags: import-thunk\n */\nextern uint64_t ")
+    out.push_bytes(nv)
+    out.push_str("();\n\n")
+    ir.Summary.unknown(abi_id)
+}
+
+// Decompiles one function into `out`, returning its computed `ir.Summary`.
+pub fn decompile_func_raw(
+    maps: [FlatMap],
+    data: [u8],
+    prog: discover.Program,
+    names: emit.NameTable,
+    abi_id: u8,
+    id: u64,
+    summaries: [ir.Summary],
+    opts: emit.EmitOptions,
+    mut out: std.bytes.Bytes,
+    mut w: Worker,
+) -> ir.Summary {
+    let f = prog.funcs[id]
+    let va = prog.image_base + f.entry.to_u64()
+    let sz = prog.func_code_size(id)
+    if f.thunk != core.NONE && f.source == discover.SRC_IMPORT_STUB {
+        return emit_import_thunk(prog, abi_id, id, va, sz, f.insns.to_u64(), mut w.name_buf, mut out)
+    }
+    if f.thunk != core.NONE && f.insns == 1u32 && (f.flags & discover.FFLAG_NORETURN) == 0u16 {
+        return emit_import_thunk(prog, abi_id, id, va, sz, f.insns.to_u64(), mut w.name_buf, mut out)
+    }
+
+    prog.build_func_graph(id, mut w.graph)
+    fill_graph_insns_raw(maps, data, mut w.graph)
+    // Populate direct callee summaries for this function (O(degree)).
+    w.callees.clear()
+    let cs = prog.callee_start[id].to_u64()
+    let ce = prog.callee_start[id + 1u64].to_u64()
+    for k in cs..ce {
+        let cid = prog.callees[k].function_id().to_u64()
+        if cid < summaries.len() && summaries[cid].known {
+            let cva = prog.image_base + prog.funcs[cid].entry.to_u64()
+            w.callees.insert(cva, summaries[cid])
+        }
+    }
+
+    let _ls = lift.lift_graph(w.graph, abi_id, w.callees, mut w.func, mut w.lift_s)
+    let summary = opt.optimize(mut w.func, mut w.opt_s)
+
+    w.name_buf.clear()
+    push_func_name(prog, id, mut w.name_buf)
+    push_func_header_bytes(mut out, w.name_buf.view_of(), va, sz, w.graph.blocks.len(), f.insns.to_u64())
+    let _es = emit.structure_and_emit(w.func, sz, names, opts, mut out, mut w.emit_s)
+    // Sync published `summary.reads` ABI argument registers to the exact set emitted
+    // in `emit_header` so callers in higher waves match the C prototype 1-to-1.
+    let synced_reads = core.RegSet.empty()
+    let ef = w.emit_s.emit_func
+    let es = w.emit_s.emit_scratch
+    for r in ef.int_args {
+        for vid in es.inputs {
+            let v = es.vars[vid.to_u64()]
+            if v.reg == r && es.var_num[vid.to_u64()] != 0u32 {
+                synced_reads.add(r.to_u32())
+                break
+            }
+        }
+    }
+    for r in ef.vec_args {
+        for vid in es.inputs {
+            let v = es.vars[vid.to_u64()]
+            if v.reg == r && es.var_num[vid.to_u64()] != 0u32 {
+                synced_reads.add(r.to_u32())
+                break
+            }
+        }
+    }
+    // Preserve non-ABI volatile GPR inputs (`rax`, `r10`, `r11`) so Fear Mode passes them
+    // through `mem.{rax,r10,r11}` (e.g. Win64 `/guard:cf` `_guard_dispatch_icall`, `__chkstk`,
+    // and syscall/trampoline stubs), while C mode ignores non-slot `site_reads` cleanly.
+    let extra_regs: [u16; 3] = [
+        core.RREG_RAX.to_u16(),
+        core.RREG_R10.to_u16(),
+        core.RREG_R11.to_u16(),
+    ]
+    for r in extra_regs {
+        for vid in es.inputs {
+            let v = es.vars[vid.to_u64()]
+            if v.reg == r && es.var_num[vid.to_u64()] != 0u32 {
+                synced_reads.add(r.to_u32())
+                break
+            }
+        }
+    }
+    let out_summary = summary
+    out_summary.reads = synced_reads
+    out.push_byte(10u8)
+    out_summary
+}
+
+// Timed variant for `bench` — breaks out graph/decode/lift/opt/emit nanoseconds.
+pub fn decompile_func_timed(
+    maps: [FlatMap],
+    data: [u8],
+    prog: discover.Program,
+    names: emit.NameTable,
+    abi_id: u8,
+    id: u64,
+    summaries: [ir.Summary],
+    opts: emit.EmitOptions,
+    mut out: std.bytes.Bytes,
+    mut w: Worker,
+    mut timers: BenchTimers,
+) -> ir.Summary needs { std.sys.Clock } {
+    let f = prog.funcs[id]
+    let va = prog.image_base + f.entry.to_u64()
+    let sz = prog.func_code_size(id)
+
+    let t0 = std.sys.Clock.now()
+    prog.build_func_graph(id, mut w.graph)
+    let t1 = std.sys.Clock.now()
+    fill_graph_insns_raw(maps, data, mut w.graph)
+    let t2 = std.sys.Clock.now()
+
+    w.callees.clear()
+    let cs = prog.callee_start[id].to_u64()
+    let ce = prog.callee_start[id + 1u64].to_u64()
+    for k in cs..ce {
+        let cid = prog.callees[k].function_id().to_u64()
+        if cid < summaries.len() && summaries[cid].known {
+            let cva = prog.image_base + prog.funcs[cid].entry.to_u64()
+            w.callees.insert(cva, summaries[cid])
+        }
+    }
+
+    let _ls = lift.lift_graph(w.graph, abi_id, w.callees, mut w.func, mut w.lift_s)
+    let t3 = std.sys.Clock.now()
+    let summary = opt.optimize(mut w.func, mut w.opt_s)
+    let t4 = std.sys.Clock.now()
+
+    w.name_buf.clear()
+    push_func_name(prog, id, mut w.name_buf)
+    push_func_header_bytes(mut out, w.name_buf.view_of(), va, sz, w.graph.blocks.len(), f.insns.to_u64())
+    let _es = emit.structure_and_emit(w.func, sz, names, opts, mut out, mut w.emit_s)
+    out.push_byte(10u8)
+    let t5 = std.sys.Clock.now()
+
+    timers.graph_ns = timers.graph_ns + (t1 - t0)
+    timers.decode_ns = timers.decode_ns + (t2 - t1)
+    timers.lift_ns = timers.lift_ns + (t3 - t2)
+    timers.opt_ns = timers.opt_ns + (t4 - t3)
+    timers.emit_ns = timers.emit_ns + (t5 - t4)
+    summary
+}
+
+// Per-chunk parallel result: one Worker reused across all functions in the chunk.
+pub struct ChunkResult {
+    pub ids: Vec<u64>,
+    pub summaries: Vec<ir.Summary>,
+    pub offsets: Vec<u64>,
+    pub lens: Vec<u64>,
+    pub blob: Vec<u8>,
+    pub total_len: u64,
+}
+
+@derive(Copy, Eq)
+pub struct ChunkSpan {
+    pub start: u64,
+    pub end: u64,
+}
+
+// Single-copy deterministic assembly of parallel chunk outputs:
+// eliminates 34k+ per-function Vec<u8> allocations and halves total memcpy on big-elf-musl.
+@derive(Copy, Eq)
+pub struct TextLoc {
+    pub chunk_idx: u32,
+    pub off: u32,
+    pub len: u32,
+}
+
+// Extracts the C function signature line from an emitted function block and writes
+// `<signature>;\n` (skipping leading comments, blank lines, and `extern` thunk decls).
+fn push_c_forward_decl(src: [u8], mut out: std.bytes.Bytes) {
+    let n = src.len()
+    let pos: u64 = 0u64
+    let in_block_comment = false
+    while pos < n {
+        let ls = pos
+        while pos < n && src[pos] != 10u8 { pos = pos + 1u64 }
+        let le = pos
+        if pos < n { pos = pos + 1u64 }
+        while ls < le && (src[ls] == 32u8 || src[ls] == 9u8) { ls = ls + 1u64 }
+        if in_block_comment {
+            let p = ls
+            while p + 1u64 < le {
+                if src[p] == 42u8 && src[p + 1u64] == 47u8 {
+                    in_block_comment = false
+                    break
+                }
+                p = p + 1u64
+            }
+            continue
+        }
+        if ls >= le { continue }
+        if ls + 1u64 < le && src[ls] == 47u8 && src[ls + 1u64] == 47u8 { continue }
+        if ls + 1u64 < le && src[ls] == 47u8 && src[ls + 1u64] == 42u8 {
+            let closed = false
+            let p = ls + 2u64
+            while p + 1u64 < le {
+                if src[p] == 42u8 && src[p + 1u64] == 47u8 {
+                    closed = true
+                    break
+                }
+                p = p + 1u64
+            }
+            if !closed { in_block_comment = true }
+            continue
+        }
+        // Skip `extern ...` thunk declarations (already prototypes).
+        if le - ls >= 7u64 && src[ls] == 101u8 && src[ls + 1u64] == 120u8 && src[ls + 2u64] == 116u8
+            && src[ls + 3u64] == 101u8 && src[ls + 4u64] == 114u8 && src[ls + 5u64] == 110u8 && src[ls + 6u64] == 32u8 {
+            return
+        }
+        // Trim trailing whitespace and optional `{`.
+        while le > ls && (src[le - 1u64] == 32u8 || src[le - 1u64] == 9u8 || src[le - 1u64] == 13u8 || src[le - 1u64] == 123u8) {
+            le = le - 1u64
+        }
+        if le > ls && src[le - 1u64] == 41u8 {
+            out.push_bytes(src[ls..le])
+            out.push_str(";\n")
+        }
+        return
+    }
+}
+
+// Pre-seed exact MSVC x86-64 `__security_check_cookie` stubs so callers in
+// SCC cycles (e.g. Win11 ntoskrnl.exe, ntdll.dll, kernel32.dll, ci.dll) do
+// not lose RAX/XMM/volatile registers across `/GS` cookie checks.
+// Pattern: `cmp rcx,[rip+disp32]; jne rel8; rol rcx,10h; test cx,0FFFFh; jne rel8; ret`
+fn is_msvc_security_check_cookie(maps: [FlatMap], data: [u8], va: u64) -> bool {
+    for m in maps {
+        if va >= m.va && va + 21u64 <= m.end_va {
+            let rel = va - m.va
+            if rel + 21u64 > m.file_size { return false }
+            let o = m.file_off + rel
+            if o + 21u64 > data.len() { return false }
+            return data[o] == 0x48u8 && data[o + 1u64] == 0x3bu8 && data[o + 2u64] == 0x0du8
+                && data[o + 7u64] == 0x75u8
+                && data[o + 9u64] == 0x48u8 && data[o + 10u64] == 0xc1u8 && data[o + 11u64] == 0xc1u8 && data[o + 12u64] == 0x10u8
+                && data[o + 13u64] == 0x66u8 && data[o + 14u64] == 0xf7u8 && data[o + 15u64] == 0xc1u8 && data[o + 16u64] == 0xffu8 && data[o + 17u64] == 0xffu8
+                && data[o + 18u64] == 0x75u8
+                && data[o + 20u64] == 0xc3u8
+        }
+    }
+    false
+}
+
+fn match_code_bytes(maps: [FlatMap], data: [u8], va: u64, pat: [u8]) -> bool {
+    let plen = pat.len()
+    for m in maps {
+        if va >= m.va && va + plen <= m.end_va {
+            let rel = va - m.va
+            if rel + plen > m.file_size { return false }
+            let o = m.file_off + rel
+            if o + plen > data.len() { return false }
+            for i in 0u64..plen {
+                if data[o + i] != pat[i] { return false }
+            }
+            return true
+        }
+    }
+    false
+}
+
+// Pre-seed exact Win64 `__chkstk` (MSVC kernel 76B / user 77B) and `___chkstk_ms`
+// (MinGW-w64 48B) stack-probe stubs. Each saves/restores its scratch regs, preserves
+// RAX and RSP, and clobbers only status flags — otherwise callers executing
+// `call __chkstk; sub rsp, rax` lose RAX and mark their frame SP unknown.
+fn is_win64_chkstk(maps: [FlatMap], data: [u8], va: u64) -> bool {
+    let mingw_ms: [u8; 48] = [
+        0x51u8, 0x50u8, 0x48u8, 0x3du8, 0x00u8, 0x10u8, 0x00u8, 0x00u8,
+        0x48u8, 0x8du8, 0x4cu8, 0x24u8, 0x18u8, 0x72u8, 0x18u8, 0x48u8,
+        0x81u8, 0xe9u8, 0x00u8, 0x10u8, 0x00u8, 0x00u8, 0x48u8, 0x85u8,
+        0x09u8, 0x48u8, 0x2du8, 0x00u8, 0x10u8, 0x00u8, 0x00u8, 0x48u8,
+        0x3du8, 0x00u8, 0x10u8, 0x00u8, 0x00u8, 0x77u8, 0xe8u8, 0x48u8,
+        0x29u8, 0xc1u8, 0x48u8, 0x85u8, 0x09u8, 0x58u8, 0x59u8, 0xc3u8,
+    ]
+    if match_code_bytes(maps, data, va, mingw_ms) { return true }
+    let msvc_kern: [u8; 76] = [
+        0x48u8, 0x83u8, 0xecu8, 0x10u8, 0x4cu8, 0x89u8, 0x14u8, 0x24u8,
+        0x4cu8, 0x89u8, 0x5cu8, 0x24u8, 0x08u8, 0x4du8, 0x33u8, 0xdbu8,
+        0x4cu8, 0x8du8, 0x54u8, 0x24u8, 0x18u8, 0x4cu8, 0x2bu8, 0xd0u8,
+        0x4du8, 0x0fu8, 0x42u8, 0xd3u8, 0x66u8, 0x41u8, 0x81u8, 0xe2u8,
+        0x00u8, 0xf0u8, 0x4cu8, 0x8du8, 0x5cu8, 0x24u8, 0x18u8, 0x66u8,
+        0x41u8, 0x81u8, 0xe3u8, 0x00u8, 0xf0u8, 0xebu8, 0x0au8, 0x4du8,
+        0x8du8, 0x9bu8, 0x00u8, 0xf0u8, 0xffu8, 0xffu8, 0x45u8, 0x84u8,
+        0x1bu8, 0x4du8, 0x3bu8, 0xd3u8, 0x72u8, 0xf1u8, 0x4cu8, 0x8bu8,
+        0x14u8, 0x24u8, 0x4cu8, 0x8bu8, 0x5cu8, 0x24u8, 0x08u8, 0x48u8,
+        0x83u8, 0xc4u8, 0x10u8, 0xc3u8,
+    ]
+    if match_code_bytes(maps, data, va, msvc_kern) { return true }
+    let msvc_user: [u8; 77] = [
+        0x48u8, 0x83u8, 0xecu8, 0x10u8, 0x4cu8, 0x89u8, 0x14u8, 0x24u8,
+        0x4cu8, 0x89u8, 0x5cu8, 0x24u8, 0x08u8, 0x4du8, 0x33u8, 0xdbu8,
+        0x4cu8, 0x8du8, 0x54u8, 0x24u8, 0x18u8, 0x4cu8, 0x2bu8, 0xd0u8,
+        0x4du8, 0x0fu8, 0x42u8, 0xd3u8, 0x65u8, 0x4cu8, 0x8bu8, 0x1cu8,
+        0x25u8, 0x10u8, 0x00u8, 0x00u8, 0x00u8, 0x4du8, 0x3bu8, 0xd3u8,
+        0x73u8, 0x15u8, 0x66u8, 0x41u8, 0x81u8, 0xe2u8, 0x00u8, 0xf0u8,
+        0x4du8, 0x8du8, 0x9bu8, 0x00u8, 0xf0u8, 0xffu8, 0xffu8, 0x45u8,
+        0x84u8, 0x1bu8, 0x4du8, 0x3bu8, 0xd3u8, 0x72u8, 0xf1u8, 0x4cu8,
+        0x8bu8, 0x14u8, 0x24u8, 0x4cu8, 0x8bu8, 0x5cu8, 0x24u8, 0x08u8,
+        0x48u8, 0x83u8, 0xc4u8, 0x10u8, 0xc3u8,
+    ]
+    match_code_bytes(maps, data, va, msvc_user)
+}
+
+fn seed_security_cookie_summaries(
+    maps: [FlatMap],
+    data: [u8],
+    prog: discover.Program,
+    abi_id: u8,
+    mut summaries: Vec<ir.Summary>,
+) -> Vec<u8> {
+    let nf = prog.num_functions()
+    let seeded = std.Vec.zeroed_u8(nf)
+    if abi_id != ir.ABI_WIN64 { return seeded }
+    let flags = core.RegSet.empty()
+    flags.add(core.RREG_CF); flags.add(core.RREG_PF); flags.add(core.RREG_AF)
+    flags.add(core.RREG_ZF); flags.add(core.RREG_SF); flags.add(core.RREG_OF)
+    let cookie_clob = flags
+    cookie_clob.add(core.RREG_RCX)
+    for id in 0u64..nf {
+        let va = prog.image_base + prog.funcs[id].entry.to_u64()
+        if is_msvc_security_check_cookie(maps, data, va) {
+            let s = ir.Summary.unknown(abi_id)
+            s.known = true
+            s.noreturn = false
+            s.reads = core.RegSet.single(core.RREG_RCX)
+            s.writes = core.RegSet.empty()
+            s.clobbers = cookie_clob
+            summaries[id] = s
+            seeded[id] = 1u8
+        } else if is_win64_chkstk(maps, data, va) {
+            let s = ir.Summary.unknown(abi_id)
+            s.known = true
+            s.noreturn = false
+            s.reads = core.RegSet.single(core.RREG_RAX)
+            s.writes = core.RegSet.empty()
+            s.clobbers = flags
+            summaries[id] = s
+            seeded[id] = 1u8
+        }
+    }
+    seeded
+}
+
+pub fn run_all_functions(
+    maps: [FlatMap],
+    data: [u8],
+    prog: discover.Program,
+    names: emit.NameTable,
+    abi_id: u8,
+    sched: Schedule,
+    opts: emit.EmitOptions,
+    write_text: bool,
+    jobs: u64,
+    mut out: std.bytes.Bytes,
+) -> u64 needs { std.tasks.Tasks } {
+    let nf = prog.num_functions()
+    let summaries = Vec.with_capacity<ir.Summary>(nf)
+    let unk = ir.Summary.unknown(abi_id)
+    for _i in 0u64..nf {
+        summaries.push(unk)
+    }
+    let seeded = seed_security_cookie_summaries(maps, data, prog, abi_id, mut summaries)
+    let locs = Vec.with_capacity<TextLoc>(if write_text { nf } else { 0u64 })
+    let blobs = Vec.new<Vec<u8>>()
+    if write_text {
+        let z = TextLoc { chunk_idx: 0u32, off: 0u32, len: 0u32 }
+        for _i in 0u64..nf { locs.push(z) }
+    }
+
+    let use_par = jobs != 1u64
+    let total_bytes: u64 = 0u64
+    let w = Worker.new()
+    let tmp = std.bytes.Bytes.with_capacity(4096u64)
+    let seq_blob = std.bytes.Bytes.with_capacity(if write_text { 65536u64 } else { 0u64 })
+    let nthreads: u64 = if jobs > 0u64 { jobs } else { std.tasks.Tasks.width() }
+    let n_buckets: u64 = if nthreads > 0u64 { nthreads } else { 1u64 }
+    let bucket_ids = Vec.with_capacity<u32>(nf)
+    let bucket_start = Vec.with_capacity<u64>(n_buckets)
+    let bucket_end = Vec.with_capacity<u64>(n_buckets)
+    let spans = Vec.with_capacity<ChunkSpan>(n_buckets)
+    let big_ids = Vec.new<u32>()
+    let small_ids = Vec.new<u32>()
+    let nw = sched.wave_start.len()
+    for wi in 0u64..nw {
+        let ws = sched.wave_start[wi].to_u64()
+        let wl = sched.wave_len[wi].to_u64()
+        let we = ws + wl
+        if use_par && wl >= n_buckets * 4u64 && n_buckets > 1u64 {
+            // Exactly `n_buckets` (= core count) persistent-Worker chunks per wave, with large
+            // functions (>=256 insns) interleaved round-robin across buckets for balanced load
+            // and ZERO singleton Worker.new() thrashing (fixes #84 10T regression).
+            big_ids.clear()
+            small_ids.clear()
+            let order_all = sched.order.view_of()
+            for pos in ws..we {
+                let fid = order_all[pos]
+                if prog.funcs[fid.to_u64()].insns >= 256u32 {
+                    big_ids.push(fid)
+                } else {
+                    small_ids.push(fid)
+                }
+            }
+            let nb = big_ids.len()
+            let ns = small_ids.len()
+            // Build contiguous slices per bucket using counting layout.
+            bucket_start.clear()
+            bucket_end.clear()
+            let cur: u64 = 0u64
+            for bi in 0u64..n_buckets {
+                let b_big = if nb > bi { (nb - 1u64 - bi) / n_buckets + 1u64 } else { 0u64 }
+                let b_sml = if ns > bi { (ns - 1u64 - bi) / n_buckets + 1u64 } else { 0u64 }
+                bucket_start.push(cur)
+                bucket_end.push(cur)
+                cur = cur + b_big + b_sml
+            }
+            bucket_ids.clear()
+            for _z in 0u64..wl { bucket_ids.push(0u32) }
+            let bids = bucket_ids.slice_mut(0u64, wl)
+            for i in 0u64..nb {
+                let bi = i % n_buckets
+                let p = bucket_end[bi]
+                bids[p] = big_ids[i]
+                bucket_end[bi] = p + 1u64
+            }
+            for i in 0u64..ns {
+                let bi = i % n_buckets
+                let p = bucket_end[bi]
+                bids[p] = small_ids[i]
+                bucket_end[bi] = p + 1u64
+            }
+            spans.clear()
+            for bi in 0u64..n_buckets {
+                if bucket_end[bi] > bucket_start[bi] {
+                    spans.push(ChunkSpan { start: bucket_start[bi], end: bucket_end[bi] })
+                }
+            }
+            let order_view = bucket_ids.view_of()
+            let sview = summaries.view_of()
+            let results = std.tasks.par_map_dynamic(spans.view_of(), 1u64) { sp =>
+                let lw = Worker.new()
+                let lbuf = std.bytes.Bytes.with_capacity(4096u64)
+                let cnt = sp.end - sp.start
+                let c_ids = Vec.with_capacity<u64>(cnt)
+                let c_sums = Vec.with_capacity<ir.Summary>(cnt)
+                let c_offs = Vec.with_capacity<u64>(if write_text { cnt } else { 0u64 })
+                let c_lens = Vec.with_capacity<u64>(if write_text { cnt } else { 0u64 })
+                let c_blob = std.bytes.Bytes.with_capacity(if write_text { cnt * 1024u64 } else { 0u64 })
+                let c_tot: u64 = 0u64
+                for pos in sp.start..sp.end {
+                    let id = order_view[pos].to_u64()
+                    lbuf.clear()
+                    let sum = decompile_func_raw(maps, data, prog, names, abi_id, id, sview, opts, mut lbuf, mut lw)
+                    c_ids.push(id)
+                    c_sums.push(sum)
+                    let flen = lbuf.len()
+                    c_tot = c_tot + flen
+                    if write_text {
+                        c_offs.push(c_blob.len())
+                        c_lens.push(flen)
+                        c_blob.push_bytes(lbuf.view_of())
+                    }
+                }
+                let bv = if write_text { std.bytes.Bytes.into_vec(move c_blob) } else { Vec.new<u8>() }
+                ChunkResult {
+                    ids: move c_ids,
+                    summaries: move c_sums,
+                    offsets: move c_offs,
+                    lens: move c_lens,
+                    blob: move bv,
+                    total_len: c_tot,
+                }
+            }
+            for r in move results {
+                total_bytes = total_bytes + r.total_len
+                let bidx = blobs.len().to_u32()
+                for k in 0u64..r.ids.len() {
+                    let id = r.ids[k]
+                    if seeded[id] == 0u8 { summaries[id] = r.summaries[k] }
+                    if write_text {
+                        locs[id] = TextLoc { chunk_idx: bidx, off: r.offsets[k].to_u32(), len: r.lens[k].to_u32() }
+                    }
+                }
+                if write_text {
+                    blobs.push(move r.blob)
+                }
+            }
+        } else {
+            // Defer summary writes until the wave ends so 1T and 10T see identical wave snapshots
+            // (fixes #57 determinism diff on mutually recursive SCCs within a wave).
+            let bidx = blobs.len().to_u32()
+            seq_blob.clear()
+            let wave_ids = Vec.with_capacity<u64>(wl)
+            let wave_sums = Vec.with_capacity<ir.Summary>(wl)
+            for pos in ws..we {
+                let id = sched.order[pos].to_u64()
+                tmp.clear()
+                let sum = decompile_func_raw(maps, data, prog, names, abi_id, id, summaries.view_of(), opts, mut tmp, mut w)
+                wave_ids.push(id)
+                wave_sums.push(sum)
+                let flen = tmp.len()
+                total_bytes = total_bytes + flen
+                if write_text {
+                    locs[id] = TextLoc { chunk_idx: bidx, off: seq_blob.len().to_u32(), len: flen.to_u32() }
+                    seq_blob.push_bytes(tmp.view_of())
+                }
+            }
+            for k in 0u64..wave_ids.len() {
+                let wid = wave_ids[k]
+                if seeded[wid] == 0u8 { summaries[wid] = wave_sums[k] }
+            }
+            if write_text && seq_blob.len() > 0u64 {
+                blobs.push(seq_blob.view_of().to_vec())
+            }
+        }
+    }
+
+    if write_text {
+        // Emit forward declarations for all defined C functions so callers compiled
+        // with clang -std=gnu11 never hit implicit-declaration or type-mismatch errors.
+        out.push_str("/* Forward declarations */\n")
+        for id in 0u64..nf {
+            let loc = locs[id]
+            if loc.len > 0u32 {
+                let bv = blobs[loc.chunk_idx.to_u64()].view_of()
+                let s = loc.off.to_u64()
+                let e = s + loc.len.to_u64()
+                push_c_forward_decl(bv[s..e], mut out)
+            }
+        }
+        out.push_byte(10u8)
+        for id in 0u64..nf {
+            let loc = locs[id]
+            if loc.len > 0u32 {
+                let bv = blobs[loc.chunk_idx.to_u64()].view_of()
+                let s = loc.off.to_u64()
+                let e = s + loc.len.to_u64()
+                out.push_bytes(bv[s..e])
+            }
+        }
+    }
+    total_bytes
+}
+
+// Single-threaded timed variant for `bench` to measure exact per-stage CPU ns/insn.
+pub fn run_all_timed(
+    maps: [FlatMap],
+    data: [u8],
+    prog: discover.Program,
+    names: emit.NameTable,
+    abi_id: u8,
+    sched: Schedule,
+    opts: emit.EmitOptions,
+    mut timers: BenchTimers,
+) -> u64 needs { std.sys.Clock } {
+    let nf = prog.num_functions()
+    let summaries = Vec.with_capacity<ir.Summary>(nf)
+    let unk = ir.Summary.unknown(abi_id)
+    for _i in 0u64..nf { summaries.push(unk) }
+    let w = Worker.new()
+    let tmp = std.bytes.Bytes.with_capacity(4096u64)
+    let total_bytes: u64 = 0u64
+    let nw = sched.wave_start.len()
+    for wi in 0u64..nw {
+        let ws = sched.wave_start[wi].to_u64()
+        let wl = sched.wave_len[wi].to_u64()
+        for pos in ws..(ws + wl) {
+            let id = sched.order[pos].to_u64()
+            tmp.clear()
+            let sum = decompile_func_timed(maps, data, prog, names, abi_id, id, summaries.view_of(), opts, mut tmp, mut w, mut timers)
+            summaries[id] = sum
+            total_bytes = total_bytes + tmp.len()
+        }
+    }
+    total_bytes
+}
+
+// Writes `info` summary into `out`.
+pub fn emit_info(img: image.Image, prog: discover.Program, mut out: std.bytes.Bytes) {
+    out.push_str("format       ")
+    out.push_str(format_name(img))
+    out.push_str(", ")
+    out.push_str(arch_name(img))
+    out.push_str(", ABI ")
+    out.push_str(abi_name(img))
+    out.push_str("\nimage base   ")
+    core.push_hex_0x(mut out, img.image_base())
+    out.push_str("\nfile size    ")
+    out.push_u64(img.data().len())
+    out.push_str(" bytes\nsections     ")
+    out.push_u64(img.section_count())
+    out.push_str("\nimports      ")
+    out.push_u64(img.import_count())
+    out.push_str("\nexports      ")
+    out.push_u64(img.export_count())
+    out.push_str("\nsymbols      ")
+    out.push_u64(img.symbol_count())
+    out.push_str("\nfunctions    ")
+    out.push_u64(prog.num_functions())
+    out.push_str(", ")
+    out.push_u64(prog.blocks.len())
+    out.push_str(" blocks, ")
+    out.push_u64(prog.stats.instructions)
+    out.push_str(" instructions\njump tables  ")
+    out.push_u64(prog.tables.len())
+    out.push_str("\n")
+}
+
+// Builds a Fear Mode emit.NameTable where every discovered function entry (`ADDR_CODE`)
+// holds its collision-free `f_*` identifier from `bnames`. Un-discovered import stubs are
+// intentionally omitted so emitted calls never reference undefined symbols (they lower to
+// `fear_indirect_call` instead).
+pub fn build_fear_name_table(img: image.Image, prog: discover.Program, bnames: BloodNameMap) -> emit.NameTable {
+    let keep_all = SlicePlan.keep_all(prog.num_functions())
+    build_fear_name_table_sliced(img, prog, bnames, keep_all)
+}
+
+pub fn build_fear_name_table_sliced(img: image.Image, prog: discover.Program, bnames: BloodNameMap, slice: SlicePlan) -> emit.NameTable {
+    let nt = emit.NameTable.new()
+    let base = prog.image_base
+    let nf = prog.num_functions()
+    let seen = core.U64Map.with_capacity(nf * 2u64 + 256u64)
+
+    for id in 0u64..nf {
+        if !slice.is_kept(id) { continue }
+        let va = base + prog.funcs[id].entry.to_u64()
+        let _ = seen.insert(va, 1u32)
+        nt.add_bytes(va, emit.ADDR_CODE, bnames.name_bytes(id))
+    }
+
+    // Record raw dynamic import names under ADDR_IMPORT (without clobbering ADDR_CODE `f_*` names)
+    // so `emit_fear_import_stub` can wire standard C/C++ libc shims even when stripped.
+    let stubs = img.import_stubs_raw()
+    let nimp = img.import_count()
+    for st in stubs {
+        if st.import_idx.to_u64() < nimp {
+            match img.import_by_index(st.import_idx) {
+                .Some(imp) => {
+                    let nb: [u8] = imp.name
+                    if nb.len() > 0u64 {
+                        nt.add_bytes(st.stub, emit.ADDR_IMPORT, nb)
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+
+    let syms = img.symbol_rows()
+    for row in syms {
+        let nb = img.symbol_name_bytes(row)
+        if nb.len() > 0u64 && !seen.contains(row.va) {
+            let _ = seen.insert(row.va, 3u32)
+            nt.add_bytes(row.va, emit.ADDR_DATA, nb)
+        }
+    }
+
+    let secs = img.sections()
+    for sec in secs {
+        if sec.kind is .ReadOnlyData && sec.file_size > 2u64 {
+            match img.bytes_at(sec.va, sec.file_size) {
+                .Mapped(bytes) => {
+                    let n = bytes.len()
+                    let i: u64 = 0u64
+                    while i < n {
+                        let b = bytes[i]
+                        if b >= 32u8 && b < 127u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                            let start = i
+                            let ok = true
+                            while i < n && bytes[i] != 0u8 {
+                                let c = bytes[i]
+                                if !((c >= 32u8 && c < 127u8) || c == 9u8 || c == 10u8 || c == 13u8) {
+                                    ok = false
+                                    break
+                                }
+                                if i - start > 4096u64 {
+                                    ok = false
+                                    break
+                                }
+                                i = i + 1u64
+                            }
+                            let slen = i - start
+                            if ok && i < n && bytes[i] == 0u8 && slen >= 2u64 {
+                                let sva = sec.va + start
+                                if seen.insert(sva, 4u32) {
+                                    nt.add_bytes(sva, emit.ADDR_STRING, bytes[start..i])
+                                }
+                            }
+                            while i < n && bytes[i] != 0u8 { i = i + 1u64 }
+                        }
+                        i = i + 1u64
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    nt.finalize()
+    nt
+}
+
+pub struct FearFuncResult {
+    pub summary: ir.Summary,
+    pub meta: FearFuncMeta,
+}
+
+// Decompiles one function into Blood (Fear Mode) in `out`, appending referenced string VAs to `str_refs_out`.
+pub fn decompile_func_fear_raw(
+    maps: [FlatMap],
+    data: [u8],
+    prog: discover.Program,
+    names: emit.NameTable,
+    bnames: BloodNameMap,
+    abi_id: u8,
+    id: u64,
+    summaries: [ir.Summary],
+    opts: emit.FearOptions,
+    mut out: std.bytes.Bytes,
+    mut w: Worker,
+    mut str_refs_out: Vec<u64>,
+) -> FearFuncResult {
+    let f = prog.funcs[id]
+    let va = prog.image_base + f.entry.to_u64()
+    let sz = prog.func_code_size(id)
+    w.name_buf.clear()
+    push_func_name(prog, id, mut w.name_buf)
+    let raw_nv = w.name_buf.view_of()
+    let blood_nv = bnames.name_bytes(id)
+
+    let is_thunk = (f.thunk != core.NONE && f.source == discover.SRC_IMPORT_STUB)
+        || (f.thunk != core.NONE && f.insns == 1u32 && (f.flags & discover.FFLAG_NORETURN) == 0u16)
+    if is_thunk {
+        let imp_nv = match names.lookup_kind(va, emit.ADDR_IMPORT) {
+            .Some(e) => names.bytes_of(e),
+            .None => raw_nv,
+        }
+        if opts.native_x64 {
+            // In `--native-x64`, jump natively into the unpatched 6-byte PE import thunk
+            // (`jmp qword ptr [__imp_*]`) via `Hal.native_call_x64` so real winload-resolved
+            // DLL/driver imports (BOOTVID, PSHED, KDCOM, CI, HAL, ...) execute natively!
+            out.push_str("// ")
+            out.push_bytes(imp_nv)
+            out.push_str(" @ ")
+            core.push_hex_0x(mut out, va)
+            out.push_str(" (native-x64 import thunk -> live IAT)\npub fn ")
+            out.push_bytes(blood_nv)
+            out.push_str("(mut mem: Mem, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { Hal } {\n    fear_indirect_call(mut mem, ")
+            if va >= opts.image_base && va < opts.image_end {
+                out.push_str("fear_img_va(")
+                core.push_hex_0x(mut out, va - opts.image_base)
+                out.push_str("u64)")
+            } else {
+                core.push_hex_0x(mut out, va)
+                out.push_str("u64")
+            }
+            out.push_str(", a0, a1, a2, a3, a4, a5)\n}\n\n")
+            let meta = FearFuncMeta {
+                unknowns: 0u32,
+                indirects: 1u32,
+                string_refs: 0u32,
+                traps: 0u32,
+                calls: 1u32,
+                lines: 4u32,
+                native_flags: NF_IS_THUNK,
+                stack_bytes: 0u32,
+            }
+            return FearFuncResult { summary: ir.Summary.unknown(abi_id), meta }
+        }
+        let before_stub = out.len()
+        let st = emit.emit_fear_import_stub(blood_nv, imp_nv, va, sz, f.insns, mut out)
+        if opts.kernel_mode {
+            // Ensure freestanding import stubs carry `needs { Hal }` for Hal-backed shims.
+            let stub_bytes = out.view_of()[before_stub..out.len()].to_vec()
+            let needle: [u8] = b") -> u64 {\n"
+            let patched = std.bytes.Bytes.with_capacity(stub_bytes.len() + 16u64)
+            let sv = stub_bytes.view_of()
+            let did = false
+            let i: u64 = 0u64
+            while i < sv.len() {
+                if !did && i + needle.len() <= sv.len() && starts_with_at(sv, i, needle) {
+                    patched.push_str(") -> u64 needs { Hal } {\n")
+                    i = i + needle.len()
+                    did = true
+                } else {
+                    patched.push_byte(sv[i])
+                    i = i + 1u64
+                }
+            }
+            if did {
+                out.truncate(before_stub)
+                out.push_bytes(patched.view_of())
+            }
+        }
+        out.push_byte(10u8)
+        let meta = FearFuncMeta {
+            unknowns: st.unknowns,
+            indirects: st.indirects,
+            string_refs: st.string_refs,
+            traps: st.traps,
+            calls: st.calls,
+            lines: st.lines,
+            native_flags: NF_IS_THUNK,
+            stack_bytes: 0u32,
+        }
+        return FearFuncResult { summary: ir.Summary.unknown(abi_id), meta }
+    }
+
+    prog.build_func_graph(id, mut w.graph)
+    fill_graph_insns_raw(maps, data, mut w.graph)
+    // Collect direct RIP-relative string xrefs from ALL decoded instructions (even if folded/dead/unlifted)
+    // so fear_strings.tsv never misses zero-ref source strings.
+    for ins in w.graph.insns {
+        if (ins.flags & core.IF_RIP_REL) != 0u16 && ins.target != 0u64 {
+            if names.lookup(ins.target) is .Some(e) {
+                if e.kind == emit.ADDR_STRING || e.kind == emit.ADDR_WIDE_STRING {
+                    str_refs_out.push(ins.target)
+                }
+            }
+        }
+    }
+    w.callees.clear()
+    let has_unknown_callee = false
+    let cs = prog.callee_start[id].to_u64()
+    let ce = prog.callee_start[id + 1u64].to_u64()
+    for k in cs..ce {
+        let cid = prog.callees[k].function_id().to_u64()
+        if cid < summaries.len() && summaries[cid].known {
+            let cva = prog.image_base + prog.funcs[cid].entry.to_u64()
+            w.callees.insert(cva, summaries[cid])
+        } else if cid < prog.num_functions() && cid != id {
+            has_unknown_callee = true
+        }
+    }
+
+    let _ls = lift.lift_graph(w.graph, abi_id, w.callees, mut w.func, mut w.lift_s)
+    let summary = opt.optimize(mut w.func, mut w.opt_s)
+    let nflags0: u32 = if opts.native_x64 {
+        let nf0 = classify_native_ir_flags(w.graph, w.func, abi_id, sz)
+        let nf1 = if abi_id == ir.ABI_WIN64 && is_win64_chkstk(maps, data, va) { nf0 | NF_IS_CHKSTK | NF_CUSTOM_ABI } else { nf0 }
+        if abi_id == ir.ABI_WIN64 && is_msvc_security_check_cookie(maps, data, va) { nf1 | NF_IS_SEC_COOKIE | NF_CUSTOM_ABI } else { nf1 }
+    } else {
+        0u32
+    }
+    let stack_b: u32 = 0u32
+    let nflags: u32 = nflags0
+    if opts.native_x64 {
+        let (sb, dsp) = classify_native_stack_bytes(w.graph)
+        stack_b = sb
+        if dsp { nflags = nflags | NF_DYN_SP }
+    }
+    let st = emit.structure_and_emit_fear(w.func, sz, names, blood_nv, raw_nv, f.insns, opts, mut out, mut w.emit_s, mut str_refs_out)
+    if opts.native_x64 && st.chunked_bank_len > 128u32 {
+        nflags = nflags | NF_LARGE_VAR_BANK
+    }
+    out.push_byte(10u8)
+    let meta = FearFuncMeta {
+        unknowns: st.unknowns,
+        indirects: st.indirects,
+        string_refs: st.string_refs,
+        traps: st.traps,
+        calls: st.calls,
+        lines: st.lines,
+        native_flags: nflags,
+        stack_bytes: stack_b,
+    }
+    // In `--native-x64`, never propagate a pruned IPA `reads` summary out of a non-standard-ABI,
+    // privileged, opaque, bridged, or unknown-callee function (fixes `KiSwapContext` `0x6b6460`
+    // dropping `a0`/`rcx` `OldThread` when calling `SwapContext` `0x6b6540` — `#142`).
+    // Keep CFG/retpoline/cookie helpers so callers still preserve `rax` (`_guard_dispatch_icall`).
+    let keep_summary = (nflags & (NF_IS_CFG_DISPATCH | NF_IS_RETPOLINE_RAX | NF_IS_CFG_HELPER | NF_IS_SEC_COOKIE)) != 0u32
+        || is_crt_or_cfg_name(raw_nv)
+    let force_unknown = (nflags & (NF_PRIV_CTX_ASM | NF_CUSTOM_ABI | NF_XMM_ABI | NF_IS_THUNK | NF_STACK_ARGS_GT8 | NF_READS_RETADDR | NF_LARGE_VAR_BANK | NF_IS_CHKSTK)) != 0u32
+        || st.unknowns > 0u32
+        || stack_b > 3936u32
+        || is_special_abi_name(raw_nv)
+        || has_unknown_callee
+    let eff_summary = if opts.native_x64 && force_unknown && !keep_summary {
+        ir.Summary.unknown(abi_id)
+    } else {
+        summary
+    }
+    FearFuncResult { summary: eff_summary, meta }
+}
+
+pub struct FearChunkResult {
+    pub ids: Vec<u64>,
+    pub summaries: Vec<ir.Summary>,
+    pub metas: Vec<FearFuncMeta>,
+    pub offsets: Vec<u64>,
+    pub lens: Vec<u64>,
+    pub blob: Vec<u8>,
+    pub str_refs: Vec<FearStringRef>,
+    pub total_len: u64,
+}
+
+pub struct FearExportData {
+    pub blobs: Vec<Vec<u8>>,
+    pub locs: Vec<TextLoc>,
+    pub metas: Vec<FearFuncMeta>,
+    pub str_refs: Vec<FearStringRef>,
+    pub total_bytes: u64,
+}
+
+// Parallel wave-scheduled Fear Mode emission producing deterministic per-function text,
+// index metadata, and string cross-references (identical between --jobs 1 and --jobs N).
+pub fn run_all_fear_functions(
+    maps: [FlatMap],
+    data: [u8],
+    prog: discover.Program,
+    names: emit.NameTable,
+    bnames: BloodNameMap,
+    abi_id: u8,
+    sched: Schedule,
+    opts: emit.FearOptions,
+    jobs: u64,
+) -> FearExportData needs { std.tasks.Tasks } {
+    let keep_all = SlicePlan.keep_all(prog.num_functions())
+    run_all_fear_functions_sliced(maps, data, prog, names, bnames, abi_id, sched, opts, jobs, keep_all)
+}
+
+pub fn run_all_fear_functions_sliced(
+    maps: [FlatMap],
+    data: [u8],
+    prog: discover.Program,
+    names: emit.NameTable,
+    bnames: BloodNameMap,
+    abi_id: u8,
+    sched: Schedule,
+    opts: emit.FearOptions,
+    jobs: u64,
+    slice: SlicePlan,
+) -> FearExportData needs { std.tasks.Tasks } {
+    let nf = prog.num_functions()
+    let summaries = Vec.with_capacity<ir.Summary>(nf)
+    let unk = ir.Summary.unknown(abi_id)
+    let metas = Vec.with_capacity<FearFuncMeta>(nf)
+    let zmeta = FearFuncMeta.zero()
+    let locs = Vec.with_capacity<TextLoc>(nf)
+    let zloc = TextLoc { chunk_idx: 0u32, off: 0u32, len: 0u32 }
+    let wave_of = Vec.with_capacity<u32>(nf)
+    for _i in 0u64..nf {
+        summaries.push(unk)
+        metas.push(zmeta)
+        locs.push(zloc)
+        wave_of.push(0xffffffffu32)
+    }
+    let seeded = seed_security_cookie_summaries(maps, data, prog, abi_id, mut summaries)
+
+    let blobs = Vec.new<Vec<u8>>()
+    let raw_str_refs = Vec.new<FearStringRef>()
+    let use_par = jobs != 1u64
+    let total_bytes: u64 = 0u64
+    let w = Worker.new()
+    let tmp = std.bytes.Bytes.with_capacity(8192u64)
+    let tmp_srefs = Vec.new<u64>()
+    let seq_blob = std.bytes.Bytes.with_capacity(65536u64)
+    let nthreads: u64 = if jobs > 0u64 { jobs } else { std.tasks.Tasks.width() }
+    let n_buckets: u64 = if nthreads > 0u64 { nthreads } else { 1u64 }
+    let bucket_ids = Vec.with_capacity<u32>(nf)
+    let bucket_start = Vec.with_capacity<u64>(n_buckets)
+    let bucket_end = Vec.with_capacity<u64>(n_buckets)
+    let spans = Vec.with_capacity<ChunkSpan>(n_buckets)
+    let big_ids = Vec.new<u32>()
+    let small_ids = Vec.new<u32>()
+    let nw = sched.wave_start.len()
+
+    let kept_wave_ids = Vec.new<u32>()
+    for wi in 0u64..nw {
+        let ws = sched.wave_start[wi].to_u64()
+        let wl = sched.wave_len[wi].to_u64()
+        let we = ws + wl
+        kept_wave_ids.clear()
+        for pos in ws..we {
+            let fid = sched.order[pos]
+            let fu = fid.to_u64()
+            wave_of[fu] = wi.to_u32()
+            if slice.is_kept(fu) {
+                kept_wave_ids.push(fid)
+            }
+        }
+        let kwl = kept_wave_ids.len()
+        if kwl == 0u64 { continue }
+        if use_par && kwl >= n_buckets * 4u64 && n_buckets > 1u64 {
+            big_ids.clear()
+            small_ids.clear()
+            let kw_v = kept_wave_ids.view_of()
+            for pos in 0u64..kwl {
+                let fid = kw_v[pos]
+                if prog.funcs[fid.to_u64()].insns >= 256u32 {
+                    big_ids.push(fid)
+                } else {
+                    small_ids.push(fid)
+                }
+            }
+            let nb = big_ids.len()
+            let ns = small_ids.len()
+            bucket_start.clear()
+            bucket_end.clear()
+            let cur: u64 = 0u64
+            for bi in 0u64..n_buckets {
+                let b_big = if nb > bi { (nb - 1u64 - bi) / n_buckets + 1u64 } else { 0u64 }
+                let b_sml = if ns > bi { (ns - 1u64 - bi) / n_buckets + 1u64 } else { 0u64 }
+                bucket_start.push(cur)
+                bucket_end.push(cur)
+                cur = cur + b_big + b_sml
+            }
+            bucket_ids.clear()
+            for _z in 0u64..kwl { bucket_ids.push(0u32) }
+            let bids = bucket_ids.slice_mut(0u64, kwl)
+            for i in 0u64..nb {
+                let bi = i % n_buckets
+                let p = bucket_end[bi]
+                bids[p] = big_ids[i]
+                bucket_end[bi] = p + 1u64
+            }
+            for i in 0u64..ns {
+                let bi = i % n_buckets
+                let p = bucket_end[bi]
+                bids[p] = small_ids[i]
+                bucket_end[bi] = p + 1u64
+            }
+            spans.clear()
+            for bi in 0u64..n_buckets {
+                if bucket_end[bi] > bucket_start[bi] {
+                    spans.push(ChunkSpan { start: bucket_start[bi], end: bucket_end[bi] })
+                }
+            }
+            let order_view = bucket_ids.view_of()
+            let sview = summaries.view_of()
+            let results = std.tasks.par_map_dynamic(spans.view_of(), 1u64) { sp =>
+                let lw = Worker.new()
+                let lbuf = std.bytes.Bytes.with_capacity(8192u64)
+                let lsrefs = Vec.new<u64>()
+                let cnt = sp.end - sp.start
+                let c_ids = Vec.with_capacity<u64>(cnt)
+                let c_sums = Vec.with_capacity<ir.Summary>(cnt)
+                let c_metas = Vec.with_capacity<FearFuncMeta>(cnt)
+                let c_offs = Vec.with_capacity<u64>(cnt)
+                let c_lens = Vec.with_capacity<u64>(cnt)
+                let c_blob = std.bytes.Bytes.with_capacity(cnt * 1024u64)
+                let c_srefs = Vec.new<FearStringRef>()
+                let c_tot: u64 = 0u64
+                for pos in sp.start..sp.end {
+                    let id = order_view[pos].to_u64()
+                    lbuf.clear()
+                    lsrefs.clear()
+                    let res = decompile_func_fear_raw(maps, data, prog, names, bnames, abi_id, id, sview, opts, mut lbuf, mut lw, mut lsrefs)
+                    c_ids.push(id)
+                    c_sums.push(res.summary)
+                    c_metas.push(res.meta)
+                    for sva in lsrefs {
+                        c_srefs.push(FearStringRef { str_va: sva, func_id: id.to_u32() })
+                    }
+                    let flen = lbuf.len()
+                    c_tot = c_tot + flen
+                    c_offs.push(c_blob.len())
+                    c_lens.push(flen)
+                    c_blob.push_bytes(lbuf.view_of())
+                }
+                let bv = std.bytes.Bytes.into_vec(move c_blob)
+                FearChunkResult {
+                    ids: move c_ids,
+                    summaries: move c_sums,
+                    metas: move c_metas,
+                    offsets: move c_offs,
+                    lens: move c_lens,
+                    blob: move bv,
+                    str_refs: move c_srefs,
+                    total_len: c_tot,
+                }
+            }
+            for r in move results {
+                total_bytes = total_bytes + r.total_len
+                let bidx = blobs.len().to_u32()
+                for k in 0u64..r.ids.len() {
+                    let id = r.ids[k]
+                    if seeded[id] == 0u8 { summaries[id] = r.summaries[k] }
+                    metas[id] = r.metas[k]
+                    locs[id] = TextLoc { chunk_idx: bidx, off: r.offsets[k].to_u32(), len: r.lens[k].to_u32() }
+                }
+                for sr in r.str_refs {
+                    raw_str_refs.push(sr)
+                }
+                blobs.push(move r.blob)
+            }
+        } else {
+            let bidx = blobs.len().to_u32()
+            seq_blob.clear()
+            let wave_ids = Vec.with_capacity<u64>(kwl)
+            let wave_sums = Vec.with_capacity<ir.Summary>(kwl)
+            let kw_v = kept_wave_ids.view_of()
+            for pos in 0u64..kwl {
+                let id = kw_v[pos].to_u64()
+                tmp.clear()
+                tmp_srefs.clear()
+                let res = decompile_func_fear_raw(maps, data, prog, names, bnames, abi_id, id, summaries.view_of(), opts, mut tmp, mut w, mut tmp_srefs)
+                wave_ids.push(id)
+                wave_sums.push(res.summary)
+                metas[id] = res.meta
+                for sva in tmp_srefs {
+                    raw_str_refs.push(FearStringRef { str_va: sva, func_id: id.to_u32() })
+                }
+                let flen = tmp.len()
+                total_bytes = total_bytes + flen
+                locs[id] = TextLoc { chunk_idx: bidx, off: seq_blob.len().to_u32(), len: flen.to_u32() }
+                seq_blob.push_bytes(tmp.view_of())
+            }
+            for k in 0u64..wave_ids.len() {
+                let wid = wave_ids[k]
+                if seeded[wid] == 0u8 { summaries[wid] = wave_sums[k] }
+            }
+            if seq_blob.len() > 0u64 {
+                blobs.push(seq_blob.view_of().to_vec())
+            }
+        }
+    }
+
+    // Second-pass re-emit for kept callers in SCC cycles or earlier waves whose callees
+    // finalized known summaries (either revealing non-ABI volatile GPR reads `rax`/`r10`/`r11`
+    // such as MSVC `/guard:cf` `_guard_dispatch_icall`, or tightening XMM/r8/r9 liveness across
+    // cyclic SCC edges that were still unknown during pass 1).
+    let reemit_ids = Vec.new<u32>()
+    for id in 0u64..nf {
+        if !slice.is_kept(id) { continue }
+        let my_wave = wave_of[id]
+        let cs = prog.callee_start[id].to_u64()
+        let ce = prog.callee_start[id + 1u64].to_u64()
+        let needs_reemit = false
+        for k in cs..ce {
+            let cid = prog.callees[k].function_id().to_u64()
+            if cid < nf && slice.is_kept(cid) && wave_of[cid] >= my_wave && summaries[cid].known {
+                needs_reemit = true
+                break
+            }
+        }
+        if needs_reemit {
+            reemit_ids.push(id.to_u32())
+        }
+    }
+    let nr = reemit_ids.len()
+    if nr > 0u64 {
+        let sview = summaries.view_of()
+        if use_par && nr >= n_buckets * 4u64 && n_buckets > 1u64 {
+            let r_order = reemit_ids.view_of()
+            spans.clear()
+            let base_sz = nr / n_buckets
+            let rem = nr % n_buckets
+            let pos: u64 = 0u64
+            for bi in 0u64..n_buckets {
+                let cnt = base_sz + (if bi < rem { 1u64 } else { 0u64 })
+                if cnt > 0u64 {
+                    spans.push(ChunkSpan { start: pos, end: pos + cnt })
+                    pos = pos + cnt
+                }
+            }
+            let rres = std.tasks.par_map_dynamic(spans.view_of(), 1u64) { sp =>
+                let lw = Worker.new()
+                let lbuf = std.bytes.Bytes.with_capacity(8192u64)
+                let lsrefs = Vec.new<u64>()
+                let cnt = sp.end - sp.start
+                let c_ids = Vec.with_capacity<u64>(cnt)
+                let c_sums = Vec.with_capacity<ir.Summary>(0u64)
+                let c_metas = Vec.with_capacity<FearFuncMeta>(cnt)
+                let c_offs = Vec.with_capacity<u64>(cnt)
+                let c_lens = Vec.with_capacity<u64>(cnt)
+                let c_blob = std.bytes.Bytes.with_capacity(cnt * 1024u64)
+                let c_srefs = Vec.new<FearStringRef>()
+                let c_tot: u64 = 0u64
+                for p in sp.start..sp.end {
+                    let id = r_order[p].to_u64()
+                    lbuf.clear()
+                    lsrefs.clear()
+                    let res = decompile_func_fear_raw(maps, data, prog, names, bnames, abi_id, id, sview, opts, mut lbuf, mut lw, mut lsrefs)
+                    c_ids.push(id)
+                    c_metas.push(res.meta)
+                    let flen = lbuf.len()
+                    c_tot = c_tot + flen
+                    c_offs.push(c_blob.len())
+                    c_lens.push(flen)
+                    c_blob.push_bytes(lbuf.view_of())
+                }
+                let bv = std.bytes.Bytes.into_vec(move c_blob)
+                FearChunkResult {
+                    ids: move c_ids,
+                    summaries: move c_sums,
+                    metas: move c_metas,
+                    offsets: move c_offs,
+                    lens: move c_lens,
+                    blob: move bv,
+                    str_refs: move c_srefs,
+                    total_len: c_tot,
+                }
+            }
+            for r in move rres {
+                let bidx = blobs.len().to_u32()
+                for k in 0u64..r.ids.len() {
+                    let id = r.ids[k]
+                    total_bytes = total_bytes - locs[id].len.to_u64() + r.lens[k]
+                    metas[id] = r.metas[k]
+                    locs[id] = TextLoc { chunk_idx: bidx, off: r.offsets[k].to_u32(), len: r.lens[k].to_u32() }
+                }
+                blobs.push(move r.blob)
+            }
+        } else {
+            let bidx = blobs.len().to_u32()
+            seq_blob.clear()
+            for ri in reemit_ids {
+                let id = ri.to_u64()
+                tmp.clear()
+                tmp_srefs.clear()
+                let res = decompile_func_fear_raw(maps, data, prog, names, bnames, abi_id, id, sview, opts, mut tmp, mut w, mut tmp_srefs)
+                metas[id] = res.meta
+                let flen = tmp.len()
+                total_bytes = total_bytes - locs[id].len.to_u64() + flen
+                locs[id] = TextLoc { chunk_idx: bidx, off: seq_blob.len().to_u32(), len: flen.to_u32() }
+                seq_blob.push_bytes(tmp.view_of())
+            }
+            if seq_blob.len() > 0u64 {
+                blobs.push(seq_blob.view_of().to_vec())
+            }
+        }
+    }
+
+    FearExportData { blobs, locs, metas, str_refs: raw_str_refs, total_bytes }
+}
+
+// Appends one function's emitted text from `FearExportData` into `out`.
+pub fn push_fear_func_text(exp: FearExportData, id: u64, mut out: std.bytes.Bytes) {
+    let loc = exp.locs[id]
+    if loc.len > 0u32 {
+        let bv = exp.blobs[loc.chunk_idx.to_u64()].view_of()
+        let s = loc.off.to_u64()
+        let e = s + loc.len.to_u64()
+        out.push_bytes(bv[s..e])
+    }
+}
+
+fn starts_with_at(hay: [u8], pos: u64, needle: [u8]) -> bool {
+    if pos + needle.len() > hay.len() { return false }
+    for i in 0u64..needle.len() {
+        if hay[pos + i] != needle[i] { return false }
+    }
+    true
+}
+
+fn write_fear_rodata_sharded(
+    ro: [u8],
+    out_path: view str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let marker: [u8] = b"\nfn fear_init_c"
+    let starts = Vec.new<u64>()
+    let i: u64 = 0u64
+    let lim = if ro.len() > marker.len() { ro.len() - marker.len() + 1u64 } else { 0u64 }
+    while i < lim {
+        if ro[i] == 10u8 && starts_with_at(ro, i, marker) {
+            starts.push(i + 1u64)
+            i = i + marker.len()
+        } else {
+            i = i + 1u64
+        }
+    }
+    let n_chunks = starts.len()
+    if n_chunks <= 64u64 {
+        std.sys.Fs.write(join_path(out_path, "fear_rodata.blood"), ro.to_vec())?
+        return ()
+    }
+    let group_sz: u64 = 64u64
+    let n_groups = (n_chunks + group_sz - 1u64) / group_sz
+    let gbuf = std.bytes.Bytes.with_capacity(262144u64)
+    for g in 0u64..n_groups {
+        let s_idx = g * group_sz
+        let e_idx = if s_idx + group_sz < n_chunks { s_idx + group_sz } else { n_chunks }
+        let b_start = starts[s_idx]
+        let b_end = if e_idx < n_chunks { starts[e_idx] } else { ro.len() }
+        gbuf.clear()
+        gbuf.push_str("namespace ")
+        gbuf.push_str(FEAR_PKG_NAME)
+        gbuf.push_str("\n\npub fn fear_init_g")
+        gbuf.push_u64(g)
+        gbuf.push_str("(mut mem: Mem) {\n")
+        for ci in s_idx..e_idx {
+            gbuf.push_str("    fear_init_c")
+            gbuf.push_u64(ci)
+            gbuf.push_str("(mut mem)\n")
+        }
+        gbuf.push_str("}\n\n")
+        gbuf.push_bytes(ro[b_start..b_end])
+        let fname = "fear_rodata_g${g}.blood"
+        std.sys.Fs.write(join_path(out_path, fname), gbuf.view_of().to_vec())?
+    }
+    // Emit lean root `fear_rodata.blood` calling `fear_init_g0..g{n_groups-1}`.
+    let hdr_end = starts[0]
+    let mbuf = std.bytes.Bytes.with_capacity(4096u64)
+    let first_call_mark: [u8] = b"    fear_init_c0("
+    let q: u64 = 0u64
+    let body_pos: u64 = hdr_end
+    while q + first_call_mark.len() <= hdr_end {
+        if starts_with_at(ro, q, first_call_mark) {
+            body_pos = q
+            break
+        }
+        q = q + 1u64
+    }
+    mbuf.push_bytes(ro[0u64..body_pos])
+    for g in 0u64..n_groups {
+        mbuf.push_str("    fear_init_g")
+        mbuf.push_u64(g)
+        mbuf.push_str("(mut mem)\n")
+    }
+    mbuf.push_str("}\n")
+    std.sys.Fs.write(join_path(out_path, "fear_rodata.blood"), mbuf.view_of().to_vec())?
+}
+
+fn write_fear_native_wrappers_sharded(
+    nw: [u8],
+    out_path: view str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let gmark: [u8] = b"// --- NATIVE_WRAPPER_GROUP_"
+    let rmark: [u8] = b"// --- NATIVE_WRAPPER_ROOT\n"
+    let starts = Vec.new<u64>()
+    let root_pos: u64 = nw.len()
+    let i: u64 = 0u64
+    while i < nw.len() {
+        if nw[i] == 47u8 && i + gmark.len() <= nw.len() && starts_with_at(nw, i, gmark) {
+            starts.push(i)
+            i = i + gmark.len()
+        } else if nw[i] == 47u8 && i + rmark.len() <= nw.len() && starts_with_at(nw, i, rmark) {
+            root_pos = i
+            break
+        } else {
+            i = i + 1u64
+        }
+    }
+    let ng = starts.len()
+    if ng <= 2u64 || root_pos >= nw.len() {
+        std.sys.Fs.write(join_path(out_path, "fear_native_wrappers.blood"), nw.to_vec())?
+        return ()
+    }
+    let gbuf = std.bytes.Bytes.with_capacity(131072u64)
+    for g in 0u64..ng {
+        let b_start = starts[g]
+        let b_end = if g + 1u64 < ng { starts[g + 1u64] } else { root_pos }
+        gbuf.clear()
+        gbuf.push_str("namespace ")
+        gbuf.push_str(FEAR_PKG_NAME)
+        gbuf.push_str("\n\n")
+        gbuf.push_bytes(nw[b_start..b_end])
+        let fname = "fear_native_wrappers_g${g}.blood"
+        std.sys.Fs.write(join_path(out_path, fname), gbuf.view_of().to_vec())?
+    }
+    let rbuf = std.bytes.Bytes.with_capacity(4096u64)
+    rbuf.push_str("namespace ")
+    rbuf.push_str(FEAR_PKG_NAME)
+    rbuf.push_str("\n\n")
+    rbuf.push_bytes(nw[root_pos..nw.len()])
+    std.sys.Fs.write(join_path(out_path, "fear_native_wrappers.blood"), rbuf.view_of().to_vec())?
+}
+
+fn join_path(dir: view str, name: view str) -> str {
+    let db: [u8] = dir
+    if db.len() > 0u64 && db[db.len() - 1u64] == 47u8 {
+        "${dir}${name}"
+    } else {
+        "${dir}/${name}"
+    }
+}
+
+// Writes a complete Fear Mode workspace directory (`package.blood`, `fear_prelude.blood`,
+// `fear_rodata.blood`, `main.blood`, SCC-clustered `mod_NNNN.blood`, `fear_index.tsv`,
+// and `fear_strings.tsv`) or a single self-contained `.blood` file when `single_file` is true.
+pub fn write_fear_export(
+    img: image.Image,
+    prog: discover.Program,
+    names: emit.NameTable,
+    bnames: BloodNameMap,
+    plan: ClusterPlan,
+    exp: FearExportData,
+    out_path: view str,
+    single_file: bool,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let keep_all = SlicePlan.keep_all(prog.num_functions())
+    write_fear_export_ex(img, prog, names, bnames, plan, exp, out_path, single_file, keep_all, false, false, "flex_nt_")?
+}
+
+pub fn write_fear_export_ex(
+    img: image.Image,
+    prog: discover.Program,
+    names: emit.NameTable,
+    bnames: BloodNameMap,
+    plan: ClusterPlan,
+    exp: FearExportData,
+    out_path: view str,
+    single_file: bool,
+    slice: SlicePlan,
+    freestanding: bool,
+    exports_table: bool,
+    export_prefix: view str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_fear_export_full(img, prog, names, bnames, plan, exp, out_path, single_file, slice, freestanding, false, exports_table, export_prefix)?
+}
+
+pub fn write_fear_export_full(
+    img: image.Image,
+    prog: discover.Program,
+    names: emit.NameTable,
+    bnames: BloodNameMap,
+    plan: ClusterPlan,
+    exp: FearExportData,
+    out_path: view str,
+    single_file: bool,
+    slice: SlicePlan,
+    freestanding: bool,
+    native_x64: bool,
+    exports_table: bool,
+    export_prefix: view str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if single_file {
+        let out = std.bytes.Bytes.with_capacity(exp.total_bytes + 32768u64)
+        if native_x64 {
+            emit.write_fear_prelude_native(mut out)
+        } else if freestanding {
+            emit.write_fear_prelude_kernel(mut out)
+        } else {
+            emit.write_fear_prelude(mut out)
+        }
+        out.push_str("\n// flex Fear Mode single-file output: ")
+        out.push_u64(slice.kept_funcs)
+        out.push_str(" functions of a ")
+        out.push_str(format_name(img))
+        out.push_str(" X86_64 image\n\n")
+        let nf = prog.num_functions()
+        for id in 0u64..nf {
+            if !slice.is_kept(id) { continue }
+            push_fear_func_text(exp, id, mut out)
+        }
+        if freestanding || native_x64 {
+            out.push_str("pub fn fear_kernel_ping() -> u64 { 0x464c4558u64 }\n")
+        }
+        out.push_str("pub fn main() {}\n")
+        std.sys.Fs.write(out_path.to_owned(), std.bytes.Bytes.into_vec(move out))?
+        return ()
+    }
+
+    std.sys.Fs.make_dir_all(out_path.to_owned())?
+
+    let buf = std.bytes.Bytes.with_capacity(32768u64)
+
+    // package.blood
+    buf.clear()
+    if native_x64 {
+        emit_fear_package_manifest_native(FEAR_PKG_NAME, export_prefix, mut buf)
+    } else if freestanding {
+        emit_fear_package_manifest_kernel(FEAR_PKG_NAME, export_prefix, mut buf)
+    } else {
+        emit_fear_package_manifest_ex(FEAR_PKG_NAME, exports_table, export_prefix, mut buf)
+    }
+    std.sys.Fs.write(join_path(out_path, "package.blood"), buf.view_of().to_vec())?
+
+    // fear_prelude.blood
+    buf.clear()
+    if native_x64 {
+        emit.write_fear_prelude_native(mut buf)
+    } else if freestanding {
+        emit.write_fear_prelude_kernel(mut buf)
+    } else {
+        emit.write_fear_prelude(mut buf)
+    }
+    std.sys.Fs.write(join_path(out_path, "fear_prelude.blood"), buf.view_of().to_vec())?
+
+    // fear_rodata.blood (minimal metadata stub in freestanding kernel mode; sharded live data in host mode).
+    buf.clear()
+    if freestanding || native_x64 {
+        emit_fear_rodata_kernel(img, names, mut buf)
+        std.sys.Fs.write(join_path(out_path, "fear_rodata.blood"), buf.view_of().to_vec())?
+    } else {
+        emit_fear_rodata_init(img, prog, names, mut buf)
+        write_fear_rodata_sharded(buf.view_of(), out_path)?
+    }
+
+    // Compute `--native-x64` safety plan up front so `fear_dispatch.blood` and `mod_NNNN.blood`
+    // can bridge direct/indirect calls of `safe=0` standard-ABI functions (`dvrt_va_in_body`,
+    // `calls_chkstk`, `special_abi`, `unknowns>0`, `invpcid`/`vmfunc`, banned sections) back
+    // into unmodified native `ntoskrnl.exe` via `Hal.native_call_x64`.
+    let nplan_opt: Option<NativePlan> = if native_x64 {
+        .Some(build_native_plan(img, prog, bnames, slice, exp.metas.view_of(), export_prefix))
+    } else {
+        .None
+    }
+    let empty_bridge = Vec.new<u8>()
+    let empty_disp = Vec.new<u8>()
+    let bridge_v = match nplan_opt {
+        .Some(np) => np.bridge_to_native.view_of(),
+        .None => empty_bridge.view_of(),
+    }
+    let disp_rax_v = match nplan_opt {
+        .Some(np) => np.dispatch_rax_stub.view_of(),
+        .None => empty_disp.view_of(),
+    }
+
+    // fear_dispatch.blood (balanced BST range dispatcher; KASLR RVA-based in `--native-x64`).
+    buf.clear()
+    buf.push_str("namespace ")
+    buf.push_str(FEAR_PKG_NAME)
+    buf.push_str("\n")
+    emit_fear_dispatch_full(img, prog, bnames, slice, freestanding, native_x64, exp.metas.view_of(), bridge_v, mut buf)
+    std.sys.Fs.write(join_path(out_path, "fear_dispatch.blood"), buf.view_of().to_vec())?
+
+    // fear_image_sections.tsv (full section map for unbounded binary loaders)
+    buf.clear()
+    emit_fear_image_sections_tsv(img, mut buf)
+    std.sys.Fs.write(join_path(out_path, "fear_image_sections.tsv"), buf.view_of().to_vec())?
+
+    // fear_classes.tsv (recovered C++ RTTI class hierarchy & vtable slot map)
+    buf.clear()
+    emit_fear_classes_tsv(img, prog, bnames, mut buf)
+    std.sys.Fs.write(join_path(out_path, "fear_classes.tsv"), buf.view_of().to_vec())?
+
+    // main.blood
+    buf.clear()
+    if freestanding || native_x64 {
+        emit_fear_main_stub_kernel_ex(prog, plan, slice, exports_table, native_x64, mut buf)
+    } else {
+        emit_fear_main_stub(prog, plan, bnames, mut buf)
+    }
+    std.sys.Fs.write(join_path(out_path, "main.blood"), buf.view_of().to_vec())?
+
+    // Build struct/ivar field-offset annotation table from DWARF + Objective-C metadata.
+    let fold_tbl = emit.FoldTable.new()
+    if img.debug_info().has_dwarf {
+        let dw = image.parse_dwarf(img)
+        for st in dw.structs {
+            for m in st.members {
+                fold_tbl.add(m.offset, m.name, st.name)
+            }
+        }
+    }
+    if img.format() is .MachO {
+        let objc = image.parse_objc_metadata(img)
+        for cls in objc.classes {
+            for iv in cls.ivars {
+                fold_tbl.add(iv.offset, iv.name, cls.name)
+            }
+        }
+    }
+    let has_fold = fold_tbl.fields.len() > 0u64
+    let fold_out = std.bytes.Bytes.with_capacity(if has_fold { 32768u64 } else { 0u64 })
+
+    // SCC-clustered mod_NNNN.blood files
+    let nm = plan.num_modules.to_u64()
+    for mi in 0u64..nm {
+        buf.clear()
+        push_module_header(prog, plan, bnames, mi.to_u32(), mut buf)
+        let funcs = plan.module_funcs(mi)
+        for fid in funcs {
+            let fu = fid.to_u64()
+            if native_x64 && fu < disp_rax_v.len() && disp_rax_v[fu] != 0u8 {
+                let rva = prog.funcs[fu].entry.to_u64()
+                let va = prog.image_base + rva
+                buf.push_str("// ")
+                push_func_name(prog, fu, mut buf)
+                buf.push_str(" @ ")
+                core.push_hex_0x(mut buf, va)
+                buf.push_str(" (native-x64 CFG/retpoline indirect dispatch -> fear_dispatch(mem.rax))\npub fn ")
+                bnames.push_name(fu, mut buf)
+                buf.push_str("(mut mem: Mem, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { Hal } {\n    fear_dispatch(mut mem, mem.rax, a0, a1, a2, a3, a4, a5)\n}\n\n")
+            } else if native_x64 && fu < bridge_v.len() && bridge_v[fu] != 0u8 {
+                let rva = prog.funcs[fu].entry.to_u64()
+                let va = prog.image_base + rva
+                buf.push_str("// ")
+                push_func_name(prog, fu, mut buf)
+                buf.push_str(" @ ")
+                core.push_hex_0x(mut buf, va)
+                buf.push_str(" (native-x64 bridge -> unmodified native x86-64)\npub fn ")
+                bnames.push_name(fu, mut buf)
+                buf.push_str("(mut mem: Mem, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { Hal } {\n    fear_indirect_call(mut mem, fear_img_va(")
+                core.push_hex_0x(mut buf, rva)
+                buf.push_str("u64), a0, a1, a2, a3, a4, a5)\n}\n\n")
+            } else {
+                push_fear_func_text(exp, fu, mut buf)
+            }
+        }
+        let fns = if mi < 10u64 {
+            "mod_000${mi}.blood"
+        } else if mi < 100u64 {
+            "mod_00${mi}.blood"
+        } else if mi < 1000u64 {
+            "mod_0${mi}.blood"
+        } else {
+            "mod_${mi}.blood"
+        }
+        if has_fold {
+            fold_out.clear()
+            let _ = emit.annotate_fear_offsets(buf.view_of(), fold_tbl, mut fold_out)
+            std.sys.Fs.write(join_path(out_path, fns), fold_out.view_of().to_vec())?
+        } else {
+            std.sys.Fs.write(join_path(out_path, fns), buf.view_of().to_vec())?
+        }
+    }
+
+    // fear_index.tsv
+    buf.clear()
+    emit_fear_index_tsv(prog, plan, bnames, exp.metas.view_of(), mut buf)
+    std.sys.Fs.write(join_path(out_path, "fear_index.tsv"), buf.view_of().to_vec())?
+
+    // fear_strings.tsv
+    buf.clear()
+    emit_fear_strings_tsv(plan, bnames, names, exp.str_refs.view_of(), mut buf)
+    std.sys.Fs.write(join_path(out_path, "fear_strings.tsv"), buf.view_of().to_vec())?
+
+    // fear_types.blood (DWARF structs/functions, ObjC classes/ivars/properties, demangled symbol map)
+    buf.clear()
+    emit_fear_types_blood(img, prog, bnames, mut buf)
+    std.sys.Fs.write(join_path(out_path, "fear_types.blood"), buf.view_of().to_vec())?
+
+    // fear_slice_report.tsv (when slicing is active)
+    if slice.active {
+        buf.clear()
+        emit_fear_slice_report_tsv(prog, plan, bnames, slice, mut buf)
+        std.sys.Fs.write(join_path(out_path, "fear_slice_report.tsv"), buf.view_of().to_vec())?
+    }
+
+    // fear_exports.blood + fear_exports_table.h + fear_exports.tsv (when --exports-table / --kernel / --native-x64 is active)
+    if exports_table {
+        let eb_buf = std.bytes.Bytes.with_capacity(16384u64)
+        let eh_buf = std.bytes.Bytes.with_capacity(16384u64)
+        let et_buf = std.bytes.Bytes.with_capacity(16384u64)
+        let empty_fw = Vec.new<u32>()
+        let fw_v = match nplan_opt {
+            .Some(np) => np.wrapper_frame_words.view_of(),
+            .None => empty_fw.view_of(),
+        }
+        emit_fear_exports_artifacts_sized(img, prog, bnames, slice, export_prefix, freestanding || native_x64, native_x64, fw_v, mut eb_buf, mut eh_buf, mut et_buf)
+        std.sys.Fs.write(join_path(out_path, "fear_exports.blood"), eb_buf.view_of().to_vec())?
+        std.sys.Fs.write(join_path(out_path, "fear_exports_table.h"), eh_buf.view_of().to_vec())?
+        std.sys.Fs.write(join_path(out_path, "fear_exports.tsv"), et_buf.view_of().to_vec())?
+    }
+
+    // fear_native_manifest.tsv + fear_native_wrappers[_gN].blood (when --native-x64 is active)
+    if nplan_opt is .Some(np) {
+        std.sys.Fs.write(join_path(out_path, "fear_native_manifest.tsv"), np.manifest.view_of().to_vec())?
+        write_fear_native_wrappers_sharded(np.wrappers.view_of(), out_path)?
+    }
+}

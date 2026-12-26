@@ -1,0 +1,575 @@
+namespace lift
+
+// Packed SSE / SSE2 / SSSE3 / SSE4.1 / SSE4.2 / AVX / AVX2 / FMA lifter.
+// Emits exact `ir.OP_INTRINSIC` nodes using `ir.INTR_VEC_*` IDs so scalar IR passes
+// remain untouched and both Fear Mode (Blood) and C emitters execute bit-exact lane semantics.
+
+// Helper: pack sub byte for packed element ops.
+// For integer/float width ops: sub = elem_code (1=8b, 2=16b, 3=32b, 4=64b).
+const EC_8: u8 = 1u8
+const EC_16: u8 = 2u8
+const EC_32: u8 = 3u8
+const EC_64: u8 = 4u8
+
+// Map `ins.ops[0]` register / vec_bits to 128 or 256 bit width.
+fn vec_out_bits(ins: core.Insn) -> u16 {
+    if ins.vec_bits == 2u8 {
+        return 256u16
+    }
+    let b = op_bits(ins.ops[0])
+    if b == 256u16 { 256u16 } else { 128u16 }
+}
+
+fn push_vec_intr1(
+    mut f: ir.Function,
+    mut s: LiftScratch,
+    intr_id: u32,
+    sub: u8,
+    ty: u16,
+    a: u32,
+    va: u64,
+) -> u32 {
+    let args: [u32; 1] = [a]
+    f.push_variadic(s.ssa.cur_blk, ir.OP_INTRINSIC, sub, ty, args, intr_id, va)
+}
+
+fn push_vec_intr2(
+    mut f: ir.Function,
+    mut s: LiftScratch,
+    intr_id: u32,
+    sub: u8,
+    ty: u16,
+    a: u32,
+    b: u32,
+    va: u64,
+) -> u32 {
+    let args: [u32; 2] = [a, b]
+    f.push_variadic(s.ssa.cur_blk, ir.OP_INTRINSIC, sub, ty, args, intr_id, va)
+}
+
+fn push_vec_intr3(
+    mut f: ir.Function,
+    mut s: LiftScratch,
+    intr_id: u32,
+    sub: u8,
+    ty: u16,
+    a: u32,
+    b: u32,
+    c: u32,
+    va: u64,
+) -> u32 {
+    let args: [u32; 3] = [a, b, c]
+    f.push_variadic(s.ssa.cur_blk, ir.OP_INTRINSIC, sub, ty, args, intr_id, va)
+}
+
+// Read 2-operand (SSE) or 3-operand (VEX) binary vector operands and write result to ops[0].
+fn emit_vec_bin(mut f: ir.Function, mut s: LiftScratch, ins: core.Insn, intr_id: u32, sub: u8) -> bool {
+    let is_vex = ins.has_flag(core.IF_VEX) && ins.op_count >= 3u8
+    if !is_vex && ins.op_count < 2u8 { return false }
+    let a = if is_vex { read_op(mut f, mut s, ins.ops[1]) } else { read_op(mut f, mut s, ins.ops[0]) }
+    let b = if is_vex { read_op(mut f, mut s, ins.ops[2]) } else { read_op(mut f, mut s, ins.ops[1]) }
+    if a == core.NONE || b == core.NONE { return false }
+    let ty = vec_out_bits(ins)
+    let r = push_vec_intr2(mut f, mut s, intr_id, sub, ty, a, b, ins.va)
+    write_op(mut f, mut s, ins.ops[0], r)
+}
+
+// Read binary vector operands + trailing imm8 operand.
+fn emit_vec_bin_imm(mut f: ir.Function, mut s: LiftScratch, ins: core.Insn, intr_id: u32, sub: u8) -> bool {
+    let is_vex = ins.has_flag(core.IF_VEX) && ins.op_count >= 4u8
+    let need = if is_vex { 4u8 } else { 3u8 }
+    if ins.op_count < need { return false }
+    let a = if is_vex { read_op(mut f, mut s, ins.ops[1]) } else { read_op(mut f, mut s, ins.ops[0]) }
+    let b = if is_vex { read_op(mut f, mut s, ins.ops[2]) } else { read_op(mut f, mut s, ins.ops[1]) }
+    let imm_op = if is_vex { ins.ops[3] } else { ins.ops[2] }
+    if a == core.NONE || b == core.NONE || imm_op.kind != core.OP_IMM { return false }
+    let imm = emit_const(mut f, mut s.gvn, s.ssa.cur_blk, ir.TY_I8, std.i64.cast_unsigned(imm_op.disp) & 0xffu64, ins.va)
+    let ty = vec_out_bits(ins)
+    let r = push_vec_intr3(mut f, mut s, intr_id, sub, ty, a, b, imm, ins.va)
+    write_op(mut f, mut s, ins.ops[0], r)
+}
+
+// Read unary vector operand (ops[1]) -> ops[0].
+fn emit_vec_un(mut f: ir.Function, mut s: LiftScratch, ins: core.Insn, intr_id: u32, sub: u8, out_ty: u16) -> bool {
+    if ins.op_count < 2u8 { return false }
+    let a = read_op(mut f, mut s, ins.ops[1])
+    if a == core.NONE { return false }
+    let r = push_vec_intr1(mut f, mut s, intr_id, sub, out_ty, a, ins.va)
+    write_op(mut f, mut s, ins.ops[0], r)
+}
+
+// Read unary vector operand + imm8 (for pshufd, pshuflw, pshufhw, vextractf128).
+fn emit_vec_un_imm(mut f: ir.Function, mut s: LiftScratch, ins: core.Insn, intr_id: u32, sub: u8, out_ty: u16) -> bool {
+    if ins.op_count < 3u8 { return false }
+    let a = read_op(mut f, mut s, ins.ops[1])
+    let imm_op = ins.ops[2]
+    if a == core.NONE || imm_op.kind != core.OP_IMM { return false }
+    let imm = emit_const(mut f, mut s.gvn, s.ssa.cur_blk, ir.TY_I8, std.i64.cast_unsigned(imm_op.disp) & 0xffu64, ins.va)
+    let r = push_vec_intr2(mut f, mut s, intr_id, sub, out_ty, a, imm, ins.va)
+    write_op(mut f, mut s, ins.ops[0], r)
+}
+
+// Read byte-shift (pslldq / psrldq / vpslldq / vpsrldq): dst = src << (imm8*8) per 128-bit lane.
+fn emit_vec_dqshift(mut f: ir.Function, mut s: LiftScratch, ins: core.Insn, intr_id: u32) -> bool {
+    let is_vex = ins.has_flag(core.IF_VEX) && ins.op_count >= 3u8
+    let a = if is_vex { read_op(mut f, mut s, ins.ops[1]) } else { read_op(mut f, mut s, ins.ops[0]) }
+    let imm_op = if is_vex { ins.ops[2] } else { ins.ops[1] }
+    if a == core.NONE || imm_op.kind != core.OP_IMM { return false }
+    let imm = emit_const(mut f, mut s.gvn, s.ssa.cur_blk, ir.TY_I8, std.i64.cast_unsigned(imm_op.disp) & 0xffu64, ins.va)
+    let ty = vec_out_bits(ins)
+    let r = push_vec_intr2(mut f, mut s, intr_id, 0u8, ty, a, imm, ins.va)
+    write_op(mut f, mut s, ins.ops[0], r)
+}
+
+// Read ternary FMA operands (o0, o1, o2) -> normalized (m1, m2, add) with flags in sub.
+// sub = (is_64 ? 1 : 0) | (neg_mul ? 2 : 0) | (neg_add ? 4 : 0) | (is_addsub ? 8 : 0) | (is_subadd ? 16 : 0)
+fn emit_vec_fma(
+    mut f: ir.Function,
+    mut s: LiftScratch,
+    ins: core.Insn,
+    order: u8, // 1=132, 2=213, 3=231
+    sub_flags: u8,
+) -> bool {
+    if ins.op_count < 3u8 { return false }
+    let o0 = read_op(mut f, mut s, ins.ops[0])
+    let o1 = read_op(mut f, mut s, ins.ops[1])
+    let o2 = read_op(mut f, mut s, ins.ops[2])
+    if o0 == core.NONE || o1 == core.NONE || o2 == core.NONE { return false }
+    let m1 = if order == 1u8 { o0 } else { o1 }
+    let m2 = if order == 2u8 { o0 } else { o2 }
+    let add = if order == 1u8 { o1 } else if order == 2u8 { o2 } else { o0 }
+    let intr = if (sub_flags & 24u8) != 0u8 { ir.INTR_VEC_FMADDSUB } else { ir.INTR_VEC_FMA }
+    let ty = vec_out_bits(ins)
+    let r = push_vec_intr3(mut f, mut s, intr, sub_flags, ty, m1, m2, add, ins.va)
+    write_op(mut f, mut s, ins.ops[0], r)
+}
+
+// Read packed blendv (SSE4: implicit xmm0 mask; AVX: 4th operand mask).
+fn emit_vec_blendv(mut f: ir.Function, mut s: LiftScratch, ins: core.Insn, ec: u8) -> bool {
+    let is_vex = ins.has_flag(core.IF_VEX) && ins.op_count >= 4u8
+    let a = if is_vex { read_op(mut f, mut s, ins.ops[1]) } else { read_op(mut f, mut s, ins.ops[0]) }
+    let b = if is_vex { read_op(mut f, mut s, ins.ops[2]) } else { read_op(mut f, mut s, ins.ops[1]) }
+    let m = if is_vex { read_op(mut f, mut s, ins.ops[3]) } else { s.ssa.get_reg(mut f, core.RREG_XMM0) }
+    if a == core.NONE || b == core.NONE || m == core.NONE { return false }
+    let ty = vec_out_bits(ins)
+    let r = push_vec_intr3(mut f, mut s, ir.INTR_VEC_BLENDV, ec, ty, a, b, m, ins.va)
+    write_op(mut f, mut s, ins.ops[0], r)
+}
+
+// Main entry: lift any recognized SSE/AVX/FMA instruction to `ir.OP_INTRINSIC`.
+pub fn lift_vec_insn(mut f: ir.Function, mut s: LiftScratch, ins: core.Insn) -> bool {
+    if ins.op_count == 0u8 { return false }
+    let op = ins.op
+    let ty = vec_out_bits(ins)
+    match op {
+        // ---- Packed FP arithmetic ----
+        x86.OP_ADDPS | x86.OP_VADDPS => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_FADD, EC_32),
+        x86.OP_ADDPD | x86.OP_VADDPD => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_FADD, EC_64),
+        x86.OP_SUBPS | x86.OP_VSUBPS => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_FSUB, EC_32),
+        x86.OP_SUBPD | x86.OP_VSUBPD => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_FSUB, EC_64),
+        x86.OP_MULPS | x86.OP_VMULPS => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_FMUL, EC_32),
+        x86.OP_MULPD | x86.OP_VMULPD => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_FMUL, EC_64),
+        x86.OP_DIVPS | x86.OP_VDIVPS => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_FDIV, EC_32),
+        x86.OP_DIVPD | x86.OP_VDIVPD => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_FDIV, EC_64),
+        x86.OP_MINPS | x86.OP_VMINPS => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_FMIN, EC_32),
+        x86.OP_MINPD | x86.OP_VMINPD => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_FMIN, EC_64),
+        x86.OP_MAXPS | x86.OP_VMAXPS => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_FMAX, EC_32),
+        x86.OP_MAXPD | x86.OP_VMAXPD => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_FMAX, EC_64),
+        x86.OP_SQRTPS | x86.OP_VSQRTPS => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_FSQRT, EC_32, ty),
+        x86.OP_SQRTPD | x86.OP_VSQRTPD => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_FSQRT, EC_64, ty),
+        x86.OP_ADDSUBPS | x86.OP_VADDSUBPS => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_FADDSUB, EC_32),
+        x86.OP_ADDSUBPD | x86.OP_VADDSUBPD => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_FADDSUB, EC_64),
+        x86.OP_HADDPS | x86.OP_VHADDPS => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_HADD_F, EC_32),
+        x86.OP_HADDPD | x86.OP_VHADDPD => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_HADD_F, EC_64),
+        x86.OP_HSUBPS | x86.OP_VHSUBPS => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_HSUB_F, EC_32),
+        x86.OP_HSUBPD | x86.OP_VHSUBPD => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_HSUB_F, EC_64),
+
+        // ---- Packed & scalar FP comparisons (imm8 predicate) ----
+        x86.OP_CMPPS | x86.OP_VCMPPS => emit_vec_bin_imm(mut f, mut s, ins, ir.INTR_VEC_FCMP, EC_32),
+        x86.OP_CMPPD | x86.OP_VCMPPD => emit_vec_bin_imm(mut f, mut s, ins, ir.INTR_VEC_FCMP, EC_64),
+        x86.OP_CMPSS | x86.OP_VCMPSS => emit_vec_bin_imm(mut f, mut s, ins, ir.INTR_VEC_CMPS_SCALAR, EC_32),
+        x86.OP_CMPSD | x86.OP_VCMPSD => emit_vec_bin_imm(mut f, mut s, ins, ir.INTR_VEC_CMPS_SCALAR, EC_64),
+
+        // ---- Packed FMA (132 / 213 / 231, ps / pd, add/sub/nadd/nsub/addsub/subadd) ----
+        x86.OP_VFMADD132PS => emit_vec_fma(mut f, mut s, ins, 1u8, 0u8),
+        x86.OP_VFMADD213PS => emit_vec_fma(mut f, mut s, ins, 2u8, 0u8),
+        x86.OP_VFMADD231PS => emit_vec_fma(mut f, mut s, ins, 3u8, 0u8),
+        x86.OP_VFMADD132PD => emit_vec_fma(mut f, mut s, ins, 1u8, 1u8),
+        x86.OP_VFMADD213PD => emit_vec_fma(mut f, mut s, ins, 2u8, 1u8),
+        x86.OP_VFMADD231PD => emit_vec_fma(mut f, mut s, ins, 3u8, 1u8),
+        x86.OP_VFMSUB132PS => emit_vec_fma(mut f, mut s, ins, 1u8, 4u8),
+        x86.OP_VFMSUB213PS => emit_vec_fma(mut f, mut s, ins, 2u8, 4u8),
+        x86.OP_VFMSUB231PS => emit_vec_fma(mut f, mut s, ins, 3u8, 4u8),
+        x86.OP_VFMSUB132PD => emit_vec_fma(mut f, mut s, ins, 1u8, 5u8),
+        x86.OP_VFMSUB213PD => emit_vec_fma(mut f, mut s, ins, 2u8, 5u8),
+        x86.OP_VFMSUB231PD => emit_vec_fma(mut f, mut s, ins, 3u8, 5u8),
+        x86.OP_VFNMADD132PS => emit_vec_fma(mut f, mut s, ins, 1u8, 2u8),
+        x86.OP_VFNMADD213PS => emit_vec_fma(mut f, mut s, ins, 2u8, 2u8),
+        x86.OP_VFNMADD231PS => emit_vec_fma(mut f, mut s, ins, 3u8, 2u8),
+        x86.OP_VFNMADD132PD => emit_vec_fma(mut f, mut s, ins, 1u8, 3u8),
+        x86.OP_VFNMADD213PD => emit_vec_fma(mut f, mut s, ins, 2u8, 3u8),
+        x86.OP_VFNMADD231PD => emit_vec_fma(mut f, mut s, ins, 3u8, 3u8),
+        x86.OP_VFNMSUB132PS => emit_vec_fma(mut f, mut s, ins, 1u8, 6u8),
+        x86.OP_VFNMSUB213PS => emit_vec_fma(mut f, mut s, ins, 2u8, 6u8),
+        x86.OP_VFNMSUB231PS => emit_vec_fma(mut f, mut s, ins, 3u8, 6u8),
+        x86.OP_VFNMSUB132PD => emit_vec_fma(mut f, mut s, ins, 1u8, 7u8),
+        x86.OP_VFNMSUB213PD => emit_vec_fma(mut f, mut s, ins, 2u8, 7u8),
+        x86.OP_VFNMSUB231PD => emit_vec_fma(mut f, mut s, ins, 3u8, 7u8),
+        x86.OP_VFMADDSUB132PS => emit_vec_fma(mut f, mut s, ins, 1u8, 8u8),
+        x86.OP_VFMADDSUB213PS => emit_vec_fma(mut f, mut s, ins, 2u8, 8u8),
+        x86.OP_VFMADDSUB231PS => emit_vec_fma(mut f, mut s, ins, 3u8, 8u8),
+        x86.OP_VFMADDSUB132PD => emit_vec_fma(mut f, mut s, ins, 1u8, 9u8),
+        x86.OP_VFMADDSUB213PD => emit_vec_fma(mut f, mut s, ins, 2u8, 9u8),
+        x86.OP_VFMADDSUB231PD => emit_vec_fma(mut f, mut s, ins, 3u8, 9u8),
+        x86.OP_VFMSUBADD132PS => emit_vec_fma(mut f, mut s, ins, 1u8, 16u8),
+        x86.OP_VFMSUBADD213PS => emit_vec_fma(mut f, mut s, ins, 2u8, 16u8),
+        x86.OP_VFMSUBADD231PS => emit_vec_fma(mut f, mut s, ins, 3u8, 16u8),
+        x86.OP_VFMSUBADD132PD => emit_vec_fma(mut f, mut s, ins, 1u8, 17u8),
+        x86.OP_VFMSUBADD213PD => emit_vec_fma(mut f, mut s, ins, 2u8, 17u8),
+        x86.OP_VFMSUBADD231PD => emit_vec_fma(mut f, mut s, ins, 3u8, 17u8),
+
+        // ---- Packed integer arithmetic ----
+        x86.OP_PADDB | x86.OP_VPADDB => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IADD, EC_8),
+        x86.OP_PADDW | x86.OP_VPADDW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IADD, EC_16),
+        x86.OP_PADDD | x86.OP_VPADDD => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IADD, EC_32),
+        x86.OP_PADDQ | x86.OP_VPADDQ => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IADD, EC_64),
+        x86.OP_PSUBB | x86.OP_VPSUBB => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_ISUB, EC_8),
+        x86.OP_PSUBW | x86.OP_VPSUBW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_ISUB, EC_16),
+        x86.OP_PSUBD | x86.OP_VPSUBD => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_ISUB, EC_32),
+        x86.OP_PSUBQ | x86.OP_VPSUBQ => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_ISUB, EC_64),
+        x86.OP_PADDUSB | x86.OP_VPADDUSB => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IADDSATU, EC_8),
+        x86.OP_PADDUSW | x86.OP_VPADDUSW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IADDSATU, EC_16),
+        x86.OP_PSUBUSB | x86.OP_VPSUBUSB => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_ISUBSATU, EC_8),
+        x86.OP_PSUBUSW | x86.OP_VPSUBUSW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_ISUBSATU, EC_16),
+        x86.OP_PADDSB | x86.OP_VPADDSB => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IADDSATS, EC_8),
+        x86.OP_PADDSW | x86.OP_VPADDSW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IADDSATS, EC_16),
+        x86.OP_PSUBSB | x86.OP_VPSUBSB => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_ISUBSATS, EC_8),
+        x86.OP_PSUBSW | x86.OP_VPSUBSW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_ISUBSATS, EC_16),
+
+        x86.OP_PMULLW | x86.OP_VPMULLW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IMULL, EC_16),
+        x86.OP_PMULLD | x86.OP_VPMULLD => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IMULL, EC_32),
+        x86.OP_PMULHW | x86.OP_VPMULHW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IMULHW, EC_16),
+        x86.OP_PMULHUW | x86.OP_VPMULHUW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IMULHUW, EC_16),
+        x86.OP_PMULUDQ | x86.OP_VPMULUDQ => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IMULUDQ, EC_64),
+        x86.OP_PMULDQ | x86.OP_VPMULDQ => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IMULDQ, EC_64),
+        x86.OP_PMADDWD | x86.OP_VPMADDWD => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_PMADDWD, EC_32),
+        x86.OP_PMADDUBSW | x86.OP_VPMADDUBSW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_PMADDUBSW, EC_16),
+
+        x86.OP_PMINUB | x86.OP_VPMINUB => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IMINU, EC_8),
+        x86.OP_PMAXUB | x86.OP_VPMAXUB => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IMAXU, EC_8),
+        x86.OP_PMINUW | x86.OP_VPMINUW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IMINU, EC_16),
+        x86.OP_PMAXUW | x86.OP_VPMAXUW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IMAXU, EC_16),
+        x86.OP_PMINUD | x86.OP_VPMINUD => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IMINU, EC_32),
+        x86.OP_PMAXUD | x86.OP_VPMAXUD => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IMAXU, EC_32),
+        x86.OP_PMINSB | x86.OP_VPMINSB => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IMINS, EC_8),
+        x86.OP_PMAXSB | x86.OP_VPMAXSB => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IMAXS, EC_8),
+        x86.OP_PMINSW | x86.OP_VPMINSW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IMINS, EC_16),
+        x86.OP_PMAXSW | x86.OP_VPMAXSW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IMAXS, EC_16),
+        x86.OP_PMINSD | x86.OP_VPMINSD => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IMINS, EC_32),
+        x86.OP_PMAXSD | x86.OP_VPMAXSD => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_IMAXS, EC_32),
+        x86.OP_PAVGB | x86.OP_VPAVGB => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_PAVG, EC_8),
+        x86.OP_PAVGW | x86.OP_VPAVGW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_PAVG, EC_16),
+
+        x86.OP_PCMPEQB | x86.OP_VPCMPEQB => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_ICMPEQ, EC_8),
+        x86.OP_PCMPEQW | x86.OP_VPCMPEQW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_ICMPEQ, EC_16),
+        x86.OP_PCMPEQD | x86.OP_VPCMPEQD => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_ICMPEQ, EC_32),
+        x86.OP_PCMPEQQ | x86.OP_VPCMPEQQ => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_ICMPEQ, EC_64),
+        x86.OP_PCMPGTB | x86.OP_VPCMPGTB => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_ICMPGT, EC_8),
+        x86.OP_PCMPGTW | x86.OP_VPCMPGTW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_ICMPGT, EC_16),
+        x86.OP_PCMPGTD | x86.OP_VPCMPGTD => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_ICMPGT, EC_32),
+        x86.OP_PCMPGTQ | x86.OP_VPCMPGTQ => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_ICMPGT, EC_64),
+
+        x86.OP_PABSB | x86.OP_VPABSB => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_PABS, EC_8, ty),
+        x86.OP_PABSW | x86.OP_VPABSW => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_PABS, EC_16, ty),
+        x86.OP_PABSD | x86.OP_VPABSD => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_PABS, EC_32, ty),
+        x86.OP_PSIGNB | x86.OP_VPSIGNB => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_PSIGN, EC_8),
+        x86.OP_PSIGNW | x86.OP_VPSIGNW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_PSIGN, EC_16),
+        x86.OP_PSIGND | x86.OP_VPSIGND => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_PSIGN, EC_32),
+        x86.OP_PSADBW | x86.OP_VPSADBW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_PSADBW, EC_8),
+
+        // ---- Packed shifts ----
+        x86.OP_PSLLW | x86.OP_VPSLLW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_SHL, EC_16),
+        x86.OP_PSLLD | x86.OP_VPSLLD => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_SHL, EC_32),
+        x86.OP_PSLLQ | x86.OP_VPSLLQ => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_SHL, EC_64),
+        x86.OP_PSRLW | x86.OP_VPSRLW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_SHR, EC_16),
+        x86.OP_PSRLD | x86.OP_VPSRLD => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_SHR, EC_32),
+        x86.OP_PSRLQ | x86.OP_VPSRLQ => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_SHR, EC_64),
+        x86.OP_PSRAW | x86.OP_VPSRAW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_SAR, EC_16),
+        x86.OP_PSRAD | x86.OP_VPSRAD => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_SAR, EC_32),
+        x86.OP_PSLLDQ | x86.OP_VPSLLDQ => emit_vec_dqshift(mut f, mut s, ins, ir.INTR_VEC_PSLLDQ),
+        x86.OP_PSRLDQ | x86.OP_VPSRLDQ => emit_vec_dqshift(mut f, mut s, ins, ir.INTR_VEC_PSRLDQ),
+
+        // ---- Shuffles / unpacks / broadcasts / lane permutes ----
+        x86.OP_SHUFPS | x86.OP_VSHUFPS => emit_vec_bin_imm(mut f, mut s, ins, ir.INTR_VEC_SHUFPS, EC_32),
+        x86.OP_SHUFPD | x86.OP_VSHUFPD => emit_vec_bin_imm(mut f, mut s, ins, ir.INTR_VEC_SHUFPD, EC_64),
+        x86.OP_PSHUFD | x86.OP_VPSHUFD => emit_vec_un_imm(mut f, mut s, ins, ir.INTR_VEC_PSHUFD, EC_32, ty),
+        x86.OP_PSHUFLW | x86.OP_VPSHUFLW => emit_vec_un_imm(mut f, mut s, ins, ir.INTR_VEC_PSHUFLW, EC_16, ty),
+        x86.OP_PSHUFHW | x86.OP_VPSHUFHW => emit_vec_un_imm(mut f, mut s, ins, ir.INTR_VEC_PSHUFHW, EC_16, ty),
+        x86.OP_PSHUFB | x86.OP_VPSHUFB => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_PSHUFB, EC_8),
+
+        x86.OP_PUNPCKLBW | x86.OP_VPUNPCKLBW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_UNPCKL, EC_8),
+        x86.OP_PUNPCKLWD | x86.OP_VPUNPCKLWD => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_UNPCKL, EC_16),
+        x86.OP_UNPCKLPS | x86.OP_VUNPCKLPS | x86.OP_PUNPCKLDQ | x86.OP_VPUNPCKLDQ => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_UNPCKL, EC_32),
+        x86.OP_UNPCKLPD | x86.OP_VUNPCKLPD | x86.OP_PUNPCKLQDQ | x86.OP_VPUNPCKLQDQ => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_UNPCKL, EC_64),
+        x86.OP_PUNPCKHBW | x86.OP_VPUNPCKHBW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_UNPCKH, EC_8),
+        x86.OP_PUNPCKHWD | x86.OP_VPUNPCKHWD => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_UNPCKH, EC_16),
+        x86.OP_UNPCKHPS | x86.OP_VUNPCKHPS | x86.OP_PUNPCKHDQ | x86.OP_VPUNPCKHDQ => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_UNPCKH, EC_32),
+        x86.OP_UNPCKHPD | x86.OP_VUNPCKHPD | x86.OP_PUNPCKHQDQ | x86.OP_VPUNPCKHQDQ => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_UNPCKH, EC_64),
+
+        x86.OP_VPBROADCASTB => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_BROADCAST, EC_8, ty),
+        x86.OP_VPBROADCASTW => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_BROADCAST, EC_16, ty),
+        x86.OP_VBROADCASTSS | x86.OP_VPBROADCASTD => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_BROADCAST, EC_32, ty),
+        x86.OP_VBROADCASTSD | x86.OP_VPBROADCASTQ | x86.OP_MOVDDUP | x86.OP_VMOVDDUP => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_BROADCAST, EC_64, ty),
+        x86.OP_MOVSHDUP | x86.OP_VMOVSHDUP => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_MOVSHDUP, EC_32, ty),
+        x86.OP_MOVSLDUP | x86.OP_VMOVSLDUP => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_MOVSLDUP, EC_32, ty),
+        x86.OP_MOVLHPS | x86.OP_VMOVLHPS => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_MOVLHPS, EC_64),
+        x86.OP_MOVHLPS | x86.OP_VMOVHLPS => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_MOVHLPS, EC_64),
+        x86.OP_MOVLPS | x86.OP_VMOVLPS | x86.OP_MOVLPD => {
+            // movlps/movlpd mem, xmm stores low 64 bits; xmm, mem loads low 64 bits keeping high 64.
+            if ins.ops[0].kind == core.OP_MEM && ins.op_count >= 2u8 {
+                let src = read_op(mut f, mut s, ins.ops[1])
+                if src == core.NONE { return false }
+                let lo = emit_trunc(mut f, mut s.gvn, s.ssa.cur_blk, ir.TY_I64, src, ins.va)
+                return write_op(mut f, mut s, ins.ops[0], lo)
+            }
+            emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_MOVLPS, EC_64)
+        },
+        x86.OP_MOVHPS | x86.OP_VMOVHPS | x86.OP_MOVHPD => {
+            if ins.ops[0].kind == core.OP_MEM && ins.op_count >= 2u8 {
+                let src = read_op(mut f, mut s, ins.ops[1])
+                if src == core.NONE { return false }
+                let hi = emit_extract(mut f, mut s.gvn, s.ssa.cur_blk, ir.TY_I64, src, 64u32, ins.va)
+                return write_op(mut f, mut s, ins.ops[0], hi)
+            }
+            emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_MOVHPS, EC_64)
+        },
+
+        x86.OP_VPERM2F128 | x86.OP_VPERM2I128 => emit_vec_bin_imm(mut f, mut s, ins, ir.INTR_VEC_PERM2X128, 0u8),
+        x86.OP_VPERMPD | x86.OP_VPERMQ => emit_vec_un_imm(mut f, mut s, ins, ir.INTR_VEC_VPERMQ, EC_64, 256u16),
+        x86.OP_VEXTRACTF128 | x86.OP_VEXTRACTI128 => emit_vec_un_imm(mut f, mut s, ins, ir.INTR_VEC_EXTRACT128, 0u8, 128u16),
+        x86.OP_VINSERTF128 | x86.OP_VINSERTI128 => emit_vec_bin_imm(mut f, mut s, ins, ir.INTR_VEC_INSERT128, 0u8),
+
+        // ---- Packs & zero/sign-extending vector moves ----
+        x86.OP_PACKSSWB | x86.OP_VPACKSSWB => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_PACKSS, EC_8),
+        x86.OP_PACKSSDW | x86.OP_VPACKSSDW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_PACKSS, EC_16),
+        x86.OP_PACKUSWB | x86.OP_VPACKUSWB => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_PACKUS, EC_8),
+        x86.OP_PACKUSDW | x86.OP_VPACKUSDW => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_PACKUS, EC_16),
+
+        x86.OP_PMOVZXBW | x86.OP_VPMOVZXBW => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_PMOVZX, EC_8 | (EC_16 << 3u8), ty),
+        x86.OP_PMOVZXBD | x86.OP_VPMOVZXBD => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_PMOVZX, EC_8 | (EC_32 << 3u8), ty),
+        x86.OP_PMOVZXBQ | x86.OP_VPMOVZXBQ => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_PMOVZX, EC_8 | (EC_64 << 3u8), ty),
+        x86.OP_PMOVZXWD | x86.OP_VPMOVZXWD => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_PMOVZX, EC_16 | (EC_32 << 3u8), ty),
+        x86.OP_PMOVZXWQ | x86.OP_VPMOVZXWQ => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_PMOVZX, EC_16 | (EC_64 << 3u8), ty),
+        x86.OP_PMOVZXDQ | x86.OP_VPMOVZXDQ => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_PMOVZX, EC_32 | (EC_64 << 3u8), ty),
+        x86.OP_PMOVSXBW | x86.OP_VPMOVSXBW => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_PMOVSX, EC_8 | (EC_16 << 3u8), ty),
+        x86.OP_PMOVSXBD | x86.OP_VPMOVSXBD => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_PMOVSX, EC_8 | (EC_32 << 3u8), ty),
+        x86.OP_PMOVSXBQ | x86.OP_VPMOVSXBQ => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_PMOVSX, EC_8 | (EC_64 << 3u8), ty),
+        x86.OP_PMOVSXWD | x86.OP_VPMOVSXWD => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_PMOVSX, EC_16 | (EC_32 << 3u8), ty),
+        x86.OP_PMOVSXWQ | x86.OP_VPMOVSXWQ => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_PMOVSX, EC_16 | (EC_64 << 3u8), ty),
+        x86.OP_PMOVSXDQ | x86.OP_VPMOVSXDQ => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_PMOVSX, EC_32 | (EC_64 << 3u8), ty),
+
+        // ---- Packed conversions ----
+        x86.OP_CVTDQ2PS | x86.OP_VCVTDQ2PS => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_CVTDQ2PS, EC_32, ty),
+        x86.OP_CVTTPS2DQ | x86.OP_VCVTTPS2DQ => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_CVTTPS2DQ, EC_32, ty),
+        x86.OP_CVTPS2DQ | x86.OP_VCVTPS2DQ => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_CVTPS2DQ, EC_32, ty),
+        x86.OP_CVTDQ2PD | x86.OP_VCVTDQ2PD => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_CVTDQ2PD, EC_64, ty),
+        x86.OP_CVTTPD2DQ | x86.OP_VCVTTPD2DQ => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_CVTTPD2DQ, EC_32, ty),
+
+        // ---- Scalar mask extraction (returns GPR 32/64-bit) ----
+        x86.OP_PMOVMSKB | x86.OP_VPMOVMSKB => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_MOVMSK, EC_8, ir.TY_I32),
+        x86.OP_MOVMSKPS | x86.OP_VMOVMSKPS => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_MOVMSK, EC_32, ir.TY_I32),
+        x86.OP_MOVMSKPD | x86.OP_VMOVMSKPD => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_MOVMSK, EC_64, ir.TY_I32),
+
+        // ---- Blends & element insert/extract ----
+        x86.OP_PBLENDW | x86.OP_VPBLENDW => emit_vec_bin_imm(mut f, mut s, ins, ir.INTR_VEC_BLEND, EC_16),
+        x86.OP_BLENDPS | x86.OP_VBLENDPS | x86.OP_VPBLENDD => emit_vec_bin_imm(mut f, mut s, ins, ir.INTR_VEC_BLEND, EC_32),
+        x86.OP_BLENDPD | x86.OP_VBLENDPD => emit_vec_bin_imm(mut f, mut s, ins, ir.INTR_VEC_BLEND, EC_64),
+        x86.OP_PBLENDVB | x86.OP_VPBLENDVB => emit_vec_blendv(mut f, mut s, ins, EC_8),
+        x86.OP_BLENDVPS | x86.OP_VBLENDVPS => emit_vec_blendv(mut f, mut s, ins, EC_32),
+        x86.OP_BLENDVPD | x86.OP_VBLENDVPD => emit_vec_blendv(mut f, mut s, ins, EC_64),
+
+        x86.OP_PINSRB | x86.OP_VPINSRB => emit_vec_bin_imm(mut f, mut s, ins, ir.INTR_VEC_PINSR, EC_8),
+        x86.OP_PINSRW | x86.OP_VPINSRW => emit_vec_bin_imm(mut f, mut s, ins, ir.INTR_VEC_PINSR, EC_16),
+        x86.OP_PINSRD | x86.OP_VPINSRD => emit_vec_bin_imm(mut f, mut s, ins, ir.INTR_VEC_PINSR, EC_32),
+        x86.OP_PINSRQ | x86.OP_VPINSRQ => emit_vec_bin_imm(mut f, mut s, ins, ir.INTR_VEC_PINSR, EC_64),
+        x86.OP_PEXTRB | x86.OP_VPEXTRB => emit_vec_un_imm(mut f, mut s, ins, ir.INTR_VEC_PEXTR, EC_8, ir.TY_I8),
+        x86.OP_PEXTRW | x86.OP_VPEXTRW => emit_vec_un_imm(mut f, mut s, ins, ir.INTR_VEC_PEXTR, EC_16, ir.TY_I16),
+        x86.OP_PEXTRD | x86.OP_VPEXTRD | x86.OP_EXTRACTPS | x86.OP_VEXTRACTPS => emit_vec_un_imm(mut f, mut s, ins, ir.INTR_VEC_PEXTR, EC_32, ir.TY_I32),
+        x86.OP_PEXTRQ | x86.OP_VPEXTRQ => emit_vec_un_imm(mut f, mut s, ins, ir.INTR_VEC_PEXTR, EC_64, ir.TY_I64),
+
+        // ---- Crypto / AVX permute / align / SHA-256 / packed float convert / ptest / pcmpistri ----
+        x86.OP_PALIGNR | x86.OP_VPALIGNR => emit_vec_bin_imm(mut f, mut s, ins, ir.INTR_VEC_PALIGNR, EC_8),
+        x86.OP_PCLMULQDQ | x86.OP_VPCLMULQDQ => emit_vec_bin_imm(mut f, mut s, ins, ir.INTR_VEC_PCLMULQDQ, EC_64),
+        x86.OP_AESENC | x86.OP_VAESENC => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_AESENC, EC_8),
+        x86.OP_AESENCLAST | x86.OP_VAESENCLAST => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_AESENCLAST, EC_8),
+        x86.OP_AESDEC | x86.OP_VAESDEC => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_AESDEC, EC_8),
+        x86.OP_AESDECLAST | x86.OP_VAESDECLAST => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_AESDECLAST, EC_8),
+        x86.OP_VPERMILPS => {
+            if ins.op_count >= 3u8 && ins.ops[2].kind == core.OP_IMM {
+                emit_vec_un_imm(mut f, mut s, ins, ir.INTR_VEC_VPERMIL, EC_32, ty)
+            } else {
+                emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_VPERMIL, EC_32)
+            }
+        },
+        x86.OP_VPERMILPD => {
+            if ins.op_count >= 3u8 && ins.ops[2].kind == core.OP_IMM {
+                emit_vec_un_imm(mut f, mut s, ins, ir.INTR_VEC_VPERMIL, EC_64, ty)
+            } else {
+                emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_VPERMIL, EC_64)
+            }
+        },
+        x86.OP_INSERTPS | x86.OP_VINSERTPS => emit_vec_bin_imm(mut f, mut s, ins, ir.INTR_VEC_VINSERTPS, EC_32),
+        x86.OP_CVTPS2PD | x86.OP_VCVTPS2PD => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_CVTPS2PD, EC_64, ty),
+        x86.OP_CVTPD2PS | x86.OP_VCVTPD2PS => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_CVTPD2PS, EC_32, ty),
+        x86.OP_CVTPD2DQ | x86.OP_VCVTPD2DQ => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_CVTPD2DQ, EC_32, ty),
+        x86.OP_SHA256RNDS2 => {
+            if ins.op_count < 2u8 { return false }
+            let a = read_op(mut f, mut s, ins.ops[0])
+            let b = read_op(mut f, mut s, ins.ops[1])
+            let xmm0 = s.ssa.get_reg(mut f, core.RREG_XMM0)
+            if a == core.NONE || b == core.NONE || xmm0 == core.NONE { return false }
+            let r = push_vec_intr3(mut f, mut s, ir.INTR_VEC_SHA256RNDS2, EC_32, 128u16, a, b, xmm0, ins.va)
+            write_op(mut f, mut s, ins.ops[0], r)
+        },
+        x86.OP_SHA256MSG1 => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_SHA256MSG1, EC_32),
+        x86.OP_SHA256MSG2 => emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_SHA256MSG2, EC_32),
+        x86.OP_RCPPS | x86.OP_VRCPPS => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_RCP, EC_32, ty),
+        x86.OP_RSQRTPS | x86.OP_VRSQRTPS => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_RSQRT, EC_32, ty),
+        x86.OP_RCPSS | x86.OP_VRCPSS | x86.OP_RSQRTSS | x86.OP_VRSQRTSS => {
+            let is_vex = ins.has_flag(core.IF_VEX) && ins.op_count >= 3u8
+            let a = if is_vex { read_op(mut f, mut s, ins.ops[1]) } else { read_op(mut f, mut s, ins.ops[0]) }
+            let b = if is_vex { read_op(mut f, mut s, ins.ops[2]) } else { read_op(mut f, mut s, ins.ops[1]) }
+            if a == core.NONE || b == core.NONE { return false }
+            let is_rsqrt = ins.op == x86.OP_RSQRTSS || ins.op == x86.OP_VRSQRTSS
+            let bf = emit_trunc(mut f, mut s.gvn, s.ssa.cur_blk, 32u16, b, ins.va)
+            let one = emit_const(mut f, mut s.gvn, s.ssa.cur_blk, 32u16, 0x3f80_0000u64, ins.va)
+            let den = if is_rsqrt {
+                emit_pure(mut f, mut s.gvn, s.ssa.cur_blk, ir.OP_FSQRT, 0u8, 32u16, bf, 0u32, 0u32, ins.va)
+            } else { bf }
+            let r = emit_pure(mut f, mut s.gvn, s.ssa.cur_blk, ir.OP_FDIV, 0u8, 32u16, one, den, 0u32, ins.va)
+            let dst = emit_insert(mut f, mut s.gvn, s.ssa.cur_blk, a, r, 0u32, ins.va)
+            write_op(mut f, mut s, ins.ops[0], dst)
+        },
+        x86.OP_VBROADCASTF128 | x86.OP_VBROADCASTI128 => {
+            if ins.op_count < 2u8 { return false }
+            let src = read_op(mut f, mut s, ins.ops[1])
+            if src == core.NONE { return false }
+            let r = push_vec_intr1(mut f, mut s, ir.INTR_VEC_BROADCAST128, EC_64, 256u16, src, ins.va)
+            write_op(mut f, mut s, ins.ops[0], r)
+        },
+        x86.OP_VMASKMOVPS | x86.OP_VMASKMOVPD | x86.OP_VPMASKMOVD | x86.OP_VPMASKMOVQ => {
+            if ins.op_count < 3u8 { return false }
+            let ec = if ins.op == x86.OP_VMASKMOVPD || ins.op == x86.OP_VPMASKMOVQ { EC_64 } else { EC_32 }
+            if ins.ops[0].kind == core.OP_MEM {
+                let ea = calc_ea(mut f, mut s, ins.ops[0], false)
+                let mask = read_op(mut f, mut s, ins.ops[1])
+                let src = read_op(mut f, mut s, ins.ops[2])
+                if mask == core.NONE || src == core.NONE { return false }
+                let sbits: u8 = if ins.vec_bits == 2u8 || op_bits(ins.ops[1]) == 256u16 { 1u8 } else { 0u8 }
+                let a3: [u32; 3] = [ea, mask, src]
+                let _r = f.push_variadic(s.ssa.cur_blk, ir.OP_INTRINSIC, ec | (sbits << 4u8), ir.TY_VOID, a3, ir.INTR_VEC_MASKSTORE, ins.va)
+                true
+            } else {
+                let mask = read_op(mut f, mut s, ins.ops[1])
+                if mask == core.NONE || ins.ops[2].kind != core.OP_MEM { return false }
+                let ea = calc_ea(mut f, mut s, ins.ops[2], false)
+                let r = push_vec_intr2(mut f, mut s, ir.INTR_VEC_MASKLOAD, ec, ty, mask, ea, ins.va)
+                write_op(mut f, mut s, ins.ops[0], r)
+            }
+        },
+        x86.OP_AESIMC | x86.OP_VAESIMC => emit_vec_un(mut f, mut s, ins, ir.INTR_VEC_AESIMC, EC_8, ty),
+        x86.OP_AESKEYGENASSIST | x86.OP_VAESKEYGENASSIST => {
+            if ins.op_count < 3u8 || ins.ops[2].kind != core.OP_IMM { return false }
+            emit_vec_un_imm(mut f, mut s, ins, ir.INTR_VEC_AESKEYGENASSIST, EC_8, ty)
+        },
+        x86.OP_EXTRQ => {
+            if ins.op_count == 2u8 {
+                emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_EXTRQ, EC_64)
+            } else if ins.op_count >= 3u8 && ins.ops[1].kind == core.OP_IMM && ins.ops[2].kind == core.OP_IMM {
+                let a = read_op(mut f, mut s, ins.ops[0])
+                if a == core.NONE { return false }
+                let len_v = std.i64.cast_unsigned(ins.ops[1].disp) & 0x3fu64
+                let idx_v = std.i64.cast_unsigned(ins.ops[2].disp) & 0x3fu64
+                let ctrl = emit_const(mut f, mut s.gvn, s.ssa.cur_blk, ir.TY_I64, len_v | (idx_v << 8u64), ins.va)
+                let r = push_vec_intr2(mut f, mut s, ir.INTR_VEC_EXTRQ, EC_64, 128u16, a, ctrl, ins.va)
+                write_op(mut f, mut s, ins.ops[0], r)
+            } else { false }
+        },
+        x86.OP_INSERTQ => {
+            if ins.op_count == 2u8 {
+                emit_vec_bin(mut f, mut s, ins, ir.INTR_VEC_INSERTQ, EC_64)
+            } else if ins.op_count >= 4u8 && ins.ops[2].kind == core.OP_IMM && ins.ops[3].kind == core.OP_IMM {
+                let a = read_op(mut f, mut s, ins.ops[0])
+                let b = read_op(mut f, mut s, ins.ops[1])
+                if a == core.NONE || b == core.NONE { return false }
+                let len_v = std.i64.cast_unsigned(ins.ops[2].disp) & 0x3fu64
+                let idx_v = std.i64.cast_unsigned(ins.ops[3].disp) & 0x3fu64
+                let ctrl = emit_const(mut f, mut s.gvn, s.ssa.cur_blk, ir.TY_I64, len_v | (idx_v << 8u64), ins.va)
+                let r = push_vec_intr3(mut f, mut s, ir.INTR_VEC_INSERTQ, EC_64, 128u16, a, b, ctrl, ins.va)
+                write_op(mut f, mut s, ins.ops[0], r)
+            } else { false }
+        },
+        x86.OP_PTEST | x86.OP_VPTEST => {
+            if ins.op_count < 2u8 { return false }
+            let a = read_op(mut f, mut s, ins.ops[0])
+            let b = read_op(mut f, mut s, ins.ops[1])
+            if a == core.NONE || b == core.NONE { return false }
+            let vty = f.inst_ty[a.to_u64()]
+            let m = push_vec_intr2(mut f, mut s, ir.INTR_VEC_PTEST, EC_64, 64u16, a, b, ins.va)
+            let one = emit_const(mut f, mut s.gvn, s.ssa.cur_blk, ir.TY_I64, 1u64, ins.va)
+            let z = emit_const(mut f, mut s.gvn, s.ssa.cur_blk, ir.TY_I64, 0u64, ins.va)
+            let zf_v = emit_binary(mut f, mut s.gvn, s.ssa.cur_blk, ir.OP_AND, ir.TY_I64, m, one, ins.va)
+            let cf_s = emit_binary(mut f, mut s.gvn, s.ssa.cur_blk, ir.OP_LSHR, ir.TY_I64, m, one, ins.va)
+            let cf_v = emit_binary(mut f, mut s.gvn, s.ssa.cur_blk, ir.OP_AND, ir.TY_I64, cf_s, one, ins.va)
+            let zf = emit_icmp(mut f, mut s.gvn, s.ssa.cur_blk, ir.ICC_NE, zf_v, z, ins.va)
+            let cf = emit_icmp(mut f, mut s.gvn, s.ssa.cur_blk, ir.ICC_NE, cf_v, z, ins.va)
+            let _ = vty
+            s.ssa.set_reg(core.RREG_ZF, zf)
+            s.ssa.set_reg(core.RREG_CF, cf)
+            set_flag_const(mut f, mut s, core.FL_OF, core.RREG_OF, false)
+            set_flag_const(mut f, mut s, core.FL_SF, core.RREG_SF, false)
+            set_flag_const(mut f, mut s, core.FL_AF, core.RREG_AF, false)
+            set_flag_const(mut f, mut s, core.FL_PF, core.RREG_PF, false)
+            true
+        },
+        x86.OP_PCMPISTRI => {
+            if ins.op_count < 3u8 || ins.ops[2].kind != core.OP_IMM { return false }
+            let a = read_op(mut f, mut s, ins.ops[0])
+            let b = read_op(mut f, mut s, ins.ops[1])
+            if a == core.NONE || b == core.NONE { return false }
+            let imm_val = std.i64.cast_unsigned(ins.ops[2].disp) & 0xffu64
+            let is_word = (imm_val & 1u64) != 0u64
+            let ec = if is_word { EC_16 } else { EC_8 }
+            let lim_val: u64 = if is_word { 8u64 } else { 16u64 }
+            let imm = emit_const(mut f, mut s.gvn, s.ssa.cur_blk, ir.TY_I8, imm_val, ins.va)
+            let r = push_vec_intr3(mut f, mut s, ir.INTR_VEC_PCMPISTRI, EC_8, ir.TY_I32, a, b, imm, ins.va)
+            s.ssa.write_loc(mut f, mut s.gvn, RegLoc { root: core.RREG_RCX, lo: 0u8, bits: 32u16, valid: true }, r, ins.va)
+            let lim = emit_const(mut f, mut s.gvn, s.ssa.cur_blk, ir.TY_I32, lim_val, ins.va)
+            let cf = emit_icmp(mut f, mut s.gvn, s.ssa.cur_blk, ir.ICC_NE, r, lim, ins.va)
+            let zvec = emit_const(mut f, mut s.gvn, s.ssa.cur_blk, 128u16, 0u64, ins.va)
+            let z32 = emit_const(mut f, mut s.gvn, s.ssa.cur_blk, ir.TY_I32, 0u64, ins.va)
+            let a_eq0 = push_vec_intr2(mut f, mut s, ir.INTR_VEC_ICMPEQ, ec, 128u16, a, zvec, ins.va)
+            let a_msk = push_vec_intr1(mut f, mut s, ir.INTR_VEC_MOVMSK, ec, ir.TY_I32, a_eq0, ins.va)
+            let sf = emit_icmp(mut f, mut s.gvn, s.ssa.cur_blk, ir.ICC_NE, a_msk, z32, ins.va)
+            let b_eq0 = push_vec_intr2(mut f, mut s, ir.INTR_VEC_ICMPEQ, ec, 128u16, b, zvec, ins.va)
+            let b_msk = push_vec_intr1(mut f, mut s, ir.INTR_VEC_MOVMSK, ec, ir.TY_I32, b_eq0, ins.va)
+            let zf = emit_icmp(mut f, mut s.gvn, s.ssa.cur_blk, ir.ICC_NE, b_msk, z32, ins.va)
+            let of_idx = if (imm_val & 64u64) != 0u64 {
+                let imm_lsb = emit_const(mut f, mut s.gvn, s.ssa.cur_blk, ir.TY_I8, imm_val & 0xbfu64, ins.va)
+                push_vec_intr3(mut f, mut s, ir.INTR_VEC_PCMPISTRI, EC_8, ir.TY_I32, a, b, imm_lsb, ins.va)
+            } else {
+                r
+            }
+            let of = emit_icmp(mut f, mut s.gvn, s.ssa.cur_blk, ir.ICC_EQ, of_idx, z32, ins.va)
+            s.ssa.set_reg(core.RREG_CF, cf)
+            s.ssa.set_reg(core.RREG_ZF, zf)
+            s.ssa.set_reg(core.RREG_SF, sf)
+            s.ssa.set_reg(core.RREG_OF, of)
+            set_flag_const(mut f, mut s, core.FL_AF, core.RREG_AF, false)
+            set_flag_const(mut f, mut s, core.FL_PF, core.RREG_PF, false)
+            true
+        },
+
+        _ => false,
+    }
+}

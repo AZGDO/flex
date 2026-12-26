@@ -1,0 +1,254 @@
+namespace vm
+
+// Automated VM dispatcher, indirect-branch hub, and VM register role detector
+// (VIP, VSP, VCTX, VKEY) supporting stack, register, threaded, encrypted, and
+// MBA-obfuscated bytecode virtual machines.
+
+pub struct DispatcherCandidate {
+    pub hub_va: u64,
+    pub hit_count: u64,
+    pub unique_targets: u64,
+    pub targets: Vec<u64>,
+    pub score: u64,
+    pub vip_reg: i32,
+    pub vsp_reg: i32,
+    pub vctx_reg: i32,
+    pub vkey_reg: i32,
+    pub vm_style: str,
+    pub confidence: u8,
+    pub notes: str,
+}
+
+priv fn push_unique_u64(mut v: Vec<u64>, x: u64) {
+    for e in v { if e == x { return } }
+    v.push(x)
+}
+
+@overflow(wrap)
+priv fn infer_reg_roles(
+    snaps: [emu.RegSnapshot],
+    hub_va: u64,
+    arch: u8,
+) -> (i32, i32, i32, i32) {
+    let visits = Vec.new<emu.RegSnapshot>()
+    for sn in snaps {
+        if sn.pc == hub_va {
+            visits.push(emu.RegSnapshot { pc: sn.pc, step: sn.step, xregs: sn.xregs, flags: sn.flags })
+        }
+    }
+    if visits.len() < 2u64 {
+        return (-1i32, -1i32, -1i32, -1i32)
+    }
+    let reg_limit: u64 = if arch == session.ARCH_ARM64 { 31u64 } else { 16u64 }
+    let vip_reg: i32 = -1i32
+    let vip_best: u64 = 0u64
+    let vsp_reg: i32 = -1i32
+    let vsp_best: u64 = 0u64
+    let vctx_reg: i32 = -1i32
+    let vctx_best: u64 = 0u64
+    let vkey_reg: i32 = -1i32
+    let vkey_best: u64 = 0u64
+
+    let n = visits.len()
+    for r in 0u64..reg_limit {
+        // Skip hardware stack pointer (x31 / rsp)
+        if arch == session.ARCH_X86_64 && r == 4u64 { continue }
+        let v0 = visits[0].xregs[r]
+        if v0 == 0u64 { continue }
+        let small_pos: u64 = 0u64
+        let small_osc: u64 = 0u64
+        let same_cnt: u64 = 0u64
+        let large_mut: u64 = 0u64
+        let pos_cnt: u64 = 0u64
+        let neg_cnt: u64 = 0u64
+
+        for i in 1u64..n {
+            let prev = visits[i - 1u64].xregs[r]
+            let cur = visits[i].xregs[r]
+            if cur == prev {
+                same_cnt += 1u64
+                continue
+            }
+            let diff = cur - prev
+            let sdiff = std.u64.cast_signed(diff)
+            if sdiff > 0i64 && sdiff <= 32i64 {
+                small_pos += 1u64
+                pos_cnt += 1u64
+            } else if sdiff >= -32i64 && sdiff < 0i64 {
+                small_osc += 1u64
+                neg_cnt += 1u64
+            } else {
+                large_mut += 1u64
+            }
+        }
+        let transitions = n - 1u64
+        // VIP: mostly small forward strides into a code/data address
+        if small_pos > 0u64 && small_pos * 2u64 >= transitions && v0 >= 0x1000u64 {
+            let sc = small_pos * 10u64 + (if neg_cnt == 0u64 { 5u64 } else { 0u64 })
+            if sc > vip_best { vip_best = sc; vip_reg = r.to_i32() }
+        }
+        // VSP: balanced small up/down oscillations (+4/+8 / -4/-8)
+        if pos_cnt > 0u64 && neg_cnt > 0u64 && (small_pos + small_osc) * 2u64 >= transitions {
+            let sc = (pos_cnt + neg_cnt) * 8u64
+            if sc > vsp_best { vsp_best = sc; vsp_reg = r.to_i32() }
+        }
+        // VCTX: invariant non-zero pointer across hub visits
+        if same_cnt == transitions && v0 >= 0x1000u64 {
+            let sc = same_cnt * 5u64
+            if sc > vctx_best { vctx_best = sc; vctx_reg = r.to_i32() }
+        }
+        // VKEY: mutates frequently with non-pointer-stride jumps
+        if large_mut > 0u64 && large_mut * 2u64 >= transitions && v0 < 0x1000_0000_0000u64 {
+            let sc = large_mut * 4u64
+            if sc > vkey_best { vkey_best = sc; vkey_reg = r.to_i32() }
+        }
+    }
+    (vip_reg, vsp_reg, vctx_reg, vkey_reg)
+}
+
+pub fn reg_label(arch: u8, reg_idx: i32) -> str {
+    if reg_idx < 0i32 { return "none" }
+    if arch == session.ARCH_ARM64 {
+        if reg_idx == 31i32 { return "sp" }
+        return "x${reg_idx}"
+    }
+    if arch == session.ARCH_X86_64 {
+        let names: [str; 16] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
+        if reg_idx < 16i32 { return names[reg_idx.to_u64()].clone() }
+    }
+    "r${reg_idx}"
+}
+
+pub fn detect_dispatchers_from_trace(trace: emu.EmuTrace, arch: u8) -> Vec<DispatcherCandidate> {
+    let hub_vas = Vec.new<u64>()
+    let hub_hits = Vec.new<u64>()
+    let hub_targets = Vec.new<Vec<u64>>()
+
+    for e in trace.edges {
+        if !e.is_indirect { continue }
+        let found = false
+        for i in 0u64..hub_vas.len() {
+            if hub_vas[i] == e.src_va {
+                hub_hits[i] = hub_hits[i] + e.count.to_u64()
+                push_unique_u64(mut hub_targets[i], e.dst_va)
+                found = true
+                break
+            }
+        }
+        if !found {
+            hub_vas.push(e.src_va)
+            hub_hits.push(e.count.to_u64())
+            let ts: Vec<u64> = [e.dst_va]
+            hub_targets.push(ts)
+        }
+    }
+
+    let cands = Vec.new<DispatcherCandidate>()
+    for i in 0u64..hub_vas.len() {
+        let hits = hub_hits[i]
+        let ut = hub_targets[i].len()
+        if ut < 2u64 && hits < 3u64 { continue }
+        let score = hits * (ut + 1u64)
+        let (vip, vsp, vctx, vkey) = infer_reg_roles(trace.hub_snapshots.view_of(), hub_vas[i], arch)
+        let style = if vsp >= 0i32 && vkey >= 0i32 {
+            "encrypted_stack_vm"
+        } else if vkey >= 0i32 {
+            "encrypted_bytecode"
+        } else if vsp >= 0i32 {
+            "stack"
+        } else if ut >= 3u64 && vip >= 0i32 {
+            "threaded"
+        } else if ut >= 3u64 {
+            "register"
+        } else {
+            "mixed"
+        }
+        let conf: u8 = if ut >= 4u64 && vip >= 0i32 { 92u8 }
+            else if ut >= 3u64 { 78u8 }
+            else { 55u8 }
+        let notes = "hub=${hub_vas[i]} hits=${hits} targets=${ut} vip=${reg_label(arch, vip)} vsp=${reg_label(arch, vsp)} vctx=${reg_label(arch, vctx)} vkey=${reg_label(arch, vkey)}"
+        let tcopy = Vec.with_capacity<u64>(hub_targets[i].len())
+        for tv in hub_targets[i] { tcopy.push(tv) }
+        cands.push(DispatcherCandidate {
+            hub_va: hub_vas[i],
+            hit_count: hits,
+            unique_targets: ut,
+            targets: tcopy,
+            score,
+            vip_reg: vip,
+            vsp_reg: vsp,
+            vctx_reg: vctx,
+            vkey_reg: vkey,
+            vm_style: style,
+            confidence: conf,
+            notes,
+        })
+    }
+
+    if cands.len() > 1u64 {
+        std.slice.sort_by(mut cands.items.slice_mut(0u64, cands.len())) { a, b =>
+            b.score.cmp(a.score)
+        }
+    }
+    cands
+}
+
+// Static fallback detector scanning session functions for indirect-jump hubs.
+pub fn detect_dispatchers_from_session(mut s: session.Session) -> Vec<DispatcherCandidate> {
+    let out = Vec.new<DispatcherCandidate>()
+    for f in s.funcs {
+        let span = if f.end_va > f.entry_va { f.end_va - f.entry_va } else { f.size.to_u64() }
+        if span == 0u64 || span > 0x8000u64 { continue }
+        let buf = Vec.new<u8>()
+        s.read_bytes(f.entry_va, span, mut buf)
+        if buf.len() < 4u64 { continue }
+        if s.arch == session.ARCH_ARM64 {
+            let i: u64 = 0u64
+            while i + 4u64 <= buf.len() {
+                let raw = std.bytes.load_u32_le(buf.view_of(), i)
+                let ins = arm64.decode_one(f.entry_va + i, raw)
+                if ins.op == arm64.OP_BR || ins.op == arm64.OP_BLR {
+                    out.push(DispatcherCandidate {
+                        hub_va: ins.va,
+                        hit_count: 1u64,
+                        unique_targets: 0u64,
+                        targets: Vec.new<u64>(),
+                        score: span,
+                        vip_reg: -1i32,
+                        vsp_reg: -1i32,
+                        vctx_reg: -1i32,
+                        vkey_reg: -1i32,
+                        vm_style: "threaded_candidate",
+                        confidence: 45u8,
+                        notes: "static ARM64 BR x${ins.rn} in ${f.name}",
+                    })
+                }
+                i += 4u64
+            }
+        } else if s.arch == session.ARCH_X86_64 {
+            let pos: u64 = 0u64
+            while pos < buf.len() {
+                let ins = x86.decode(buf.view_of(), pos, f.entry_va + pos)
+                if ins.len == 0u8 { break }
+                if ins.op == x86.OP_JMP && ins.ops[0].kind != core.OP_NEAR_BRANCH {
+                    out.push(DispatcherCandidate {
+                        hub_va: ins.va,
+                        hit_count: 1u64,
+                        unique_targets: 0u64,
+                        targets: Vec.new<u64>(),
+                        score: span,
+                        vip_reg: -1i32,
+                        vsp_reg: -1i32,
+                        vctx_reg: -1i32,
+                        vkey_reg: -1i32,
+                        vm_style: "threaded_candidate",
+                        confidence: 45u8,
+                        notes: "static x86-64 indirect JMP in ${f.name}",
+                    })
+                }
+                pos += ins.len.to_u64()
+            }
+        }
+    }
+    out
+}

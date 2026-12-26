@@ -1,0 +1,149 @@
+namespace cli
+
+// Rewrites literal read-only memory dereferences in emitted C output
+// (e.g. `*(uint128_u *)(uintptr_t)8192` or `*(double_u *)(uintptr_t)0x2008`)
+// into exact inline constants when the target VA lies inside a mapped `.rodata` section.
+// Zero invented semantics: only folds immutable ReadOnlyData bytes.
+
+fn is_rodata_va(img: image.Image, va: u64, nbytes: u64) -> bool {
+    if va == 0u64 { return false }
+    let secs = img.sections()
+    for sec in secs {
+        if (sec.kind is .ReadOnlyData) && va >= sec.va && va + nbytes <= sec.va + sec.file_size {
+            return true
+        }
+    }
+    false
+}
+
+fn parse_c_uint_lit(src: [u8], start: u64) -> (u64, u64) {
+    let n = src.len()
+    let i = start
+    if i >= n { return (0u64, 0u64) }
+    let val: u64 = 0u64
+    if i + 2u64 <= n && src[i] == 48u8 && (src[i + 1u64] == 120u8 || src[i + 1u64] == 88u8) {
+        i = i + 2u64
+        let digits: u64 = 0u64
+        while i < n {
+            let b = src[i]
+            let d = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u64() }
+                else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u64() }
+                else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u64() }
+                else { break }
+            val = (val << 4u64) | d
+            digits = digits + 1u64
+            i = i + 1u64
+        }
+        if digits == 0u64 { return (0u64, 0u64) }
+        return (val, i - start)
+    }
+    let digits: u64 = 0u64
+    while i < n && src[i] >= 48u8 && src[i] <= 57u8 {
+        val = val * 10u64 + (src[i] - 48u8).to_u64()
+        digits = digits + 1u64
+        i = i + 1u64
+    }
+    if digits == 0u64 { return (0u64, 0u64) }
+    (val, i - start)
+}
+
+fn match_bytes_at(src: [u8], pos: u64, pat: [u8]) -> bool {
+    let plen = pat.len()
+    if pos + plen > src.len() { return false }
+    for i in 0u64..plen {
+        if src[pos + i] != pat[i] { return false }
+    }
+    true
+}
+
+fn emit_le_u64_hex(mut out: std.bytes.Bytes, bs: [u8], off: u64) {
+    let v: u64 = bs[off].to_u64()
+        | (bs[off + 1u64].to_u64() << 8u64)
+        | (bs[off + 2u64].to_u64() << 16u64)
+        | (bs[off + 3u64].to_u64() << 24u64)
+        | (bs[off + 4u64].to_u64() << 32u64)
+        | (bs[off + 5u64].to_u64() << 40u64)
+        | (bs[off + 6u64].to_u64() << 48u64)
+        | (bs[off + 7u64].to_u64() << 56u64)
+    core.push_hex_0x(mut out, v)
+    out.push_str("ULL")
+}
+
+pub fn fold_c_rodata_consts(img: image.Image, src: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    let n = src.len()
+    let p128 = b"*(uint128_u *)(uintptr_t)"
+    let p64 = b"*(uint64_u *)(uintptr_t)"
+    let p32 = b"*(uint32_u *)(uintptr_t)"
+    let i: u64 = 0u64
+    while i < n {
+        if src[i] == 42u8 { // '*'
+            if match_bytes_at(src, i, p128) {
+                let (va, dlen) = parse_c_uint_lit(src, i + p128.len())
+                if dlen > 0u64 && is_rodata_va(img, va, 16u64) {
+                    let end_p = i + p128.len() + dlen
+                    let next_ok = end_p >= n || (src[end_p] != 43u8 && src[end_p] != 45u8)
+                    if next_ok {
+                        match img.bytes_at(va, 16u64) {
+                            .Mapped(bs) => {
+                                if bs.len() >= 16u64 {
+                                    out.push_str("u128(")
+                                    emit_le_u64_hex(mut out, bs, 8u64)
+                                    out.push_str(", ")
+                                    emit_le_u64_hex(mut out, bs, 0u64)
+                                    out.push_byte(')')
+                                    i = end_p
+                                    continue
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            } else if match_bytes_at(src, i, p64) {
+                let (va, dlen) = parse_c_uint_lit(src, i + p64.len())
+                if dlen > 0u64 && is_rodata_va(img, va, 8u64) {
+                    let end_p = i + p64.len() + dlen
+                    let next_ok = end_p >= n || (src[end_p] != 43u8 && src[end_p] != 45u8)
+                    if next_ok {
+                        match img.bytes_at(va, 8u64) {
+                            .Mapped(bs) => {
+                                if bs.len() >= 8u64 {
+                                    emit_le_u64_hex(mut out, bs, 0u64)
+                                    i = end_p
+                                    continue
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            } else if match_bytes_at(src, i, p32) {
+                let (va, dlen) = parse_c_uint_lit(src, i + p32.len())
+                if dlen > 0u64 && is_rodata_va(img, va, 4u64) {
+                    let end_p = i + p32.len() + dlen
+                    let next_ok = end_p >= n || (src[end_p] != 43u8 && src[end_p] != 45u8)
+                    if next_ok {
+                        match img.bytes_at(va, 4u64) {
+                            .Mapped(bs) => {
+                                if bs.len() >= 4u64 {
+                                    let v: u64 = bs[0u64].to_u64()
+                                        | (bs[1u64].to_u64() << 8u64)
+                                        | (bs[2u64].to_u64() << 16u64)
+                                        | (bs[3u64].to_u64() << 24u64)
+                                    core.push_hex_0x(mut out, v)
+                                    out.push_str("u")
+                                    i = end_p
+                                    continue
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            }
+        }
+        out.push_byte(src[i])
+        i = i + 1u64
+    }
+}

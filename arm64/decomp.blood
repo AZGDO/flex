@@ -1,0 +1,657 @@
+namespace arm64
+
+// Direct AArch64 (ARM64) basic-block CFG recovery and code emission:
+// - Fear Mode (`blood check`-clean Blood backed by `fear_out` `fear_prelude.blood`)
+// - Readable C pseudocode fallback
+// Preserves exact semantics for core integer/branch/memory/pair instructions and
+// marks unmodeled instructions explicitly with `fear_unknown_mem` / `__unknown`.
+
+pub struct ArmSym {
+    pub va: u64
+    pub blood_name: str
+    pub raw_name: str
+}
+
+pub struct ArmStats {
+    pub insns: u32
+    pub blocks: u32
+    pub unknowns: u32
+    pub indirects: u32
+    pub calls: u32
+}
+
+pub fn ArmStats.zero() -> ArmStats {
+    ArmStats { insns: 0u32, blocks: 0u32, unknowns: 0u32, indirects: 0u32, calls: 0u32 }
+}
+
+fn find_sym(syms: [ArmSym], va: u64) -> Option<u64> {
+    for i in 0u64..syms.len() {
+        if syms[i].va == va { return .Some(i) }
+    }
+    .None
+}
+
+fn sort_dedup_u64(mut v: Vec<u64>) {
+    let n = v.len()
+    if n <= 1u64 { return }
+    std.slice.sort_unstable_by(mut v.items.slice_mut(0u64, n)) { a, b => a.cmp(b) }
+    let w: u64 = 1u64
+    for r in 1u64..n {
+        if v[r] != v[w - 1u64] {
+            if w != r { v[w] = v[r] }
+            w += 1u64
+        }
+    }
+    v.truncate(w)
+}
+
+fn push_u64_hex(mut out: std.bytes.Bytes, v: u64) {
+    out.push_str("0x")
+    out.push_hex(v, 0u64, std.enc.Case.Lower)
+}
+
+fn push_arm_reg_read(mut out: std.bytes.Bytes, idx: u8, sf: bool, allow_sp: bool) {
+    if idx == 31u8 {
+        if allow_sp {
+            if sf { out.push_str("mem.sp") } else { out.push_str("fear_trunc(mem.sp, 32u64)") }
+        } else {
+            out.push_str("0u64")
+        }
+        return
+    }
+    if sf {
+        out.push_str("__r[")
+        out.push_u64(idx.to_u64())
+        out.push_str("u64]")
+    } else {
+        out.push_str("fear_trunc(__r[")
+        out.push_u64(idx.to_u64())
+        out.push_str("u64], 32u64)")
+    }
+}
+
+fn push_arm_reg_write_open(mut out: std.bytes.Bytes, idx: u8, allow_sp: bool) {
+    if idx == 31u8 {
+        if allow_sp {
+            out.push_str("mem.sp = ")
+        } else {
+            out.push_str("__drop = ")
+        }
+        return
+    }
+    out.push_str("__r[")
+    out.push_u64(idx.to_u64())
+    out.push_str("u64] = ")
+}
+
+fn push_arm_cond_expr(mut out: std.bytes.Bytes, cond: u8) {
+    // Evaluates NZCV from (__fl_a, __fl_b) set by cmp/subs/adds/ands.
+    match cond {
+        0u8 => out.push_str("fear_eq(__fl_a, __fl_b)"),
+        1u8 => out.push_str("fear_ne(__fl_a, __fl_b)"),
+        2u8 => out.push_str("fear_uge(__fl_a, __fl_b)"),
+        3u8 => out.push_str("fear_ult(__fl_a, __fl_b)"),
+        4u8 => out.push_str("fear_slt(fear_sub(__fl_a, __fl_b), 0u64)"),
+        5u8 => out.push_str("fear_sge(fear_sub(__fl_a, __fl_b), 0u64)"),
+        8u8 => out.push_str("fear_ugt(__fl_a, __fl_b)"),
+        9u8 => out.push_str("fear_ule(__fl_a, __fl_b)"),
+        10u8 => out.push_str("fear_sge(__fl_a, __fl_b)"),
+        11u8 => out.push_str("fear_slt(__fl_a, __fl_b)"),
+        12u8 => out.push_str("fear_sgt(__fl_a, __fl_b)"),
+        13u8 => out.push_str("fear_sle(__fl_a, __fl_b)"),
+        _ => out.push_str("1u64"),
+    }
+}
+
+fn push_fear_load(mut out: std.bytes.Bytes, sz: u8, is_signed: bool) {
+    if is_signed {
+        if sz == 1u8 { out.push_str("fear_load_i8") }
+        else if sz == 2u8 { out.push_str("fear_load_i16") }
+        else if sz == 4u8 { out.push_str("fear_load_i32") }
+        else { out.push_str("fear_load_u64") }
+    } else {
+        if sz == 1u8 { out.push_str("fear_load_u8") }
+        else if sz == 2u8 { out.push_str("fear_load_u16") }
+        else if sz == 4u8 { out.push_str("fear_load_u32") }
+        else { out.push_str("fear_load_u64") }
+    }
+}
+
+fn push_fear_store(mut out: std.bytes.Bytes, sz: u8) {
+    if sz == 1u8 { out.push_str("fear_store_u8") }
+    else if sz == 2u8 { out.push_str("fear_store_u16") }
+    else if sz == 4u8 { out.push_str("fear_store_u32") }
+    else { out.push_str("fear_store_u64") }
+}
+
+fn sanitize_arm_ident(raw: str, va: u64, mut out: std.bytes.Bytes) {
+    out.push_str("f_")
+    let bv = std.bytes.of_str(raw)
+    let b = bv.view_of()
+    if b.len() == 0u64 {
+        out.push_str("sub_")
+        out.push_hex(va, 0u64, std.enc.Case.Lower)
+        return
+    }
+    let truncated = b.len() > 96u64
+    let take = if truncated { 96u64 } else { b.len() }
+    for i in 0u64..take {
+        let ch = b[i]
+        if (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_' {
+            out.push_byte(ch)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    if truncated {
+        out.push_byte('_')
+        out.push_hex(va, 0u64, std.enc.Case.Lower)
+    }
+}
+
+/// Decompiles one AArch64 function into `blood check`-clean Fear Mode Blood (`namespace fear_out`).
+/// Uniform signature matches x86-64 Fear Mode so cross-module calls always type-check.
+pub fn decompile_arm64_fear(
+    entry_va: u64,
+    blood_name: str,
+    raw_name: str,
+    demangled: str,
+    bytes: [u8],
+    syms: [ArmSym],
+    mut out: std.bytes.Bytes,
+) -> ArmStats {
+    let stats = ArmStats.zero()
+    let insns: Vec<ArmInsn> = []
+    decode_range(entry_va, bytes, mut insns)
+    if insns.len() == 0u64 {
+        out.push_str("// ")
+        out.push_str(raw_name)
+        out.push_str(" @ ")
+        push_u64_hex(mut out, entry_va)
+        out.push_str(" (empty)\npub fn ")
+        out.push_str(blood_name)
+        out.push_str("(mut mem: Mem, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {\n    return fear_unknown(0u64, \"empty\")\n}\n\n")
+        return stats
+    }
+    let end_va = entry_va + insns.len() * 4u64
+    stats.insns = insns.len().to_u32()
+
+    // Discover block leaders inside [entry_va, end_va).
+    let leaders: Vec<u64> = [entry_va]
+    for ins in insns {
+        if ins.flow == core.FLOW_JMP || ins.flow == core.FLOW_JCC {
+            if ins.target >= entry_va && ins.target < end_va {
+                leaders.push(ins.target)
+            }
+            if ins.flow == core.FLOW_JCC && ins.va + 4u64 < end_va {
+                leaders.push(ins.va + 4u64)
+            }
+        }
+    }
+    sort_dedup_u64(mut leaders)
+    stats.blocks = leaders.len().to_u32()
+
+    out.push_str("// ")
+    out.push_str(raw_name)
+    out.push_str(" @ ")
+    push_u64_hex(mut out, entry_va)
+    out.push_str(" | arch=arm64 | insns=")
+    out.push_u64(insns.len())
+    out.push_str(" | blocks=")
+    out.push_u64(leaders.len())
+    out.push_byte('\n')
+    if demangled.len() > 0u64 && demangled != raw_name {
+        out.push_str("// demangled: ")
+        out.push_str(demangled)
+        out.push_byte('\n')
+    }
+    out.push_str("pub fn ")
+    out.push_str(blood_name)
+    out.push_str("(mut mem: Mem, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {\n")
+    out.push_str("    let __r = Vec.with_capacity<u64>(32u64)\n")
+    out.push_str("    for _i in 0u64..32u64 { __r.push(0u64) }\n")
+    out.push_str("    __r[0u64] = a0\n    __r[1u64] = a1\n    __r[2u64] = a2\n")
+    out.push_str("    __r[3u64] = a3\n    __r[4u64] = a4\n    __r[5u64] = a5\n")
+    out.push_str("    let __fl_a: u64 = 0u64\n    let __fl_b: u64 = 0u64\n    let __drop: u64 = 0u64\n")
+    out.push_str("    let __pc: u64 = ")
+    out.push_u64(entry_va)
+    out.push_str("u64\n    while true {\n        match __pc {\n")
+
+    let li: u64 = 0u64
+    let cur_idx: u64 = 0u64
+    while li < leaders.len() {
+        let b_start = leaders[li]
+        let b_end = if li + 1u64 < leaders.len() { leaders[li + 1u64] } else { end_va }
+        out.push_str("            ")
+        out.push_u64(b_start)
+        out.push_str("u64 => {\n")
+        let terminated = false
+        while cur_idx < insns.len() && insns[cur_idx].va < b_start { cur_idx += 1u64 }
+        while cur_idx < insns.len() && insns[cur_idx].va < b_end {
+            let ins = insns[cur_idx]
+            cur_idx += 1u64
+            let _ = __emit_arm_fear_insn(ins, entry_va, end_va, syms, mut out, mut stats)
+            if ins.op == OP_RET || ins.op == OP_B || ins.op == OP_BR || ins.op == OP_B_COND || ins.op == OP_CBZ || ins.op == OP_CBNZ || ins.op == OP_TBZ || ins.op == OP_TBNZ || ins.op == OP_BRK {
+                terminated = true
+                if ins.op == OP_B_COND || ins.op == OP_CBZ || ins.op == OP_CBNZ || ins.op == OP_TBZ || ins.op == OP_TBNZ {
+                    break
+                }
+            }
+        }
+        if !terminated {
+            if b_end < end_va {
+                out.push_str("                __pc = ")
+                out.push_u64(b_end)
+                out.push_str("u64\n")
+            } else {
+                out.push_str("                return __r[0u64]\n")
+            }
+        }
+        out.push_str("            },\n")
+        li += 1u64
+    }
+
+    out.push_str("            _ => { return __r[0u64] },\n        }\n    }\n    return __r[0u64]\n}\n\n")
+    stats
+}
+
+fn __emit_arm_fear_insn(
+    ins: ArmInsn,
+    entry_va: u64,
+    end_va: u64,
+    syms: [ArmSym],
+    mut out: std.bytes.Bytes,
+    mut stats: ArmStats,
+) -> bool {
+    if ins.op == OP_NOP || ins.op == OP_HINT { return false }
+    if ins.op == OP_RET {
+        out.push_str("                return __r[0u64]\n")
+        return true
+    }
+    if ins.op == OP_BRK {
+        out.push_str("                return fear_trap_kind(\"brk\")\n")
+        return true
+    }
+    if ins.op == OP_SVC {
+        out.push_str("                __r[0u64] = fear_syscall(mut mem, __r[16u64])\n")
+        return false
+    }
+    if ins.op == OP_ADRP || ins.op == OP_ADR {
+        out.push_str("                ")
+        push_arm_reg_write_open(mut out, ins.rd, false)
+        out.push_u64(ins.target)
+        out.push_str("u64\n")
+        return false
+    }
+    if ins.op == OP_MOVZ {
+        out.push_str("                ")
+        push_arm_reg_write_open(mut out, ins.rd, false)
+        let v = (ins.imm.cast_unsigned()) << ins.shift.to_u64()
+        let final_v = if ins.sf { v } else { v & 0xffffffffu64 }
+        out.push_u64(final_v)
+        out.push_str("u64\n")
+        return false
+    }
+    if ins.op == OP_MOVN {
+        out.push_str("                ")
+        push_arm_reg_write_open(mut out, ins.rd, false)
+        let v = ((ins.imm.cast_unsigned()) << ins.shift.to_u64()) ^ 0xffffffffffffffffu64
+        let final_v = if ins.sf { v } else { v & 0xffffffffu64 }
+        out.push_u64(final_v)
+        out.push_str("u64\n")
+        return false
+    }
+    if ins.op == OP_MOVK {
+        let mask = (0xffffu64 << ins.shift.to_u64()) ^ 0xffffffffffffffffu64
+        let val = (ins.imm.cast_unsigned()) << ins.shift.to_u64()
+        out.push_str("                ")
+        push_arm_reg_write_open(mut out, ins.rd, false)
+        out.push_str("fear_or(fear_and(")
+        push_arm_reg_read(mut out, ins.rd, ins.sf, false)
+        out.push_str(", ")
+        out.push_u64(mask)
+        out.push_str("u64), ")
+        out.push_u64(val)
+        out.push_str("u64)\n")
+        return false
+    }
+    if ins.op == OP_ADD_IMM || ins.op == OP_SUB_IMM {
+        let op_fn = if ins.op == OP_SUB_IMM { "fear_sub(" } else { "fear_add(" }
+        if ins.set_flags {
+            out.push_str("                __fl_a = ")
+            push_arm_reg_read(mut out, ins.rn, ins.sf, true)
+            out.push_str("\n                __fl_b = ")
+            out.push_u64(ins.imm.cast_unsigned())
+            out.push_str("u64\n")
+        }
+        if !(ins.set_flags && ins.rd == 31u8) {
+            out.push_str("                ")
+            push_arm_reg_write_open(mut out, ins.rd, !ins.set_flags)
+            if !ins.sf { out.push_str("fear_trunc(") }
+            out.push_str(op_fn)
+            push_arm_reg_read(mut out, ins.rn, ins.sf, true)
+            out.push_str(", ")
+            out.push_u64(ins.imm.cast_unsigned())
+            out.push_str("u64)")
+            if !ins.sf { out.push_str(", 32u64)") }
+            out.push_byte('\n')
+        }
+        return false
+    }
+    if ins.op == OP_ADD_REG || ins.op == OP_SUB_REG || ins.op == OP_AND_REG || ins.op == OP_ORR_REG || ins.op == OP_EOR_REG || ins.op == OP_MUL || ins.op == OP_UDIV || ins.op == OP_SDIV {
+        let op_fn = if ins.op == OP_ADD_REG { "fear_add(" }
+            else if ins.op == OP_SUB_REG { "fear_sub(" }
+            else if ins.op == OP_AND_REG { "fear_and(" }
+            else if ins.op == OP_ORR_REG { "fear_or(" }
+            else if ins.op == OP_EOR_REG { "fear_xor(" }
+            else if ins.op == OP_MUL { "fear_mul(" }
+            else if ins.op == OP_UDIV { "fear_div_u(" }
+            else { "fear_div_s(" }
+        if ins.set_flags {
+            out.push_str("                __fl_a = ")
+            push_arm_reg_read(mut out, ins.rn, ins.sf, false)
+            out.push_str("\n                __fl_b = ")
+            push_arm_reg_read(mut out, ins.rm, ins.sf, false)
+            out.push_byte('\n')
+        }
+        if !(ins.set_flags && ins.rd == 31u8) {
+            out.push_str("                ")
+            push_arm_reg_write_open(mut out, ins.rd, false)
+            if !ins.sf { out.push_str("fear_trunc(") }
+            out.push_str(op_fn)
+            push_arm_reg_read(mut out, ins.rn, ins.sf, false)
+            out.push_str(", ")
+            push_arm_reg_read(mut out, ins.rm, ins.sf, false)
+            out.push_byte(')')
+            if !ins.sf { out.push_str(", 32u64)") }
+            out.push_byte('\n')
+        }
+        return false
+    }
+    if ins.op == OP_LDR_IMM {
+        out.push_str("                ")
+        push_arm_reg_write_open(mut out, ins.rd, false)
+        push_fear_load(mut out, ins.size, ins.is_signed)
+        out.push_str("(mem, fear_add(")
+        push_arm_reg_read(mut out, ins.rn, true, true)
+        out.push_str(", ")
+        out.push_u64(ins.imm.cast_unsigned())
+        out.push_str("u64))\n")
+        return false
+    }
+    if ins.op == OP_STR_IMM {
+        out.push_str("                ")
+        push_fear_store(mut out, ins.size)
+        out.push_str("(mut mem, fear_add(")
+        push_arm_reg_read(mut out, ins.rn, true, true)
+        out.push_str(", ")
+        out.push_u64(ins.imm.cast_unsigned())
+        out.push_str("u64), ")
+        push_arm_reg_read(mut out, ins.rd, ins.sf, false)
+        out.push_str(")\n")
+        return false
+    }
+    if ins.op == OP_LDP {
+        out.push_str("                ")
+        push_arm_reg_write_open(mut out, ins.rd, false)
+        push_fear_load(mut out, ins.size, false)
+        out.push_str("(mem, fear_add(")
+        push_arm_reg_read(mut out, ins.rn, true, true)
+        out.push_str(", ")
+        out.push_u64(ins.imm.cast_unsigned())
+        out.push_str("u64))\n                ")
+        push_arm_reg_write_open(mut out, ins.rt2, false)
+        push_fear_load(mut out, ins.size, false)
+        out.push_str("(mem, fear_add(")
+        push_arm_reg_read(mut out, ins.rn, true, true)
+        out.push_str(", ")
+        out.push_u64((ins.imm + ins.size.to_i64()).cast_unsigned())
+        out.push_str("u64))\n")
+        return false
+    }
+    if ins.op == OP_STP {
+        out.push_str("                ")
+        push_fear_store(mut out, ins.size)
+        out.push_str("(mut mem, fear_add(")
+        push_arm_reg_read(mut out, ins.rn, true, true)
+        out.push_str(", ")
+        out.push_u64(ins.imm.cast_unsigned())
+        out.push_str("u64), ")
+        push_arm_reg_read(mut out, ins.rd, ins.sf, false)
+        out.push_str(")\n                ")
+        push_fear_store(mut out, ins.size)
+        out.push_str("(mut mem, fear_add(")
+        push_arm_reg_read(mut out, ins.rn, true, true)
+        out.push_str(", ")
+        out.push_u64((ins.imm + ins.size.to_i64()).cast_unsigned())
+        out.push_str("u64), ")
+        push_arm_reg_read(mut out, ins.rt2, ins.sf, false)
+        out.push_str(")\n")
+        return false
+    }
+    if ins.op == OP_LDR_LIT {
+        out.push_str("                ")
+        push_arm_reg_write_open(mut out, ins.rd, false)
+        push_fear_load(mut out, ins.size, false)
+        out.push_str("(mem, ")
+        out.push_u64(ins.target)
+        out.push_str("u64)\n")
+        return false
+    }
+    if ins.op == OP_CSEL || ins.op == OP_CSINC || ins.op == OP_CSINV || ins.op == OP_CSNEG {
+        out.push_str("                ")
+        push_arm_reg_write_open(mut out, ins.rd, false)
+        out.push_str("fear_select(")
+        push_arm_cond_expr(mut out, ins.cond)
+        out.push_str(", ")
+        push_arm_reg_read(mut out, ins.rn, ins.sf, false)
+        out.push_str(", ")
+        if ins.op == OP_CSEL {
+            push_arm_reg_read(mut out, ins.rm, ins.sf, false)
+        } else if ins.op == OP_CSINC {
+            out.push_str("fear_add(")
+            push_arm_reg_read(mut out, ins.rm, ins.sf, false)
+            out.push_str(", 1u64)")
+        } else if ins.op == OP_CSINV {
+            out.push_str("fear_not(")
+            push_arm_reg_read(mut out, ins.rm, ins.sf, false)
+            out.push_str(")")
+        } else {
+            out.push_str("fear_neg(")
+            push_arm_reg_read(mut out, ins.rm, ins.sf, false)
+            out.push_str(")")
+        }
+        out.push_str(")\n")
+        return false
+    }
+    if ins.op == OP_AND_IMM || ins.op == OP_ORR_IMM || ins.op == OP_EOR_IMM {
+        let op_fn = if ins.op == OP_AND_IMM { "fear_and(" } else if ins.op == OP_ORR_IMM { "fear_or(" } else { "fear_xor(" }
+        if ins.set_flags {
+            out.push_str("                __fl_a = fear_and(")
+            push_arm_reg_read(mut out, ins.rn, ins.sf, false)
+            out.push_str(", ")
+            out.push_u64(ins.imm.cast_unsigned())
+            out.push_str("u64)\n                __fl_b = 0u64\n")
+        }
+        if !(ins.set_flags && ins.rd == 31u8) {
+            out.push_str("                ")
+            push_arm_reg_write_open(mut out, ins.rd, !ins.set_flags)
+            if !ins.sf { out.push_str("fear_trunc(") }
+            out.push_str(op_fn)
+            push_arm_reg_read(mut out, ins.rn, ins.sf, false)
+            out.push_str(", ")
+            out.push_u64(ins.imm.cast_unsigned())
+            out.push_str("u64)")
+            if !ins.sf { out.push_str(", 32u64)") }
+            out.push_byte('\n')
+        }
+        return false
+    }
+    if ins.op == OP_MADD || ins.op == OP_MSUB {
+        out.push_str("                ")
+        push_arm_reg_write_open(mut out, ins.rd, false)
+        if !ins.sf { out.push_str("fear_trunc(") }
+        out.push_str(if ins.op == OP_MADD { "fear_add(" } else { "fear_sub(" })
+        push_arm_reg_read(mut out, ins.rt2, ins.sf, false)
+        out.push_str(", fear_mul(")
+        push_arm_reg_read(mut out, ins.rn, ins.sf, false)
+        out.push_str(", ")
+        push_arm_reg_read(mut out, ins.rm, ins.sf, false)
+        out.push_str("))")
+        if !ins.sf { out.push_str(", 32u64)") }
+        out.push_byte('\n')
+        return false
+    }
+    if ins.op == OP_LSLV || ins.op == OP_LSRV || ins.op == OP_ASRV || ins.op == OP_RORV {
+        let fn_nm = if ins.op == OP_LSLV { "fear_shl(" } else if ins.op == OP_LSRV { "fear_shr(" } else if ins.op == OP_ASRV { "fear_sar(" } else { "fear_ror(" }
+        out.push_str("                ")
+        push_arm_reg_write_open(mut out, ins.rd, false)
+        if !ins.sf { out.push_str("fear_trunc(") }
+        out.push_str(fn_nm)
+        push_arm_reg_read(mut out, ins.rn, ins.sf, false)
+        out.push_str(", ")
+        push_arm_reg_read(mut out, ins.rm, ins.sf, false)
+        out.push_byte(')')
+        if !ins.sf { out.push_str(", 32u64)") }
+        out.push_byte('\n')
+        return false
+    }
+    if ins.op == OP_ADD_EXT || ins.op == OP_SUB_EXT {
+        let op_fn = if ins.op == OP_SUB_EXT { "fear_sub(" } else { "fear_add(" }
+        out.push_str("                ")
+        push_arm_reg_write_open(mut out, ins.rd, !ins.set_flags)
+        if !ins.sf { out.push_str("fear_trunc(") }
+        out.push_str(op_fn)
+        push_arm_reg_read(mut out, ins.rn, ins.sf, true)
+        out.push_str(", fear_shl(")
+        push_arm_reg_read(mut out, ins.rm, ins.sf, false)
+        out.push_str(", ")
+        out.push_u64(ins.shift.to_u64())
+        out.push_str("u64))")
+        if !ins.sf { out.push_str(", 32u64)") }
+        out.push_byte('\n')
+        return false
+    }
+    if ins.op == OP_LDR_REG {
+        out.push_str("                ")
+        push_arm_reg_write_open(mut out, ins.rd, false)
+        push_fear_load(mut out, ins.size, ins.is_signed)
+        out.push_str("(mem, fear_add(")
+        push_arm_reg_read(mut out, ins.rn, true, true)
+        out.push_str(", fear_shl(")
+        push_arm_reg_read(mut out, ins.rm, true, false)
+        out.push_str(", ")
+        out.push_u64(ins.shift.to_u64())
+        out.push_str("u64)))\n")
+        return false
+    }
+    if ins.op == OP_STR_REG {
+        out.push_str("                ")
+        push_fear_store(mut out, ins.size)
+        out.push_str("(mut mem, fear_add(")
+        push_arm_reg_read(mut out, ins.rn, true, true)
+        out.push_str(", fear_shl(")
+        push_arm_reg_read(mut out, ins.rm, true, false)
+        out.push_str(", ")
+        out.push_u64(ins.shift.to_u64())
+        out.push_str("u64)), ")
+        push_arm_reg_read(mut out, ins.rd, ins.sf, false)
+        out.push_str(")\n")
+        return false
+    }
+    if ins.op == OP_BL {
+        stats.calls += 1u32
+        out.push_str("                __r[0u64] = ")
+        match find_sym(syms, ins.target) {
+            .Some(si) => {
+                out.push_str(syms[si].blood_name)
+                out.push_str("(mut mem, __r[0u64], __r[1u64], __r[2u64], __r[3u64], __r[4u64], __r[5u64])\n")
+            }
+            .None => {
+                stats.indirects += 1u32
+                out.push_str("fear_indirect_call(mut mem, ")
+                out.push_u64(ins.target)
+                out.push_str("u64, __r[0u64], __r[1u64], __r[2u64], __r[3u64], __r[4u64], __r[5u64])\n")
+            }
+        }
+        return false
+    }
+    if ins.op == OP_BLR {
+        stats.calls += 1u32
+        stats.indirects += 1u32
+        out.push_str("                __r[0u64] = fear_indirect_call(mut mem, ")
+        push_arm_reg_read(mut out, ins.rn, true, false)
+        out.push_str(", __r[0u64], __r[1u64], __r[2u64], __r[3u64], __r[4u64], __r[5u64])\n")
+        return false
+    }
+    if ins.op == OP_B {
+        if ins.target >= entry_va && ins.target < end_va {
+            out.push_str("                __pc = ")
+            out.push_u64(ins.target)
+            out.push_str("u64\n")
+        } else {
+            stats.calls += 1u32
+            out.push_str("                return ")
+            match find_sym(syms, ins.target) {
+                .Some(si) => {
+                    out.push_str(syms[si].blood_name)
+                    out.push_str("(mut mem, __r[0u64], __r[1u64], __r[2u64], __r[3u64], __r[4u64], __r[5u64])\n")
+                }
+                .None => {
+                    stats.indirects += 1u32
+                    out.push_str("fear_indirect_call(mut mem, ")
+                    out.push_u64(ins.target)
+                    out.push_str("u64, __r[0u64], __r[1u64], __r[2u64], __r[3u64], __r[4u64], __r[5u64])\n")
+                }
+            }
+        }
+        return true
+    }
+    if ins.op == OP_BR {
+        stats.indirects += 1u32
+        out.push_str("                return fear_indirect_jump(")
+        push_arm_reg_read(mut out, ins.rn, true, false)
+        out.push_str(")\n")
+        return true
+    }
+    if ins.op == OP_B_COND || ins.op == OP_CBZ || ins.op == OP_CBNZ || ins.op == OP_TBZ || ins.op == OP_TBNZ {
+        out.push_str("                if fear_bool(")
+        if ins.op == OP_B_COND {
+            push_arm_cond_expr(mut out, ins.cond)
+        } else if ins.op == OP_CBZ {
+            out.push_str("fear_eq(")
+            push_arm_reg_read(mut out, ins.rd, ins.sf, false)
+            out.push_str(", 0u64)")
+        } else if ins.op == OP_CBNZ {
+            out.push_str("fear_ne(")
+            push_arm_reg_read(mut out, ins.rd, ins.sf, false)
+            out.push_str(", 0u64)")
+        } else if ins.op == OP_TBZ {
+            out.push_str("fear_eq(fear_and(fear_shr(")
+            push_arm_reg_read(mut out, ins.rd, ins.sf, false)
+            out.push_str(", ")
+            out.push_u64(ins.shift.to_u64())
+            out.push_str("u64), 1u64), 0u64)")
+        } else {
+            out.push_str("fear_ne(fear_and(fear_shr(")
+            push_arm_reg_read(mut out, ins.rd, ins.sf, false)
+            out.push_str(", ")
+            out.push_u64(ins.shift.to_u64())
+            out.push_str("u64), 1u64), 0u64)")
+        }
+        out.push_str(") { __pc = ")
+        out.push_u64(ins.target)
+        out.push_str("u64 } else { __pc = ")
+        out.push_u64(ins.va + 4u64)
+        out.push_str("u64 }\n")
+        return true
+    }
+
+    stats.unknowns += 1u32
+    out.push_str("                fear_unknown_mem(mut mem, ")
+    out.push_u64(ins.raw.to_u64())
+    out.push_str("u64) // arm64 ")
+    push_u64_hex(mut out, ins.raw.to_u64())
+    out.push_byte('\n')
+    false
+}

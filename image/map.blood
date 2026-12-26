@@ -1,0 +1,238 @@
+namespace image
+
+/// Sorted, non-overlapping mappings and byte reads built on them.
+pub struct AddrMap {
+    pub maps: Vec<Mapping>
+}
+
+@derive(Copy, Eq)
+pub struct MapRepairs {
+    pub invalid: u32
+    pub overlapping: u32
+    pub first_overlap: u64
+}
+
+pub struct BuiltMap {
+    pub map: AddrMap
+    pub repairs: MapRepairs
+}
+
+pub fn AddrMap.empty() -> AddrMap {
+    AddrMap { maps: [] }
+}
+
+/// Sorts mappings by address and makes them disjoint (lowest start wins, table order breaks ties).
+pub fn AddrMap.build(move raw: Vec<Mapping>) -> BuiltMap {
+    let valid: Vec<Mapping> = Vec.with_capacity(raw.len())
+    let invalid: u32 = 0u32
+    for m in raw {
+        if m.mem_size > 0u64 && checked_add(m.va, m.mem_size).is_some() {
+            valid.push(m)
+        } else {
+            invalid += 1u32
+        }
+    }
+    std.slice.sort_by(mut valid.items.slice_mut(0u64, valid.len())) { a, b => a.va.cmp(b.va) }
+
+    let maps: Vec<Mapping> = Vec.with_capacity(valid.len())
+    let overlapping: u32 = 0u32
+    let first_overlap: u64 = 0u64
+    let end: u64 = 0u64
+    for m in valid {
+        let cur = Mapping {
+            va: m.va,
+            mem_size: m.mem_size,
+            file_off: m.file_off,
+            file_size: min_u64(m.file_size, m.mem_size),
+            perm: m.perm,
+        }
+        if maps.len() > 0u64 && cur.va < end {
+            if overlapping == 0u32 {
+                first_overlap = cur.va
+            }
+            overlapping += 1u32
+            let cut = end - cur.va
+            if cut >= cur.mem_size {
+                continue
+            }
+            cur.va += cut
+            cur.mem_size -= cut
+            if cut < cur.file_size {
+                cur.file_off = sat_add(cur.file_off, cut)
+                cur.file_size -= cut
+            } else {
+                cur.file_size = 0u64
+            }
+        }
+        end = cur.va + cur.mem_size
+        maps.push(cur)
+    }
+    BuiltMap {
+        map: AddrMap { maps },
+        repairs: MapRepairs { invalid, overlapping, first_overlap },
+    }
+}
+
+pub fn AddrMap.index_of(am: AddrMap, va: u64) -> Option<u64> {
+    let n = am.maps.len()
+    if n == 0u64 { return .None }
+    if n <= 8u64 {
+        for i in 0u64..n {
+            let m = am.maps[i]
+            if va >= m.va {
+                if (va - m.va) < m.mem_size { return .Some(i) }
+            } else {
+                return .None
+            }
+        }
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if am.maps[mid].va <= va {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 { return .None }
+    let i = lo - 1u64
+    if am.maps[i].contains(va) { .Some(i) } else { .None }
+}
+
+pub fn AddrMap.find(am: AddrMap, va: u64) -> Option<Mapping> {
+    let i = am.index_of(va)?
+    .Some(am.maps[i])
+}
+
+pub fn AddrMap.perm(am: AddrMap, va: u64) -> Perm {
+    match am.find(va) {
+        .Some(m) => m.perm
+        .None => PERM_NONE
+    }
+}
+
+pub fn AddrMap.is_executable(am: AddrMap, va: u64) -> bool {
+    am.perm(va).executable()
+}
+
+pub fn AddrMap.file_offset(am: AddrMap, va: u64) -> Option<u64> {
+    let m = am.find(va)?
+    let off = va - m.va
+    if off < m.file_size { checked_add(m.file_off, off) } else { .None }
+}
+
+/// Reads `len` bytes at `va`, continuing across file-contiguous split mappings.
+pub fn AddrMap.bytes(am: AddrMap, data: [u8], va: u64, len: u64) -> Bytes {
+    let .Some(i0) = am.index_of(va) else { return .Unmapped }
+    let first = am.maps[i0]
+    let off = va - first.va
+    if off >= first.file_size {
+        return if len <= (first.mem_size - off) { .ZeroFill } else { .Unmapped }
+    }
+    let .Some(start) = checked_add(first.file_off, off) else { return .Truncated }
+    let run: u64 = first.file_size - off
+    let last: Mapping = first
+    let i: u64 = i0
+    let n = am.maps.len()
+    while run < len && last.file_size == last.mem_size {
+        if i + 1u64 >= n { break }
+        let next = am.maps[i + 1u64]
+        let f_end = checked_add(last.file_off, last.file_size)
+        let contiguous = next.va == last.end() && f_end is .Some(fe) && fe == next.file_off && next.file_size > 0u64
+        if !contiguous { break }
+        run += next.file_size
+        last = next
+        i += 1u64
+    }
+    if run >= len {
+        return match rd_slice(data, start, len) {
+            .Some(b) => .Mapped(b)
+            .None => .Truncated
+        }
+    }
+    if (len - run) > (last.mem_size - last.file_size) {
+        return .Unmapped
+    }
+    match rd_slice(data, start, run) {
+        .Some(b) => .MappedThenZero(b)
+        .None => .Truncated
+    }
+}
+
+pub fn AddrMap.slice(am: AddrMap, data: [u8], va: u64, len: u64) -> Option<[u8]> {
+    match am.bytes(data, va, len) {
+        .Mapped(b) => .Some(b)
+        _ => .None
+    }
+}
+
+/// File-backed bytes from `va` to end of file-backed part of its mapping, clamped to file end.
+pub fn AddrMap.tail(am: AddrMap, data: [u8], va: u64) -> Option<[u8]> {
+    let m = am.find(va)?
+    let off = va - m.va
+    if off >= m.file_size { return .None }
+    let start = checked_add(m.file_off, off)?
+    if start >= data.len() { return .None }
+    let avail = data.len() - start
+    let want = m.file_size - off
+    let take = min_u64(avail, want)
+    if take == 0u64 { .None } else { .Some(data[start..(start + take)]) }
+}
+
+pub fn AddrMap.read_u8(am: AddrMap, data: [u8], va: u64) -> Option<u8> {
+    match am.bytes(data, va, 1u64) {
+        .Mapped(b) => if b.len() >= 1u64 { .Some(b[0u64]) } else { .None }
+        .ZeroFill => .Some(0u8)
+        .MappedThenZero(b) => if b.len() >= 1u64 { .Some(b[0u64]) } else { .Some(0u8) }
+        .Unmapped | .Truncated => .None
+    }
+}
+
+pub fn AddrMap.read_u16(am: AddrMap, data: [u8], va: u64) -> Option<u16> {
+    match am.bytes(data, va, 2u64) {
+        .Mapped(b) => .Some(std.bytes.load_u16_le(b, 0u64))
+        .ZeroFill => .Some(0u16)
+        .MappedThenZero(b) => {
+            let v: u16 = 0u16
+            if b.len() > 0u64 { v |= b[0u64].to_u16() }
+            if b.len() > 1u64 { v |= b[1u64].to_u16() << 8u16 }
+            .Some(v)
+        }
+        .Unmapped | .Truncated => .None
+    }
+}
+
+pub fn AddrMap.read_u32(am: AddrMap, data: [u8], va: u64) -> Option<u32> {
+    match am.bytes(data, va, 4u64) {
+        .Mapped(b) => .Some(std.bytes.load_u32_le(b, 0u64))
+        .ZeroFill => .Some(0u32)
+        .MappedThenZero(b) => {
+            let v: u32 = 0u32
+            let n = min_u64(b.len(), 4u64)
+            for i in 0u64..n {
+                v |= b[i].to_u32() << (i * 8u64).to_u32()
+            }
+            .Some(v)
+        }
+        .Unmapped | .Truncated => .None
+    }
+}
+
+pub fn AddrMap.read_u64(am: AddrMap, data: [u8], va: u64) -> Option<u64> {
+    match am.bytes(data, va, 8u64) {
+        .Mapped(b) => .Some(std.bytes.load_u64_le(b, 0u64))
+        .ZeroFill => .Some(0u64)
+        .MappedThenZero(b) => {
+            let v: u64 = 0u64
+            let n = min_u64(b.len(), 8u64)
+            for i in 0u64..n {
+                v |= b[i].to_u64() << (i * 8u64).to_u32()
+            }
+            .Some(v)
+        }
+        .Unmapped | .Truncated => .None
+    }
+}

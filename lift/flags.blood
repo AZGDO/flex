@@ -1,0 +1,184 @@
+namespace lift
+
+// Backward status-flag liveness + condition fusion over core.FuncGraph & core.Insn.
+// A status flag is computed ONLY when live after the defining instruction.
+// Conditional readers (jcc, setcc, cmovcc) whose flags come from an earlier
+// flag-setting instruction in the same block are FUSED directly to its operands.
+
+pub const LIVE_ALL: u8 = 0x3fu8
+pub const LIVE_FUSED: u8 = 0x40u8
+pub const LIVE_RESETS: u8 = 0x80u8
+
+// Flag fusion classes (matching fd-x86 flags.rs).
+pub const FC_NONE: u8 = 0u8
+pub const FC_SUB: u8 = 1u8     // cmp, sub, neg
+pub const FC_LOGIC: u8 = 2u8   // test, and, or, xor
+pub const FC_RESULT: u8 = 3u8  // add, adc, sbb, inc, dec
+pub const FC_CARRY: u8 = 4u8   // bt, bts, btr, btc
+pub const FC_FCMP: u8 = 5u8    // comiss, comisd, ucomiss, ucomisd
+
+pub const ROLE_READER: u8 = 0x80u8
+pub const ROLE_WRITER: u8 = 0x40u8
+
+@derive(Copy, Eq)
+pub struct FlagInfo {
+    pub read: u8,
+    pub kill: u8,
+    pub role: u8, // ROLE_READER|cc, ROLE_WRITER|FC_*, or 0
+}
+
+@derive(Copy, Eq)
+pub struct BlockFlagSummary {
+    pub first: u32,
+    pub count: u32,
+    pub used: u8,
+    pub killed: u8,
+    pub live_in: u8,
+}
+
+fn cc_fuses_with(cc: u8, fclass: u8) -> bool {
+    if fclass == FC_SUB || fclass == FC_LOGIC {
+        // Must match eval_cond_cc arms 1-to-1: O, B, E, BE, S, L, LE (P/NP read real RREG_PF).
+        cc != core.CC_P && cc != core.CC_NP
+    } else if fclass == FC_FCMP {
+        true
+    } else if fclass == FC_RESULT {
+        // e(4), ne(5), s(8), ns(9) — P/NP fall back to materialized RREG_PF.
+        cc == core.CC_E || cc == core.CC_NE || cc == core.CC_S || cc == core.CC_NS
+    } else if fclass == FC_CARRY {
+        // b(2), ae(3)
+        cc == core.CC_B || cc == core.CC_AE
+    } else {
+        false
+    }
+}
+
+pub fn flag_info_of(ins: core.Insn, fclass: u8) -> FlagInfo {
+    let read = ins.flag_reads & LIVE_ALL
+    let kill = if ins.flow == core.FLOW_CALL || ins.flow == core.FLOW_ICALL {
+        LIVE_ALL
+    } else {
+        ins.flag_writes & LIVE_ALL
+    }
+    let role: u8 = if ins.cc != core.CC_NONE && ins.flow != 255u8 {
+        ROLE_READER | (ins.cc & 0x0fu8)
+    } else if kill != 0u8 || ins.flag_undef != 0u8 {
+        ROLE_WRITER | (fclass & 0x1fu8)
+    } else {
+        0u8
+    }
+    FlagInfo { read, kill, role }
+}
+
+fn FLOW_LOOP_PLACEHOLDER() -> u8 { 255u8 }
+
+@overflow(wrap)
+pub fn compute_flag_liveness(
+    g: core.FuncGraph,
+    infos: [FlagInfo],
+    mut blocks: Vec<BlockFlagSummary>,
+    mut live: Vec<u8>,
+) {
+    live.clear()
+    for _i in 0u64..infos.len() {
+        live.push(0u8)
+    }
+    let nb = blocks.len()
+
+    // Pass 1: intra-block fusion + local used/killed summary.
+    for bi in 0u64..nb {
+        let bf = blocks[bi]
+        let start = bf.first.to_u64()
+        let end = start + bf.count.to_u64()
+        let writer_class: u8 = FC_NONE
+        for i in start..end {
+            let info = infos[i]
+            if (info.role & ROLE_READER) != 0u8 {
+                let cc = info.role & 0x0fu8
+                if cc_fuses_with(cc, writer_class) {
+                    live[i] = LIVE_FUSED
+                }
+            } else if (info.role & ROLE_WRITER) != 0u8 {
+                writer_class = info.role & 0x1fu8
+                live[i] = LIVE_RESETS
+            }
+        }
+        let used: u8 = 0u8
+        let killed: u8 = 0u8
+        let j = end
+        while j > start {
+            j = j - 1u64
+            let fused = live[j] == LIVE_FUSED
+            if nb == 1u64 {
+                live[j] = live[j] | used
+            }
+            if !fused {
+                let info = infos[j]
+                used = info.read | (used & (LIVE_ALL ^ info.kill))
+                killed = killed | info.kill
+            }
+        }
+        blocks[bi].used = used
+        blocks[bi].killed = killed
+        blocks[bi].live_in = used
+    }
+
+    if nb <= 1u64 {
+        return
+    }
+
+    // Pass 2: backward dataflow fixpoint across CFG blocks.
+    let max_iters: u32 = 32u32
+    for _it in 0u32..max_iters {
+        let changed = false
+        let bi = nb
+        while bi > 0u64 {
+            bi = bi - 1u64
+            let out: u8 = 0u8
+            let er = g.blocks[bi].edges
+            for k in 0u32..er.len {
+                let tgt = g.edges[(er.start + k).to_u64()].target.to_u64()
+                if tgt < nb {
+                    out = out | blocks[tgt].live_in
+                } else {
+                    out = LIVE_ALL
+                }
+            }
+            let bf = blocks[bi]
+            let new_in = bf.used | (out & (LIVE_ALL ^ bf.killed))
+            if new_in != bf.live_in {
+                blocks[bi].live_in = new_in
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+
+    // Pass 3: propagate live_out back into each instruction's byte.
+    for bi in 0u64..nb {
+        let out: u8 = 0u8
+        let er = g.blocks[bi].edges
+        for k in 0u32..er.len {
+            let tgt = g.edges[(er.start + k).to_u64()].target.to_u64()
+            if tgt < nb {
+                out = out | blocks[tgt].live_in
+            } else {
+                out = LIVE_ALL
+            }
+        }
+        let bf = blocks[bi]
+        let start = bf.first.to_u64()
+        let end = start + bf.count.to_u64()
+        let cur = out
+        let j = end
+        while j > start {
+            j = j - 1u64
+            let fused = live[j] == LIVE_FUSED
+            live[j] = live[j] | cur
+            if !fused {
+                let info = infos[j]
+                cur = info.read | (cur & (LIVE_ALL ^ info.kill))
+            }
+        }
+    }
+}

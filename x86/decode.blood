@@ -1,0 +1,1524 @@
+namespace x86
+
+// High-speed table-driven x86-64 decoder producing core.Insn with zero heap allocation.
+// Supports Legacy (map 0, 0F, 0F 38, 0F 3A), VEX2 (C5), VEX3 (C4), and x87 (D8..DF).
+// Hot path is @overflow(wrap), flat L1D-resident tables, branch-light fast paths.
+
+// ---- Register bit positions inside core.Insn.reg_reads / reg_writes (u64) ----
+// Matches core.RREG_* for bits 0..57; packs x87 into bits 58..61 and AVX-512 into bit 62.
+pub const RBIT_FPR: u32 = 58u32
+pub const RBIT_FPCW: u32 = 59u32
+pub const RBIT_FPSW: u32 = 60u32
+pub const RBIT_FPTW: u32 = 61u32
+pub const RBIT_AVX512: u32 = 62u32
+
+// ---- Internal OpSpec constants (must match generator) ----
+const OS_NONE: u32 = 0u32
+const OS_RM8: u32 = 1u32
+const OS_RM16: u32 = 2u32
+const OS_RM32: u32 = 3u32
+const OS_RM64: u32 = 4u32
+const OS_R8: u32 = 5u32
+const OS_R16: u32 = 6u32
+const OS_R32: u32 = 7u32
+const OS_R64: u32 = 8u32
+const OS_R8_OP: u32 = 9u32
+const OS_R16_OP: u32 = 10u32
+const OS_R32_OP: u32 = 11u32
+const OS_R64_OP: u32 = 12u32
+const OS_R32_RM: u32 = 13u32
+const OS_R64_RM: u32 = 14u32
+const OS_R32_VVVV: u32 = 15u32
+const OS_R64_VVVV: u32 = 16u32
+const OS_MEM: u32 = 17u32
+const OS_IMM8: u32 = 18u32
+const OS_IMM16: u32 = 19u32
+const OS_IMM32: u32 = 20u32
+const OS_IMM64: u32 = 21u32
+const OS_IMM8SX16: u32 = 22u32
+const OS_IMM8SX32: u32 = 23u32
+const OS_IMM8SX64: u32 = 24u32
+const OS_IMM32SX64: u32 = 25u32
+const OS_IMM1: u32 = 26u32
+const OS_REL8: u32 = 27u32
+const OS_REL32: u32 = 28u32
+const OS_AL: u32 = 29u32
+const OS_AX: u32 = 30u32
+const OS_EAX: u32 = 31u32
+const OS_RAX: u32 = 32u32
+const OS_CL: u32 = 33u32
+const OS_DX: u32 = 34u32
+const OS_XMM_REG: u32 = 35u32
+const OS_XMM_RM: u32 = 36u32
+const OS_XMM_RM_MEM: u32 = 37u32
+const OS_XMM_VVVV: u32 = 38u32
+const OS_XMM_IS4: u32 = 39u32
+const OS_YMM_REG: u32 = 40u32
+const OS_YMM_RM: u32 = 41u32
+const OS_YMM_RM_MEM: u32 = 42u32
+const OS_YMM_VVVV: u32 = 43u32
+const OS_YMM_IS4: u32 = 44u32
+const OS_ST0: u32 = 45u32
+const OS_STI: u32 = 46u32
+const OS_SEG_RSI: u32 = 47u32
+const OS_ES_RDI: u32 = 48u32
+const OS_MOFFS: u32 = 49u32
+const OS_R16_RM: u32 = 51u32
+const OS_IMM8_2ND: u32 = 56u32
+const OS_SEG_REG: u32 = 57u32
+
+// ---- Internal ImmSpec constants ----
+const IM_NONE: u32 = 0u32
+const IM_I8: u32 = 1u32
+const IM_I16: u32 = 2u32
+const IM_I32: u32 = 3u32
+const IM_I64: u32 = 4u32
+const IM_I8SX16: u32 = 5u32
+const IM_I8SX32: u32 = 6u32
+const IM_I8SX64: u32 = 7u32
+const IM_I32SX64: u32 = 8u32
+const IM_REL8: u32 = 9u32
+const IM_REL32: u32 = 10u32
+const IM_IS4: u32 = 11u32
+const IM_I16_I8: u32 = 12u32
+const IM_MOFFS64: u32 = 13u32
+
+// Prefix class table (256 B, fits in 2 cache lines):
+// 0=none, 1=66, 2=F3, 3=F2, 4=F0(lock), 5=67(addr), 6..11=seg(ES,CS,SS,DS,FS,GS), 12=REX(40..4F)
+pub const PFX_CLASS: [u8; 256] = [
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,6u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,7u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,8u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,9u8,0u8,
+    12u8,12u8,12u8,12u8,12u8,12u8,12u8,12u8,12u8,12u8,12u8,12u8,12u8,12u8,12u8,12u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,10u8,11u8,1u8,5u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    4u8,0u8,3u8,2u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+]
+
+// Flat XREG_* -> root bitmask table (132 entries, 1 KiB -> branchless 1-load lookup!).
+const XREG_BIT: [u64; 132] = [
+    // 0..15: RAX..R15
+    0x1u64,0x2u64,0x4u64,0x8u64,0x10u64,0x20u64,0x40u64,0x80u64,
+    0x100u64,0x200u64,0x400u64,0x800u64,0x1000u64,0x2000u64,0x4000u64,0x8000u64,
+    // 16..31: EAX..R15D
+    0x1u64,0x2u64,0x4u64,0x8u64,0x10u64,0x20u64,0x40u64,0x80u64,
+    0x100u64,0x200u64,0x400u64,0x800u64,0x1000u64,0x2000u64,0x4000u64,0x8000u64,
+    // 32..47: AX..R15W
+    0x1u64,0x2u64,0x4u64,0x8u64,0x10u64,0x20u64,0x40u64,0x80u64,
+    0x100u64,0x200u64,0x400u64,0x800u64,0x1000u64,0x2000u64,0x4000u64,0x8000u64,
+    // 48..63: AL..R15B
+    0x1u64,0x2u64,0x4u64,0x8u64,0x10u64,0x20u64,0x40u64,0x80u64,
+    0x100u64,0x200u64,0x400u64,0x800u64,0x1000u64,0x2000u64,0x4000u64,0x8000u64,
+    // 64..67: AH, CH, DH, BH
+    0x1u64,0x2u64,0x4u64,0x8u64,
+    // 68..83: XMM0..XMM15 (bits 23..38)
+    0x800000u64,0x1000000u64,0x2000000u64,0x4000000u64,0x8000000u64,0x10000000u64,0x20000000u64,0x40000000u64,
+    0x80000000u64,0x100000000u64,0x200000000u64,0x400000000u64,0x800000000u64,0x1000000000u64,0x2000000000u64,0x4000000000u64,
+    // 84..99: YMM0..YMM15 (XMMn | YMMnH)
+    0x8000800000u64,0x10001000000u64,0x20002000000u64,0x40004000000u64,0x80008000000u64,0x100010000000u64,0x200020000000u64,0x400040000000u64,
+    0x800080000000u64,0x1000100000000u64,0x2000200000000u64,0x4000400000000u64,0x8000800000000u64,0x10001000000000u64,0x20002000000000u64,0x40004000000000u64,
+    // 100..115: ZMM0..15 -> AVX512 bit 62
+    0x4000000000000000u64,0x4000000000000000u64,0x4000000000000000u64,0x4000000000000000u64,
+    0x4000000000000000u64,0x4000000000000000u64,0x4000000000000000u64,0x4000000000000000u64,
+    0x4000000000000000u64,0x4000000000000000u64,0x4000000000000000u64,0x4000000000000000u64,
+    0x4000000000000000u64,0x4000000000000000u64,0x4000000000000000u64,0x4000000000000000u64,
+    // 116..121: ES, CS, SS, DS, FS(56), GS(57)
+    0u64,0u64,0u64,0u64,0x0100000000000000u64,0x0200000000000000u64,
+    // 122..129: ST0..ST7 -> FPR(58)
+    0x0400000000000000u64,0x0400000000000000u64,0x0400000000000000u64,0x0400000000000000u64,
+    0x0400000000000000u64,0x0400000000000000u64,0x0400000000000000u64,0x0400000000000000u64,
+    // 130: RIP, 131: pad
+    0u64,0u64,
+]
+
+@overflow(wrap)
+fn reg8_of(code4: u8, has_rex: bool) -> u8 {
+    if !has_rex && code4 >= 4u8 && code4 <= 7u8 {
+        core.XREG_GPR8H + (code4 - 4u8)
+    } else {
+        core.XREG_GPR8L + code4
+    }
+}
+
+@overflow(wrap)
+pub fn xreg_bit_mask(reg: u8) -> u64 {
+    if reg < 132u8 { XREG_BIT[reg.to_u64()] } else { 0u64 }
+}
+
+@overflow(wrap)
+pub fn xreg_to_root(reg: u8) -> u32 {
+    if reg < 64u8 { return (reg & 15u8).to_u32() }
+    if reg < 68u8 { return (reg - 64u8).to_u32() }
+    if reg < 84u8 { return 23u32 + (reg - 68u8).to_u32() }
+    if reg < 100u8 { return 23u32 + (reg - 84u8).to_u32() }
+    if reg < 116u8 { return core.RREG_AVX512 }
+    if reg == core.XREG_SEG + 4u8 { return core.RREG_FS_BASE }
+    if reg == core.XREG_SEG + 5u8 { return core.RREG_GS_BASE }
+    if reg >= core.XREG_ST && reg < core.XREG_ST + 8u8 {
+        return core.RREG_FPR0 + (reg - core.XREG_ST).to_u32()
+    }
+    core.NONE
+}
+
+pub fn writes_whole_root(reg: u8) -> bool {
+    reg < 32u8 || (reg >= 68u8 && reg < 100u8)
+}
+
+pub fn xreg_lo_bits(reg: u8) -> u8 {
+    if reg >= 64u8 && reg < 68u8 { 8u8 } else { 0u8 }
+}
+
+pub fn xreg_width_bits(reg: u8) -> u8 {
+    if reg < 16u8 { 64u8 }
+    else if reg < 32u8 { 32u8 }
+    else if reg < 48u8 { 16u8 }
+    else if reg < 68u8 { 8u8 }
+    else if reg < 84u8 { 128u8 }
+    else if reg < 100u8 { 255u8 }
+    else if reg >= core.XREG_ST && reg < core.XREG_ST + 8u8 { 80u8 }
+    else { 0u8 }
+}
+
+@derive(Copy, Eq)
+pub struct DecodedWithDesc {
+    pub insn: core.Insn,
+    pub desc: u32,
+}
+
+pub const DESC_NO_FMT: u32 = 0xffff_ffffu32
+
+const JCC_FL_R: [u8; 16] = [
+    32u8, 32u8, 1u8, 1u8, 8u8, 8u8, 9u8, 9u8,
+    16u8, 16u8, 2u8, 2u8, 48u8, 48u8, 56u8, 56u8,
+]
+
+const JCC_OP: [u16; 16] = [
+    OP_JO, OP_JNO, OP_JB, OP_JAE, OP_JE, OP_JNE, OP_JBE, OP_JA,
+    OP_JS, OP_JNS, OP_JP, OP_JNP, OP_JL, OP_JGE, OP_JLE, OP_JG,
+]
+
+const GRP1_OP: [u16; 8] = [
+    OP_ADD, OP_OR, OP_ADC, OP_SBB, OP_AND, OP_SUB, OP_XOR, OP_CMP,
+]
+
+// Compact fast-path ModRM+SIB+disp decoder for 64-bit addressing (no 67h/seg prefixes).
+// Returns new cursor, or 0 on truncation.
+@overflow(wrap)
+fn decode_modrm_gp(
+    bytes: [u8], cur: u64, limit: u64, rex_x: u8, rex_b: u8,
+    mut out_op: core.Operand, sz: u8, mut out_mem_r: u64, mut out_is_rip: bool,
+) -> u64 {
+    if cur >= limit { return 0u64 }
+    let modrm = bytes[cur]
+    let p = cur + 1u64
+    let m_mod = modrm >> 6u8
+    let m_rm = (modrm & 7u8) | (rex_b << 3u8)
+    if m_mod == 3u8 {
+        let base: u8 = if sz == 8u8 { core.XREG_GPR64 } else { core.XREG_GPR32 }
+        out_op = core.Operand.reg_op(base + m_rm, sz)
+        out_mem_r = 0u64
+        out_is_rip = false
+        return p
+    }
+    let rm_lo = modrm & 7u8
+    let m_base: u8 = core.XREG_NONE
+    let m_index: u8 = core.XREG_NONE
+    let m_scale: u8 = 0u8
+    let m_disp: i64 = 0i64
+    let mr: u64 = 0u64
+    let rip: bool = false
+    if rm_lo == 4u8 {
+        if p >= limit { return 0u64 }
+        let sib = bytes[p]; p = p + 1u64
+        let idx_full = ((sib >> 3u8) & 7u8) | (rex_x << 3u8)
+        let base_lo = sib & 7u8
+        if idx_full != 4u8 {
+            m_index = idx_full
+            m_scale = 1u8 << (sib >> 6u8)
+            mr = mr | (1u64 << idx_full.to_u64())
+        }
+        if m_mod == 0u8 && base_lo == 5u8 {
+            if p + 4u64 > limit { return 0u64 }
+            m_disp = read_i32(bytes, p); p = p + 4u64
+        } else {
+            let base_full = base_lo | (rex_b << 3u8)
+            m_base = base_full
+            mr = mr | (1u64 << base_full.to_u64())
+        }
+    } else if m_mod == 0u8 && rm_lo == 5u8 {
+        if p + 4u64 > limit { return 0u64 }
+        m_disp = read_i32(bytes, p); p = p + 4u64
+        m_base = core.XREG_RIP
+        rip = true
+    } else {
+        m_base = m_rm
+        mr = 1u64 << m_rm.to_u64()
+    }
+    if m_mod == 1u8 {
+        if p >= limit { return 0u64 }
+        m_disp = read_i8(bytes, p); p = p + 1u64
+    } else if m_mod == 2u8 {
+        if p + 4u64 > limit { return 0u64 }
+        m_disp = read_i32(bytes, p); p = p + 4u64
+    }
+    out_op = core.Operand.mem_op(m_base, m_index, m_scale, m_disp, sz, core.XREG_NONE)
+    out_mem_r = mr
+    out_is_rip = rip
+    p
+}
+
+// Ultra-fast zero-spill decoder for the top Legacy GP opcodes (~80% of real x86-64 code).
+// Returns true if decoded into `out`, false to fall back to decode_internal_into.
+@overflow(wrap)
+fn decode_fast_into(bytes: [u8], pos: u64, va: u64, mut out: core.Insn) -> bool {
+    let total = bytes.len()
+    if pos >= total { return false }
+    let limit = if total - pos < 15u64 { total } else { pos + 15u64 }
+    let cur = pos
+    let b = bytes[cur]
+    let rex: u8 = 0u8
+    let pflags: u16 = 0u16
+    if (b & 0xf0u8) == 0x40u8 {
+        rex = b & 0x0fu8
+        cur = cur + 1u64
+        if cur >= limit { return false }
+        b = bytes[cur]
+        if (rex & 8u8) != 0u8 { pflags = core.IF_REX_W }
+    }
+    let rex_w = (rex & 8u8) != 0u8
+    let rex_r = (rex >> 2u8) & 1u8
+    let rex_x = (rex >> 1u8) & 1u8
+    let rex_b = rex & 1u8
+    let op_cur = cur + 1u64
+
+    // push r64 (50..57) / pop r64 (58..5F)
+    if b >= 0x50u8 && b <= 0x5fu8 {
+        let r = (b & 7u8) | (rex_b << 3u8)
+        let rbit = 1u64 << r.to_u64()
+        let is_pop = b >= 0x58u8
+        let ilen = (op_cur - pos).to_u8()
+        out.va = va; out.target = 0u64
+        out.op = if is_pop { OP_POP } else { OP_PUSH }
+        out.flags = pflags | core.IF_STACK_OP | (if is_pop { core.IF_MEM_READ } else { core.IF_MEM_WRITE })
+        out.flow = core.FLOW_NEXT; out.len = ilen; out.cc = core.CC_NONE; out.op_count = 1u8
+        out.flag_reads = 0u8; out.flag_writes = 0u8; out.flag_undef = 0u8; out.vec_bits = 0u8
+        out.reg_reads = if is_pop { 0x10u64 } else { 0x10u64 | rbit }
+        out.reg_writes = if is_pop { 0x10u64 | rbit } else { 0x10u64 }
+        out.ops[0] = core.Operand.reg_op(r, 8u8)
+        out.ops[1] = core.Operand.none(); out.ops[2] = core.Operand.none(); out.ops[3] = core.Operand.none()
+        return true
+    }
+
+    // ret (C3)
+    if b == 0xc3u8 && rex == 0u8 {
+        out.va = va; out.target = 0u64; out.op = OP_RET
+        out.flags = core.IF_STACK_OP | core.IF_MEM_READ
+        out.flow = core.FLOW_RET; out.len = 1u8; out.cc = core.CC_NONE; out.op_count = 0u8
+        out.flag_reads = 0u8; out.flag_writes = 0u8; out.flag_undef = 0u8; out.vec_bits = 0u8
+        out.reg_reads = 0x10u64; out.reg_writes = 0x10u64
+        out.ops[0] = core.Operand.none(); out.ops[1] = core.Operand.none(); out.ops[2] = core.Operand.none(); out.ops[3] = core.Operand.none()
+        return true
+    }
+
+    // nop (90, no REX.B)
+    if b == 0x90u8 && rex_b == 0u8 {
+        let ilen = (op_cur - pos).to_u8()
+        out.va = va; out.target = 0u64; out.op = OP_NOP; out.flags = pflags | core.IF_NOP
+        out.flow = core.FLOW_NEXT; out.len = ilen; out.cc = core.CC_NONE; out.op_count = 0u8
+        out.flag_reads = 0u8; out.flag_writes = 0u8; out.flag_undef = 0u8; out.vec_bits = 0u8
+        out.reg_reads = 0u64; out.reg_writes = 0u64
+        out.ops[0] = core.Operand.none(); out.ops[1] = core.Operand.none(); out.ops[2] = core.Operand.none(); out.ops[3] = core.Operand.none()
+        return true
+    }
+
+    // call rel32 (E8) / jmp rel32 (E9)
+    if (b == 0xe8u8 || b == 0xe9u8) && op_cur + 4u64 <= limit {
+        let disp = read_i32(bytes, op_cur)
+        let ilen = (op_cur + 4u64) - pos
+        let tva = va + ilen + std.i64.cast_unsigned(disp)
+        let is_call = b == 0xe8u8
+        out.va = va; out.target = tva
+        out.op = if is_call { OP_CALL } else { OP_JMP }
+        out.flags = pflags | (if is_call { core.IF_STACK_OP | core.IF_MEM_WRITE } else { 0u16 })
+        out.flow = if is_call { core.FLOW_CALL } else { core.FLOW_JMP }
+        out.len = ilen.to_u8(); out.cc = core.CC_NONE; out.op_count = 1u8
+        out.flag_reads = 0u8; out.flag_writes = 0u8; out.flag_undef = 0u8; out.vec_bits = 0u8
+        out.reg_reads = if is_call { 0x10u64 } else { 0u64 }
+        out.reg_writes = if is_call { 0x10u64 } else { 0u64 }
+        out.ops[0] = core.Operand.branch_op(tva)
+        out.ops[1] = core.Operand.none(); out.ops[2] = core.Operand.none(); out.ops[3] = core.Operand.none()
+        return true
+    }
+
+    // jmp rel8 (EB) / jcc rel8 (70..7F)
+    if b == 0xebu8 && op_cur < limit {
+        let disp = read_i8(bytes, op_cur)
+        let ilen = (op_cur + 1u64) - pos
+        let tva = va + ilen + std.i64.cast_unsigned(disp)
+        out.va = va; out.target = tva; out.op = OP_JMP
+        out.flags = pflags | core.IF_BRANCH_SHORT
+        out.flow = core.FLOW_JMP; out.len = ilen.to_u8(); out.cc = core.CC_NONE; out.op_count = 1u8
+        out.flag_reads = 0u8; out.flag_writes = 0u8; out.flag_undef = 0u8; out.vec_bits = 0u8
+        out.reg_reads = 0u64; out.reg_writes = 0u64
+        out.ops[0] = core.Operand.branch_op(tva)
+        out.ops[1] = core.Operand.none(); out.ops[2] = core.Operand.none(); out.ops[3] = core.Operand.none()
+        return true
+    }
+    if b >= 0x70u8 && b <= 0x7fu8 && op_cur < limit {
+        let cc = b & 0x0fu8
+        let fl_r = JCC_FL_R[cc.to_u64()]
+        let disp = read_i8(bytes, op_cur)
+        let ilen = (op_cur + 1u64) - pos
+        let tva = va + ilen + std.i64.cast_unsigned(disp)
+        out.va = va; out.target = tva; out.op = JCC_OP[cc.to_u64()]
+        out.flags = pflags | core.IF_BRANCH_SHORT
+        out.flow = core.FLOW_JCC; out.len = ilen.to_u8(); out.cc = cc; out.op_count = 1u8
+        out.flag_reads = fl_r; out.flag_writes = 0u8; out.flag_undef = 0u8; out.vec_bits = 0u8
+        out.reg_reads = fl_r.to_u64() << 16u64; out.reg_writes = 0u64
+        out.ops[0] = core.Operand.branch_op(tva)
+        out.ops[1] = core.Operand.none(); out.ops[2] = core.Operand.none(); out.ops[3] = core.Operand.none()
+        return true
+    }
+
+    // jcc rel32 (0F 80..8F), movzx (0F B6/B7), nop rm (0F 1F)
+    if b == 0x0fu8 && op_cur < limit {
+        let op1 = bytes[op_cur]
+        if op1 >= 0x80u8 && op1 <= 0x8fu8 && op_cur + 5u64 <= limit {
+            let cc = op1 & 0x0fu8
+            let fl_r = JCC_FL_R[cc.to_u64()]
+            let disp = read_i32(bytes, op_cur + 1u64)
+            let ilen = (op_cur + 5u64) - pos
+            let tva = va + ilen + std.i64.cast_unsigned(disp)
+            out.va = va; out.target = tva; out.op = JCC_OP[cc.to_u64()]
+            out.flags = pflags; out.flow = core.FLOW_JCC; out.len = ilen.to_u8(); out.cc = cc; out.op_count = 1u8
+            out.flag_reads = fl_r; out.flag_writes = 0u8; out.flag_undef = 0u8; out.vec_bits = 0u8
+            out.reg_reads = fl_r.to_u64() << 16u64; out.reg_writes = 0u64
+            out.ops[0] = core.Operand.branch_op(tva)
+            out.ops[1] = core.Operand.none(); out.ops[2] = core.Operand.none(); out.ops[3] = core.Operand.none()
+            return true
+        }
+        if (op1 == 0xb6u8 || op1 == 0xb7u8) && !rex_w && op_cur + 1u64 < limit {
+            let modrm = bytes[op_cur + 1u64]
+            let src_sz: u8 = if op1 == 0xb6u8 { 1u8 } else { 2u8 }
+            let reg_id = ((modrm >> 3u8) & 7u8) | (rex_r << 3u8)
+            let rm_op = core.Operand.none()
+            let mem_r: u64 = 0u64
+            let is_rip: bool = false
+            let end = decode_modrm_gp(bytes, op_cur + 1u64, limit, rex_x, rex_b, mut rm_op, src_sz, mut mem_r, mut is_rip)
+            if end == 0u64 { return false }
+            let is_mem = rm_op.kind == core.OP_MEM
+            let ilen = end - pos
+            let target: u64 = 0u64
+            let flags = pflags
+            if is_rip {
+                let abs_va = va + ilen + std.i64.cast_unsigned(rm_op.disp)
+                target = abs_va; rm_op.disp = std.u64.cast_signed(abs_va); flags = flags | core.IF_RIP_REL
+            }
+            if is_mem {
+                flags = flags | core.IF_MEM_READ
+            } else {
+                let m_rm = (modrm & 7u8) | (rex_b << 3u8)
+                let rr_reg = if op1 == 0xb6u8 { reg8_of(m_rm, rex != 0u8 || cur != pos) } else { core.XREG_GPR16 + m_rm }
+                rm_op = core.Operand.reg_op(rr_reg, src_sz)
+                mem_r = XREG_BIT[rr_reg.to_u64()]
+            }
+            out.va = va; out.target = target; out.op = OP_MOVZX; out.flags = flags
+            out.flow = core.FLOW_NEXT; out.len = ilen.to_u8(); out.cc = core.CC_NONE; out.op_count = 2u8
+            out.flag_reads = 0u8; out.flag_writes = 0u8; out.flag_undef = 0u8; out.vec_bits = 0u8
+            out.reg_reads = mem_r; out.reg_writes = 1u64 << reg_id.to_u64()
+            out.ops[0] = core.Operand.reg_op(core.XREG_GPR32 + reg_id, 4u8)
+            out.ops[1] = rm_op
+            out.ops[2] = core.Operand.none(); out.ops[3] = core.Operand.none()
+            return true
+        }
+        return false
+    }
+
+    // mov rm32/64, imm32 (C7 /0)
+    if b == 0xc7u8 && op_cur < limit {
+        let modrm = bytes[op_cur]
+        if ((modrm >> 3u8) & 7u8) != 0u8 { return false }
+        let sz: u8 = if rex_w { 8u8 } else { 4u8 }
+        let rm_op = core.Operand.none()
+        let mem_r: u64 = 0u64
+        let is_rip: bool = false
+        let end = decode_modrm_gp(bytes, op_cur, limit, rex_x, rex_b, mut rm_op, sz, mut mem_r, mut is_rip)
+        if end == 0u64 || end + 4u64 > limit { return false }
+        let imm = if rex_w { read_i32(bytes, end) } else { read_u32(bytes, end).to_i64() }
+        end = end + 4u64
+        let is_mem = rm_op.kind == core.OP_MEM
+        let ilen = end - pos
+        let target: u64 = 0u64
+        let flags = pflags
+        if is_rip {
+            let abs_va = va + ilen + std.i64.cast_unsigned(rm_op.disp)
+            target = abs_va; rm_op.disp = std.u64.cast_signed(abs_va); flags = flags | core.IF_RIP_REL
+        }
+        if is_mem { flags = flags | core.IF_MEM_WRITE }
+        out.va = va; out.target = target; out.op = OP_MOV; out.flags = flags
+        out.flow = core.FLOW_NEXT; out.len = ilen.to_u8(); out.cc = core.CC_NONE; out.op_count = 2u8
+        out.flag_reads = 0u8; out.flag_writes = 0u8; out.flag_undef = 0u8; out.vec_bits = 0u8
+        out.reg_reads = mem_r
+        out.reg_writes = if is_mem { 0u64 } else { 1u64 << (rm_op.reg & 15u8).to_u64() }
+        out.ops[0] = rm_op
+        out.ops[1] = core.Operand.imm_op(imm, sz)
+        out.ops[2] = core.Operand.none(); out.ops[3] = core.Operand.none()
+        return true
+    }
+
+    // movsxd r64, rm32 (63 with REX.W)
+    if b == 0x63u8 && rex_w && op_cur < limit {
+        let modrm = bytes[op_cur]
+        let reg_id = ((modrm >> 3u8) & 7u8) | (rex_r << 3u8)
+        let rm_op = core.Operand.none()
+        let mem_r: u64 = 0u64
+        let is_rip: bool = false
+        let end = decode_modrm_gp(bytes, op_cur, limit, rex_x, rex_b, mut rm_op, 4u8, mut mem_r, mut is_rip)
+        if end == 0u64 { return false }
+        let is_mem = rm_op.kind == core.OP_MEM
+        let ilen = end - pos
+        let target: u64 = 0u64
+        let flags = pflags
+        if is_rip {
+            let abs_va = va + ilen + std.i64.cast_unsigned(rm_op.disp)
+            target = abs_va; rm_op.disp = std.u64.cast_signed(abs_va); flags = flags | core.IF_RIP_REL
+        }
+        if is_mem { flags = flags | core.IF_MEM_READ }
+        out.va = va; out.target = target; out.op = OP_MOVSXD; out.flags = flags
+        out.flow = core.FLOW_NEXT; out.len = ilen.to_u8(); out.cc = core.CC_NONE; out.op_count = 2u8
+        out.flag_reads = 0u8; out.flag_writes = 0u8; out.flag_undef = 0u8; out.vec_bits = 0u8
+        out.reg_reads = mem_r | (if is_mem { 0u64 } else { 1u64 << (rm_op.reg & 15u8).to_u64() })
+        out.reg_writes = 1u64 << reg_id.to_u64()
+        out.ops[0] = core.Operand.reg_op(reg_id, 8u8)
+        out.ops[1] = rm_op
+        out.ops[2] = core.Operand.none(); out.ops[3] = core.Operand.none()
+        return true
+    }
+
+    // grp1 rm8, imm8 (80)
+    if b == 0x80u8 && op_cur < limit {
+        let modrm = bytes[op_cur]
+        let reg_op_idx = ((modrm >> 3u8) & 7u8).to_u64()
+        let rm_op = core.Operand.none()
+        let mem_r: u64 = 0u64
+        let is_rip: bool = false
+        let end = decode_modrm_gp(bytes, op_cur, limit, rex_x, rex_b, mut rm_op, 1u8, mut mem_r, mut is_rip)
+        if end == 0u64 || end >= limit { return false }
+        let imm = bytes[end].to_u64().to_i64()
+        end = end + 1u64
+        let is_mem = rm_op.kind == core.OP_MEM
+        let ilen = end - pos
+        let target: u64 = 0u64
+        let flags = pflags
+        if is_rip {
+            let abs_va = va + ilen + std.i64.cast_unsigned(rm_op.disp)
+            target = abs_va; rm_op.disp = std.u64.cast_signed(abs_va); flags = flags | core.IF_RIP_REL
+        }
+        let op = GRP1_OP[reg_op_idx]
+        let is_cmp = reg_op_idx == 7u64
+        let is_cf_r = reg_op_idx == 2u64 || reg_op_idx == 3u64
+        let is_logic = reg_op_idx == 1u64 || reg_op_idx == 4u64 || reg_op_idx == 6u64
+        let fr: u8 = if is_cf_r { 1u8 } else { 0u8 }
+        let fw: u8 = if is_logic { 0x3bu8 } else { 0x3fu8 }
+        let fu: u8 = if is_logic { 0x04u8 } else { 0u8 }
+        let rm_bit: u64 = 0u64
+        if is_mem {
+            flags = flags | (if is_cmp { core.IF_MEM_READ } else { core.IF_MEM_READ | core.IF_MEM_WRITE })
+        } else {
+            let m_rm = (modrm & 7u8) | (rex_b << 3u8)
+            let rr_reg = reg8_of(m_rm, cur != pos)
+            rm_op = core.Operand.reg_op(rr_reg, 1u8)
+            rm_bit = XREG_BIT[rr_reg.to_u64()]
+        }
+        out.va = va; out.target = target; out.op = op; out.flags = flags
+        out.flow = core.FLOW_NEXT; out.len = ilen.to_u8(); out.cc = core.CC_NONE; out.op_count = 2u8
+        out.flag_reads = fr; out.flag_writes = fw; out.flag_undef = fu; out.vec_bits = 0u8
+        out.reg_reads = mem_r | rm_bit | (fr.to_u64() << 16u64)
+        out.reg_writes = (if is_cmp { 0u64 } else { rm_bit }) | ((fw | fu).to_u64() << 16u64)
+        out.ops[0] = rm_op
+        out.ops[1] = core.Operand.imm_op(imm, 1u8)
+        out.ops[2] = core.Operand.none(); out.ops[3] = core.Operand.none()
+        return true
+    }
+
+    // mov r32, imm32 (B8..BF without REX.W) / mov r64, imm64 (with REX.W)
+    if b >= 0xb8u8 && b <= 0xbfu8 {
+        let r = (b & 7u8) | (rex_b << 3u8)
+        if rex_w {
+            if op_cur + 8u64 > limit { return false }
+            let imm = std.u64.cast_signed(read_u64(bytes, op_cur))
+            let ilen = (op_cur + 8u64) - pos
+            out.va = va; out.target = 0u64; out.op = OP_MOV; out.flags = pflags
+            out.flow = core.FLOW_NEXT; out.len = ilen.to_u8(); out.cc = core.CC_NONE; out.op_count = 2u8
+            out.flag_reads = 0u8; out.flag_writes = 0u8; out.flag_undef = 0u8; out.vec_bits = 0u8
+            out.reg_reads = 0u64; out.reg_writes = 1u64 << r.to_u64()
+            out.ops[0] = core.Operand.reg_op(r, 8u8)
+            out.ops[1] = core.Operand.imm_op(imm, 8u8)
+            out.ops[2] = core.Operand.none(); out.ops[3] = core.Operand.none()
+            return true
+        } else {
+            if op_cur + 4u64 > limit { return false }
+            let imm = read_u32(bytes, op_cur).to_i64()
+            let ilen = (op_cur + 4u64) - pos
+            out.va = va; out.target = 0u64; out.op = OP_MOV; out.flags = pflags
+            out.flow = core.FLOW_NEXT; out.len = ilen.to_u8(); out.cc = core.CC_NONE; out.op_count = 2u8
+            out.flag_reads = 0u8; out.flag_writes = 0u8; out.flag_undef = 0u8; out.vec_bits = 0u8
+            out.reg_reads = 0u64; out.reg_writes = 1u64 << r.to_u64()
+            out.ops[0] = core.Operand.reg_op(core.XREG_GPR32 + r, 4u8)
+            out.ops[1] = core.Operand.imm_op(imm, 4u8)
+            out.ops[2] = core.Operand.none(); out.ops[3] = core.Operand.none()
+            return true
+        }
+    }
+
+    // Common GPR 32/64 ModRM r/rm instructions: mov(89/8B), lea(8D), xor(31), test(85), cmp(39/3B), add(01/03), sub(29/2B)
+    let is_rm_r = b == 0x89u8 || b == 0x31u8 || b == 0x85u8 || b == 0x39u8 || b == 0x01u8 || b == 0x29u8 || b == 0x09u8 || b == 0x21u8
+    let is_r_rm = b == 0x8bu8 || b == 0x8du8 || b == 0x3bu8 || b == 0x03u8 || b == 0x2bu8
+    if (is_rm_r || is_r_rm) && op_cur < limit {
+        let modrm = bytes[op_cur]
+        let sz: u8 = if rex_w { 8u8 } else { 4u8 }
+        let reg_base: u8 = if rex_w { core.XREG_GPR64 } else { core.XREG_GPR32 }
+        let reg_id = ((modrm >> 3u8) & 7u8) | (rex_r << 3u8)
+        let reg_bit = 1u64 << reg_id.to_u64()
+        let rm_op = core.Operand.none()
+        let mem_r: u64 = 0u64
+        let is_rip: bool = false
+        let end = decode_modrm_gp(bytes, op_cur, limit, rex_x, rex_b, mut rm_op, sz, mut mem_r, mut is_rip)
+        if end == 0u64 { return false }
+        let is_mem = rm_op.kind == core.OP_MEM
+        let ilen = end - pos
+        let target: u64 = 0u64
+        let flags = pflags
+        if is_rip {
+            let abs_va = va + ilen + std.i64.cast_unsigned(rm_op.disp)
+            target = abs_va
+            rm_op.disp = std.u64.cast_signed(abs_va)
+            flags = flags | core.IF_RIP_REL
+        }
+        let reg_op = core.Operand.reg_op(reg_base + reg_id, sz)
+        let op: u16 = OP_MOV
+        let fw: u8 = 0u8
+        let fu: u8 = 0u8
+        let rr: u64 = 0u64
+        let rw: u64 = 0u64
+        let rm_bit: u64 = if is_mem { 0u64 } else { 1u64 << (rm_op.reg & 15u8).to_u64() }
+
+        if b == 0x89u8 {
+            op = OP_MOV; rr = reg_bit | mem_r; rw = rm_bit
+            if is_mem { flags = flags | core.IF_MEM_WRITE }
+        } else if b == 0x8bu8 {
+            op = OP_MOV; rr = mem_r | rm_bit; rw = reg_bit
+            if is_mem { flags = flags | core.IF_MEM_READ }
+        } else if b == 0x8du8 {
+            if !is_mem { return false }
+            op = OP_LEA; rr = mem_r; rw = reg_bit
+        } else if b == 0x85u8 {
+            op = OP_TEST; fw = 0x3bu8; fu = 0x04u8; rr = reg_bit | mem_r | rm_bit
+            if is_mem { flags = flags | core.IF_MEM_READ }
+        } else if b == 0x39u8 {
+            op = OP_CMP; fw = 0x3fu8; rr = reg_bit | mem_r | rm_bit
+            if is_mem { flags = flags | core.IF_MEM_READ }
+        } else if b == 0x3bu8 {
+            op = OP_CMP; fw = 0x3fu8; rr = reg_bit | mem_r | rm_bit
+            if is_mem { flags = flags | core.IF_MEM_READ }
+        } else if b == 0x31u8 || b == 0x09u8 || b == 0x21u8 {
+            op = if b == 0x31u8 { OP_XOR } else if b == 0x09u8 { OP_OR } else { OP_AND }
+            fw = 0x3bu8; fu = 0x04u8
+            rr = if b == 0x31u8 && !is_mem && reg_bit == rm_bit { 0u64 } else { reg_bit | mem_r | rm_bit }
+            rw = rm_bit
+            if is_mem { flags = flags | core.IF_MEM_READ | core.IF_MEM_WRITE }
+        } else if b == 0x01u8 || b == 0x29u8 {
+            op = if b == 0x01u8 { OP_ADD } else { OP_SUB }
+            fw = 0x3fu8; rr = reg_bit | mem_r | rm_bit; rw = rm_bit
+            if is_mem { flags = flags | core.IF_MEM_READ | core.IF_MEM_WRITE }
+        } else {
+            op = if b == 0x03u8 { OP_ADD } else { OP_SUB }
+            fw = 0x3fu8; rr = reg_bit | mem_r | rm_bit; rw = reg_bit
+            if is_mem { flags = flags | core.IF_MEM_READ }
+        }
+        out.va = va; out.target = target; out.op = op; out.flags = flags
+        out.flow = core.FLOW_NEXT; out.len = ilen.to_u8(); out.cc = core.CC_NONE; out.op_count = 2u8
+        out.flag_reads = 0u8; out.flag_writes = fw; out.flag_undef = fu; out.vec_bits = 0u8
+        out.reg_reads = rr; out.reg_writes = rw | ((fw | fu).to_u64() << 16u64)
+        if is_rm_r { out.ops[0] = rm_op; out.ops[1] = reg_op } else { out.ops[0] = reg_op; out.ops[1] = rm_op }
+        out.ops[2] = core.Operand.none(); out.ops[3] = core.Operand.none()
+        return true
+    }
+
+    // grp1 rm32/64, imm8 (83)
+    if b == 0x83u8 && op_cur < limit {
+        let modrm = bytes[op_cur]
+        let reg_op_idx = ((modrm >> 3u8) & 7u8).to_u64()
+        let sz: u8 = if rex_w { 8u8 } else { 4u8 }
+        let rm_op = core.Operand.none()
+        let mem_r: u64 = 0u64
+        let is_rip: bool = false
+        let end = decode_modrm_gp(bytes, op_cur, limit, rex_x, rex_b, mut rm_op, sz, mut mem_r, mut is_rip)
+        if end == 0u64 || end >= limit { return false }
+        let raw_i8 = read_i8(bytes, end)
+        let imm = if rex_w { raw_i8 } else { raw_i8 & 0xffff_ffffi64 }
+        end = end + 1u64
+        let is_mem = rm_op.kind == core.OP_MEM
+        let ilen = end - pos
+        let target: u64 = 0u64
+        let flags = pflags
+        if is_rip {
+            let abs_va = va + ilen + std.i64.cast_unsigned(rm_op.disp)
+            target = abs_va
+            rm_op.disp = std.u64.cast_signed(abs_va)
+            flags = flags | core.IF_RIP_REL
+        }
+        let op = GRP1_OP[reg_op_idx]
+        let is_cmp = reg_op_idx == 7u64
+        let is_cf_r = reg_op_idx == 2u64 || reg_op_idx == 3u64
+        let is_logic = reg_op_idx == 1u64 || reg_op_idx == 4u64 || reg_op_idx == 6u64
+        let fr: u8 = if is_cf_r { 1u8 } else { 0u8 }
+        let fw: u8 = if is_logic { 0x3bu8 } else { 0x3fu8 }
+        let fu: u8 = if is_logic { 0x04u8 } else { 0u8 }
+        let rm_bit: u64 = if is_mem { 0u64 } else { 1u64 << (rm_op.reg & 15u8).to_u64() }
+        if is_mem {
+            flags = flags | (if is_cmp { core.IF_MEM_READ } else { core.IF_MEM_READ | core.IF_MEM_WRITE })
+        }
+        out.va = va; out.target = target; out.op = op; out.flags = flags
+        out.flow = core.FLOW_NEXT; out.len = ilen.to_u8(); out.cc = core.CC_NONE; out.op_count = 2u8
+        out.flag_reads = fr; out.flag_writes = fw; out.flag_undef = fu; out.vec_bits = 0u8
+        out.reg_reads = mem_r | rm_bit | (fr.to_u64() << 16u64)
+        out.reg_writes = (if is_cmp { 0u64 } else { rm_bit }) | ((fw | fu).to_u64() << 16u64)
+        out.ops[0] = rm_op
+        out.ops[1] = core.Operand.imm_op(imm, sz)
+        out.ops[2] = core.Operand.none(); out.ops[3] = core.Operand.none()
+        return true
+    }
+
+    false
+}
+
+@overflow(wrap)
+pub fn decode_into(bytes: [u8], pos: u64, va: u64, mut out: core.Insn) {
+    if !decode_fast_into(bytes, pos, va, mut out) {
+        let _ = decode_internal_into(bytes, pos, va, mut out)
+    }
+}
+
+@overflow(wrap)
+pub fn decode(bytes: [u8], pos: u64, va: u64) -> core.Insn {
+    let out = core.Insn.invalid(va)
+    if !decode_fast_into(bytes, pos, va, mut out) {
+        let _ = decode_internal_into(bytes, pos, va, mut out)
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn decode_with_desc(bytes: [u8], pos: u64, va: u64) -> DecodedWithDesc {
+    let out = core.Insn.invalid(va)
+    let d = decode_internal_into(bytes, pos, va, mut out)
+    DecodedWithDesc { insn: out, desc: d }
+}
+
+@overflow(wrap)
+pub fn decode_stream(bytes: [u8], start_va: u64, mut out: Vec<core.Insn>) {
+    let n = bytes.len()
+    let pos: u64 = 0u64
+    let insn = core.Insn.invalid(start_va)
+    while pos < n {
+        if !decode_fast_into(bytes, pos, start_va + pos, mut insn) {
+            let _ = decode_internal_into(bytes, pos, start_va + pos, mut insn)
+        }
+        let step = if insn.len == 0u8 { 1u64 } else { insn.len.to_u64() }
+        out.push(insn)
+        pos = pos + step
+    }
+}
+
+@overflow(wrap)
+fn read_i8(bytes: [u8], at: u64) -> i64 {
+    bytes[at].to_i8().to_i64()
+}
+
+@overflow(wrap)
+fn read_u16(bytes: [u8], at: u64) -> u64 {
+    std.bytes.load_u16_le(bytes, at).to_u64()
+}
+
+@overflow(wrap)
+fn read_u32(bytes: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(bytes, at).to_u64()
+}
+
+@overflow(wrap)
+fn read_i32(bytes: [u8], at: u64) -> i64 {
+    std.bytes.load_i32_le(bytes, at).to_i64()
+}
+
+@overflow(wrap)
+fn read_u64(bytes: [u8], at: u64) -> u64 {
+    std.bytes.load_u64_le(bytes, at)
+}
+
+// ---- Fast direct Legacy-GP operand decoding (zero spills, zero 25-arg call) ----
+@overflow(wrap)
+fn decode_rare_prefix(bytes: [u8], pos: u64, limit: u64, mut out_pflags: u16, mut out_mp: u8, mut out_seg: u8, mut out_rex: u8, mut out_has_rex: bool) -> u64 {
+    let cur = pos
+    while cur < limit {
+        let b = bytes[cur]
+        let pc = PFX_CLASS[b.to_u64()]
+        if pc == 0u8 { break }
+        if pc == 12u8 {
+            out_rex = b & 0x0fu8
+            out_has_rex = true
+            cur = cur + 1u64
+            if cur < limit && PFX_CLASS[bytes[cur].to_u64()] == 0u8 { break }
+            if cur < limit && PFX_CLASS[bytes[cur].to_u64()] != 12u8 { out_rex = 0u8; out_has_rex = false }
+            continue
+        }
+        if pc == 1u8 { out_pflags = out_pflags | core.IF_OPSIZE; if out_mp == 0u8 { out_mp = 1u8 } }
+        else if pc == 2u8 { out_pflags = out_pflags | core.IF_REP; out_mp = 2u8 }
+        else if pc == 3u8 { out_pflags = out_pflags | core.IF_REPNE; out_mp = 3u8 }
+        else if pc == 4u8 { out_pflags = out_pflags | core.IF_LOCK }
+        else if pc == 5u8 { out_pflags = out_pflags | core.IF_ADDRSIZE }
+        else { out_seg = core.XREG_SEG + (pc - 6u8) }
+        cur = cur + 1u64
+    }
+    cur
+}
+
+// Fast lookup of operand kinds used in >90% of x86-64 code (GPR/IMM/MEM/REL/XMM).
+// Rare specs (YMM, ST, IS4, MOFFS, SEG_REG, string ops, ENTER) fall through to fill_op_rare.
+@overflow(wrap)
+fn fill_op_rare(
+    spec: u32, acc: u8, is_vex: bool, addr_is_32: bool,
+    m_mod: u8, m_rm: u8, m_reg: u8, m_base: u8, m_index: u8, m_scale: u8, seg: u8,
+    eff_disp: i64, mem_sz: u8, mem_r: u64, vex_vvvv: u8, imm_val: i64, imm2_val: i64,
+    mut out: core.Insn, oi: u64,
+) {
+    let op = core.Operand.none()
+    let rr: u64 = 0u64
+    let rw: u64 = 0u64
+    match spec {
+        OS_YMM_REG => {
+            let r = core.XREG_YMM + m_reg
+            let rm = XREG_BIT[r.to_u64()]
+            if (acc & 1u8) != 0u8 { rr = rm }
+            if (acc & 2u8) != 0u8 { rw = rm }
+            op = core.Operand.reg_op(r, 32u8)
+        }
+        OS_YMM_RM => {
+            let r = core.XREG_YMM + m_rm
+            let rm = XREG_BIT[r.to_u64()]
+            if (acc & 1u8) != 0u8 { rr = rm }
+            if (acc & 2u8) != 0u8 { rw = rm }
+            op = core.Operand.reg_op(r, 32u8)
+        }
+        OS_YMM_RM_MEM => {
+            if m_mod == 3u8 {
+                let r = core.XREG_YMM + m_rm
+                let rm = XREG_BIT[r.to_u64()]
+                if (acc & 1u8) != 0u8 { rr = rm }
+                if (acc & 2u8) != 0u8 { rw = rm }
+                op = core.Operand.reg_op(r, 32u8)
+            } else {
+                rr = mem_r
+                op = core.Operand.mem_op(m_base, m_index, m_scale, eff_disp, mem_sz, seg)
+            }
+        }
+        OS_YMM_VVVV => {
+            let r = core.XREG_YMM + vex_vvvv
+            let rm = XREG_BIT[r.to_u64()]
+            if (acc & 1u8) != 0u8 { rr = rm }
+            if (acc & 2u8) != 0u8 { rw = rm }
+            op = core.Operand.reg_op(r, 32u8)
+        }
+        OS_YMM_IS4 => {
+            let reg4 = ((std.i64.cast_unsigned(imm_val) >> 4u64) & 0x0fu64).to_u8()
+            let r = core.XREG_YMM + reg4
+            rr = XREG_BIT[r.to_u64()]
+            op = core.Operand.reg_op(r, 32u8)
+        }
+        OS_XMM_IS4 => {
+            let reg4 = ((std.i64.cast_unsigned(imm_val) >> 4u64) & 0x0fu64).to_u8()
+            rr = 1u64 << (23u64 + reg4.to_u64())
+            op = core.Operand.reg_op(core.XREG_XMM + reg4, 16u8)
+        }
+        OS_XMM_VVVV => {
+            let rm = 1u64 << (23u64 + vex_vvvv.to_u64())
+            if (acc & 1u8) != 0u8 { rr = rm }
+            if (acc & 2u8) != 0u8 {
+                rw = rm
+                if is_vex { rw = rw | (1u64 << (39u64 + vex_vvvv.to_u64())) }
+            }
+            op = core.Operand.reg_op(core.XREG_XMM + vex_vvvv, 16u8)
+        }
+        OS_R32_VVVV => {
+            let rm = 1u64 << vex_vvvv.to_u64()
+            if (acc & 1u8) != 0u8 { rr = rm }
+            if (acc & 2u8) != 0u8 { rw = rm }
+            op = core.Operand.reg_op(core.XREG_GPR32 + vex_vvvv, 4u8)
+        }
+        OS_R64_VVVV => {
+            let rm = 1u64 << vex_vvvv.to_u64()
+            if (acc & 1u8) != 0u8 { rr = rm }
+            if (acc & 2u8) != 0u8 { rw = rm }
+            op = core.Operand.reg_op(core.XREG_GPR64 + vex_vvvv, 8u8)
+        }
+        OS_ST0 => {
+            if (acc & 1u8) != 0u8 { rr = 0x0400000000000000u64 }
+            if (acc & 2u8) != 0u8 { rw = 0x0400000000000000u64 }
+            op = core.Operand.reg_op(core.XREG_ST, 10u8)
+        }
+        OS_STI => {
+            if (acc & 1u8) != 0u8 { rr = 0x0400000000000000u64 }
+            if (acc & 2u8) != 0u8 { rw = 0x0400000000000000u64 }
+            op = core.Operand.reg_op(core.XREG_ST + (m_rm & 7u8), 10u8)
+        }
+        OS_SEG_RSI => {
+            let base = if addr_is_32 { core.XREG_GPR32 + 6u8 } else { core.XREG_GPR64 + 6u8 }
+            rr = 0x40u64
+            op = core.Operand.mem_op(base, core.XREG_NONE, 0u8, 0i64, mem_sz, seg)
+        }
+        OS_ES_RDI => {
+            let base = if addr_is_32 { core.XREG_GPR32 + 7u8 } else { core.XREG_GPR64 + 7u8 }
+            rr = 0x80u64
+            op = core.Operand.mem_op(base, core.XREG_NONE, 0u8, 0i64, mem_sz, core.XREG_SEG)
+        }
+        OS_MOFFS => op = core.Operand.mem_op(core.XREG_NONE, core.XREG_NONE, 0u8, imm_val, mem_sz, seg),
+        OS_SEG_REG => op = core.Operand.reg_op(core.XREG_SEG + (m_reg & 7u8), 2u8),
+        OS_IMM8_2ND => op = core.Operand.imm_op(imm2_val, 1u8),
+        _ => {}
+    }
+    out.ops[oi] = op
+    out.reg_reads = out.reg_reads | rr
+    out.reg_writes = out.reg_writes | rw
+}
+
+@overflow(wrap)
+fn decode_internal_into(bytes: [u8], pos: u64, va: u64, mut out: core.Insn) -> u32 {
+    let total = bytes.len()
+    if pos >= total {
+        out = core.Insn.invalid(va)
+        return 0u32
+    }
+    let limit = if total - pos < 15u64 { total } else { pos + 15u64 }
+    let cur = pos
+    let pflags: u16 = 0u16
+    let mp: u8 = 0u8
+    let seg: u8 = core.XREG_NONE
+    let rex: u8 = 0u8
+    let has_rex: bool = false
+    let is_vex: bool = false
+    let vex_l: u8 = 0u8
+    let vex_w: u8 = 0u8
+    let vex_r: u8 = 0u8
+    let vex_x: u8 = 0u8
+    let vex_b: u8 = 0u8
+    let vex_vvvv: u8 = 0u8
+
+    // Fast path: 0 or 1 REX byte (no legacy prefix) — covers ~85% of all instructions.
+    let b0 = bytes[cur]
+    if b0 >= 0x40u8 && b0 <= 0x4fu8 {
+        cur = cur + 1u64
+        if cur < limit && PFX_CLASS[bytes[cur].to_u64()] == 0u8 {
+            rex = b0 & 0x0fu8
+            has_rex = true
+        } else {
+            cur = decode_rare_prefix(bytes, pos, limit, mut pflags, mut mp, mut seg, mut rex, mut has_rex)
+        }
+    } else if PFX_CLASS[b0.to_u64()] != 0u8 {
+        cur = decode_rare_prefix(bytes, pos, limit, mut pflags, mut mp, mut seg, mut rex, mut has_rex)
+    }
+
+    if cur >= limit {
+        out = core.Insn.invalid(va)
+        return 0u32
+    }
+
+    let op0 = bytes[cur]
+    let last_op = op0
+    cur = cur + 1u64
+    let entry: u32 = 0u32
+
+    if op0 != 0x0fu8 && op0 != 0xc5u8 && op0 != 0xc4u8 {
+        if op0 == 0xc7u8 && cur < limit && bytes[cur] == 0xf8u8 {
+            // C7 F8 rel32 (or 66 C7 F8 rel16): TSX RTM XBEGIN
+            let is_16 = (pflags & core.IF_OPSIZE) != 0u16
+            let rel_sz: u64 = if is_16 { 2u64 } else { 4u64 }
+            if cur + 1u64 + rel_sz > limit {
+                out = core.Insn.invalid(va)
+                return 0u32
+            }
+            cur = cur + 1u64
+            let rel: i64 = if is_16 {
+                let raw16 = read_u16(bytes, cur).to_i64()
+                if raw16 >= 0x8000i64 { raw16 - 0x10000i64 } else { raw16 }
+            } else {
+                read_i32(bytes, cur)
+            }
+            cur = cur + rel_sz
+            let insn_len = cur - pos
+            let next_va = va + insn_len
+            let tva = next_va + std.i64.cast_unsigned(rel)
+            out = core.Insn.invalid(va)
+            out.op = OP_XBEGIN
+            out.len = insn_len.to_u8()
+            out.flow = core.FLOW_JCC
+            out.cc = core.CC_NONE
+            out.flags = pflags
+            out.op_count = 1u8
+            out.ops[0] = core.Operand.branch_op(tva)
+            out.target = tva
+            out.reg_writes = 1u64 // writes eax (abort status)
+            return DESC_NO_FMT
+        }
+        entry = MAP0[op0.to_u64()]
+    } else if op0 == 0x0fu8 {
+        if cur >= limit { out = core.Insn.invalid(va); return 0u32 }
+        let op1 = bytes[cur]
+        last_op = op1
+        cur = cur + 1u64
+        if op1 == 0x38u8 {
+            if cur >= limit { out = core.Insn.invalid(va); return 0u32 }
+            let op2 = bytes[cur]; last_op = op2; cur = cur + 1u64
+            entry = MAP2[(mp.to_u64() << 8u64) | op2.to_u64()]
+            if entry == 0u32 && mp != 0u8 { entry = MAP2[op2.to_u64()] }
+        } else if op1 == 0x3au8 {
+            if cur >= limit { out = core.Insn.invalid(va); return 0u32 }
+            let op2 = bytes[cur]; last_op = op2; cur = cur + 1u64
+            if mp == 2u8 && op2 == 0xf0u8 && cur + 1u64 < limit {
+                // F3 0F 3A F0 /0 ib: HRESET imm8 (takes ModRM byte + imm8, 6 bytes total).
+                let _modrm = bytes[cur]
+                let imm = bytes[cur + 1u64]
+                cur = cur + 2u64
+                out = core.Insn.invalid(va)
+                out.op = OP_HRESET
+                out.len = (cur - pos).to_u8()
+                out.flow = core.FLOW_NEXT
+                out.flags = pflags
+                out.op_count = 1u8
+                out.ops[0] = core.Operand.imm_op(imm.to_i64(), 1u8)
+                out.reg_reads = 1u64 // reads eax
+                return DESC_NO_FMT
+            }
+            entry = MAP3[(mp.to_u64() << 8u64) | op2.to_u64()]
+            if entry == 0u32 && mp != 0u8 { entry = MAP3[op2.to_u64()] }
+        } else if (op1 == 0x20u8 || op1 == 0x21u8 || op1 == 0x22u8 || op1 == 0x23u8) && cur < limit {
+            let m = bytes[cur]
+            cur = cur + 1u64
+            let rex_r_ = (rex >> 2u8) & 1u8
+            let rex_b_ = rex & 1u8
+            let cr_idx = (((m >> 3u8) & 7u8) | (rex_r_ << 3u8)) & 15u8
+            let gpr_idx = (m & 7u8) | (rex_b_ << 3u8)
+            let is_write = op1 == 0x22u8 || op1 == 0x23u8
+            let is_dr = op1 == 0x21u8 || op1 == 0x23u8
+            let gpr = core.XREG_GPR64 + gpr_idx
+            let cr_xreg = (if is_dr { core.XREG_DR0 } else { core.XREG_CR0 }) + cr_idx
+            out = core.Insn.invalid(va)
+            out.op = OP_MOV
+            out.len = (cur - pos).to_u8()
+            out.flow = core.FLOW_NEXT
+            out.flags = pflags | (if (rex & 8u8) != 0u8 { core.IF_REX_W } else { 0u16 })
+            out.op_count = 2u8
+            if is_write {
+                out.ops[0] = core.Operand.reg_op(cr_xreg, 8u8)
+                out.ops[1] = core.Operand.reg_op(gpr, 8u8)
+                out.reg_reads = 1u64 << gpr_idx.to_u64()
+            } else {
+                out.ops[0] = core.Operand.reg_op(gpr, 8u8)
+                out.ops[1] = core.Operand.reg_op(cr_xreg, 8u8)
+                out.reg_writes = 1u64 << gpr_idx.to_u64()
+            }
+            return DESC_NO_FMT
+        } else if (op1 == 0x78u8 || op1 == 0x79u8) && (mp == 1u8 || mp == 3u8) && cur < limit && (bytes[cur] >> 6u8) == 3u8 && (op1 == 0x79u8 || mp == 3u8 || ((bytes[cur] >> 3u8) & 7u8) == 0u8) && (op1 == 0x79u8 || cur + 2u64 < limit) {
+            let m = bytes[cur]
+            cur = cur + 1u64
+            let rex_r_ = (rex >> 2u8) & 1u8
+            let rex_b_ = rex & 1u8
+            let xreg_r = core.XREG_XMM + (((m >> 3u8) & 7u8) | (rex_r_ << 3u8))
+            let xreg_m = core.XREG_XMM + ((m & 7u8) | (rex_b_ << 3u8))
+            out = core.Insn.invalid(va)
+            out.flow = core.FLOW_NEXT
+            out.flags = pflags | (if (rex & 8u8) != 0u8 { core.IF_REX_W } else { 0u16 })
+            if mp == 1u8 {
+                out.op = OP_EXTRQ
+                if op1 == 0x78u8 {
+                    let ilen = bytes[cur]
+                    let iidx = bytes[cur + 1u64]
+                    cur = cur + 2u64
+                    out.op_count = 3u8
+                    out.ops[0] = core.Operand.reg_op(xreg_m, 16u8)
+                    out.ops[1] = core.Operand.imm_op(ilen.to_i64(), 1u8)
+                    out.ops[2] = core.Operand.imm_op(iidx.to_i64(), 1u8)
+                    out.reg_reads = xreg_bit_mask(xreg_m)
+                    out.reg_writes = xreg_bit_mask(xreg_m)
+                } else {
+                    out.op_count = 2u8
+                    out.ops[0] = core.Operand.reg_op(xreg_r, 16u8)
+                    out.ops[1] = core.Operand.reg_op(xreg_m, 16u8)
+                    out.reg_reads = xreg_bit_mask(xreg_r) | xreg_bit_mask(xreg_m)
+                    out.reg_writes = xreg_bit_mask(xreg_r)
+                }
+            } else {
+                out.op = OP_INSERTQ
+                if op1 == 0x78u8 {
+                    let ilen = bytes[cur]
+                    let iidx = bytes[cur + 1u64]
+                    cur = cur + 2u64
+                    out.op_count = 4u8
+                    out.ops[0] = core.Operand.reg_op(xreg_r, 16u8)
+                    out.ops[1] = core.Operand.reg_op(xreg_m, 16u8)
+                    out.ops[2] = core.Operand.imm_op(ilen.to_i64(), 1u8)
+                    out.ops[3] = core.Operand.imm_op(iidx.to_i64(), 1u8)
+                    out.reg_reads = xreg_bit_mask(xreg_r) | xreg_bit_mask(xreg_m)
+                    out.reg_writes = xreg_bit_mask(xreg_r)
+                } else {
+                    out.op_count = 2u8
+                    out.ops[0] = core.Operand.reg_op(xreg_r, 16u8)
+                    out.ops[1] = core.Operand.reg_op(xreg_m, 16u8)
+                    out.reg_reads = xreg_bit_mask(xreg_r) | xreg_bit_mask(xreg_m)
+                    out.reg_writes = xreg_bit_mask(xreg_r)
+                }
+            }
+            out.len = (cur - pos).to_u8()
+            return DESC_NO_FMT
+        } else {
+            entry = MAP1[(mp.to_u64() << 8u64) | op1.to_u64()]
+            if entry == 0u32 && mp != 0u8 { entry = MAP1[op1.to_u64()] }
+        }
+    } else if op0 == 0xc5u8 && !has_rex && cur + 1u64 < limit {
+        let v1 = bytes[cur]; let vop = bytes[cur + 1u64]; cur = cur + 2u64
+        is_vex = true; pflags = pflags | core.IF_VEX
+        vex_r = ((v1 >> 7u8) ^ 1u8) & 1u8
+        vex_vvvv = ((v1 >> 3u8) ^ 0x0fu8) & 0x0fu8
+        vex_l = (v1 >> 2u8) & 1u8
+        mp = v1 & 3u8
+        entry = VMAP1[(mp.to_u64() << 8u64) | vop.to_u64()]
+    } else if op0 == 0xc4u8 && !has_rex && cur + 2u64 < limit {
+        let v1 = bytes[cur]; let v2 = bytes[cur + 1u64]; let vop = bytes[cur + 2u64]; cur = cur + 3u64
+        is_vex = true; pflags = pflags | core.IF_VEX
+        vex_r = ((v1 >> 7u8) ^ 1u8) & 1u8
+        vex_x = ((v1 >> 6u8) ^ 1u8) & 1u8
+        vex_b = ((v1 >> 5u8) ^ 1u8) & 1u8
+        let vmap = v1 & 0x1fu8
+        vex_w = (v2 >> 7u8) & 1u8
+        vex_vvvv = ((v2 >> 3u8) ^ 0x0fu8) & 0x0fu8
+        vex_l = (v2 >> 2u8) & 1u8
+        mp = v2 & 3u8
+        let slot = (mp.to_u64() << 8u64) | vop.to_u64()
+        if vmap == 1u8 { entry = VMAP1[slot] }
+        else if vmap == 2u8 { entry = VMAP2[slot] }
+        else if vmap == 3u8 { entry = VMAP3[slot] }
+    } else {
+        entry = MAP0[op0.to_u64()]
+    }
+
+    let rex_w: bool = if is_vex { vex_w != 0u8 } else { (rex & 8u8) != 0u8 }
+    let rex_r: u8 = if is_vex { vex_r } else { (rex >> 2u8) & 1u8 }
+    let rex_x: u8 = if is_vex { vex_x } else { (rex >> 1u8) & 1u8 }
+    let rex_b: u8 = if is_vex { vex_b } else { rex & 1u8 }
+    if !is_vex && rex_w { pflags = pflags | core.IF_REX_W }
+
+    let modrm: u8 = 0u8
+    let have_modrm: bool = false
+    let opsize_idx: u64 = if rex_w { 2u64 } else if (pflags & core.IF_OPSIZE) != 0u16 { 1u64 } else { 0u64 }
+    let addr_is_32: bool = (pflags & core.IF_ADDRSIZE) != 0u16
+    let desc_idx: u32 = 0u32
+
+    // Resolve decision tree (fast 0-step/1-step path for common Legacy ops)
+    while true {
+        let kind = entry >> 16u32
+        let pay = (entry & 0xffffu32).to_u64()
+        if kind == ACT_DESC { desc_idx = pay.to_u32(); break }
+        if kind == ACT_OPSIZE { entry = GRP_TAB[pay + opsize_idx]; continue }
+        if kind == ACT_GRP_REG {
+            if !have_modrm {
+                if cur >= limit { out = core.Insn.invalid(va); return 0u32 }
+                modrm = bytes[cur]; cur = cur + 1u64; have_modrm = true
+            }
+            entry = GRP_TAB[pay + ((modrm >> 3u8) & 7u8).to_u64()]
+            continue
+        }
+        if kind == ACT_REXW { entry = GRP_TAB[pay + (if rex_w { 1u64 } else { 0u64 })]; continue }
+        if kind == ACT_MP { entry = GRP_TAB[pay + mp.to_u64()]; continue }
+        if kind == ACT_VEXL { entry = GRP_TAB[pay + vex_l.to_u64()]; continue }
+        if kind == ACT_REXB { entry = GRP_TAB[pay + rex_b.to_u64()]; continue }
+        if kind == ACT_MOD_SPLIT {
+            if !have_modrm {
+                if cur >= limit { out = core.Insn.invalid(va); return 0u32 }
+                modrm = bytes[cur]; cur = cur + 1u64; have_modrm = true
+            }
+            entry = GRP_TAB[pay + (if (modrm >> 6u8) == 3u8 { 0u64 } else { 1u64 })]
+            continue
+        }
+        if kind == ACT_ADDRSIZE { entry = GRP_TAB[pay + (if addr_is_32 { 1u64 } else { 0u64 })]; continue }
+        if kind == ACT_X87 || kind == ACT_MEM_REG_EXT {
+            if !have_modrm {
+                if cur >= limit { out = core.Insn.invalid(va); return 0u32 }
+                modrm = bytes[cur]; cur = cur + 1u64; have_modrm = true
+            }
+            let slot = if modrm < 0xc0u8 { ((modrm >> 3u8) & 7u8).to_u64() } else { 8u64 + (modrm - 0xc0u8).to_u64() }
+            entry = if kind == ACT_X87 { X87_TAB[pay + slot] } else { GRP_TAB[pay + slot] }
+            continue
+        }
+        out = core.Insn.invalid(va)
+        return 0u32
+    }
+
+    // 0xFF /3 (call far) and /5 (jmp far): invalid with mod=11, else mark IF_FAR.
+    if op0 == 0xffu8 && have_modrm {
+        let ff_reg = (modrm >> 3u8) & 7u8
+        if ff_reg == 3u8 || ff_reg == 5u8 {
+            if (modrm >> 6u8) == 3u8 {
+                out = core.Insn.invalid(va)
+                return 0u32
+            }
+            pflags = pflags | core.IF_FAR
+        }
+    }
+
+    let d = desc_idx.to_u64()
+    if d == 0u64 || d >= DESC_OP.len() {
+        out = core.Insn.invalid(va)
+        return 0u32
+    }
+
+    let mnem = DESC_OP[d]
+    let dflags = DESC_FLAGS[d]
+    let meta = DESC_META[d]
+    let ops_packed = DESC_OPS[d]
+    let op_rw = DESC_OP_RW[d]
+    let fl_r = DESC_FL_R[d]
+    let fl_w = DESC_FL_W[d]
+    let fl_u = DESC_FL_U[d]
+    let imp_id = DESC_IMP[d].to_u64()
+
+    let flow = (meta & 0x0fu32).to_u8()
+    let cc_raw = (meta >> 4u32) & 0x1fu32
+    let cc: u8 = if cc_raw == 16u32 { core.CC_NONE } else { cc_raw.to_u8() }
+    let op_count = ((meta >> 9u32) & 7u32).to_u8()
+    let need_modrm = ((meta >> 12u32) & 1u32) != 0u32
+    let vec_bits = ((meta >> 13u32) & 3u32).to_u8()
+    let imm_kind = (meta >> 15u32) & 0x0fu32
+    let mem_sz = ((meta >> 19u32) & 0xffu32).to_u8()
+
+    let m_mod: u8 = 0u8
+    let m_reg: u8 = 0u8
+    let m_rm: u8 = 0u8
+    let m_base: u8 = core.XREG_NONE
+    let m_index: u8 = core.XREG_NONE
+    let m_scale: u8 = 0u8
+    let m_disp: i64 = 0i64
+    let is_rip_rel: bool = false
+    let mem_r: u64 = 0u64
+
+    if need_modrm {
+        if !have_modrm {
+            if cur >= limit { out = core.Insn.invalid(va); return 0u32 }
+            modrm = bytes[cur]; cur = cur + 1u64
+        }
+        m_mod = modrm >> 6u8
+        m_reg = ((modrm >> 3u8) & 7u8) | (rex_r << 3u8)
+        m_rm = (modrm & 7u8) | (rex_b << 3u8)
+        if m_mod != 3u8 {
+            let rm_lo = modrm & 7u8
+            let gpr_base_tbl: u8 = if addr_is_32 { core.XREG_GPR32 } else { core.XREG_GPR64 }
+            if rm_lo == 4u8 {
+                if cur >= limit { out = core.Insn.invalid(va); return 0u32 }
+                let sib = bytes[cur]; cur = cur + 1u64
+                let idx_full = ((sib >> 3u8) & 7u8) | (rex_x << 3u8)
+                let base_lo = sib & 7u8
+                if idx_full != 4u8 {
+                    m_index = gpr_base_tbl + idx_full
+                    m_scale = 1u8 << (sib >> 6u8)
+                    mem_r = mem_r | (1u64 << idx_full.to_u64())
+                }
+                if m_mod == 0u8 && base_lo == 5u8 {
+                    if cur + 4u64 > limit { out = core.Insn.invalid(va); return 0u32 }
+                    m_disp = read_i32(bytes, cur); cur = cur + 4u64
+                } else {
+                    let base_full = base_lo | (rex_b << 3u8)
+                    m_base = gpr_base_tbl + base_full
+                    mem_r = mem_r | (1u64 << base_full.to_u64())
+                }
+            } else if m_mod == 0u8 && rm_lo == 5u8 {
+                if cur + 4u64 > limit { out = core.Insn.invalid(va); return 0u32 }
+                m_disp = read_i32(bytes, cur); cur = cur + 4u64
+                m_base = core.XREG_RIP
+                is_rip_rel = true
+            } else {
+                m_base = gpr_base_tbl + m_rm
+                mem_r = mem_r | (1u64 << m_rm.to_u64())
+            }
+            if seg != core.XREG_NONE { mem_r = mem_r | XREG_BIT[seg.to_u64()] }
+            if m_mod == 1u8 {
+                if cur >= limit { out = core.Insn.invalid(va); return 0u32 }
+                m_disp = read_i8(bytes, cur); cur = cur + 1u64
+            } else if m_mod == 2u8 {
+                if cur + 4u64 > limit { out = core.Insn.invalid(va); return 0u32 }
+                m_disp = read_i32(bytes, cur); cur = cur + 4u64
+            }
+        }
+    }
+
+    let imm_val: i64 = 0i64
+    let imm2_val: i64 = 0i64
+    if imm_kind != IM_NONE {
+        match imm_kind {
+            IM_I8 => { if cur >= limit { out = core.Insn.invalid(va); return 0u32 }; imm_val = bytes[cur].to_u64().to_i64(); cur = cur + 1u64 }
+            IM_I8SX64 => { if cur >= limit { out = core.Insn.invalid(va); return 0u32 }; imm_val = read_i8(bytes, cur); cur = cur + 1u64 }
+            IM_I8SX32 => { if cur >= limit { out = core.Insn.invalid(va); return 0u32 }; imm_val = read_i8(bytes, cur) & 0xffff_ffffi64; cur = cur + 1u64 }
+            IM_I8SX16 => { if cur >= limit { out = core.Insn.invalid(va); return 0u32 }; imm_val = read_i8(bytes, cur) & 0xffffi64; cur = cur + 1u64 }
+            IM_I16 => { if cur + 2u64 > limit { out = core.Insn.invalid(va); return 0u32 }; imm_val = read_u16(bytes, cur).to_i64(); cur = cur + 2u64 }
+            IM_I32 => { if cur + 4u64 > limit { out = core.Insn.invalid(va); return 0u32 }; imm_val = read_u32(bytes, cur).to_i64(); cur = cur + 4u64 }
+            IM_I32SX64 => { if cur + 4u64 > limit { out = core.Insn.invalid(va); return 0u32 }; imm_val = read_i32(bytes, cur); cur = cur + 4u64 }
+            IM_I64 => { if cur + 8u64 > limit { out = core.Insn.invalid(va); return 0u32 }; imm_val = std.u64.cast_signed(read_u64(bytes, cur)); cur = cur + 8u64 }
+            IM_MOFFS64 => { if cur + 8u64 > limit { out = core.Insn.invalid(va); return 0u32 }; imm_val = std.u64.cast_signed(read_u64(bytes, cur)); cur = cur + 8u64 }
+            IM_REL8 => { if cur >= limit { out = core.Insn.invalid(va); return 0u32 }; imm_val = read_i8(bytes, cur); cur = cur + 1u64 }
+            IM_REL32 => { if cur + 4u64 > limit { out = core.Insn.invalid(va); return 0u32 }; imm_val = read_i32(bytes, cur); cur = cur + 4u64 }
+            IM_IS4 => { if cur >= limit { out = core.Insn.invalid(va); return 0u32 }; imm_val = bytes[cur].to_u64().to_i64(); cur = cur + 1u64 }
+            IM_I16_I8 => { if cur + 3u64 > limit { out = core.Insn.invalid(va); return 0u32 }; imm_val = read_u16(bytes, cur).to_i64(); imm2_val = bytes[cur + 2u64].to_u64().to_i64(); cur = cur + 3u64 }
+            _ => {}
+        }
+    }
+
+    let insn_len = cur - pos
+    let next_va = va + insn_len
+    let target: u64 = 0u64
+    let flags = pflags | dflags
+    let eff_disp = m_disp
+    if is_rip_rel {
+        let abs_va = next_va + std.i64.cast_unsigned(m_disp)
+        target = abs_va
+        eff_disp = std.u64.cast_signed(abs_va)
+        flags = flags | core.IF_RIP_REL
+    }
+
+    let reg_r = IMP_R[imp_id] | ((fl_r & 0x7fu8).to_u64() << 16u64)
+    let reg_w = IMP_W[imp_id] | (((fl_w | fl_u) & 0x7fu8).to_u64() << 16u64)
+    let op_reg_lo = (last_op & 7u8) | (rex_b << 3u8)
+    let is_nop = (flags & core.IF_NOP) != 0u16
+
+    out.va = va
+    out.op = mnem
+    out.flags = flags
+    out.flow = flow
+    out.len = insn_len.to_u8()
+    out.cc = cc
+    out.op_count = op_count
+    out.flag_reads = fl_r
+    out.flag_writes = fl_w
+    out.flag_undef = fl_u
+    out.vec_bits = vec_bits
+    out.target = 0u64
+    out.reg_reads = reg_r
+    out.reg_writes = reg_w
+
+    // Tight loop over op_count (0..4) — avoids 4x unrolled register pressure & stack spills!
+    let oi: u64 = 0u64
+    let oc64 = op_count.to_u64()
+    while oi < oc64 {
+        let sh = oi.to_u32() * 8u32
+        let spec = (ops_packed >> sh) & 0xffu32
+        let acc = (op_rw >> (oi.to_u8() * 2u8)) & 3u8
+        if spec == OS_RM64 {
+            if m_mod == 3u8 {
+                let rm = 1u64 << m_rm.to_u64()
+                if (acc & 1u8) != 0u8 { out.reg_reads = out.reg_reads | rm }
+                if (acc & 2u8) != 0u8 { out.reg_writes = out.reg_writes | rm }
+                out.ops[oi] = core.Operand.reg_op(core.XREG_GPR64 + m_rm, 8u8)
+            } else {
+                if !is_nop { out.reg_reads = out.reg_reads | mem_r }
+                out.ops[oi] = core.Operand.mem_op(m_base, m_index, m_scale, eff_disp, 8u8, seg)
+            }
+        } else if spec == OS_RM32 {
+            if m_mod == 3u8 {
+                let rm = 1u64 << m_rm.to_u64()
+                if (acc & 1u8) != 0u8 { out.reg_reads = out.reg_reads | rm }
+                if (acc & 2u8) != 0u8 { out.reg_writes = out.reg_writes | rm }
+                out.ops[oi] = core.Operand.reg_op(core.XREG_GPR32 + m_rm, 4u8)
+            } else {
+                if !is_nop { out.reg_reads = out.reg_reads | mem_r }
+                out.ops[oi] = core.Operand.mem_op(m_base, m_index, m_scale, eff_disp, 4u8, seg)
+            }
+        } else if spec == OS_R64 {
+            let rm = 1u64 << m_reg.to_u64()
+            if (acc & 1u8) != 0u8 { out.reg_reads = out.reg_reads | rm }
+            if (acc & 2u8) != 0u8 { out.reg_writes = out.reg_writes | rm }
+            out.ops[oi] = core.Operand.reg_op(core.XREG_GPR64 + m_reg, 8u8)
+        } else if spec == OS_R32 {
+            let rm = 1u64 << m_reg.to_u64()
+            if (acc & 1u8) != 0u8 { out.reg_reads = out.reg_reads | rm }
+            if (acc & 2u8) != 0u8 { out.reg_writes = out.reg_writes | rm }
+            out.ops[oi] = core.Operand.reg_op(core.XREG_GPR32 + m_reg, 4u8)
+        } else if spec == OS_R64_OP {
+            let rm = 1u64 << op_reg_lo.to_u64()
+            if (acc & 1u8) != 0u8 { out.reg_reads = out.reg_reads | rm }
+            if (acc & 2u8) != 0u8 { out.reg_writes = out.reg_writes | rm }
+            out.ops[oi] = core.Operand.reg_op(core.XREG_GPR64 + op_reg_lo, 8u8)
+        } else if spec == OS_R32_OP {
+            let rm = 1u64 << op_reg_lo.to_u64()
+            if (acc & 1u8) != 0u8 { out.reg_reads = out.reg_reads | rm }
+            if (acc & 2u8) != 0u8 { out.reg_writes = out.reg_writes | rm }
+            out.ops[oi] = core.Operand.reg_op(core.XREG_GPR32 + op_reg_lo, 4u8)
+        } else if spec == OS_MEM {
+            out.reg_reads = out.reg_reads | mem_r
+            out.ops[oi] = core.Operand.mem_op(m_base, m_index, m_scale, eff_disp, mem_sz, seg)
+        } else if spec == OS_REL8 || spec == OS_REL32 {
+            let tva = next_va + std.i64.cast_unsigned(imm_val)
+            target = tva
+            out.ops[oi] = core.Operand.branch_op(tva)
+        } else if spec >= OS_IMM8 && spec <= OS_IMM1 {
+            let sz: u8 = if spec == OS_IMM8 || spec == OS_IMM1 { 1u8 }
+                else if spec == OS_IMM16 || spec == OS_IMM8SX16 { 2u8 }
+                else if spec == OS_IMM32 || spec == OS_IMM8SX32 { 4u8 }
+                else { 8u8 }
+            let val: i64 = if spec == OS_IMM1 { 1i64 } else { imm_val }
+            out.ops[oi] = core.Operand.imm_op(val, sz)
+        } else if spec == OS_RM8 {
+            if m_mod == 3u8 {
+                let r = reg8_of(m_rm, has_rex)
+                let rm = XREG_BIT[r.to_u64()]
+                if (acc & 1u8) != 0u8 { out.reg_reads = out.reg_reads | rm }
+                if (acc & 2u8) != 0u8 { out.reg_writes = out.reg_writes | rm; out.reg_reads = out.reg_reads | rm }
+                out.ops[oi] = core.Operand.reg_op(r, 1u8)
+            } else {
+                out.reg_reads = out.reg_reads | mem_r
+                out.ops[oi] = core.Operand.mem_op(m_base, m_index, m_scale, eff_disp, 1u8, seg)
+            }
+        } else if spec == OS_RM16 {
+            if m_mod == 3u8 {
+                let rm = 1u64 << m_rm.to_u64()
+                if (acc & 1u8) != 0u8 { out.reg_reads = out.reg_reads | rm }
+                if (acc & 2u8) != 0u8 { out.reg_writes = out.reg_writes | rm; out.reg_reads = out.reg_reads | rm }
+                out.ops[oi] = core.Operand.reg_op(core.XREG_GPR16 + m_rm, 2u8)
+            } else {
+                if !is_nop { out.reg_reads = out.reg_reads | mem_r }
+                out.ops[oi] = core.Operand.mem_op(m_base, m_index, m_scale, eff_disp, 2u8, seg)
+            }
+        } else if spec == OS_R8 || spec == OS_R8_OP {
+            let code4 = if spec == OS_R8 { m_reg } else { op_reg_lo }
+            let r = reg8_of(code4, has_rex)
+            let rm = XREG_BIT[r.to_u64()]
+            if (acc & 1u8) != 0u8 { out.reg_reads = out.reg_reads | rm }
+            if (acc & 2u8) != 0u8 { out.reg_writes = out.reg_writes | rm; out.reg_reads = out.reg_reads | rm }
+            out.ops[oi] = core.Operand.reg_op(r, 1u8)
+        } else if spec == OS_R16 || spec == OS_R16_OP || spec == OS_R16_RM {
+            let code4 = if spec == OS_R16 { m_reg } else if spec == OS_R16_OP { op_reg_lo } else { m_rm }
+            let rm = 1u64 << code4.to_u64()
+            if (acc & 1u8) != 0u8 { out.reg_reads = out.reg_reads | rm }
+            if (acc & 2u8) != 0u8 { out.reg_writes = out.reg_writes | rm; out.reg_reads = out.reg_reads | rm }
+            out.ops[oi] = core.Operand.reg_op(core.XREG_GPR16 + code4, 2u8)
+        } else if spec == OS_R32_RM || spec == OS_R64_RM {
+            let rm = 1u64 << m_rm.to_u64()
+            if (acc & 1u8) != 0u8 { out.reg_reads = out.reg_reads | rm }
+            if (acc & 2u8) != 0u8 { out.reg_writes = out.reg_writes | rm }
+            let base = if spec == OS_R32_RM { core.XREG_GPR32 } else { core.XREG_GPR64 }
+            let sz: u8 = if spec == OS_R32_RM { 4u8 } else { 8u8 }
+            out.ops[oi] = core.Operand.reg_op(base + m_rm, sz)
+        } else if spec == OS_XMM_REG || spec == OS_XMM_RM || spec == OS_XMM_RM_MEM {
+            if spec == OS_XMM_RM_MEM && m_mod != 3u8 {
+                out.reg_reads = out.reg_reads | mem_r
+                out.ops[oi] = core.Operand.mem_op(m_base, m_index, m_scale, eff_disp, mem_sz, seg)
+            } else {
+                let xidx = if spec == OS_XMM_REG { m_reg } else { m_rm }
+                let rm = 1u64 << (23u64 + xidx.to_u64())
+                if (acc & 1u8) != 0u8 { out.reg_reads = out.reg_reads | rm }
+                if (acc & 2u8) != 0u8 {
+                    out.reg_writes = out.reg_writes | rm
+                    if is_vex { out.reg_writes = out.reg_writes | (1u64 << (39u64 + xidx.to_u64())) }
+                }
+                out.ops[oi] = core.Operand.reg_op(core.XREG_XMM + xidx, 16u8)
+            }
+        } else if spec >= OS_AL && spec <= OS_DX {
+            if spec == OS_AL {
+                if (acc & 1u8) != 0u8 { out.reg_reads = out.reg_reads | 1u64 }
+                if (acc & 2u8) != 0u8 { out.reg_writes = out.reg_writes | 1u64; out.reg_reads = out.reg_reads | 1u64 }
+                out.ops[oi] = core.Operand.reg_op(core.XREG_GPR8L, 1u8)
+            } else if spec == OS_AX {
+                if (acc & 1u8) != 0u8 { out.reg_reads = out.reg_reads | 1u64 }
+                if (acc & 2u8) != 0u8 { out.reg_writes = out.reg_writes | 1u64; out.reg_reads = out.reg_reads | 1u64 }
+                out.ops[oi] = core.Operand.reg_op(core.XREG_GPR16, 2u8)
+            } else if spec == OS_EAX {
+                if (acc & 1u8) != 0u8 { out.reg_reads = out.reg_reads | 1u64 }
+                if (acc & 2u8) != 0u8 { out.reg_writes = out.reg_writes | 1u64 }
+                out.ops[oi] = core.Operand.reg_op(core.XREG_GPR32, 4u8)
+            } else if spec == OS_RAX {
+                if (acc & 1u8) != 0u8 { out.reg_reads = out.reg_reads | 1u64 }
+                if (acc & 2u8) != 0u8 { out.reg_writes = out.reg_writes | 1u64 }
+                out.ops[oi] = core.Operand.reg_op(core.XREG_GPR64, 8u8)
+            } else if spec == OS_CL {
+                if (acc & 1u8) != 0u8 { out.reg_reads = out.reg_reads | 2u64 }
+                if (acc & 2u8) != 0u8 { out.reg_writes = out.reg_writes | 2u64; out.reg_reads = out.reg_reads | 2u64 }
+                out.ops[oi] = core.Operand.reg_op(core.XREG_GPR8L + 1u8, 1u8)
+            } else {
+                if (acc & 1u8) != 0u8 { out.reg_reads = out.reg_reads | 4u64 }
+                if (acc & 2u8) != 0u8 { out.reg_writes = out.reg_writes | 4u64; out.reg_reads = out.reg_reads | 4u64 }
+                out.ops[oi] = core.Operand.reg_op(core.XREG_GPR16 + 2u8, 2u8)
+            }
+        } else {
+            // Segment register encodings 6 and 7 are reserved (#UD on x86-64); without this guard
+            // XREG_SEG + 6/7 would alias XREG_ST0/ST1.
+            if spec == OS_SEG_REG && (m_reg & 7u8) >= 6u8 {
+                out = core.Insn.invalid(va)
+                return 0u32
+            }
+            fill_op_rare(spec, acc, is_vex, addr_is_32, m_mod, m_rm, m_reg, m_base, m_index, m_scale, seg, eff_disp, mem_sz, mem_r, vex_vvvv, imm_val, imm2_val, mut out, oi)
+        }
+        oi = oi + 1u64
+    }
+
+    // Reject LOCK prefix on non-lockable instructions or register destinations (#UD on x86-64).
+    if (pflags & core.IF_LOCK) != 0u16 {
+        let mem_dst = op_count >= 1u8 && (out.ops[0].kind == core.OP_MEM || (mnem == OP_XCHG && op_count >= 2u8 && out.ops[1].kind == core.OP_MEM))
+        let lockable = mnem == OP_ADD || mnem == OP_ADC || mnem == OP_AND ||
+            mnem == OP_BTC || mnem == OP_BTR || mnem == OP_BTS ||
+            mnem == OP_CMPXCHG || mnem == OP_CMPXCHG8B || mnem == OP_CMPXCHG16B ||
+            mnem == OP_DEC || mnem == OP_INC || mnem == OP_NEG || mnem == OP_NOT ||
+            mnem == OP_OR || mnem == OP_SBB || mnem == OP_SUB ||
+            mnem == OP_XADD || mnem == OP_XCHG || mnem == OP_XOR
+        if !mem_dst || !lockable {
+            out = core.Insn.invalid(va)
+            return 0u32
+        }
+    }
+
+    if (flow == core.FLOW_IJMP || flow == core.FLOW_ICALL) && seg == core.XREG_SEG + 3u8 && op_count >= 1u8 {
+        out.ops[0].seg = seg
+    }
+    if mnem == OP_RDSSPD && rex_w && op_count == 1u8 && out.ops[0].kind == core.OP_REG && out.ops[0].reg >= core.XREG_GPR32 && out.ops[0].reg < core.XREG_GPR16 {
+        out.op = OP_RDSSPQ
+        out.ops[0].reg = out.ops[0].reg - core.XREG_GPR32
+        out.ops[0].size = 8u8
+    }
+
+    out.target = target
+    desc_idx
+}
+
+// Compute stack pointer increment for discover (matches fd-discover stack_op).
+@overflow(wrap)
+pub fn sp_delta(insn: core.Insn) -> i64 {
+    if insn.op == OP_PUSH {
+        if insn.ops[0].size == 2u8 { -2i64 } else { -8i64 }
+    } else if insn.op == OP_POP {
+        if insn.ops[0].size == 2u8 { 2i64 } else { 8i64 }
+    } else if insn.op == OP_CALL {
+        -8i64
+    } else if insn.op == OP_RET {
+        let extra = if insn.op_count > 0u8 && insn.ops[0].kind == core.OP_IMM { insn.ops[0].disp } else { 0i64 }
+        8i64 + extra
+    } else if insn.op == OP_PUSHF || insn.op == OP_PUSHFQ {
+        -8i64
+    } else if insn.op == OP_POPF || insn.op == OP_POPFQ {
+        8i64
+    } else {
+        0i64
+    }
+}

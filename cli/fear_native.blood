@@ -1,0 +1,1552 @@
+namespace cli
+
+// Wave 3 `--native-x64` automatic `native_blood_safe` vs `raw_asm` classifier,
+// `fear_native_manifest.tsv` emitter, and `@export("flex_nb_<hex_rva>")` 8-arg
+// stack-local MS-x64 wrapper generator.
+//
+// Implements all 9 machine-checkable safety rules audited across Win11 26100 `ntoskrnl.exe`:
+//   1. `size<5` or `mid_target` (any branch/block/pdata/GFIDS/export/func lands in [rva+1..rva+4])
+//   2. `reloc_in_first5` or `dvrt_in_first5` (base .reloc or DVRT byte overlaps [rva..rva+5))
+//   3. Excluded PE sections: `KVASCODE`, `KSCP`, `fothk`, `MINIEX`, `DRVPRX`, `INITKDBG`
+//   4. Hard privileged/trap/context-switch opcodes (`iretq`/`sysret`/`swapgs`/`lgdt`/`lidt`/
+//      `ltr`/`lldt`/`wrcr(0|2|3|4)`/`vmcall`/`vmmcall`/`xsave`/`xrstor`/`fxsave`/`fxrstor`/
+//      `rdgsbase`/`wrgsbase`/`stac`/`clac`/`int`/`hlt`/`syscall`/`retf`/`seg_wr`/`encls`)
+//      while ALLOWING `wrcr(8)` & `rdcr(8)` (IRQL!)
+//   5. Lifter/discovery completeness (`unknowns>0`, invalid/unresolved/dangling/overlap/thunk)
+//   6. True computational custom-ABI register live-ins (`rax`/`r10`/`r11`/`rbx`/`rbp`/`rsi`/
+//      `rdi`/`r12..r15`/`xmm0..xmm15`, ignoring dead/passthrough/partial-register `OP_INSERT`)
+//   7. Direct context/unwind/setjmp/bugcheck/chkstk/hibernate/guard symbol exclusions
+
+pub const NF_PRIV_CTX_ASM: u32 = 1u32
+pub const NF_CUSTOM_ABI: u32 = 2u32
+pub const NF_XMM_ABI: u32 = 4u32
+pub const NF_IS_THUNK: u32 = 8u32
+pub const NF_INT29_STUB: u32 = 16u32
+pub const NF_IS_CHKSTK: u32 = 32u32
+pub const NF_IS_SEC_COOKIE: u32 = 64u32
+pub const NF_IS_CFG_HELPER: u32 = 128u32
+pub const NF_PRIV_UNMODELLED: u32 = 256u32
+pub const NF_IS_CFG_DISPATCH: u32 = 512u32
+pub const NF_IS_RETPOLINE_RAX: u32 = 1024u32
+pub const NF_LARGE_VAR_BANK: u32 = 2048u32
+pub const NF_DYN_SP: u32 = 4096u32
+pub const NF_STACK_ARGS_GT8: u32 = 8192u32
+pub const NF_PRESERVE_RAX: u32 = 16384u32
+pub const NF_READS_RETADDR: u32 = 32768u32
+
+fn is_volatile_custom_gpr(reg: u32) -> bool {
+    reg == core.RREG_RAX || reg == core.RREG_R10 || reg == core.RREG_R11
+}
+
+fn is_callee_saved_gpr(reg: u32) -> bool {
+    reg == core.RREG_RBX
+        || reg == core.RREG_RBP
+        || reg == core.RREG_RSI
+        || reg == core.RREG_RDI
+        || reg == core.RREG_R12
+        || reg == core.RREG_R13
+        || reg == core.RREG_R14
+        || reg == core.RREG_R15
+}
+
+fn is_volatile_xmm_reg(reg: u32) -> bool {
+    reg >= core.RREG_XMM0 && reg < core.RREG_XMM0 + 6u32
+}
+
+fn is_callee_saved_xmm_reg(reg: u32) -> bool {
+    reg >= core.RREG_XMM0 + 6u32 && reg < core.RREG_XMM0 + 16u32
+}
+
+fn flag_for_entry_kind(k: u8) -> u32 {
+    if k == 1u8 || k == 2u8 { NF_CUSTOM_ABI }
+    else if k == 3u8 || k == 4u8 { NF_XMM_ABI }
+    else { 0u32 }
+}
+
+// Inspects decoded x86-64 instructions AND post-opt SSA IR for raw privileged/trap
+// instructions and genuine computational custom-ABI live-in register reads.
+pub fn classify_native_ir_flags(g: core.FuncGraph, f: ir.Function, abi_id: u8, code_size: u64) -> u32 {
+    let flags: u32 = 0u32
+
+    // 0. Check CFG / entry-stack invariants: hand-written ISR/exception stubs that pop
+    //    the caller's stack/error code on entry (`add rsp, +imm`) or fall directly into
+    //    another function (`END_FALL_OUT` / `END_COND_FALL_OUT`) must remain raw_asm.
+    for blk in g.blocks {
+        if blk.end_kind == core.END_FALL_OUT || blk.end_kind == core.END_COND_FALL_OUT {
+            flags = flags | NF_PRIV_CTX_ASM
+            break
+        }
+    }
+    if g.insns.len() > 0u64 {
+        let first = g.insns[0u64]
+        if first.op == x86.OP_ADD
+            && first.op_count >= 2u8
+            && first.ops[0u64].kind == core.OP_REG
+            && first.ops[0u64].reg == (core.XREG_GPR64 + 4u8) // RSP
+            && first.ops[1u64].kind == core.OP_IMM
+            && first.ops[1u64].disp > 0i64
+        {
+            flags = flags | NF_PRIV_CTX_ASM
+        }
+    }
+
+    // 1. Decoded x86-64 opcode scan (note: RDGSBASE/RDFSBASE are read-only and supported via Hal).
+    //    Also detects:
+    //      - retpoline `mov [rsp], rax; ret` indirect-jump thunks (e.g. `0x6b7840`), and
+    //      - Win64 CFG bitmap check/dispatch helpers (`shr r, 9` + `shr r, 3` + `bt` preserving `rax`).
+    if g.insns.len() == 2u64 {
+        let i0 = g.insns[0u64]
+        let i1 = g.insns[1u64]
+        if i0.op == x86.OP_MOV
+            && i0.op_count == 2u8
+            && i0.ops[0u64].kind == core.OP_MEM
+            && i0.ops[0u64].base == (core.XREG_GPR64 + 4u8) // RSP
+            && i0.ops[0u64].index == core.XREG_NONE
+            && i0.ops[0u64].disp == 0i64
+            && i0.ops[0u64].size == 8u8
+            && i0.ops[1u64].kind == core.OP_REG
+            && i0.ops[1u64].reg == core.XREG_GPR64 // RAX
+            && i1.op == x86.OP_RET
+        {
+            flags = flags | NF_IS_RETPOLINE_RAX | NF_CUSTOM_ABI
+        }
+    }
+    let has_shr9 = false
+    let has_shr3 = false
+    let has_bt = false
+    let has_ijmp_rax = false
+    let writes_rax = false
+    let has_call_or_tail = false
+    let has_non_ret_exit = false
+    for blk in g.blocks {
+        let ek = blk.end_kind
+        if ek == core.END_TAIL_CALL || ek == core.END_COND_TAIL_CALL || ek == core.END_INDIRECT_JUMP
+            || ek == core.END_FALL_OUT || ek == core.END_COND_FALL_OUT || ek == core.END_COND_OUT
+            || ek == core.END_NORETURN_CALL || ek == core.END_TRAP || ek == core.END_INVALID || ek == core.END_UNKNOWN
+        {
+            has_non_ret_exit = true
+        }
+    }
+    for ins in g.insns {
+        let op = ins.op
+        if (ins.reg_writes & 1u64) != 0u64 {
+            writes_rax = true
+        }
+        if ins.flow == core.FLOW_CALL || ins.flow == core.FLOW_ICALL || ins.flow == core.FLOW_IJMP
+            || ins.flow == core.FLOW_SYSCALL || ins.flow == core.FLOW_TRAP
+        {
+            has_call_or_tail = true
+        }
+        if op == x86.OP_SHR && ins.op_count >= 2u8 && ins.ops[1u64].kind == core.OP_IMM {
+            if ins.ops[1u64].disp == 9i64 { has_shr9 = true }
+            else if ins.ops[1u64].disp == 3i64 { has_shr3 = true }
+        } else if op == x86.OP_BT {
+            has_bt = true
+        } else if op == x86.OP_JMP
+            && ins.flow == core.FLOW_IJMP
+            && ins.op_count >= 1u8
+            && ins.ops[0u64].kind == core.OP_REG
+            && ins.ops[0u64].reg == core.XREG_GPR64 // RAX
+        {
+            has_ijmp_rax = true
+        }
+        if op == x86.OP_INVPCID
+            || op == x86.OP_VMFUNC
+            || op == x86.OP_XSETBV
+            || op == x86.OP_VMCALL
+            || op == x86.OP_VMMCALL
+            || op == x86.OP_VMXON
+            || op == x86.OP_VMXOFF
+            || op == x86.OP_VMLAUNCH
+            || op == x86.OP_VMRESUME
+            || op == x86.OP_VMPTRLD
+            || op == x86.OP_VMCLEAR
+            || op == x86.OP_VMREAD
+            || op == x86.OP_VMWRITE
+            || op == x86.OP_VMRUN
+            || op == x86.OP_VMLOAD
+            || op == x86.OP_VMSAVE
+            || op == x86.OP_CLGI
+            || op == x86.OP_STGI
+            || op == x86.OP_SKINIT
+            || op == x86.OP_INVLPGA
+            || op == x86.OP_ENCLS
+            || op == x86.OP_ENCLU
+            || op == x86.OP_ENCLV
+            || op == x86.OP_RSM
+            || op == x86.OP_INVD
+            || op == x86.OP_WBINVD
+            || op == x86.OP_MONITOR
+            || op == x86.OP_MONITORX
+            || op == x86.OP_MWAIT
+            || op == x86.OP_MWAITX
+        {
+            flags = flags | NF_PRIV_CTX_ASM | NF_PRIV_UNMODELLED
+        } else if op == x86.OP_IRET
+            || op == x86.OP_IRETD
+            || op == x86.OP_IRETQ
+            || op == x86.OP_SYSRET
+            || op == x86.OP_SYSRETQ
+            || op == x86.OP_SWAPGS
+            || op == x86.OP_LGDT
+            || op == x86.OP_LIDT
+            || op == x86.OP_LLDT
+            || op == x86.OP_LTR
+            || op == x86.OP_HLT
+            || op == x86.OP_RETF
+            || op == x86.OP_SYSCALL
+            || op == x86.OP_SYSENTER
+            || op == x86.OP_SYSEXIT
+            || op == x86.OP_SYSEXITQ
+            || op == x86.OP_STAC
+            || op == x86.OP_CLAC
+            || op == x86.OP_PUSHF
+            || op == x86.OP_PUSHFQ
+            || op == x86.OP_POPF
+            || op == x86.OP_POPFQ
+            || op == x86.OP_WRGSBASE
+            || op == x86.OP_WRFSBASE
+            || op == x86.OP_XSAVE
+            || op == x86.OP_XSAVE64
+            || op == x86.OP_XSAVEC
+            || op == x86.OP_XSAVEC64
+            || op == x86.OP_XSAVEOPT
+            || op == x86.OP_XSAVEOPT64
+            || op == x86.OP_XSAVES
+            || op == x86.OP_XSAVES64
+            || op == x86.OP_XRSTOR
+            || op == x86.OP_XRSTOR64
+            || op == x86.OP_XRSTORS
+            || op == x86.OP_XRSTORS64
+            || op == x86.OP_FXSAVE
+            || op == x86.OP_FXSAVE64
+            || op == x86.OP_FXRSTOR
+            || op == x86.OP_FXRSTOR64
+        {
+            flags = flags | NF_PRIV_CTX_ASM
+        } else if op == x86.OP_INT {
+            // `int 0x29` is `__fastfail` used inside normal `/GS` cookie checks:
+            // only tiny (<32B) fastfail stubs are excluded; all other `int <imm>` are excluded.
+            let vec: i64 = if ins.op_count > 0u8 && ins.ops[0u64].kind == core.OP_IMM {
+                ins.ops[0u64].disp
+            } else {
+                -1i64
+            }
+            if vec == 0x29i64 {
+                if code_size < 32u64 {
+                    flags = flags | NF_INT29_STUB
+                }
+            } else if vec != 3i64 {
+                flags = flags | NF_PRIV_CTX_ASM
+            }
+        }
+    }
+    if abi_id == ir.ABI_WIN64 && has_shr9 && has_shr3 && has_bt && !writes_rax && code_size <= 256u64 {
+        flags = flags | NF_IS_CFG_HELPER | NF_CUSTOM_ABI
+        if has_ijmp_rax {
+            flags = flags | NF_IS_CFG_DISPATCH
+        }
+    }
+
+    // 2. Post-opt SSA IR scan for privileged intrinsics (allowing CR8 IRQL and read-only RDGSBASE/RDFSBASE!).
+    let ni = f.num_insts()
+    for i in 0u64..ni {
+        let op = f.inst_op[i]
+        if op == ir.OP_INTRINSIC {
+            let intr = f.inst_c[i]
+            let sub = ir.sub_kind(f.inst_sub[i])
+            if intr == ir.INTR_SYS_INVPCID
+                || intr == ir.INTR_SYS_WBINVD
+                || intr == ir.INTR_SYS_XSETBV
+                || intr == ir.INTR_SYS_ENCLS
+            {
+                flags = flags | NF_PRIV_CTX_ASM | NF_PRIV_UNMODELLED
+            } else if intr == ir.INTR_SYS_SWAPGS
+                || intr == ir.INTR_SYS_IRETQ
+                || intr == ir.INTR_SYS_SYSRET
+                || intr == ir.INTR_SYS_LTR
+                || intr == ir.INTR_SYS_SEG_WR
+                || intr == ir.INTR_SYS_WRGSBASE
+                || intr == ir.INTR_SYS_WRFSBASE
+                || intr == ir.INTR_SYS_XSAVE
+                || intr == ir.INTR_SYS_XRSTOR
+                || intr == ir.INTR_SYS_FXSAVE
+                || intr == ir.INTR_SYS_FXRSTOR
+                || intr == ir.INTR_SYS_STAC
+                || intr == ir.INTR_SYS_CLAC
+                || intr == ir.INTR_SYS_CET
+            {
+                flags = flags | NF_PRIV_CTX_ASM
+            } else if intr == ir.INTR_SYS_DT && (sub == 1u8 || sub == 3u8) {
+                flags = flags | NF_PRIV_CTX_ASM
+            } else if intr == ir.INTR_SYS_WRCR && sub != 8u8 {
+                flags = flags | NF_PRIV_CTX_ASM
+            }
+        } else if op == ir.OP_TRAP && ir.sub_kind(f.inst_sub[i]) == ir.TRAP_HLT {
+            flags = flags | NF_PRIV_CTX_ASM
+        }
+    }
+
+    // 3. Genuine computational custom-ABI live-in check (Win64 MS-x64).
+    // Strictly follows `ir/ops.blood` operand layouts so non-SSA fields (OP_CONST a/b,
+    // OP_LOAD unused b, OP_BRANCH/OP_SWITCH edge b, OP_CALL_DEF/OP_RESULT, etc.) NEVER
+    // false-match instruction indices. Ignores callee-saved OP_STORE value spills,
+    // dead void OP_RETURN passthroughs, partial-reg OP_INSERT base, and self-xor zeroing.
+    if abi_id == ir.ABI_WIN64 && ni > 0u64 {
+        // entry_kind: 1 = volatile custom GPR (rax/r10/r11), 2 = callee-saved GPR (rbx..r15),
+        //             3 = volatile XMM (xmm0..xmm5),         4 = callee-saved XMM (xmm6..xmm15)
+        let entry_kind = Vec.with_capacity<u8>(ni)
+        let has_cand = false
+        for i in 0u64..ni {
+            let k: u8 = 0u8
+            if f.inst_op[i] == ir.OP_ENTRY_REG {
+                let r = f.inst_c[i]
+                if is_volatile_custom_gpr(r) {
+                    k = 1u8
+                    has_cand = true
+                } else if is_callee_saved_gpr(r) {
+                    k = 2u8
+                    has_cand = true
+                } else if is_volatile_xmm_reg(r) {
+                    k = 3u8
+                    has_cand = true
+                } else if is_callee_saved_xmm_reg(r) {
+                    k = 4u8
+                    has_cand = true
+                }
+            }
+            entry_kind.push(k)
+        }
+        if has_cand {
+            let ek = entry_kind.view_of()
+            for i in 0u64..ni {
+                let op = f.inst_op[i]
+                let a_id = f.inst_a[i].to_u64()
+                let b_id = f.inst_b[i].to_u64()
+
+                // 0-SSA-operand / passthrough ops: skip completely.
+                if op == ir.OP_NOP
+                    || op == ir.OP_CONST
+                    || op == ir.OP_CONST_WIDE
+                    || op == ir.OP_UNDEF
+                    || op == ir.OP_PARAM
+                    || op == ir.OP_GET_REG
+                    || op == ir.OP_SET_REG
+                    || op == ir.OP_ENTRY_REG
+                    || op == ir.OP_CALL_DEF
+                    || op == ir.OP_EFFECT_DEF
+                    || op == ir.OP_RESULT
+                    || op == ir.OP_JUMP
+                    || op == ir.OP_RETURN
+                    || op == ir.OP_TRAP
+                    || op == ir.OP_UNREACHABLE
+                {
+                    continue
+                }
+
+                // Call/tail-call/indirect-jump: ONLY check pool[0] (the branch target, e.g. `jmp rax`
+                // in `_guard_dispatch_icall`); skip pool[1..] register passthroughs.
+                if op == ir.OP_CALL || op == ir.OP_TAIL_CALL || op == ir.OP_INDIRECT_JUMP {
+                    if b_id > 0u64 && a_id < f.pool.len() {
+                        let tgt = f.pool[a_id].to_u64()
+                        if tgt < ni {
+                            flags = flags | flag_for_entry_kind(ek[tgt])
+                        }
+                    }
+                    continue
+                }
+
+                // OP_STORE: check address (`a`) for all custom regs; check stored value (`b`)
+                // for volatile non-arg GPRs (`rax/r10/r11`, e.g. `KiBugCheckDispatch` `mov [rsp+20h], r10`)
+                // AND volatile XMM args (`xmm0..xmm5`, e.g. `0x6b89c0` `movaps [rcx], xmm0`),
+                // skipping callee-saved GPR (`rbx..r15`) & callee-saved XMM (`xmm6..xmm15`) prologue saves.
+                if op == ir.OP_STORE {
+                    if a_id < ni {
+                        flags = flags | flag_for_entry_kind(ek[a_id])
+                    }
+                    if b_id < ni {
+                        if ek[b_id] == 1u8 { flags = flags | NF_CUSTOM_ABI }
+                        else if ek[b_id] == 3u8 { flags = flags | NF_XMM_ABI }
+                    }
+                    continue
+                }
+
+                // OP_INSERT: skip base (`a`, partial-reg overwrite preserving dead upper bits); check inserted subval (`b`).
+                if op == ir.OP_INSERT {
+                    if b_id < ni {
+                        flags = flags | flag_for_entry_kind(ek[b_id])
+                    }
+                    continue
+                }
+
+                // Variadic pool ops (OP_INTRINSIC / OP_UNKNOWN).
+                if op == ir.OP_INTRINSIC || op == ir.OP_UNKNOWN {
+                    let ps = a_id
+                    let pl = b_id
+                    if ps + pl <= f.pool.len() {
+                        // Ignore vector self-xor zeroing idiom (`pxor xmm0, xmm0` / `xorps xmm0, xmm0`).
+                        if op == ir.OP_INTRINSIC && f.inst_c[i] == ir.INTR_VEC_XOR && pl == 2u64
+                            && f.pool[ps] == f.pool[ps + 1u64]
+                        {
+                            continue
+                        }
+                        for k in ps..(ps + pl) {
+                            let arg = f.pool[k].to_u64()
+                            if arg < ni {
+                                flags = flags | flag_for_entry_kind(ek[arg])
+                            }
+                        }
+                    }
+                    continue
+                }
+
+                // 1-SSA-operand ops (`a` ONLY; `b` is unused or an edge index).
+                if (op >= ir.OP_NOT && op <= ir.OP_PARITY)
+                    || (op >= ir.OP_ZEXT && op <= ir.OP_EXTRACT)
+                    || op == ir.OP_FSQRT
+                    || op == ir.OP_FNEG
+                    || op == ir.OP_FABS
+                    || (op >= ir.OP_FROUND && op <= ir.OP_FTOUI)
+                    || op == ir.OP_LOAD
+                    || op == ir.OP_TRAP_IF
+                    || op == ir.OP_BRANCH
+                    || op == ir.OP_SWITCH
+                {
+                    if a_id < ni {
+                        flags = flags | flag_for_entry_kind(ek[a_id])
+                    }
+                    continue
+                }
+
+                // 2-SSA-operand ops (`a`, `b`), skipping self-zeroing `xor x, x` / `sub x, x`.
+                if (op == ir.OP_XOR || op == ir.OP_SUB) && a_id == b_id {
+                    continue
+                }
+                if a_id < ni {
+                    flags = flags | flag_for_entry_kind(ek[a_id])
+                }
+                if b_id < ni {
+                    flags = flags | flag_for_entry_kind(ek[b_id])
+                }
+                // 3-SSA-operand ops (`OP_SELECT`, `OP_FMULADD`).
+                if op == ir.OP_SELECT || op == ir.OP_FMULADD {
+                    let c_id = f.inst_c[i].to_u64()
+                    if c_id < ni {
+                        flags = flags | flag_for_entry_kind(ek[c_id])
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Incoming stack arg 9+ (`[entry_rsp + >= 72]`) and caller return address (`[entry_rsp + 0..7]`, `_ReturnAddress()`).
+    if abi_id == ir.ABI_WIN64 {
+        flags = flags | detect_stack_args_and_retaddr(f)
+    }
+
+    // 5. Strict `/LTCG` `RAX`-preserving pure leaf detection (`0x497438`: `xorps xmm0,xmm0; movups [rcx],xmm0; ret`).
+    //    Requires BOTH decoded x86 `(reg_writes & 1) == 0` with no calls/tail-calls/non-ret exits
+    //    AND post-opt IR `OP_RETURN` confirming `RAX` is untouched (or exact `OP_ENTRY_REG(RAX)`).
+    if abi_id == ir.ABI_WIN64 && g.insns.len() > 0u64 && !writes_rax && !has_call_or_tail && !has_non_ret_exit {
+        let ir_preserves_rax = true
+        for i in 0u64..ni {
+            if f.inst_op[i] == ir.OP_RETURN {
+                let ps = f.inst_a[i].to_u64()
+                let pn = f.inst_b[i].to_u64()
+                let sid = f.inst_c[i].to_u64()
+                if sid < f.site_reads.len() {
+                    let rref = f.site_reads[sid]
+                    for k in 0u32..rref.len {
+                        let r = f.site_reg_pool[(rref.start + k).to_u64()].to_u32()
+                        if r == core.RREG_RAX && k.to_u64() < pn {
+                            let val = f.pool[ps + k.to_u64()].to_u64()
+                            if val >= ni || f.inst_op[val] != ir.OP_ENTRY_REG || f.inst_c[val] != core.RREG_RAX {
+                                ir_preserves_rax = false
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if ir_preserves_rax {
+            flags = flags | NF_PRESERVE_RAX
+        }
+    }
+
+    flags
+}
+
+@overflow(wrap)
+fn detect_stack_args_and_retaddr(f: ir.Function) -> u32 {
+    let ni = f.num_insts()
+    if ni == 0u64 { return 0u32 }
+    let has_rsp = Vec.with_capacity<bool>(ni)
+    let rsp_off = Vec.with_capacity<i64>(ni)
+    for _ in 0u64..ni {
+        has_rsp.push(false)
+        rsp_off.push(0i64)
+    }
+    for _pass in 0u64..8u64 {
+        let changed = false
+        for i in 0u64..ni {
+            let op = f.inst_op[i]
+            if op == ir.OP_ENTRY_REG && f.inst_c[i] == core.RREG_RSP {
+                if !has_rsp[i] { has_rsp[i] = true; rsp_off[i] = 0i64; changed = true }
+            } else if op == ir.OP_ADD || op == ir.OP_SUB {
+                let a = f.inst_a[i].to_u64()
+                let b = f.inst_b[i].to_u64()
+                if a < ni && has_rsp[a] && b < ni && f.inst_op[b] == ir.OP_CONST {
+                    let k = std.u64.cast_signed(f.const_u64(f.inst_b[i]))
+                    let no = if op == ir.OP_ADD { rsp_off[a] + k } else { rsp_off[a] - k }
+                    if !has_rsp[i] || rsp_off[i] != no {
+                        has_rsp[i] = true; rsp_off[i] = no; changed = true
+                    }
+                } else if op == ir.OP_ADD && b < ni && has_rsp[b] && a < ni && f.inst_op[a] == ir.OP_CONST {
+                    let k = std.u64.cast_signed(f.const_u64(f.inst_a[i]))
+                    let no = rsp_off[b] + k
+                    if !has_rsp[i] || rsp_off[i] != no {
+                        has_rsp[i] = true; rsp_off[i] = no; changed = true
+                    }
+                }
+            }
+        }
+        if !changed { break }
+    }
+    let out: u32 = 0u32
+    for i in 0u64..ni {
+        if f.inst_op[i] == ir.OP_LOAD {
+            let a = f.inst_a[i].to_u64()
+            if a < ni && has_rsp[a] {
+                if rsp_off[a] >= 72i64 && rsp_off[a] < 4096i64 {
+                    out = out | NF_STACK_ARGS_GT8
+                } else if rsp_off[a] >= 0i64 && rsp_off[a] < 8i64 {
+                    out = out | NF_READS_RETADDR
+                }
+            }
+        }
+    }
+    out
+}
+
+fn bytes_contains_ci(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 { return true }
+    if hay.len() < needle.len() { return false }
+    let lim = hay.len() - needle.len() + 1u64
+    for i in 0u64..lim {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if ascii_lower_byte(hay[i + j]) != ascii_lower_byte(needle[j]) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+fn is_excluded_native_section(sec_name: [u8]) -> bool {
+    ascii_eq_ci_bytes(sec_name, b"KVASCODE")
+        || ascii_eq_ci_bytes(sec_name, b"KSCP")
+        || ascii_eq_ci_bytes(sec_name, b"fothk")
+        || ascii_eq_ci_bytes(sec_name, b"MINIEX")
+        || ascii_eq_ci_bytes(sec_name, b"DRVPRX")
+        || ascii_eq_ci_bytes(sec_name, b"INITKDBG")
+}
+
+fn is_special_abi_name(name: [u8]) -> bool {
+    if name.len() == 0u64 { return false }
+    bytes_contains_ci(name, b"SwapContext")
+        || bytes_contains_ci(name, b"RtlCaptureContext")
+        || bytes_contains_ci(name, b"RtlRestoreContext")
+        || bytes_contains_ci(name, b"RtlUnwind")
+        || bytes_contains_ci(name, b"RtlVirtualUnwind")
+        || bytes_contains_ci(name, b"__C_specific_handler")
+        || bytes_contains_ci(name, b"__chkstk")
+        || bytes_contains_ci(name, b"_setjmp")
+        || bytes_contains_ci(name, b"longjmp")
+        || bytes_contains_ci(name, b"KeSaveStateForHibernate")
+        || bytes_contains_ci(name, b"KiSaveProcessorControlState")
+        || bytes_contains_ci(name, b"KiRestoreProcessorControlState")
+        || bytes_contains_ci(name, b"KeSaveFloatingPointState")
+        || bytes_contains_ci(name, b"KeRestoreFloatingPointState")
+        || bytes_contains_ci(name, b"KeSaveExtendedProcessorState")
+        || bytes_contains_ci(name, b"KeRestoreExtendedProcessorState")
+        || bytes_contains_ci(name, b"KeBugCheck")
+        || bytes_contains_ci(name, b"HalBugCheckSystem")
+        || bytes_contains_ci(name, b"PoShutdownBugCheck")
+        || bytes_contains_ci(name, b"WheaRecoveryBugCheck")
+        || bytes_contains_ci(name, b"ExRaiseStatus")
+        || bytes_contains_ci(name, b"RtlRaiseStatus")
+        || bytes_contains_ci(name, b"ExRaiseException")
+        || bytes_contains_ci(name, b"RtlRaiseException")
+        || bytes_contains_ci(name, b"KeStackAttachProcess")
+        || bytes_contains_ci(name, b"KeUnstackDetachProcess")
+        || bytes_contains_ci(name, b"KeAttachProcess")
+        || bytes_contains_ci(name, b"KeDetachProcess")
+        || bytes_contains_ci(name, b"KeFlushCurrentTbImmediately")
+        || bytes_contains_ci(name, b"KeWriteProtectPAT")
+        || bytes_contains_ci(name, b"KeLoadMTRR")
+        || bytes_contains_ci(name, b"KiSystemCall")
+        || bytes_contains_ci(name, b"KiPageFault")
+        || bytes_contains_ci(name, b"KiGeneralProtectionFault")
+        || bytes_contains_ci(name, b"KiDivideErrorFault")
+        || bytes_contains_ci(name, b"KiDoubleFault")
+        || bytes_contains_ci(name, b"KiNmiInterrupt")
+        || bytes_contains_ci(name, b"KiInterruptDispatch")
+        || bytes_contains_ci(name, b"KiStartSystemThread")
+        || bytes_contains_ci(name, b"KiRetireDpcList")
+        || bytes_contains_ci(name, b"_local_unwind")
+        || bytes_contains_ci(name, b"_guard_dispatch")
+        || bytes_contains_ci(name, b"_guard_check")
+}
+
+fn push_reason_sep(mut out: std.bytes.Bytes, reason: str) {
+    if out.len() > 0u64 { out.push_byte(',') }
+    out.push_str(reason)
+}
+
+pub fn is_phase0_large_stack_root(name: [u8]) -> bool {
+    ascii_eq_ci_bytes(name, b"KiSystemStartup")
+        || ascii_eq_ci_bytes(name, b"KiInitializeBootStructures")
+        || ascii_eq_ci_bytes(name, b"KiInitializeKernel")
+        || ascii_eq_ci_bytes(name, b"ExpInitializeExecutive")
+        || ascii_eq_ci_bytes(name, b"MmInitSystem")
+        || ascii_eq_ci_bytes(name, b"MiInitNucleus")
+        || ascii_eq_ci_bytes(name, b"HalInitSystem")
+}
+
+fn sort_u64_vec(mut v: Vec<u64>) {
+    let n = v.len()
+    let gap = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let cur = v[i]
+            let j = i
+            while j >= gap && v[j - gap] > cur {
+                v[j] = v[j - gap]
+                j = j - gap
+            }
+            v[j] = cur
+        }
+        gap = gap / 2u64
+    }
+}
+
+fn in_sorted_disjoint(los: [u64], his: [u64], x: u64) -> bool {
+    let n = los.len()
+    if n == 0u64 { return false }
+    let l: u64 = 0u64
+    let r: u64 = n
+    while l < r {
+        let m = l + (r - l) / 2u64
+        if his[m] <= x {
+            l = m + 1u64
+        } else {
+            r = m
+        }
+    }
+    l < n && los[l] <= x && x < his[l]
+}
+
+fn sorted_has_in_range(sorted: [u64], lo: u64, hi: u64) -> bool {
+    if sorted.len() == 0u64 || lo >= hi { return false }
+    let l: u64 = 0u64
+    let r: u64 = sorted.len()
+    while l < r {
+        let m = l + (r - l) / 2u64
+        if sorted[m] < lo {
+            l = m + 1u64
+        } else {
+            r = m
+        }
+    }
+    l < sorted.len() && sorted[l] < hi
+}
+
+pub fn is_crt_or_cfg_name(name: [u8]) -> bool {
+    if name.len() == 0u64 { return false }
+    bytes_contains_ci(name, b"__chkstk")
+        || bytes_contains_ci(name, b"_guard_dispatch")
+        || bytes_contains_ci(name, b"_guard_check")
+        || bytes_contains_ci(name, b"security_check_cookie")
+}
+
+// Tracks worst-case downward RSP displacement (in bytes) relative to function entry
+// across decoded `FuncGraph` basic blocks. Flags `dyn_sp` for dynamic `sub rsp, reg`,
+// non-RBP `lea rsp`, arbitrary `and rsp`, `enter`, or growing loop back-edges.
+pub fn classify_native_stack_bytes(g: core.FuncGraph) -> (u32, bool) {
+    let rsp_reg: u8 = core.XREG_GPR64 + 4u8
+    let rbp_reg: u8 = core.XREG_GPR64 + 5u8
+    let nb = g.blocks.len()
+    if nb == 0u64 {
+        let d: u32 = 0u32
+        let dyn_sp = false
+        for ins in g.insns {
+            let op = ins.op
+            if op == x86.OP_PUSH {
+                d = if d < 65528u32 { d + 8u32 } else { 65536u32 }
+            } else if op == x86.OP_SUB && ins.op_count >= 2u8 && ins.ops[0u64].kind == core.OP_REG && ins.ops[0u64].reg == rsp_reg {
+                if ins.ops[1u64].kind == core.OP_IMM && ins.ops[1u64].disp > 0i64 {
+                    let add = if ins.ops[1u64].disp > 65536i64 { 65536u32 } else { ins.ops[1u64].disp.to_u32() }
+                    d = if d + add > 65536u32 { 65536u32 } else { d + add }
+                } else if ins.ops[1u64].kind != core.OP_IMM {
+                    dyn_sp = true
+                }
+            }
+        }
+        return (d, dyn_sp)
+    }
+
+    let unvis: u32 = 0xffff_ffffu32
+    let in_depth = Vec.with_capacity<u32>(nb)
+    let relax_cnt = Vec.with_capacity<u8>(nb)
+    for _ in 0u64..nb {
+        in_depth.push(unvis)
+        relax_cnt.push(0u8)
+    }
+    in_depth[0u64] = 0u32
+    let wl = Vec.new<u32>()
+    wl.push(0u32)
+    let wi: u64 = 0u64
+    let max_d: u32 = 0u32
+    let dyn_sp = false
+    let pops: u64 = 0u64
+    let pop_cap: u64 = nb * 8u64 + 64u64
+    while wi < wl.len() {
+        let bi_u = wl[wi].to_u64()
+        wi = wi + 1u64
+        if pops >= pop_cap {
+            dyn_sp = true
+            break
+        }
+        pops = pops + 1u64
+        let blk = g.blocks[bi_u]
+        let d = in_depth[bi_u]
+        if d > max_d { max_d = d }
+        let i0 = blk.insns.start.to_u64()
+        let i1 = i0 + blk.insns.len.to_u64()
+        if i1 > g.insns.len() { i1 = g.insns.len() }
+        for ii in i0..i1 {
+            let ins = g.insns[ii]
+            let op = ins.op
+            if op == x86.OP_PUSH {
+                let sz: u32 = if ins.op_count >= 1u8 && ins.ops[0u64].size == 2u8 { 2u32 } else { 8u32 }
+                d = if d + sz > 65536u32 { 65536u32 } else { d + sz }
+            } else if op == x86.OP_POP {
+                let sz: u32 = if ins.op_count >= 1u8 && ins.ops[0u64].size == 2u8 { 2u32 } else { 8u32 }
+                d = if d >= sz { d - sz } else { 0u32 }
+            } else if op == x86.OP_SUB && ins.op_count >= 2u8 && ins.ops[0u64].kind == core.OP_REG && ins.ops[0u64].reg == rsp_reg {
+                if ins.ops[1u64].kind == core.OP_IMM {
+                    let v = ins.ops[1u64].disp
+                    if v > 0i64 {
+                        if v > 4096i64 { dyn_sp = true }
+                        let add: u32 = if v > 65536i64 { 65536u32 } else { v.to_u32() }
+                        d = if d + add > 65536u32 { 65536u32 } else { d + add }
+                    } else if v < 0i64 {
+                        let sub: u32 = if v < -65536i64 { 65536u32 } else { (-v).to_u32() }
+                        d = if d >= sub { d - sub } else { 0u32 }
+                    }
+                } else {
+                    dyn_sp = true
+                }
+            } else if op == x86.OP_ADD && ins.op_count >= 2u8 && ins.ops[0u64].kind == core.OP_REG && ins.ops[0u64].reg == rsp_reg {
+                if ins.ops[1u64].kind == core.OP_IMM {
+                    let v = ins.ops[1u64].disp
+                    if v > 0i64 {
+                        let sub: u32 = if v > 65536i64 { 65536u32 } else { v.to_u32() }
+                        d = if d >= sub { d - sub } else { 0u32 }
+                    } else if v < 0i64 {
+                        let add: u32 = if v < -65536i64 { 65536u32 } else { (-v).to_u32() }
+                        d = if d + add > 65536u32 { 65536u32 } else { d + add }
+                    }
+                } else {
+                    dyn_sp = true
+                }
+            } else if op == x86.OP_LEA && ins.op_count >= 2u8 && ins.ops[0u64].kind == core.OP_REG && ins.ops[0u64].reg == rsp_reg {
+                let src = ins.ops[1u64]
+                if src.kind == core.OP_MEM && src.base == rsp_reg && src.index == core.XREG_NONE {
+                    if src.disp < 0i64 {
+                        let add: u32 = if src.disp < -65536i64 { 65536u32 } else { (-src.disp).to_u32() }
+                        d = if d + add > 65536u32 { 65536u32 } else { d + add }
+                    } else if src.disp > 0i64 {
+                        let sub: u32 = if src.disp > 65536i64 { 65536u32 } else { src.disp.to_u32() }
+                        d = if d >= sub { d - sub } else { 0u32 }
+                    }
+                } else if !(src.kind == core.OP_MEM && src.base == rbp_reg && src.index == core.XREG_NONE) {
+                    dyn_sp = true
+                }
+            } else if op == x86.OP_AND && ins.op_count >= 2u8 && ins.ops[0u64].kind == core.OP_REG && ins.ops[0u64].reg == rsp_reg {
+                if ins.ops[1u64].kind == core.OP_IMM && ins.ops[1u64].disp < 0i64 && ins.ops[1u64].disp >= -128i64 {
+                    let pad: u32 = ((-ins.ops[1u64].disp) - 1i64).to_u32()
+                    d = if d + pad > 65536u32 { 65536u32 } else { d + pad }
+                } else {
+                    dyn_sp = true
+                }
+            } else if op == x86.OP_ENTER {
+                dyn_sp = true
+            } else if op == x86.OP_CALL {
+                let call_peak: u32 = if d < 65528u32 { d + 8u32 } else { 65536u32 }
+                if call_peak > max_d { max_d = call_peak }
+            }
+            if d > max_d { max_d = d }
+        }
+        let e0 = blk.edges.start.to_u64()
+        let e1 = e0 + blk.edges.len.to_u64()
+        if e1 > g.edges.len() { e1 = g.edges.len() }
+        for ei in e0..e1 {
+            let t = g.edges[ei].target.to_u64()
+            if t < nb {
+                if in_depth[t] == unvis {
+                    in_depth[t] = d
+                    wl.push(g.edges[ei].target)
+                } else if d > in_depth[t] {
+                    if relax_cnt[t] < 4u8 {
+                        relax_cnt[t] = relax_cnt[t] + 1u8
+                        in_depth[t] = d
+                        wl.push(g.edges[ei].target)
+                    } else {
+                        dyn_sp = true
+                    }
+                }
+            }
+        }
+    }
+    (max_d, dyn_sp)
+}
+
+// Rounds a required downward `mem.sp` budget (+128 B `native_frame_top` headroom + 32 B pad)
+// into a tight word-count bucket for stack-local `let kframe: [u64; W]`.
+pub fn native_kframe_words(chain_bytes: u32, has_indirect: bool, has_dyn_sp: bool, is_large_root: bool) -> u32 {
+    if is_large_root {
+        return 1024u32
+    }
+    let need_down: u32 = chain_bytes
+    if has_indirect || has_dyn_sp {
+        let with_extra: u32 = if need_down > 65024u32 { 65536u32 } else { need_down + 512u32 }
+        need_down = if with_extra > 768u32 { with_extra } else { 768u32 }
+    }
+    let total_bytes: u32 = need_down + 160u32
+    if total_bytes <= 256u32 { 32u32 }
+    else if total_bytes <= 384u32 { 48u32 }
+    else if total_bytes <= 512u32 { 64u32 }
+    else if total_bytes <= 768u32 { 96u32 }
+    else if total_bytes <= 1024u32 { 128u32 }
+    else if total_bytes <= 1536u32 { 192u32 }
+    else if total_bytes <= 2048u32 { 256u32 }
+    else if total_bytes <= 3072u32 { 384u32 }
+    else { 512u32 }
+}
+
+pub struct NativePlan {
+    pub is_safe: Vec<u8>,
+    pub bridge_to_native: Vec<u8>,
+    pub dispatch_rax_stub: Vec<u8>,
+    pub wrapper_frame_words: Vec<u32>,
+    pub manifest: Vec<u8>,
+    pub wrappers: Vec<u8>,
+}
+
+// Builds complete `--native-x64` safety plan, `bridge_to_native` routing mask (for
+// redirecting `safe=1` direct calls to `safe=0` standard-ABI native functions back into
+// unmodified `ntoskrnl.exe`), `dispatch_rax_stub` mask (for `_guard_dispatch_icall` and
+// retpoline `mov [rsp], rax; ret` thunks), tight per-entry `wrapper_frame_words`,
+// `fear_native_manifest.tsv`, and wrappers.
+pub fn build_native_plan(
+    img: image.Image,
+    prog: discover.Program,
+    bnames: BloodNameMap,
+    slice: SlicePlan,
+    metas: [FearFuncMeta],
+    export_prefix: view str,
+) -> NativePlan {
+    let manifest_out = std.bytes.Bytes.with_capacity(65536u64)
+    let wrappers_out = std.bytes.Bytes.with_capacity(262144u64)
+    let nf = prog.num_functions()
+    let is_safe_vec = std.Vec.zeroed_u8(nf)
+    let bridge_vec = std.Vec.zeroed_u8(nf)
+    let disp_rax_vec = std.Vec.zeroed_u8(nf)
+    let frame_words_vec = Vec.with_capacity<u32>(nf)
+    for _ in 0u64..nf { frame_words_vec.push(512u32) }
+    emit_fear_native_artifacts_inner(img, prog, bnames, slice, metas, export_prefix, mut manifest_out, mut wrappers_out, mut is_safe_vec, mut bridge_vec, mut disp_rax_vec, mut frame_words_vec)
+    NativePlan {
+        is_safe: move is_safe_vec,
+        bridge_to_native: move bridge_vec,
+        dispatch_rax_stub: move disp_rax_vec,
+        wrapper_frame_words: move frame_words_vec,
+        manifest: std.bytes.Bytes.into_vec(move manifest_out),
+        wrappers: std.bytes.Bytes.into_vec(move wrappers_out),
+    }
+}
+
+// Emits `fear_native_manifest.tsv` (`rva\tsize\tname\texport_sym\tnative_sym\tsafe\treason`)
+// and `fear_native_wrappers.blood` (`@export("flex_nb_<hex_rva>")` 8-arg MS-x64 stack-local
+// wrappers + chunked `fear_native_root_all()`).
+pub fn emit_fear_native_artifacts(
+    img: image.Image,
+    prog: discover.Program,
+    bnames: BloodNameMap,
+    slice: SlicePlan,
+    metas: [FearFuncMeta],
+    export_prefix: view str,
+    mut manifest_out: std.bytes.Bytes,
+    mut wrappers_out: std.bytes.Bytes,
+) {
+    let nf = prog.num_functions()
+    let is_safe_vec = std.Vec.zeroed_u8(nf)
+    let bridge_vec = std.Vec.zeroed_u8(nf)
+    let disp_rax_vec = std.Vec.zeroed_u8(nf)
+    let frame_words_vec = Vec.with_capacity<u32>(nf)
+    for _ in 0u64..nf { frame_words_vec.push(512u32) }
+    emit_fear_native_artifacts_inner(img, prog, bnames, slice, metas, export_prefix, mut manifest_out, mut wrappers_out, mut is_safe_vec, mut bridge_vec, mut disp_rax_vec, mut frame_words_vec)
+}
+
+fn emit_fear_native_artifacts_inner(
+    img: image.Image,
+    prog: discover.Program,
+    bnames: BloodNameMap,
+    slice: SlicePlan,
+    metas: [FearFuncMeta],
+    export_prefix: view str,
+    mut manifest_out: std.bytes.Bytes,
+    mut wrappers_out: std.bytes.Bytes,
+    mut is_safe_out: Vec<u8>,
+    mut bridge_out: Vec<u8>,
+    mut dispatch_rax_out: Vec<u8>,
+    mut frame_words_out: Vec<u32>,
+) {
+    let nf = prog.num_functions()
+    let base = prog.image_base
+
+    // 1. Pre-index every target RVA that must not fall inside `[rva+1 .. rva+4]` (mid-trampoline).
+    let hints = img.function_hints()
+    let exps = img.exports()
+    let target_rvas = core.U64Map.with_capacity(nf + prog.blocks.len() + hints.len() + exps.len() + 64u64)
+    let pdata_end_by_rva = core.U64Map.with_capacity(hints.len() + 16u64)
+    let pdata_begin_map = core.U64Map.with_capacity(hints.len() + 16u64)
+    let pdata_packed = Vec.with_capacity<u64>(hints.len())
+    for id in 0u64..nf {
+        let _ = target_rvas.insert(prog.funcs[id].entry.to_u64(), 1u32)
+    }
+    for blk in prog.blocks {
+        let _ = target_rvas.insert(blk.start.to_u64(), 1u32)
+    }
+    for tt in prog.table_targets {
+        let _ = target_rvas.insert(tt.to_u64(), 1u32)
+    }
+    for h in hints {
+        if h.start >= base {
+            let hrva = h.start - base
+            let _ = target_rvas.insert(hrva, 1u32)
+            if h.end > h.start {
+                let psz = (h.end - h.start)
+                if psz < 0xffff_ffffu64 {
+                    let _ = pdata_end_by_rva.insert(hrva, psz.to_u32())
+                }
+                if h.source is .Pdata {
+                    let herva = h.end - base
+                    if hrva < 0xffff_ffffu64 && herva <= 0xffff_ffffu64 {
+                        let _ = pdata_begin_map.insert(hrva, 1u32)
+                        pdata_packed.push((hrva << 32u64) | herva)
+                    }
+                }
+            }
+        }
+    }
+    sort_u64_vec(mut pdata_packed)
+    let pdata_mlo = Vec.new<u64>()
+    let pdata_mhi = Vec.new<u64>()
+    for pk in pdata_packed {
+        let lo = pk >> 32u64
+        let hi = pk & 0xffff_ffffu64
+        let ml = pdata_mlo.len()
+        if ml > 0u64 && lo <= pdata_mhi[ml - 1u64] {
+            if hi > pdata_mhi[ml - 1u64] { pdata_mhi[ml - 1u64] = hi }
+        } else {
+            pdata_mlo.push(lo)
+            pdata_mhi.push(hi)
+        }
+    }
+    let pdata_mlo_v = pdata_mlo.view_of()
+    let pdata_mhi_v = pdata_mhi.view_of()
+    let exp_sym_by_fid = core.U64Map.with_capacity(exps.len() + slice.explicit_root_ids.len() + 16u64)
+    let exp_sym_names = Vec.new<str>()
+    let tmp_sym = std.bytes.Bytes.with_capacity(128u64)
+    for e in exps {
+        if e.forwarder is .Some(_) { continue }
+        if e.va is .Some(eva) {
+            if eva >= base {
+                let _ = target_rvas.insert(eva - base, 1u32)
+            }
+            if ((e.kind is .Function) || img.is_executable(eva)) {
+                if prog.function_at(eva) is .Some(fid) {
+                    let ord: u32 = match e.ordinal { .Some(o) => o, .None => 0u32 }
+                    let nb: [u8] = e.name
+                    tmp_sym.clear()
+                    push_sanitized_export_sym_into(export_prefix, nb, ord, mut tmp_sym)
+                    let s = std.text.from_utf8_slice(tmp_sym.view_of()) ?? ""
+                    if s.len() > 0u64 && exp_sym_by_fid.get_or_none(fid.to_u64()) == core.NONE {
+                        let sidx = exp_sym_names.len().to_u32()
+                        exp_sym_names.push(move s)
+                        let _ = exp_sym_by_fid.insert(fid.to_u64(), sidx)
+                    }
+                }
+            }
+        }
+    }
+    let root_alias_by_fid = core.U64Map.with_capacity(slice.explicit_root_ids.len() + 16u64)
+    let root_alias_names = Vec.new<str>()
+    for ri in 0u64..slice.explicit_root_ids.len() {
+        let fid = slice.explicit_root_ids[ri]
+        let fu = fid.to_u64()
+        if fu >= nf { continue }
+        let alias_nb: [u8] = if ri < slice.explicit_root_names.len() { slice.explicit_root_names[ri] } else { "" }
+        if alias_nb.len() > 0u64 && root_alias_by_fid.get_or_none(fu) == core.NONE {
+            let as_str = std.text.from_utf8_slice(alias_nb) ?? ""
+            if as_str.len() > 0u64 {
+                let aidx = root_alias_names.len().to_u32()
+                root_alias_names.push(move as_str)
+                let _ = root_alias_by_fid.insert(fu, aidx)
+            }
+        }
+        if exp_sym_by_fid.get_or_none(fu) != core.NONE { continue }
+        tmp_sym.clear()
+        if alias_nb.len() > 0u64 {
+            push_sanitized_export_sym_into(export_prefix, alias_nb, 0u32, mut tmp_sym)
+        } else {
+            let fn_nb = prog.func_name_bytes(fu)
+            if fn_nb.len() > 0u64 {
+                push_sanitized_export_sym_into(export_prefix, fn_nb, 0u32, mut tmp_sym)
+            } else {
+                let sub_tmp = std.bytes.Bytes.with_capacity(32u64)
+                sub_tmp.push_str("sub_")
+                core.push_hex_u64(mut sub_tmp, base + prog.funcs[fu].entry.to_u64())
+                push_sanitized_export_sym_into(export_prefix, sub_tmp.view_of(), 0u32, mut tmp_sym)
+            }
+        }
+        let s = std.text.from_utf8_slice(tmp_sym.view_of()) ?? ""
+        if s.len() > 0u64 {
+            let sidx = exp_sym_names.len().to_u32()
+            exp_sym_names.push(move s)
+            let _ = exp_sym_by_fid.insert(fu, sidx)
+        }
+    }
+
+    // 2. Pre-index every byte covered by base `.reloc` (DIR64 8B) and DVRT relocs (up to 8B).
+    let ptrs = img.pointer_slots()
+    let reloc_bytes = core.U64Map.with_capacity(ptrs.len() * 8u64 + 64u64)
+    for p in ptrs {
+        if p.slot >= base {
+            let srva = p.slot - base
+            for k in 0u64..8u64 {
+                let _ = reloc_bytes.insert(srva + k, 1u32)
+            }
+        }
+    }
+    let dvrt_rvas = img.dvrt_reloc_rvas()
+    let dvrt_bytes = core.U64Map.with_capacity(dvrt_rvas.len() * 8u64 + 64u64)
+    for drva in dvrt_rvas {
+        // Cover [drva .. drva+8) (handles both 4B rel32 and 8B VA patches) and drva-1 for opcode.
+        for k in 0u64..8u64 {
+            let _ = dvrt_bytes.insert(drva + k, 1u32)
+        }
+    }
+    let dvrt_va_rvas = img.dvrt_va_reloc_rvas()
+    sort_u64_vec(mut dvrt_va_rvas)
+    let dvrt_va_v = dvrt_va_rvas.view_of()
+
+    let guard_cf_rvas = img.guard_cf_helper_rvas()
+    let guard_cf_map = core.U64Map.with_capacity(guard_cf_rvas.len() + 16u64)
+    for grva in guard_cf_rvas {
+        let _ = guard_cf_map.insert(grva, 1u32)
+    }
+    let guard_cf_disp_rvas = img.guard_cf_dispatch_rvas()
+    let guard_cf_disp_map = core.U64Map.with_capacity(guard_cf_disp_rvas.len() + 16u64)
+    for grva in guard_cf_disp_rvas {
+        let _ = guard_cf_disp_map.insert(grva, 1u32)
+    }
+
+    let seh_map = core.U64Map.with_capacity(hints.len() / 4u64 + 16u64)
+    let seh_rvas = Vec.new<u64>()
+    for h in hints {
+        if h.start >= base && h.flags.contains(image.HINT_HANDLER) {
+            let hrva = h.start - base
+            let _ = seh_map.insert(hrva, 1u32)
+            seh_rvas.push(hrva)
+        }
+    }
+    for _cp in 0u64..2u64 {
+        for h in hints {
+            if h.start >= base && h.flags.contains(image.HINT_CHAINED) {
+                let hrva = h.start - base
+                if seh_map.get_or_none(hrva) != core.NONE { continue }
+                if img.unwind_info(h) is .Some(ui) {
+                    if ui.chain_root >= base && seh_map.get_or_none(ui.chain_root - base) != core.NONE {
+                        let _ = seh_map.insert(hrva, 1u32)
+                        seh_rvas.push(hrva)
+                    }
+                }
+            }
+        }
+    }
+    sort_u64_vec(mut seh_rvas)
+    let seh_rvas_v = seh_rvas.view_of()
+
+    let secs = img.sections()
+
+    // 3. Propagate `tail_to_raw_priv` across direct tail-call edges (2 hops) so assembly
+    //    trap-frame prologues and `Zw*` syscall stubs (`jmp KiServiceInternal`) bridge to
+    //    unmodified native `ntoskrnl.exe`.
+    //    Also mark `chkstk_mark`, `retpoline_mark`, and `keep_lifted_p0` (direct callees of
+    //    `KiInitializeBootStructures` kept lifted so `g_flex_native_p0_hooks` continues to fire).
+    let raw_priv_mark = std.Vec.zeroed_u8(nf)
+    let tail_priv_mark = std.Vec.zeroed_u8(nf)
+    let chkstk_mark = std.Vec.zeroed_u8(nf)
+    let retpoline_mark = std.Vec.zeroed_u8(nf)
+    let custom_abi_mark = std.Vec.zeroed_u8(nf)
+    let calls_custom_abi_mark = std.Vec.zeroed_u8(nf)
+    let keep_lifted_p0 = std.Vec.zeroed_u8(nf)
+    for id in 0u64..nf {
+        let meta = if id < metas.len() { metas[id] } else { FearFuncMeta.zero() }
+        let rva_s = prog.funcs[id].entry.to_u64()
+        if (meta.native_flags & NF_PRIV_CTX_ASM) != 0u32 {
+            raw_priv_mark[id] = 1u8
+        }
+        if (meta.native_flags & NF_IS_RETPOLINE_RAX) != 0u32 {
+            retpoline_mark[id] = 1u8
+        }
+        let fn_nb = prog.func_name_bytes(id)
+        let is_chk_s = (meta.native_flags & NF_IS_CHKSTK) != 0u32 || bytes_contains_ci(fn_nb, b"__chkstk")
+        if is_chk_s {
+            chkstk_mark[id] = 1u8
+        }
+        let is_crt_s = is_chk_s
+            || (meta.native_flags & NF_IS_SEC_COOKIE) != 0u32
+            || (meta.native_flags & NF_IS_CFG_HELPER) != 0u32
+            || guard_cf_map.get_or_none(rva_s) != core.NONE
+            || is_crt_or_cfg_name(fn_nb)
+        let is_disp_s = (meta.native_flags & NF_IS_CFG_DISPATCH) != 0u32
+            || guard_cf_disp_map.get_or_none(rva_s) != core.NONE
+            || (meta.native_flags & NF_IS_RETPOLINE_RAX) != 0u32
+        if (meta.native_flags & (NF_CUSTOM_ABI | NF_XMM_ABI)) != 0u32 && !is_crt_s && !is_disp_s {
+            custom_abi_mark[id] = 1u8
+        }
+        let ra_idx = root_alias_by_fid.get_or_none(id)
+        let is_kibs = ascii_eq_ci_bytes(fn_nb, b"KiInitializeBootStructures")
+            || (ra_idx != core.NONE && ascii_eq_ci_bytes(root_alias_names[ra_idx.to_u64()], b"KiInitializeBootStructures"))
+        if is_kibs {
+            let cs_p0 = prog.callee_start[id].to_u64()
+            let ce_p0 = prog.callee_start[id + 1u64].to_u64()
+            for k in cs_p0..ce_p0 {
+                let cid = prog.callees[k].function_id().to_u64()
+                if cid < nf {
+                    keep_lifted_p0[cid] = 1u8
+                }
+            }
+        }
+    }
+    for id in 0u64..nf {
+        let cs_ca = prog.callee_start[id].to_u64()
+        let ce_ca = prog.callee_start[id + 1u64].to_u64()
+        for k in cs_ca..ce_ca {
+            let cid = prog.callees[k].function_id().to_u64()
+            if cid < nf && custom_abi_mark[cid] != 0u8 {
+                calls_custom_abi_mark[id] = 1u8
+                break
+            }
+        }
+    }
+    for _hop in 0u64..2u64 {
+        for id in 0u64..nf {
+            if raw_priv_mark[id] != 0u8 || tail_priv_mark[id] != 0u8 { continue }
+            let cs = prog.callee_start[id].to_u64()
+            let ce = prog.callee_start[id + 1u64].to_u64()
+            for k in cs..ce {
+                let edge = prog.callees[k]
+                if edge.is_tail() {
+                    let cid = edge.function_id().to_u64()
+                    if cid < nf && (raw_priv_mark[cid] != 0u8 || tail_priv_mark[cid] != 0u8) {
+                        tail_priv_mark[id] = 1u8
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    manifest_out.push_str("rva\tsize\tname\texport_sym\tnative_sym\tsafe\treason\tpreserve_rax\n")
+    wrappers_out.push_str("namespace ")
+    wrappers_out.push_str(FEAR_PKG_NAME)
+    wrappers_out.push_str("\n\n// Auto-generated `--native-x64` stack-local 8-arg MS-x64 drop-in wrappers (`flex_nb_<rva>`).\n\n")
+
+    let safe_native_syms = Vec.new<str>()
+    let safe_fids = Vec.new<u64>()
+    let safe_large_stack = Vec.new<u8>()
+    let name_buf = std.bytes.Bytes.with_capacity(128u64)
+    let reason_buf = std.bytes.Bytes.with_capacity(128u64)
+    let nsym_buf = std.bytes.Bytes.with_capacity(48u64)
+
+    for id in 0u64..nf {
+        let f = prog.funcs[id]
+        let rva = f.entry.to_u64()
+        let va = base + rva
+        let csz = prog.func_code_size(id)
+        let psz_u32 = pdata_end_by_rva.get_or_none(rva)
+        let eff_sz = if psz_u32 != core.NONE && psz_u32.to_u64() < csz { psz_u32.to_u64() } else { csz }
+        let kept = slice.is_kept(id)
+
+        name_buf.clear()
+        let fn_raw = prog.func_name_bytes(id)
+        if fn_raw.len() > 0u64 {
+            name_buf.push_bytes(fn_raw)
+        } else {
+            let ra_idx = root_alias_by_fid.get_or_none(id)
+            if ra_idx != core.NONE {
+                name_buf.push_str(root_alias_names[ra_idx.to_u64()])
+            } else {
+                push_func_name(prog, id, mut name_buf)
+            }
+        }
+        let nv = name_buf.view_of()
+        let meta = if id < metas.len() { metas[id] } else { FearFuncMeta.zero() }
+
+        reason_buf.clear()
+        if !kept {
+            push_reason_sep(mut reason_buf, "not_in_slice")
+        }
+        if eff_sz < 5u64 {
+            push_reason_sep(mut reason_buf, "size<5")
+        }
+        // Check mid-entry targets in [rva+1 .. rva+4].
+        let has_mid = false
+        for off in 1u64..5u64 {
+            if target_rvas.get_or_none(rva + off) != core.NONE {
+                has_mid = true
+                break
+            }
+        }
+        if has_mid {
+            push_reason_sep(mut reason_buf, "mid_target")
+        }
+        // Check base .reloc and DVRT overlap with [rva .. rva+5).
+        let has_reloc = false
+        let has_dvrt = false
+        for off in 0u64..5u64 {
+            if reloc_bytes.get_or_none(rva + off) != core.NONE { has_reloc = true }
+            if dvrt_bytes.get_or_none(rva + off) != core.NONE { has_dvrt = true }
+        }
+        if has_reloc { push_reason_sep(mut reason_buf, "reloc_in_first5") }
+        if has_dvrt { push_reason_sep(mut reason_buf, "dvrt_in_first5") }
+
+        // Check excluded PE sections (`KVASCODE`, `KSCP`, `fothk`, `MINIEX`, `DRVPRX`, `INITKDBG`).
+        let is_excl_sec = false
+        for sec in secs {
+            let span = if sec.size > sec.file_size { sec.size } else { sec.file_size }
+            if va >= sec.va && va < sec.va + span {
+                let snb: [u8] = sec.name
+                if is_excluded_native_section(snb) {
+                    is_excl_sec = true
+                    push_reason_sep(mut reason_buf, "sect:")
+                    reason_buf.push_bytes(snb)
+                }
+                break
+            }
+        }
+
+        // Check DVRT VA relocations (`sym >= 0x10000`, e.g. winload-randomized PFN/PTE bases)
+        // anywhere inside any basic block of this function or `[rva .. rva + eff_sz)`.
+        let has_dvrt_va = sorted_has_in_range(dvrt_va_v, rva, rva + eff_sz)
+        if !has_dvrt_va && dvrt_va_v.len() > 0u64 {
+            let (bs, be) = prog.func_blocks_range(id)
+            for bi in bs..be {
+                let blk = prog.blocks[bi]
+                if sorted_has_in_range(dvrt_va_v, blk.start.to_u64(), blk.end().to_u64()) {
+                    has_dvrt_va = true
+                    break
+                }
+            }
+        }
+        if has_dvrt_va {
+            push_reason_sep(mut reason_buf, "dvrt_va_in_body")
+        }
+
+        // Check calls to `__chkstk` (`>= 4 KiB` stack frame that could overflow stack-local `kframe`)
+        // and calls to retpoline `mov [rsp], rax; ret` thunks (e.g. `_guard_dispatch_icall` @ `0x6b77f0`).
+        let calls_chkstk = false
+        let calls_retpoline_rax = false
+        let cs_chk = prog.callee_start[id].to_u64()
+        let ce_chk = prog.callee_start[id + 1u64].to_u64()
+        for k in cs_chk..ce_chk {
+            let cid = prog.callees[k].function_id().to_u64()
+            if cid < nf {
+                if chkstk_mark[cid] != 0u8 { calls_chkstk = true }
+                if retpoline_mark[cid] != 0u8 { calls_retpoline_rax = true }
+            }
+        }
+        if calls_chkstk {
+            push_reason_sep(mut reason_buf, "calls_chkstk")
+        }
+
+        // Discovery quality flags & lifter unknowns.
+        let has_incomplete_lift = false
+        if (f.flags & discover.FFLAG_INVALID) != 0u16 { push_reason_sep(mut reason_buf, "invalid_insn"); has_incomplete_lift = true }
+        if (f.flags & discover.FFLAG_UNKNOWN) != 0u16 || meta.unknowns > 0u32 { push_reason_sep(mut reason_buf, "unknowns>0"); has_incomplete_lift = true }
+        if (f.flags & discover.FFLAG_UNRESOLVED) != 0u16 { push_reason_sep(mut reason_buf, "unresolved_jump"); has_incomplete_lift = true }
+        if (f.flags & discover.FFLAG_DANGLING) != 0u16 { push_reason_sep(mut reason_buf, "dangling_edge"); has_incomplete_lift = true }
+        if (f.flags & discover.FFLAG_OVERLAP) != 0u16 { push_reason_sep(mut reason_buf, "overlap_func") }
+        if f.source == discover.SRC_GAP_SCAN { push_reason_sep(mut reason_buf, "gap_scan") }
+
+        // Decoded/IR privileged, CRT/CFG helper, retpoline, & ABI flags.
+        let is_thunk_f = (meta.native_flags & NF_IS_THUNK) != 0u32
+        let is_sec_cookie = (meta.native_flags & NF_IS_SEC_COOKIE) != 0u32
+        let is_retpoline_rax = retpoline_mark[id] != 0u8
+        let is_cfg_helper = (meta.native_flags & NF_IS_CFG_HELPER) != 0u32 || guard_cf_map.get_or_none(rva) != core.NONE
+        let is_cfg_dispatch = (meta.native_flags & NF_IS_CFG_DISPATCH) != 0u32
+            || guard_cf_disp_map.get_or_none(rva) != core.NONE
+            || (is_cfg_helper && calls_retpoline_rax)
+        let is_dispatch_rax = is_cfg_dispatch || is_retpoline_rax
+        let is_chkstk_f = chkstk_mark[id] != 0u8
+        let has_custom_abi = (meta.native_flags & NF_CUSTOM_ABI) != 0u32
+        let has_xmm_abi = (meta.native_flags & NF_XMM_ABI) != 0u32
+        let has_int29_stub = (meta.native_flags & NF_INT29_STUB) != 0u32
+        let has_priv_unmodelled = (meta.native_flags & NF_PRIV_UNMODELLED) != 0u32
+        let has_large_var_bank = (meta.native_flags & NF_LARGE_VAR_BANK) != 0u32
+        let has_stack_gt8 = (meta.native_flags & NF_STACK_ARGS_GT8) != 0u32
+        let has_reads_retaddr = (meta.native_flags & NF_READS_RETADDR) != 0u32
+        let has_kframe_ovf = meta.stack_bytes > 3936u32
+        let has_seh_handler = seh_map.get_or_none(rva) != core.NONE
+            || sorted_has_in_range(seh_rvas_v, rva, rva + eff_sz)
+        let calls_custom_abi = calls_custom_abi_mark[id] != 0u8
+        if is_thunk_f { push_reason_sep(mut reason_buf, "import_thunk") }
+        if has_large_var_bank { push_reason_sep(mut reason_buf, "large_var_bank") }
+        if has_stack_gt8 { push_reason_sep(mut reason_buf, "stack_args>8") }
+        if has_reads_retaddr { push_reason_sep(mut reason_buf, "reads_retaddr") }
+        if has_kframe_ovf { push_reason_sep(mut reason_buf, "kframe_overflow") }
+        if has_seh_handler { push_reason_sep(mut reason_buf, "seh_handler") }
+        let is_pdata_interior = pdata_begin_map.get_or_none(rva) == core.NONE
+            && in_sorted_disjoint(pdata_mlo_v, pdata_mhi_v, rva)
+        if is_pdata_interior { push_reason_sep(mut reason_buf, "pdata_interior") }
+        if calls_custom_abi { push_reason_sep(mut reason_buf, "calls_custom_abi") }
+        if (meta.native_flags & NF_PRIV_CTX_ASM) != 0u32 { push_reason_sep(mut reason_buf, "raw_priv") }
+        if tail_priv_mark[id] != 0u8 { push_reason_sep(mut reason_buf, "tail_to_raw_priv") }
+        if has_int29_stub { push_reason_sep(mut reason_buf, "int29_stub") }
+        if is_sec_cookie { push_reason_sep(mut reason_buf, "sec_cookie_helper") }
+        if is_cfg_helper { push_reason_sep(mut reason_buf, "cfg_helper") }
+        if is_cfg_dispatch { push_reason_sep(mut reason_buf, "cfg_dispatch") }
+        if is_retpoline_rax { push_reason_sep(mut reason_buf, "retpoline_rax") }
+        if has_custom_abi { push_reason_sep(mut reason_buf, "custom_abi_livein") }
+        if has_xmm_abi { push_reason_sep(mut reason_buf, "xmm_abi_livein") }
+
+        // Direct raw-asm / context / unwind / bugcheck symbol exclusions.
+        let is_special = is_special_abi_name(nv)
+        if is_special {
+            push_reason_sep(mut reason_buf, "special_abi")
+        }
+
+        let is_safe = reason_buf.len() == 0u64
+        if is_safe {
+            is_safe_out[id] = 1u8
+        } else if kept && !is_thunk_f {
+            if is_dispatch_rax {
+                // Emit direct `fear_dispatch(mut mem, mem.rax, a0..a5)` stub (fixes retpoline
+                // `call 0x6b7840; int3` swallowing DPC/indirect callbacks in `_guard_dispatch_icall`
+                // and forwards `a4`/`a5` + `[mem.sp+40..+64]` intact).
+                dispatch_rax_out[id] = 1u8
+            } else {
+                // Bridge direct Blood callers of `safe=0` standard-ABI native functions back to
+                // unmodified original `ntoskrnl.exe` (via `fear_indirect_call(fear_img_va(rva))`),
+                // including `Zw*` (`tail_to_raw_priv`) and non-Phase-0 `raw_priv` callees (e.g.
+                // `0x220020`/`0x221530`/`0x22b560`), while keeping CRT/CFG helpers and direct
+                // `KiInitializeBootStructures` Phase-0 hook callees (`0xb6805c`/`0xb68cdc`) lifted.
+                let is_crt_or_cfg = is_chkstk_f || is_sec_cookie || is_cfg_helper || is_crt_or_cfg_name(nv)
+                let is_special_bridge = is_special && !is_crt_or_cfg
+                let is_raw_priv_bridge = ((meta.native_flags & NF_PRIV_CTX_ASM) != 0u32 || tail_priv_mark[id] != 0u8)
+                    && keep_lifted_p0[id] == 0u8
+                let is_large_bank_bridge = has_large_var_bank && keep_lifted_p0[id] == 0u8
+                let is_stack_gt8_bridge = has_stack_gt8 && keep_lifted_p0[id] == 0u8
+                let is_reads_retaddr_bridge = has_reads_retaddr && keep_lifted_p0[id] == 0u8
+                let is_kframe_ovf_bridge = has_kframe_ovf && keep_lifted_p0[id] == 0u8
+                let is_seh_bridge = has_seh_handler && keep_lifted_p0[id] == 0u8
+                let is_custom_caller_bridge = calls_custom_abi && keep_lifted_p0[id] == 0u8
+                let is_std_abi_bridge = !is_crt_or_cfg
+                    && !has_custom_abi
+                    && !has_xmm_abi
+                    && !has_int29_stub
+                    && (has_dvrt_va || calls_chkstk || has_incomplete_lift || is_excl_sec || has_priv_unmodelled || is_raw_priv_bridge || is_large_bank_bridge || is_stack_gt8_bridge || is_reads_retaddr_bridge || is_kframe_ovf_bridge || is_seh_bridge || is_custom_caller_bridge)
+                if is_special_bridge || is_std_abi_bridge {
+                    bridge_out[id] = 1u8
+                }
+            }
+        }
+
+        // Emit manifest TSV row.
+        core.push_hex_0x(mut manifest_out, rva)
+        manifest_out.push_byte('\t')
+        manifest_out.push_u64(eff_sz)
+        manifest_out.push_byte('\t')
+        push_tsv_safe(mut manifest_out, nv)
+        manifest_out.push_byte('\t')
+        let es_idx = exp_sym_by_fid.get_or_none(id)
+        if es_idx != core.NONE {
+            manifest_out.push_str(exp_sym_names[es_idx.to_u64()])
+        } else {
+            manifest_out.push_byte('-')
+        }
+        manifest_out.push_byte('\t')
+        if is_safe {
+            nsym_buf.clear()
+            nsym_buf.push_str("flex_nb_")
+            core.push_hex_u64(mut nsym_buf, rva)
+            manifest_out.push_bytes(nsym_buf.view_of())
+            manifest_out.push_str("\t1\tok\t")
+            manifest_out.push_byte(if (meta.native_flags & NF_PRESERVE_RAX) != 0u32 { '1' } else { '0' })
+            manifest_out.push_byte('\n')
+
+            let nsym_s = std.text.from_utf8_slice(nsym_buf.view_of()) ?? ""
+            let is_large: u8 = if is_phase0_large_stack_root(nv) || root_alias_by_fid.get_or_none(id) != core.NONE { 1u8 } else { 0u8 }
+            safe_native_syms.push(move nsym_s)
+            safe_fids.push(id)
+            safe_large_stack.push(is_large)
+        } else {
+            manifest_out.push_str("-\t0\t")
+            push_tsv_safe(mut manifest_out, reason_buf.view_of())
+            manifest_out.push_str("\t")
+            manifest_out.push_byte(if (meta.native_flags & NF_PRESERVE_RAX) != 0u32 { '1' } else { '0' })
+            manifest_out.push_byte('\n')
+        }
+    }
+
+    // 4. Propagate worst-case `mem.sp` downward stack depth across non-bridged, non-dispatch
+    //    direct Blood call edges so every `flex_nb_<rva>` / `flex_nt_*` wrapper allocates a
+    //    tight stack-local `kframe` instead of unconditionally zeroing 4,096 B (`[u64; 512]`).
+    let chain_stack = Vec.with_capacity<u32>(nf)
+    let chain_ind = std.Vec.zeroed_u8(nf)
+    let chain_dyn = std.Vec.zeroed_u8(nf)
+    for id in 0u64..nf {
+        let meta = if id < metas.len() { metas[id] } else { FearFuncMeta.zero() }
+        chain_stack.push(meta.stack_bytes)
+        if meta.indirects > 0u32 || dispatch_rax_out[id] != 0u8 {
+            chain_ind[id] = 1u8
+        }
+        if (meta.native_flags & NF_DYN_SP) != 0u32 {
+            chain_dyn[id] = 1u8
+        }
+    }
+    for pass in 0u64..16u64 {
+        let changed = false
+        for id in 0u64..nf {
+            if bridge_out[id] != 0u8 || dispatch_rax_out[id] != 0u8 {
+                continue
+            }
+            let meta = if id < metas.len() { metas[id] } else { FearFuncMeta.zero() }
+            if (meta.native_flags & NF_IS_THUNK) != 0u32 {
+                continue
+            }
+            let own = meta.stack_bytes
+            let cs = prog.callee_start[id].to_u64()
+            let ce = prog.callee_start[id + 1u64].to_u64()
+            let best_cal: u32 = 0u32
+            let ind = chain_ind[id]
+            let dyn = chain_dyn[id]
+            for k in cs..ce {
+                let cid = prog.callees[k].function_id().to_u64()
+                if cid >= nf { continue }
+                if cid == id {
+                    dyn = 1u8
+                    continue
+                }
+                if dispatch_rax_out[cid] != 0u8 {
+                    ind = 1u8
+                    continue
+                }
+                if bridge_out[cid] != 0u8 { continue }
+                let cm = if cid < metas.len() { metas[cid] } else { FearFuncMeta.zero() }
+                if (cm.native_flags & NF_IS_THUNK) != 0u32 { continue }
+                if chain_ind[cid] != 0u8 { ind = 1u8 }
+                if chain_dyn[cid] != 0u8 { dyn = 1u8 }
+                if chain_stack[cid] > best_cal { best_cal = chain_stack[cid] }
+            }
+            let next_st: u32 = if own > 65536u32 - best_cal { 65536u32 } else { own + best_cal }
+            if next_st > chain_stack[id] {
+                chain_stack[id] = next_st
+                changed = true
+                if pass == 15u64 { dyn = 1u8 }
+            }
+            if ind != chain_ind[id] {
+                chain_ind[id] = ind
+                changed = true
+            }
+            if dyn != chain_dyn[id] {
+                chain_dyn[id] = dyn
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    for id in 0u64..nf {
+        let fn_raw = prog.func_name_bytes(id)
+        let ra_idx = root_alias_by_fid.get_or_none(id)
+        let is_p0 = is_phase0_large_stack_root(fn_raw)
+            || (ra_idx != core.NONE && is_phase0_large_stack_root(root_alias_names[ra_idx.to_u64()]))
+            || (ra_idx != core.NONE)
+        frame_words_out[id] = native_kframe_words(chain_stack[id], chain_ind[id] != 0u8, chain_dyn[id] != 0u8, is_p0)
+    }
+
+    // Emit grouped wrappers + chunked `fear_native_root_g<G>()` (256 wrappers per group)
+    // delimited by `// --- NATIVE_WRAPPER_GROUP_` / `// --- NATIVE_WRAPPER_ROOT` so large
+    // binaries (e.g. `ntoskrnl.exe`) can be sharded across `fear_native_wrappers_gN.blood`
+    // for parallel `blood check` / LLVM compilation while remaining valid single-file Blood.
+    let ns = safe_native_syms.len()
+    let chunk_sz: u64 = 256u64
+    let n_groups = if ns == 0u64 { 0u64 } else { (ns + chunk_sz - 1u64) / chunk_sz }
+    for g in 0u64..n_groups {
+        let s0 = g * chunk_sz
+        let e0 = if s0 + chunk_sz < ns { s0 + chunk_sz } else { ns }
+        wrappers_out.push_str("// --- NATIVE_WRAPPER_GROUP_")
+        wrappers_out.push_u64(g)
+        wrappers_out.push_str("\n")
+        for k in s0..e0 {
+            let nsym_s = safe_native_syms[k]
+            let fid = safe_fids[k]
+            let fw: u32 = if safe_large_stack[k] != 0u8 { 1024u32 } else { frame_words_out[fid] }
+            wrappers_out.push_str("@export(\"")
+            wrappers_out.push_str(nsym_s)
+            wrappers_out.push_str("\")\npub fn ")
+            wrappers_out.push_str(nsym_s)
+            wrappers_out.push_str("(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64) -> u64 needs { Hal } {\n")
+            wrappers_out.push_str("    let kframe: [u64; ")
+            wrappers_out.push_u64(fw.to_u64())
+            wrappers_out.push_str("] = [0u64; ")
+            wrappers_out.push_u64(fw.to_u64())
+            wrappers_out.push_str("]\n    let sp = Hal.native_frame_top(mut kframe)\n")
+            wrappers_out.push_str("    let mem = Mem.kernel_init(sp, Hal.read_gs_base(), Hal.read_fs_base())\n")
+            wrappers_out.push_str("    Hal.raw_store_u64(sp + 40u64, a4)\n")
+            wrappers_out.push_str("    Hal.raw_store_u64(sp + 48u64, a5)\n")
+            wrappers_out.push_str("    Hal.raw_store_u64(sp + 56u64, a6)\n")
+            wrappers_out.push_str("    Hal.raw_store_u64(sp + 64u64, a7)\n    ")
+            bnames.push_name(fid, mut wrappers_out)
+            wrappers_out.push_str("(mut mem, a0, a1, a2, a3, a4, a5)\n}\n\n")
+        }
+        wrappers_out.push_str("pub fn fear_native_root_g")
+        wrappers_out.push_u64(g)
+        wrappers_out.push_str("() -> u64 needs { Hal } {\n    let acc: u64 = 0u64\n")
+        for k in s0..e0 {
+            wrappers_out.push_str("    acc = acc ^ ")
+            wrappers_out.push_str(safe_native_syms[k])
+            wrappers_out.push_str("(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)\n")
+        }
+        wrappers_out.push_str("    acc\n}\n\n")
+    }
+    wrappers_out.push_str("// --- NATIVE_WRAPPER_ROOT\n")
+    wrappers_out.push_str("pub fn fear_native_root_all() -> u64 needs { Hal } {\n    let acc: u64 = 0u64\n")
+    if n_groups > 0u64 {
+        wrappers_out.push_str("    if fear_kernel_ping() == 0u64 {\n")
+        for g in 0u64..n_groups {
+            wrappers_out.push_str("        acc = acc ^ fear_native_root_g")
+            wrappers_out.push_u64(g)
+            wrappers_out.push_str("()\n")
+        }
+        wrappers_out.push_str("    }\n")
+    }
+    wrappers_out.push_str("    acc\n}\n")
+}

@@ -1,0 +1,2096 @@
+namespace discover
+
+// Whole-image function discovery driver and Program finalizer.
+// Mirrors crates/fd-discover/src/driver.rs and finalize.rs.
+
+const CANDIDATE_BUDGET: u32 = 2048u32
+const MAX_SETTLE_ITERATIONS: u64 = 256u64
+const MAX_CANDIDATE_ROUNDS: u64 = 8u64
+
+const EV_WEAK: u8 = 0u8
+const EV_HINTED: u8 = 1u8
+const EV_STRONG: u8 = 2u8
+
+struct FuncState {
+    entry: u32,
+    source: u8,
+    evidence: u8,
+    stage: u8,
+    alive: bool,
+    explored: bool,
+    overlap: bool,
+    shared: bool,
+    claimed: bool,
+    data: FuncData,
+}
+
+pub struct Driver {
+    pub ctx: Ctx,
+    funcs: Vec<FuncState>,
+    by_entry: core.U64Map,
+    stage: u8,
+    dirty: Vec<u32>,
+    pointer_targets: Vec<u32>,
+    code_refs: Bits,
+    handler_ranges: Vec<(u32, u32)>,
+    unwind_unreliable: bool,
+    stub_ranges: Vec<(u32, u32)>,
+    hint_ranges: Vec<(u32, u32)>,
+    chain_roots: core.U64Map,
+    leaf_unwinding: bool,
+    junk: Bits,
+    dead: Bits,
+    noreturn_ends: Bits,
+    new_entries: Vec<u32>,
+    weak_dirty: bool,
+    shared_dirty: bool,
+    owned: Bits,
+    owned_complete: bool,
+    owned_inexact: bool,
+    unclaimed: Vec<u32>,
+    unchecked: Vec<u32>,
+    diags: Vec<Diag>,
+    explorations: u64,
+    instructions_decoded: u64,
+    merged_fragments: u64,
+    interior_calls: u64,
+    rejected_candidates: u64,
+}
+
+fn eq_str_bytes(s: view str, target: view str) -> bool {
+    let a: [u8] = s
+    let b: [u8] = target
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn starts_with_str_bytes(s: view str, prefix: view str) -> bool {
+    let a: [u8] = s
+    let b: [u8] = prefix
+    if a.len() < b.len() { return false }
+    for i in 0u64..b.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn Driver.new(img: image.Image, opts: Options) -> Driver {
+    let ctx = Ctx.build(img, opts.unproven_tables)
+    let hints = img.function_hints()
+    let handler_ranges = Vec.new<(u32, u32)>()
+    let stub_ranges = Vec.new<(u32, u32)>()
+    let hint_ranges = Vec.new<(u32, u32)>()
+    let chain_roots = core.U64Map.new()
+    let has_pdata = false
+
+    for i in 0u64..hints.len() {
+        let h = hints[i]
+        if h.source is .Pdata { has_pdata = true }
+        if h.flags.contains(image.HINT_HANDLER) || h.flags.contains(image.HINT_LSDA) {
+            if h.end > 0u64 {
+                if ctx.space.rva(h.start) is .Some(s) {
+                    if ctx.space.rva(h.end) is .Some(e) {
+                        if e > s { handler_ranges.push((s, e)) }
+                    }
+                }
+            }
+        }
+        if h.flags.contains(image.HINT_STUBS) {
+            if h.end > 0u64 {
+                if ctx.space.rva(h.start) is .Some(s) {
+                    if ctx.space.rva(h.end) is .Some(e) {
+                        if e > s { stub_ranges.push((s, e)) }
+                    }
+                }
+            }
+        } else if opts.use_hints && h.end > 0u64 {
+            if ctx.space.code_rva(h.start) is .Some(s) {
+                if ctx.space.rva(h.end) is .Some(e) {
+                    if e > s { hint_ranges.push((s, e)) }
+                }
+            }
+        }
+        if opts.use_hints && h.flags.contains(image.HINT_CHAINED) {
+            if img.unwind_info(h) is .Some(ui) {
+                if ctx.space.code_rva(h.start) is .Some(prva) {
+                    if ctx.space.code_rva(ui.chain_root) is .Some(rrva) {
+                        if prva != rrva {
+                            chain_roots.insert(prva.to_u64(), rrva)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if img.format() is .Elf {
+        let secs = img.sections()
+        for s in secs {
+            if eq_str_bytes(s.name, ".iplt") || starts_with_str_bytes(s.name, ".plt") {
+                if s.va <= 0xffff_ffff_ffff_ffffu64 - s.size {
+                    if ctx.space.rva(s.va) is .Some(sr) {
+                        if ctx.space.rva(s.va + s.size) is .Some(er) {
+                            if er > sr { stub_ranges.push((sr, er)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    normalize_ranges(mut handler_ranges)
+    normalize_ranges(mut stub_ranges)
+    normalize_ranges(mut hint_ranges)
+
+    let unwind_unreliable = false
+    let warns = img.warnings()
+    for w in warns {
+        if w.table is .Unwind { unwind_unreliable = true; break }
+    }
+
+    let empty_bits = Bits.for_space(ctx.space)
+    Driver {
+        funcs: Vec.new<FuncState>(),
+        by_entry: core.U64Map.new(),
+        stage: 1u8,
+        dirty: Vec.new<u32>(),
+        pointer_targets: Vec.new<u32>(),
+        code_refs: empty_bits.clone_bits(),
+        handler_ranges: move handler_ranges,
+        unwind_unreliable,
+        stub_ranges: move stub_ranges,
+        hint_ranges: move hint_ranges,
+        chain_roots: move chain_roots,
+        leaf_unwinding: (img.format() is .Pe) && opts.use_hints && has_pdata,
+        junk: empty_bits.clone_bits(),
+        dead: empty_bits.clone_bits(),
+        noreturn_ends: empty_bits.clone_bits(),
+        new_entries: Vec.new<u32>(),
+        weak_dirty: false,
+        shared_dirty: false,
+        owned: move empty_bits,
+        owned_complete: false,
+        owned_inexact: false,
+        unclaimed: Vec.new<u32>(),
+        unchecked: Vec.new<u32>(),
+        diags: Vec.new<Diag>(),
+        explorations: 0u64,
+        instructions_decoded: 0u64,
+        merged_fragments: 0u64,
+        interior_calls: 0u64,
+        rejected_candidates: 0u64,
+        ctx: move ctx,
+    }
+}
+
+fn Driver.add_function(mut d: Driver, entry: u32, source: u8, evidence: u8) -> bool {
+    if evidence == EV_STRONG {
+        d.ctx.strong.set(entry)
+        d.ctx.clear_entry_depth(entry)
+    }
+    if d.ctx.parts.get(entry) {
+        d.ctx.parts.clear(entry)
+        d.ctx.part_owner.insert(entry.to_u64(), core.NONE)
+    }
+    let existing = d.by_entry.get_or_none(entry.to_u64())
+    if existing != core.NONE {
+        let idx = existing.to_u64()
+        if source < d.funcs[idx].source { d.funcs[idx].source = source }
+        if evidence > d.funcs[idx].evidence { d.funcs[idx].evidence = evidence }
+        if d.funcs[idx].alive { return false }
+        d.funcs[idx].alive = true
+        d.funcs[idx].explored = false
+        d.funcs[idx].stage = d.stage
+        d.dirty.push(existing)
+    } else {
+        let id = d.funcs.len().to_u32()
+        d.funcs.push(FuncState {
+            entry,
+            source,
+            evidence,
+            stage: d.stage,
+            alive: true,
+            explored: false,
+            overlap: false,
+            shared: false,
+            claimed: false,
+            data: FuncData.empty(),
+        })
+        d.by_entry.insert(entry.to_u64(), id)
+        d.dirty.push(id)
+    }
+    d.ctx.entries.set(entry)
+    d.new_entries.push(entry)
+    true
+}
+
+fn Driver.mark_shared(mut d: Driver, entry: u32) {
+    let id = d.by_entry.get_or_none(entry.to_u64())
+    if id != core.NONE {
+        d.funcs[id.to_u64()].shared = true
+    }
+}
+
+fn Driver.release(mut d: Driver, id: u32) {
+    let idx = id.to_u64()
+    if d.funcs[idx].claimed {
+        d.funcs[idx].claimed = false
+        for b in d.funcs[idx].data.blocks {
+            d.owned.clear_range(b.start, b.end())
+        }
+    }
+}
+
+fn Driver.find_noreturn_thunks(mut d: Driver, img_bytes: [u8]) {
+    for st in d.ctx.imports.stubs {
+        if d.ctx.imports.is_noreturn(st.1) {
+            d.ctx.noreturn.set(st.0)
+        }
+    }
+    if d.ctx.imports.is_empty() || !d.ctx.imports.any_noreturn() {
+        return
+    }
+    let hits = Vec.new<(u64, u64)>()
+    for r in d.ctx.space.ranges {
+        let rbytes = img_bytes[r.file_off..(r.file_off + r.len.to_u64())]
+        hits.clear()
+        scan_slot_jumps(rbytes, d.ctx.space.va(r.rva), 0u64, r.len.to_u64(), mut hits)
+        for h in hits {
+            if d.ctx.imports.by_slot(h.1) is .Some(imp) {
+                if d.ctx.imports.is_noreturn(imp) {
+                    d.ctx.noreturn.set(r.rva + h.0.to_u32())
+                }
+            }
+        }
+    }
+}
+
+fn Driver.find_pointer_targets(mut d: Driver, img: image.Image, img_bytes: [u8]) {
+    let targets = Vec.new<u32>()
+    if d.ctx.absolute {
+        let maps = img.mappings()
+        for m in maps {
+            if !m.perm.executable() && m.file_size >= 8u64 {
+                if m.file_off <= img_bytes.len() && m.file_size <= img_bytes.len() - m.file_off {
+                    let bytes = img_bytes[m.file_off..(m.file_off + m.file_size)]
+                    let skew = (0u64.wrapping_sub(m.va)) & 7u64
+                    let pos = skew
+                    while pos + 8u64 <= bytes.len() {
+                        let word = std.bytes.load_u64_le(bytes, pos)
+                        if d.ctx.space.code_rva(word) is .Some(rva) {
+                            targets.push(rva)
+                        }
+                        pos = pos + 8u64
+                    }
+                }
+            }
+        }
+    } else {
+        let pslots = img.pointer_slots()
+        for i in 0u64..pslots.len() {
+            if d.ctx.space.code_rva(pslots[i].target) is .Some(rva) {
+                targets.push(rva)
+            }
+        }
+    }
+    sort_dedup_u32(mut targets)
+    d.pointer_targets = move targets
+}
+
+fn Driver.address_taken(d: Driver, rva: u32) -> bool {
+    contains_u32_sorted(d.pointer_targets.view_of(), rva) || d.code_refs.get(rva)
+}
+
+fn Driver.seed(mut d: Driver, img: image.Image, opts: Options) {
+    let entries = img.entry_points()
+    for e in entries {
+        if d.ctx.space.code_rva(e.va) is .Some(rva) {
+            d.add_function(rva, SRC_ENTRY_POINT, EV_STRONG)
+        }
+    }
+    for va in opts.extra_entries {
+        if d.ctx.space.code_rva(va) is .Some(rva) {
+            d.add_function(rva, SRC_USER, EV_STRONG)
+        }
+    }
+    let exports = img.exports()
+    for ex in exports {
+        if ex.va is .Some(va) {
+            if d.ctx.space.code_rva(va) is .Some(rva) {
+                d.add_function(rva, SRC_EXPORT, EV_STRONG)
+            }
+        }
+    }
+    let stub_rvas = Vec.with_capacity<u32>(d.ctx.imports.stubs.len())
+    for st in d.ctx.imports.stubs { stub_rvas.push(st.0) }
+    for rva in stub_rvas {
+        d.add_function(rva, SRC_IMPORT_STUB, EV_STRONG)
+    }
+    if !opts.use_hints { return }
+
+    for va in opts.debug_entries {
+        if d.ctx.space.code_rva(va) is .Some(rva) {
+            d.add_function(rva, SRC_DEBUG, EV_STRONG)
+        }
+    }
+
+    let cold = Bits.for_space(d.ctx.space)
+    let sym_rows = img.symbol_rows()
+    for i in 0u64..sym_rows.len() {
+        let srow = sym_rows[i]
+        if !(srow.kind is .Function) { continue }
+        let .Some(rva) = d.ctx.space.code_rva(srow.va) else { continue }
+        let nbytes = img.symbol_name_bytes(srow)
+        // Check cold name directly on bytes.
+        let is_c = is_cold_bytes(nbytes)
+        if is_c {
+            cold.set(rva)
+            d.add_function(rva, SRC_SYMBOL, EV_WEAK)
+        } else {
+            d.add_function(rva, SRC_SYMBOL, EV_STRONG)
+        }
+    }
+
+    let hints = img.function_hints()
+    for i in 0u64..hints.len() {
+        let h = hints[i]
+        let .Some(rva) = d.ctx.space.code_rva(h.start) else { continue }
+        let frag = h.flags.contains(image.HINT_FRAME_AT_START)
+            || h.flags.contains(image.HINT_CHAINED)
+            || cold.get(rva)
+        if h.source is .EhFrame {
+            if h.flags.contains(image.HINT_STUBS) { continue }
+            let ev = if frag { EV_WEAK } else { EV_HINTED }
+            d.add_function(rva, SRC_UNWIND_HINT, ev)
+        } else if h.source is .Pdata {
+            let is_chained = h.flags.contains(image.HINT_CHAINED) || cold.get(rva)
+            let ev = if is_chained { EV_WEAK } else { EV_STRONG }
+            d.add_function(rva, SRC_UNWIND_HINT, ev)
+        } else if h.source is .FunctionStarts || h.source is .CfGuard || h.source is .IfuncResolver {
+            d.add_function(rva, SRC_UNWIND_HINT, EV_STRONG)
+        }
+    }
+
+    let funclets = img.funclets()
+    for i in 0u64..funclets.len() {
+        if d.ctx.space.code_rva(funclets[i].start) is .Some(rva) {
+            d.add_function(rva, SRC_UNWIND_HINT, EV_STRONG)
+        }
+    }
+
+    // Fragment entry depths and prologue depth anchors.
+    let frag_rvas = Vec.new<u32>()
+    let frag_depths = Vec.new<i32>()
+    let scan_cold = cold.next_set(d.ctx.space.lo, d.ctx.space.hi)
+    while scan_cold != NONE {
+        frag_rvas.push(scan_cold)
+        frag_depths.push(DEPTH_UNKNOWN)
+        scan_cold = cold.next_set(scan_cold + 1u32, d.ctx.space.hi)
+    }
+
+    for i in 0u64..hints.len() {
+        let h = hints[i]
+        let .Some(rva) = d.ctx.space.code_rva(h.start) else { continue }
+        let has_uw = false
+        let uw_off: u32 = 0u32
+        let uw_depth: i32 = 0i32
+        if h.source is .Pdata && !h.flags.contains(image.HINT_CHAINED) {
+            if img.unwind_info(h) is .Some(ui) {
+                match img.bytes_at(ui.record, 4u64) {
+                    .Mapped(hdr) => {
+                        if hdr.len() >= 4u64 {
+                            let cnt = hdr[2u64].to_u64()
+                            if ui.record <= 0xffff_ffff_ffff_ffffu64 - 4u64 {
+                                match img.bytes_at(ui.record + 4u64, cnt * 2u64) {
+                                    .Mapped(codes) => {
+                                        if win64_frame_size(codes) is .Some(fsz) {
+                                            has_uw = true
+                                            uw_off = hdr[1u64].to_u32()
+                                            uw_depth = fsz
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if h.flags.contains(image.HINT_FRAME_AT_START) || h.flags.contains(image.HINT_CHAINED) {
+            let at_start = if has_uw && uw_off == 0u32 { uw_depth } else { DEPTH_UNKNOWN }
+            frag_rvas.push(rva)
+            frag_depths.push(at_start)
+        } else if has_uw && uw_off > 0u32 && uw_depth > 0i32 {
+            d.ctx.set_prologue_depth(rva, uw_off, uw_depth)
+        }
+    }
+
+    for i in 0u64..frag_rvas.len() {
+        let rva = frag_rvas[i]
+        let at_start = frag_depths[i]
+        if d.ctx.strong.get(rva) { continue }
+        if !d.ctx.has_active_entry_depth(rva) {
+            d.ctx.set_entry_depth(rva, at_start)
+        } else {
+            let known = d.ctx.get_entry_depth(rva)
+            if known != at_start {
+                let merged = if known == DEPTH_UNKNOWN || at_start == DEPTH_UNKNOWN {
+                    if known > at_start { known } else { at_start }
+                } else {
+                    DEPTH_UNKNOWN
+                }
+                d.ctx.set_entry_depth(rva, merged)
+            }
+        }
+    }
+}
+
+fn is_cold_bytes(b: [u8]) -> bool {
+    let n = b.len()
+    if n < 5u64 { return false }
+    let i = n - 5u64
+    let found = n
+    loop {
+        if b[i] == 46u8 && b[i + 1u64] == 99u8 && b[i + 2u64] == 111u8 && b[i + 3u64] == 108u8 && b[i + 4u64] == 100u8 {
+            found = i; break
+        }
+        if i == 0u64 { break }
+        i = i - 1u64
+    }
+    if found == n { return false }
+    let after = found + 5u64
+    if after == n { return true }
+    if b[after] != 46u8 || after + 1u64 >= n { return false }
+    for j in (after + 1u64)..n {
+        if b[j] < 48u8 || b[j] > 57u8 { return false }
+    }
+    true
+}
+
+struct ExploreItem {
+    id: u32,
+    data: FuncData,
+}
+
+struct PtrCandResult {
+    rva: u32,
+    clean: bool,
+    insns: u64,
+}
+
+struct GapOut {
+    gap_idx: u64,
+    accepted: Vec<u32>,
+    rejected: Vec<(u32, u32)>,
+    dead: Vec<(u32, u32)>,
+    explorations: u64,
+    decoded: u64,
+}
+
+fn bucket_count(n: u64, min_per: u64) -> u64 needs { std.tasks.Tasks } {
+    let w = std.tasks.Tasks.width()
+    if w <= 1u64 || n < min_per * 2u64 { return 1u64 }
+    let max_b = n / min_per
+    if max_b < w { max_b } else { w }
+}
+
+// Returns total length (including trailing NUL) if `slice` starts with a >=7-byte printable ASCII C-string.
+fn ascii_cstr_len(slice: [u8]) -> u64 {
+    let n = slice.len()
+    let cap = if n < 128u64 { n } else { 128u64 }
+    let i: u64 = 0u64
+    while i < cap {
+        let b = slice[i]
+        if b == 0u8 {
+            return if i >= 7u64 { i + 1u64 } else { 0u64 }
+        }
+        if b < 0x20u8 || b > 0x7eu8 { return 0u64 }
+        i = i + 1u64
+    }
+    0u64
+}
+
+fn scan_one_gap(
+    mut exp: Explorer,
+    snap: ImgSnap,
+    img_bytes: [u8],
+    ctx: Ctx,
+    junk: Bits,
+    dead: Bits,
+    noreturn_ends: Bits,
+    data_view: [(u32, u32)],
+    hint_view: [(u32, u32)],
+    gap_idx: u64,
+    gap: (u32, u32),
+    mut tmp: core.Insn,
+) -> GapOut {
+    let g_start = gap.0
+    let g_end = gap.1
+    let data_len = data_view.len()
+    let hint_len = hint_view.len()
+    let di: u64 = 0u64
+    let hi: u64 = 0u64
+    while di < data_len && data_view[di].1 <= g_start { di = di + 1u64 }
+    while hi < hint_len && hint_view[hi].1 <= g_start { hi = hi + 1u64 }
+    exp.overlay_reset()
+
+    let accepted = Vec.new<u32>()
+    let rejected = Vec.new<(u32, u32)>()
+    let dead_out = Vec.new<(u32, u32)>()
+    let explorations: u64 = 0u64
+    let decoded: u64 = 0u64
+
+    let at = g_start
+    while at < g_end {
+        if exp.overlay.get(at) {
+            let clr = exp.overlay.next_clear(at, g_end)
+            at = if clr != NONE { clr } else { g_end }
+            continue
+        }
+        while di < data_len && data_view[di].1 <= at { di = di + 1u64 }
+        if di < data_len && data_view[di].0 <= at {
+            at = data_view[di].1; continue
+        }
+        while hi < hint_len && hint_view[hi].1 <= at { hi = hi + 1u64 }
+        if hi < hint_len && hint_view[hi].0 <= at {
+            at = hint_view[hi].1; continue
+        }
+        if junk.get(at) {
+            let clr = junk.next_clear(at, g_end)
+            at = if clr != NONE { clr } else { g_end }
+            continue
+        }
+        if dead.get(at) {
+            let clr = dead.next_clear(at, g_end)
+            at = if clr != NONE { clr } else { g_end }
+            continue
+        }
+        let bs = ctx.space.slice_from(img_bytes, at)
+        if bs.len() == 0u64 { break }
+        let grem = (g_end - at).to_u64()
+        let slice = if bs.len() > grem { bs[0u64..grem] } else { bs }
+        let pl = padding_len(slice, mut tmp)
+        if pl > 0u64 && !(at > g_start && is_hotpatch_nop(slice) && ctx.follows_function_fill(img_bytes, at)) {
+            at = at + pl.to_u32(); continue
+        }
+        let slen = ascii_cstr_len(slice)
+        if slen > 0u64 {
+            at = at + slen.to_u32(); continue
+        }
+        let res = exp.probe(snap, img_bytes, ctx, at)
+        explorations = explorations + 1u64
+        decoded = decoded + exp.insns.to_u64()
+        match res {
+            .Some(data) => {
+                let is_dead = noreturn_ends.get(at)
+                if is_dead {
+                    for b in data.blocks {
+                        dead_out.push((b.start, b.end()))
+                    }
+                } else {
+                    accepted.push(at)
+                }
+                exp.overlay_claim(data)
+            }
+            .None => {
+                let skip = exp.last_first_run_end
+                if skip < at + 1u32 { skip = at + 1u32 }
+                if skip > g_end { skip = g_end }
+                rejected.push((at, skip))
+                at = skip
+            }
+        }
+    }
+    GapOut { gap_idx, accepted, rejected, dead: dead_out, explorations, decoded }
+}
+
+fn Driver.explore_dirty(mut d: Driver, snap: ImgSnap, img_bytes: [u8], mut exp: Explorer) needs { std.tasks.Tasks } {
+    let ids = Vec.new<u32>()
+    for id in d.dirty {
+        if d.funcs[id.to_u64()].alive { ids.push(id) }
+    }
+    d.dirty.clear()
+    if ids.len() == 0u64 { return }
+    // Sort ids by entry address and dedup.
+    let packed = Vec.with_capacity<u64>(ids.len())
+    for id in ids {
+        packed.push((d.funcs[id.to_u64()].entry.to_u64() << 32u64) | id.to_u64())
+    }
+    std.slice.sort_u64(mut packed.slice_mut(0u64, packed.len()))
+    ids.clear()
+    let prev = core.NONE
+    for pk in packed {
+        let id = (pk & 0xffff_ffffu64).to_u32()
+        if id != prev {
+            ids.push(id)
+            prev = id
+        }
+    }
+
+    let n = ids.len()
+    let nb = bucket_count(n, 256u64)
+    let called = Vec.new<u32>()
+    let tail_targets = Vec.new<u32>()
+
+    if nb <= 1u64 {
+        for id in ids {
+            let idx = id.to_u64()
+            let ent = d.funcs[idx].entry
+            let cand = d.funcs[idx].stage > 1u8
+            let data = exp.explore(snap, img_bytes, d.ctx, ent, cand)
+            d.explorations = d.explorations + 1u64
+            d.instructions_decoded = d.instructions_decoded + data.insns.to_u64()
+            for c in data.calls {
+                let ct = c.direct()
+                if ct != NONE && d.ctx.space.is_code(ct) {
+                    called.push(ct)
+                }
+            }
+            for tt in data.tail_targets { tail_targets.push(tt) }
+            for rf in data.refs { d.code_refs.set(rf) }
+            d.release(id)
+            d.funcs[idx].data = move data
+            d.funcs[idx].explored = true
+            d.unclaimed.push(id)
+            d.unchecked.push(id)
+        }
+    } else {
+        let work = Vec.with_capacity<(u32, u32, bool)>(n)
+        for id in ids {
+            let idx = id.to_u64()
+            work.push((id, d.funcs[idx].entry, d.funcs[idx].stage > 1u8))
+        }
+        let spans = Vec.with_capacity<(u64, u64)>(nb)
+        let chunk = (n + nb - 1u64) / nb
+        for b in 0u64..nb {
+            let lo = b * chunk
+            if lo >= n { break }
+            let hi = if lo + chunk < n { lo + chunk } else { n }
+            spans.push((lo, hi))
+        }
+        let wv = work.view_of()
+        let ctx_ref = d.ctx
+        let results = std.tasks.par_map_dynamic(spans.view_of(), 1u64) { sp =>
+            let wexp = Explorer.new(ctx_ref)
+            let out = Vec.with_capacity<ExploreItem>(sp.1 - sp.0)
+            for k in sp.0..sp.1 {
+                let job = wv[k]
+                let data = wexp.explore(snap, img_bytes, ctx_ref, job.1, job.2)
+                out.push(ExploreItem { id: job.0, data: move data })
+            }
+            out
+        }
+        for bucket in move results {
+            for item in move bucket {
+                let id = item.id
+                let data = item.data
+                let idx = id.to_u64()
+                d.explorations = d.explorations + 1u64
+                d.instructions_decoded = d.instructions_decoded + data.insns.to_u64()
+                for c in data.calls {
+                    let ct = c.direct()
+                    if ct != NONE && d.ctx.space.is_code(ct) {
+                        called.push(ct)
+                    }
+                }
+                for tt in data.tail_targets { tail_targets.push(tt) }
+                for rf in data.refs { d.code_refs.set(rf) }
+                d.release(id)
+                d.funcs[idx].data = move data
+                d.funcs[idx].explored = true
+                d.unclaimed.push(id)
+                d.unchecked.push(id)
+            }
+        }
+    }
+    sort_dedup_u32(mut called)
+    for target in called {
+        if d.ctx.entries.get(target) {
+            d.add_function(target, SRC_CALL_TARGET, EV_STRONG)
+        } else if d.stage > 1u8 && d.ctx.frozen.get(target) {
+            d.interior_calls = d.interior_calls + 1u64
+        } else if !d.junk.get(target) || d.stage == 1u8 {
+            d.add_function(target, SRC_CALL_TARGET, EV_STRONG)
+        }
+    }
+    sort_dedup_u32(mut tail_targets)
+    for target in tail_targets {
+        if !d.ctx.parts.get(target) && !d.junk.get(target) && !d.chain_roots.contains(target.to_u64()) {
+            d.add_function(target, SRC_TAIL_TARGET, EV_HINTED)
+        }
+    }
+    d.weak_dirty = true
+    d.shared_dirty = true
+}
+
+fn Driver.requeue_stale(mut d: Driver) -> bool {
+    if d.new_entries.len() == 0u64 { return false }
+    let added = Vec.with_capacity<u32>(d.new_entries.len())
+    for e in d.new_entries { added.push(e) }
+    d.new_entries.clear()
+    std.slice.sort_u32(mut added.slice_mut(0u64, added.len()))
+    let any_added = false
+    for id in 0u64..d.funcs.len() {
+        if !d.funcs[id].alive || !d.funcs[id].explored { continue }
+        let nb = d.funcs[id].data.blocks.len()
+        if nb == 0u64 { continue }
+        let first_s = d.funcs[id].data.blocks[0u64].start
+        let last_e = d.funcs[id].data.blocks[nb - 1u64].end()
+        // Lower bound in added for first_s.
+        let lo: u64 = 0u64
+        let hi: u64 = added.len()
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1u64)
+            if added[mid] < first_s { lo = mid + 1u64 } else { hi = mid }
+        }
+        if lo >= added.len() || added[lo] >= last_e { continue }
+        let stale = false
+        for b in d.funcs[id].data.blocks {
+            let from = if b.start == d.funcs[id].entry { b.start + 1u32 } else { b.start }
+            if d.ctx.entries.any(from, b.end()) {
+                stale = true
+                break
+            }
+        }
+        if stale {
+            d.dirty.push(id.to_u32())
+            any_added = true
+        }
+    }
+    any_added
+}
+
+fn Driver.drop_entries_in_tables(mut d: Driver) -> bool {
+    let inside = Vec.new<u32>()
+    for i in 0u64..d.funcs.len() {
+        if !d.funcs[i].alive || !d.funcs[i].explored { continue }
+        for t in d.funcs[i].data.tables {
+            if t.truncated { continue }
+            if t.extent0_len > 0u64 {
+                if d.ctx.space.code_rva(t.extent0_va) is .Some(s) {
+                    if t.extent0_va <= 0xffff_ffff_ffff_ffffu64 - t.extent0_len {
+                        if d.ctx.space.rva(t.extent0_va + t.extent0_len) is .Some(e) {
+                            let at = d.ctx.entries.next_set(s, e)
+                            while at != NONE {
+                                if !d.ctx.strong.get(at) { inside.push(at) }
+                                at = d.ctx.entries.next_set(at + 1u32, e)
+                            }
+                        }
+                    }
+                }
+            }
+            if t.extent1_len > 0u64 {
+                if d.ctx.space.code_rva(t.extent1_va) is .Some(s) {
+                    if t.extent1_va <= 0xffff_ffff_ffff_ffffu64 - t.extent1_len {
+                        if d.ctx.space.rva(t.extent1_va + t.extent1_len) is .Some(e) {
+                            let at = d.ctx.entries.next_set(s, e)
+                            while at != NONE {
+                                if !d.ctx.strong.get(at) { inside.push(at) }
+                                at = d.ctx.entries.next_set(at + 1u32, e)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if inside.len() == 0u64 { return false }
+    sort_dedup_u32(mut inside)
+    for entry in inside {
+        let id = d.by_entry.get_or_none(entry.to_u64())
+        if id == core.NONE { continue }
+        let idx = id.to_u64()
+        if !d.funcs[idx].alive { continue }
+        d.release(id)
+        d.funcs[idx].alive = false
+        d.ctx.entries.clear(entry)
+        d.diags.push(Diag { code: .UnknownBlockEnd, at: entry, msg_id: DMSG_ENTRY_IN_TABLE })
+    }
+    true
+}
+
+@derive(Copy, Eq)
+struct Incoming {
+    target: u32,
+    jumper: u32,
+    direct: bool,
+    table: bool,
+    on_frame: bool,
+}
+
+fn Driver.merge_weak(mut d: Driver) -> bool {
+    if !d.weak_dirty { return false }
+    d.weak_dirty = false
+    let any_non_strong = false
+    for i in 0u64..d.funcs.len() {
+        if d.funcs[i].alive && d.funcs[i].evidence != EV_STRONG {
+            any_non_strong = true; break
+        }
+    }
+    if d.ctx.part_owner.len() == 0u64 && !any_non_strong { return false }
+
+    let revived = Vec.new<u32>()
+    let inc_map = core.U64Map.new()
+    let incoming = Vec.new<Incoming>()
+
+    for i in 0u64..d.funcs.len() {
+        if !d.funcs[i].alive || !d.funcs[i].explored { continue }
+        let ent = d.funcs[i].entry
+        let id = i.to_u32()
+        let root_va = d.chain_roots.get_or_none(ent.to_u64())
+        if root_va != core.NONE {
+            let rid = d.by_entry.get_or_none(root_va.to_u64())
+            if rid != core.NONE && d.funcs[rid.to_u64()].alive {
+                id = rid
+            }
+        }
+        for ex in d.funcs[i].data.exits {
+            let t = ex.0
+            if t == ent { continue }
+            let wanted = (d.ctx.entries.get(t) && !d.ctx.strong.get(t)) || d.ctx.parts.get(t)
+            if wanted {
+                let on_f = ex.1 != 0i32 && ex.1 != DEPTH_UNKNOWN
+                record_incoming_ref(d.ctx, d.by_entry, t, id, true, on_f, mut revived, mut inc_map, mut incoming)
+            }
+        }
+        for t in d.funcs[i].data.blocked {
+            if t == ent { continue }
+            let wanted = (d.ctx.entries.get(t) && !d.ctx.strong.get(t)) || d.ctx.parts.get(t)
+            if wanted {
+                record_incoming_ref(d.ctx, d.by_entry, t, id, false, false, mut revived, mut inc_map, mut incoming)
+            }
+        }
+    }
+
+    if revived.len() > 0u64 {
+        sort_dedup_u32(mut revived)
+        for part in revived {
+            d.add_function(part, SRC_SHARED_TAIL, EV_HINTED)
+            d.mark_shared(part)
+        }
+        return true
+    }
+
+    let demote = Vec.new<(u32, u32)>()
+    for inc in incoming {
+        let id = d.by_entry.get_or_none(inc.target.to_u64())
+        if id == core.NONE { continue }
+        let idx = id.to_u64()
+        let frag = d.funcs[idx].entry
+        if !d.funcs[idx].alive || d.funcs[idx].evidence == EV_STRONG { continue }
+        let on_frame = !d.funcs[idx].shared && (inc.on_frame || (d.funcs[idx].data.flags & DFLAG_UNDERFLOW) != 0u16)
+        if d.funcs[idx].evidence == EV_HINTED && !inc.table && !on_frame { continue }
+        if inc.jumper == MANY || inc.jumper == id { continue }
+        let jidx = inc.jumper.to_u64()
+        if jidx >= d.funcs.len() { continue }
+        if d.funcs[jidx].stage > d.funcs[idx].stage { continue }
+        if !inc.table && d.address_taken(frag) { continue }
+        demote.push((id, inc.jumper))
+    }
+    if demote.len() == 0u64 { return false }
+
+    // Sort demote by id.
+    std.slice.sort_unstable_by(mut demote.slice_mut(0u64, demote.len())) { a, b =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
+    }
+    let merged = Bits.for_space(d.ctx.space)
+    for dm in demote {
+        merged.set(d.funcs[dm.0.to_u64()].entry)
+    }
+    let kept = Vec.new<(u32, u32)>()
+    for dm in demote {
+        let entry = d.funcs[dm.0.to_u64()].entry
+        let slot = inc_map.get_or_none(entry.to_u64())
+        let by_table_only = slot != core.NONE && !incoming[slot.to_u64()].direct
+        let ok = true
+        if by_table_only {
+            for bt in d.funcs[dm.1.to_u64()].data.blocked {
+                if !merged.get(bt) { ok = false; break }
+            }
+        }
+        if ok { kept.push(dm) }
+    }
+    for dm in kept {
+        let id = dm.0
+        let jumper = dm.1
+        d.release(id)
+        let owner = d.funcs[jumper.to_u64()].entry
+        let idx = id.to_u64()
+        d.funcs[idx].alive = false
+        let entry = d.funcs[idx].entry
+        d.ctx.entries.clear(entry)
+        d.ctx.parts.set(entry)
+        d.ctx.part_owner.insert(entry.to_u64(), owner)
+        if !d.ctx.has_active_entry_depth(entry) {
+            d.ctx.set_entry_depth(entry, DEPTH_UNKNOWN)
+        }
+        d.dirty.push(jumper)
+        d.merged_fragments = d.merged_fragments + 1u64
+    }
+    kept.len() > 0u64
+}
+
+fn Driver.claim_all(mut d: Driver, mut twice: Bits) -> bool {
+    d.owned.clear_all()
+    twice.clear_all()
+    let ov = false
+    for i in 0u64..d.funcs.len() {
+        if !d.funcs[i].alive || !d.funcs[i].explored { continue }
+        d.funcs[i].claimed = true
+        for b in d.funcs[i].data.blocks {
+            if d.owned.claim(b.start, b.end(), mut twice) { ov = true }
+        }
+    }
+    d.unclaimed.clear()
+    d.owned_complete = true
+    ov
+}
+
+fn Driver.ensure_owned(mut d: Driver) {
+    if !d.owned_complete || d.owned_inexact || d.unclaimed.len() > 0u64 {
+        let tmp = Bits.for_space(d.ctx.space)
+        let _ = d.claim_all(mut tmp)
+    }
+}
+
+fn record_incoming_ref(
+    ctx: Ctx,
+    by_entry: core.U64Map,
+    target: u32,
+    id: u32,
+    direct: bool,
+    on_frame: bool,
+    mut revived: Vec<u32>,
+    mut inc_map: core.U64Map,
+    mut incoming: Vec<Incoming>,
+) {
+    if ctx.parts.get(target) && !ctx.entries.get(target) {
+        let own = ctx.part_owner_of(target)
+        let own_id = match own {
+            .Some(oe) => by_entry.get_or_none(oe.to_u64())
+            .None => core.NONE
+        }
+        if own_id != id {
+            revived.push(target)
+        }
+    }
+    let slot = inc_map.get_or_none(target.to_u64())
+    if slot == core.NONE {
+        let ni = incoming.len().to_u32()
+        incoming.push(Incoming { target, jumper: id, direct, table: !direct, on_frame })
+        let _ = inc_map.insert(target.to_u64(), ni)
+    } else {
+        let si = slot.to_u64()
+        if direct { incoming[si].direct = true } else { incoming[si].table = true }
+        if on_frame { incoming[si].on_frame = true }
+        if incoming[si].jumper != id { incoming[si].jumper = MANY }
+    }
+}
+
+fn shared_heads(entry: u32, data: FuncData, twice: Bits, mut out: Vec<u32>) {
+    for b in data.blocks {
+        let bend = b.end()
+        let from = b.start
+        loop {
+            let start = twice.next_set(from, bend)
+            if start == NONE { break }
+            if start > b.start && !twice.get(start - 1u32) {
+                if start != entry { out.push(start) }
+            }
+            let clr = twice.next_clear(start, bend)
+            from = if clr != NONE { clr } else { bend }
+        }
+        if twice.get(bend - 1u32) { continue }
+        let k = b.kind()
+        if k == KIND_FALLTHROUGH || k == KIND_COND_TAIL {
+            if bend != entry && twice.get(bend) { out.push(bend) }
+        } else if k == KIND_JUMP || k == KIND_COND_FALL_OUT {
+            if b.payload != entry && twice.get(b.payload) { out.push(b.payload) }
+        } else if k == KIND_COND_JUMP {
+            if b.payload != entry && twice.get(b.payload) { out.push(b.payload) }
+            if bend != entry && twice.get(bend) { out.push(bend) }
+        } else if k == KIND_SWITCH {
+            let ti = b.payload.to_u64()
+            if ti < data.tables.len() {
+                let tr = data.tables[ti]
+                let ts = tr.targets_start.to_u64()
+                for j in ts..(ts + tr.targets_len.to_u64()) {
+                    let tt = data.table_targets[j]
+                    if tt != entry && twice.get(tt) { out.push(tt) }
+                }
+            }
+        }
+    }
+}
+
+fn Driver.split_shared(mut d: Driver, img_bytes: [u8]) -> bool {
+    if !d.shared_dirty { return false }
+    d.shared_dirty = false
+    let twice = Bits.for_space(d.ctx.space)
+    let ov = false
+    if d.owned_complete && !d.owned_inexact {
+        sort_dedup_u32(mut d.unclaimed)
+        let ids = Vec.with_capacity<u32>(d.unclaimed.len())
+        for id in d.unclaimed { ids.push(id) }
+        d.unclaimed.clear()
+        for id in ids {
+            let idx = id.to_u64()
+            if d.funcs[idx].alive && !d.funcs[idx].claimed {
+                for b in d.funcs[idx].data.blocks {
+                    if d.owned.claim(b.start, b.end(), mut twice) { ov = true }
+                }
+                d.funcs[idx].claimed = true
+            }
+        }
+    } else {
+        ov = d.claim_all(mut twice)
+    }
+    if !ov { return false }
+
+    let sharers = Vec.new<u32>()
+    let heads = Vec.new<u32>()
+    for i in 0u64..d.funcs.len() {
+        if !d.funcs[i].alive || !d.funcs[i].explored || d.funcs[i].overlap { continue }
+        let hits = false
+        for b in d.funcs[i].data.blocks {
+            if twice.any(b.start, b.end()) { hits = true; break }
+        }
+        if hits {
+            sharers.push(i.to_u32())
+            shared_heads(d.funcs[i].entry, d.funcs[i].data, twice, mut heads)
+        }
+    }
+    sort_dedup_u32(mut heads)
+
+    let tmp_insn = core.Insn.invalid(0u64)
+    let misaligned = Bits.new(0u32, d.funcs.len().to_u32())
+    let vetoed = Bits.for_space(d.ctx.space)
+    for sid in sharers {
+        let sidx = sid.to_u64()
+        let bad = false
+        for b in d.funcs[sidx].data.blocks {
+            let bend = b.end()
+            let lo: u64 = 0u64
+            let hi: u64 = heads.len()
+            while lo < hi {
+                let mid = lo + ((hi - lo) >> 1u64)
+                if heads[mid] <= b.start { lo = mid + 1u64 } else { hi = mid }
+            }
+            let bs = d.ctx.space.slice_from(img_bytes, b.start)
+            while lo < heads.len() && heads[lo] < bend {
+                if !is_boundary(bs, d.ctx.space.va(b.start), b.start, heads[lo], mut tmp_insn) {
+                    bad = true
+                    break
+                }
+                lo = lo + 1u64
+            }
+            if bad { break }
+        }
+        if bad {
+            misaligned.set(sid)
+            d.funcs[sidx].overlap = true
+            for b in d.funcs[sidx].data.blocks {
+                vetoed.set_range(b.start, b.end())
+            }
+            d.owned_inexact = true
+            d.diags.push(Diag { code: .UnknownBlockEnd, at: d.funcs[sidx].entry, msg_id: DMSG_OVERLAP_FUNCS })
+        }
+    }
+
+    let kept_heads = Vec.new<u32>()
+    for h in heads {
+        if !vetoed.get(h) { kept_heads.push(h) }
+    }
+    if kept_heads.len() == 0u64 { return false }
+
+    for h in kept_heads {
+        d.add_function(h, SRC_SHARED_TAIL, EV_HINTED)
+        d.mark_shared(h)
+        if !d.ctx.has_active_entry_depth(h) {
+            let at = d.entry_depth_outside_records(h)
+            d.ctx.set_entry_depth(h, at)
+        }
+    }
+    for sid in sharers {
+        if !misaligned.get(sid) {
+            d.dirty.push(sid)
+        }
+    }
+    true
+}
+
+fn Driver.entry_depth_outside_records(d: Driver, rva: u32) -> i32 {
+    if d.leaf_unwinding && (range_containing(d.hint_ranges.view_of(), rva) is .None) {
+        0i32
+    } else {
+        DEPTH_UNKNOWN
+    }
+}
+
+fn unwinder_may_enter(f: FuncState, handlers: [(u32, u32)], unreliable: bool) -> bool {
+    if unreliable && f.data.calls.len() > 0u64 { return true }
+    for b in f.data.blocks {
+        let bend = b.end()
+        let lo: u64 = 0u64
+        let hi: u64 = handlers.len()
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1u64)
+            if handlers[mid].1 <= b.start { lo = mid + 1u64 } else { hi = mid }
+        }
+        if lo < handlers.len() && handlers[lo].0 < bend { return true }
+    }
+    false
+}
+
+fn follow_block(data: FuncData, target: u32, mut seen: Bits, mut work: Vec<u64>) {
+    if data.block_at(target) is .Some(next) {
+        let nu = next.to_u32()
+        if !seen.get(nu) {
+            seen.set(nu)
+            work.push(next)
+        }
+    }
+}
+
+fn may_return(f: FuncState, ctx: Ctx) -> bool {
+    let data = f.data
+    let ent_opt = data.block_at(f.entry)
+    let .Some(ent) = ent_opt else { return true }
+    let nb = data.blocks.len()
+    let seen = Bits.new(0u32, nb.to_u32())
+    let work = Vec.new<u64>()
+    seen.set(ent.to_u32())
+    work.push(ent)
+
+    while work.len() > 0u64 {
+        let top = work.len() - 1u64
+        let idx = work[top]
+        work.truncate(top)
+        let blk = data.blocks[idx]
+        let k = blk.kind()
+        let cut = k == KIND_NORETURN_CALL
+        if !cut {
+            let cr = data.calls_range(idx)
+            for ci in cr.0..cr.1 {
+                let c = data.calls[ci]
+                let dt = c.direct()
+                if dt != NONE {
+                    if dt == f.entry || ctx.noreturn.get(dt) { cut = true; break }
+                } else {
+                    let im = c.import_index()
+                    if im != NONE && ctx.imports.is_noreturn(im) { cut = true; break }
+                }
+            }
+        }
+        if cut { continue }
+
+        let bend = blk.end()
+        if k == KIND_RETURN || k == KIND_INDIRECT_JUMP || k == KIND_INVALID || k == KIND_UNKNOWN || k == KIND_TRAP_BREAK {
+            return true
+        } else if k == KIND_TRAP_UNDEF || k == KIND_NORETURN_CALL {
+            // path ends
+        } else if k == KIND_TAIL_CALL || k == KIND_FALL_INTO {
+            let ends = false
+            if blk.payload == NONE {
+                ends = false
+            } else if (blk.payload & IMPORT_TAG) != 0u32 {
+                let imp = blk.payload & (0xffff_ffffu32 ^ IMPORT_TAG)
+                if ctx.imports.is_noreturn(imp) {
+                    ends = true
+                } else {
+                    for nt in data.noreturn_tails {
+                        if blk.start <= nt && nt < bend { ends = true; break }
+                    }
+                }
+            } else {
+                ends = blk.payload == f.entry || ctx.noreturn.get(blk.payload)
+            }
+            if !ends { return true }
+        } else if k == KIND_COND_TAIL {
+            if blk.payload != f.entry && !ctx.noreturn.get(blk.payload) { return true }
+            follow_block(data, bend, mut seen, mut work)
+        } else if k == KIND_COND_FALL_OUT {
+            if bend != f.entry && !ctx.noreturn.get(bend) { return true }
+            follow_block(data, blk.payload, mut seen, mut work)
+        } else if k == KIND_COND_OUT {
+            if (blk.payload != f.entry && !ctx.noreturn.get(blk.payload)) || (bend != f.entry && !ctx.noreturn.get(bend)) {
+                return true
+            }
+        } else if k == KIND_FALLTHROUGH {
+            follow_block(data, bend, mut seen, mut work)
+        } else if k == KIND_JUMP {
+            follow_block(data, blk.payload, mut seen, mut work)
+        } else if k == KIND_COND_JUMP {
+            follow_block(data, blk.payload, mut seen, mut work)
+            follow_block(data, bend, mut seen, mut work)
+        } else if k == KIND_SWITCH {
+            let ti = blk.payload.to_u64()
+            if ti < data.tables.len() {
+                let tr = data.tables[ti]
+                let ts = tr.targets_start.to_u64()
+                for j in ts..(ts + tr.targets_len.to_u64()) {
+                    follow_block(data, data.table_targets[j], mut seen, mut work)
+                }
+            }
+        }
+    }
+    false
+}
+
+fn Driver.infer_noreturn(mut d: Driver) -> bool {
+    let candidates = Vec.with_capacity<u32>(d.unchecked.len())
+    for id in d.unchecked { candidates.push(id) }
+    d.unchecked.clear()
+    sort_dedup_u32(mut candidates)
+
+    let proven = Vec.new<u32>()
+    let has_index = false
+    let rev_keys = Vec.new<u64>() // (callee_rva << 32) | caller_id
+
+    loop {
+        let round = Vec.new<u32>()
+        for id in candidates {
+            let idx = id.to_u64()
+            if !d.funcs[idx].alive || !d.funcs[idx].explored { continue }
+            if d.ctx.noreturn.get(d.funcs[idx].entry) { continue }
+            if !may_return(d.funcs[idx], d.ctx)
+                && !unwinder_may_enter(d.funcs[idx], d.handler_ranges.view_of(), d.unwind_unreliable)
+            {
+                round.push(d.funcs[idx].entry)
+            }
+        }
+        if round.len() == 0u64 { break }
+        for e in round {
+            d.ctx.noreturn.set(e)
+            proven.push(e)
+        }
+        if !has_index {
+            for i in 0u64..d.funcs.len() {
+                if !d.funcs[i].alive || !d.funcs[i].explored { continue }
+                let id_u64 = i
+                for c in d.funcs[i].data.calls {
+                    let dt = c.direct()
+                    if dt != NONE { rev_keys.push((dt.to_u64() << 32u64) | id_u64) }
+                }
+                for ex in d.funcs[i].data.exits {
+                    rev_keys.push((ex.0.to_u64() << 32u64) | id_u64)
+                }
+            }
+            std.slice.sort_u64(mut rev_keys.slice_mut(0u64, rev_keys.len()))
+            has_index = true
+        }
+        candidates.clear()
+        for entry in round {
+            let key_lo = entry.to_u64() << 32u64
+            let lo: u64 = 0u64
+            let hi: u64 = rev_keys.len()
+            while lo < hi {
+                let mid = lo + ((hi - lo) >> 1u64)
+                if rev_keys[mid] < key_lo { lo = mid + 1u64 } else { hi = mid }
+            }
+            while lo < rev_keys.len() && (rev_keys[lo] >> 32u64) == entry.to_u64() {
+                candidates.push((rev_keys[lo] & 0xffff_ffffu64).to_u32())
+                lo = lo + 1u64
+            }
+        }
+        sort_dedup_u32(mut candidates)
+    }
+
+    if !has_index { return false }
+    let proven_bits = Bits.for_space(d.ctx.space)
+    let callers = Vec.new<u32>()
+    for entry in proven {
+        proven_bits.set(entry)
+        let key_lo = entry.to_u64() << 32u64
+        let lo: u64 = 0u64
+        let hi: u64 = rev_keys.len()
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1u64)
+            if rev_keys[mid] < key_lo { lo = mid + 1u64 } else { hi = mid }
+        }
+        while lo < rev_keys.len() && (rev_keys[lo] >> 32u64) == entry.to_u64() {
+            callers.push((rev_keys[lo] & 0xffff_ffffu64).to_u32())
+            lo = lo + 1u64
+        }
+    }
+    sort_dedup_u32(mut callers)
+    let affected = false
+    for cid in callers {
+        let f = d.funcs[cid.to_u64()].data
+        let hit = false
+        for bi in 0u64..f.blocks.len() {
+            let cr = f.calls_range(bi)
+            let ce = if f.blocks[bi].kind() == KIND_NORETURN_CALL && cr.1 > cr.0 { cr.1 - 1u64 } else { cr.1 }
+            for ci in cr.0..ce {
+                let dt = f.calls[ci].direct()
+                if dt != NONE && proven_bits.get(dt) {
+                    hit = true; break
+                }
+            }
+            if hit { break }
+        }
+        if hit {
+            d.dirty.push(cid)
+            affected = true
+        }
+    }
+    affected
+}
+
+fn Driver.infer_plt_noreturn(mut d: Driver) -> bool {
+    let nf = d.funcs.len()
+    if nf == 0u64 { return false }
+    let is_stub = Vec.with_capacity<bool>(nf)
+    let nr_cnt = Vec.with_capacity<u32>(nf)
+    let tot_cnt = Vec.with_capacity<u32>(nf)
+    let any_stub = false
+    for i in 0u64..nf {
+        let f = d.funcs[i]
+        let ok = false
+        if f.alive && f.explored && !d.ctx.noreturn.get(f.entry) && f.data.blocks.len() == 1u64 {
+            let b0 = f.data.blocks[0u64]
+            let bk = b0.kind()
+            if bk == KIND_INDIRECT_JUMP || (bk == KIND_TAIL_CALL && b0.payload == NONE) {
+                ok = true
+                any_stub = true
+            }
+        }
+        is_stub.push(ok)
+        nr_cnt.push(0u32)
+        tot_cnt.push(0u32)
+    }
+    if !any_stub { return false }
+    for i in 0u64..nf {
+        if !d.funcs[i].alive || !d.funcs[i].explored { continue }
+        let fd = d.funcs[i].data
+        for bi in 0u64..fd.blocks.len() {
+            let bk = fd.blocks[bi].kind()
+            let cr = fd.calls_range(bi)
+            if cr.0 >= cr.1 { continue }
+            for ci in cr.0..cr.1 {
+                let dt = fd.calls[ci].direct()
+                if dt == NONE { continue }
+                let tid = d.by_entry.get_or_none(dt.to_u64())
+                if tid != NONE && tid.to_u64() < nf && is_stub[tid.to_u64()] {
+                    let ti = tid.to_u64()
+                    tot_cnt[ti] = tot_cnt[ti] + 1u32
+                    if bk == KIND_NORETURN_CALL && ci + 1u64 == cr.1 {
+                        nr_cnt[ti] = nr_cnt[ti] + 1u32
+                    }
+                }
+            }
+        }
+    }
+    let proven_bits = Bits.for_space(d.ctx.space)
+    let any_proven = false
+    for i in 0u64..nf {
+        if is_stub[i] && tot_cnt[i] >= 4u32 && nr_cnt[i] * 5u32 >= tot_cnt[i] * 4u32 {
+            d.ctx.noreturn.set(d.funcs[i].entry)
+            proven_bits.set(d.funcs[i].entry)
+            any_proven = true
+        }
+    }
+    if !any_proven { return false }
+    let affected = false
+    for i in 0u64..nf {
+        if !d.funcs[i].alive || !d.funcs[i].explored { continue }
+        let fd = d.funcs[i].data
+        let hit = false
+        for bi in 0u64..fd.blocks.len() {
+            let cr = fd.calls_range(bi)
+            let ce = if fd.blocks[bi].kind() == KIND_NORETURN_CALL && cr.1 > cr.0 { cr.1 - 1u64 } else { cr.1 }
+            for ci in cr.0..ce {
+                let dt = fd.calls[ci].direct()
+                if dt != NONE && proven_bits.get(dt) {
+                    hit = true
+                    break
+                }
+            }
+            if hit { break }
+        }
+        if hit {
+            d.dirty.push(i.to_u32())
+            affected = true
+        }
+    }
+    affected
+}
+
+fn Driver.settle(mut d: Driver, snap: ImgSnap, img_bytes: [u8], mut exp: Explorer) needs { std.tasks.Tasks } {
+    let iters: u64 = 0u64
+    loop {
+        if d.dirty.len() > 0u64 {
+            d.explore_dirty(snap, img_bytes, mut exp)
+            continue
+        }
+        iters = iters + 1u64
+        if iters > MAX_SETTLE_ITERATIONS {
+            d.diags.push(Diag { code: .SizeCutoff, at: NONE, msg_id: DMSG_SETTLE_LIMIT })
+            break
+        }
+        if d.requeue_stale() { continue }
+        if d.drop_entries_in_tables() { continue }
+        if d.merge_weak() { continue }
+        if d.split_shared(img_bytes) { continue }
+        if d.infer_noreturn() { continue }
+        if d.infer_plt_noreturn() { continue }
+        break
+    }
+}
+
+fn Driver.freeze(mut d: Driver) {
+    d.ensure_owned()
+    d.ctx.frozen = d.owned.clone_bits()
+    d.noreturn_ends.clear_all()
+    for i in 0u64..d.funcs.len() {
+        if !d.funcs[i].alive || !d.funcs[i].explored { continue }
+        for b in d.funcs[i].data.blocks {
+            if b.kind() == KIND_NORETURN_CALL {
+                d.noreturn_ends.set(b.end())
+            }
+        }
+    }
+    for i in 0u64..d.funcs.len() {
+        if !d.funcs[i].alive { continue }
+        for t in d.funcs[i].data.tables {
+            if t.extent0_len > 0u64 {
+                if d.ctx.space.code_rva(t.extent0_va) is .Some(s) {
+                    if t.extent0_va <= 0xffff_ffff_ffff_ffffu64 - t.extent0_len {
+                        if d.ctx.space.rva(t.extent0_va + t.extent0_len) is .Some(e) {
+                            d.ctx.data.push((s, e))
+                        }
+                    }
+                }
+            }
+            if t.extent1_len > 0u64 {
+                if d.ctx.space.code_rva(t.extent1_va) is .Some(s) {
+                    if t.extent1_va <= 0xffff_ffff_ffff_ffffu64 - t.extent1_len {
+                        if d.ctx.space.rva(t.extent1_va + t.extent1_len) is .Some(e) {
+                            d.ctx.data.push((s, e))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    normalize_ranges(mut d.ctx.data)
+}
+
+fn Driver.plausible_start(d: Driver, img_bytes: [u8], rva: u32) -> bool {
+    if !d.ctx.absolute || (rva & 15u32) == 0u32 { return true }
+    if rva == 0u32 || !d.ctx.space.is_code(rva - 1u32) { return true }
+    let before = rva - 1u32
+    if d.ctx.frozen.get(before) { return true }
+    let bs = d.ctx.space.slice_from(img_bytes, before)
+    if bs.len() == 0u64 { return true }
+    let b = bs[0u64]
+    b == 0xccu8 || b == 0x90u8 || b == 0xc3u8 || b == 0x00u8
+}
+
+fn Driver.pointer_stage(mut d: Driver, snap: ImgSnap, img_bytes: [u8], mut exp: Explorer) needs { std.tasks.Tasks } {
+    let tmp = core.Insn.invalid(0u64)
+    for _round in 0u64..MAX_CANDIDATE_ROUNDS {
+        d.freeze()
+        let cands = Vec.new<u32>()
+        for rva in d.pointer_targets {
+            if d.ctx.space.is_code(rva) && !d.ctx.frozen.get(rva) && !d.ctx.entries.get(rva) && !d.junk.get(rva) {
+                cands.push(rva)
+            }
+        }
+        let ref_scan = d.code_refs.next_set(d.ctx.space.lo, d.ctx.space.hi)
+        while ref_scan != NONE {
+            if d.ctx.space.is_code(ref_scan) && !d.ctx.frozen.get(ref_scan) && !d.ctx.entries.get(ref_scan) && !d.junk.get(ref_scan) {
+                cands.push(ref_scan)
+            }
+            ref_scan = d.code_refs.next_set(ref_scan + 1u32, d.ctx.space.hi)
+        }
+        sort_dedup_u32(mut cands)
+
+        let filtered = Vec.new<u32>()
+        for rva in cands {
+            if d.ctx.data_boundary(rva, rva + 1u32) != NONE { continue }
+            if range_containing(d.hint_ranges.view_of(), rva) is .Some(_) { continue }
+            if !d.plausible_start(img_bytes, rva) { continue }
+            let bs = d.ctx.space.slice_from(img_bytes, rva)
+            if bs.len() == 0u64 { continue }
+            let pl = padding_len(bs, mut tmp)
+            if pl == 0u64 || (is_hotpatch_nop(bs) && d.ctx.follows_function_fill(img_bytes, rva) && !d.ctx.frozen.get(rva - 1u32)) {
+                filtered.push(rva)
+            }
+        }
+        let accepted = Vec.new<u32>()
+        let fn_len = filtered.len()
+        let nb = bucket_count(fn_len, 256u64)
+        if nb <= 1u64 {
+            for rva in filtered {
+                let clean = exp.looks_like_code(snap, img_bytes, d.ctx, rva, CANDIDATE_BUDGET)
+                d.explorations = d.explorations + 1u64
+                d.instructions_decoded = d.instructions_decoded + exp.insns.to_u64()
+                if clean {
+                    accepted.push(rva)
+                } else {
+                    d.junk.set(rva)
+                    d.rejected_candidates = d.rejected_candidates + 1u64
+                }
+            }
+        } else {
+            let spans = Vec.with_capacity<(u64, u64)>(nb)
+            let chunk = (fn_len + nb - 1u64) / nb
+            for b in 0u64..nb {
+                let lo = b * chunk
+                if lo >= fn_len { break }
+                let hi = if lo + chunk < fn_len { lo + chunk } else { fn_len }
+                spans.push((lo, hi))
+            }
+            let fv = filtered.view_of()
+            let ctx_ref = d.ctx
+            let results = std.tasks.par_map_dynamic(spans.view_of(), 1u64) { sp =>
+                let wexp = Explorer.new(ctx_ref)
+                let out = Vec.with_capacity<PtrCandResult>(sp.1 - sp.0)
+                for k in sp.0..sp.1 {
+                    let rva = fv[k]
+                    let clean = wexp.looks_like_code(snap, img_bytes, ctx_ref, rva, CANDIDATE_BUDGET)
+                    out.push(PtrCandResult { rva, clean, insns: wexp.insns.to_u64() })
+                }
+                out
+            }
+            for bucket in results {
+                for item in bucket {
+                    d.explorations = d.explorations + 1u64
+                    d.instructions_decoded = d.instructions_decoded + item.insns
+                    if item.clean {
+                        accepted.push(item.rva)
+                    } else {
+                        d.junk.set(item.rva)
+                        d.rejected_candidates = d.rejected_candidates + 1u64
+                    }
+                }
+            }
+        }
+        exp.overlay_reset()
+        if accepted.len() == 0u64 { break }
+        for rva in accepted {
+            let src = if contains_u32_sorted(d.pointer_targets.view_of(), rva) { SRC_POINTER } else { SRC_CODE_REF }
+            d.add_function(rva, src, EV_WEAK)
+            let at = d.entry_depth_outside_records(rva)
+            d.ctx.set_entry_depth(rva, at)
+        }
+        d.settle(snap, img_bytes, mut exp)
+    }
+}
+
+fn Driver.gaps(d: Driver) -> Vec<(u32, u32)> {
+    let out = Vec.new<(u32, u32)>()
+    for r in d.ctx.space.ranges {
+        let rend = r.end()
+        let from = r.rva
+        loop {
+            let start = d.ctx.frozen.next_clear(from, rend)
+            if start == NONE { break }
+            let end_s = d.ctx.frozen.next_set(start, rend)
+            let end = if end_s != NONE { end_s } else { rend }
+            let at = start
+            for sr in d.stub_ranges {
+                if sr.1 <= start { continue }
+                if sr.0 >= end { break }
+                if sr.0 > at { out.push((at, sr.0)) }
+                if sr.1 > at { at = sr.1 }
+            }
+            if at < end { out.push((at, end)) }
+            from = end
+        }
+    }
+    out
+}
+
+fn Driver.gap_stage(mut d: Driver, snap: ImgSnap, img_bytes: [u8], mut exp: Explorer) needs { std.tasks.Tasks } {
+    let tmp = core.Insn.invalid(0u64)
+    for _round in 0u64..MAX_CANDIDATE_ROUNDS {
+        d.freeze()
+        let data_view = d.ctx.data.view_of()
+        let hint_view = d.hint_ranges.view_of()
+        let gaps = d.gaps()
+        let ng = gaps.len()
+        let accepted = Vec.new<u32>()
+        let w = std.tasks.Tasks.width()
+        if w <= 1u64 || ng < w * 8u64 {
+            for gi in 0u64..ng {
+                let res = scan_one_gap(mut exp, snap, img_bytes, d.ctx, d.junk, d.dead, d.noreturn_ends, data_view, hint_view, gi, gaps[gi], mut tmp)
+                d.explorations = d.explorations + res.explorations
+                d.instructions_decoded = d.instructions_decoded + res.decoded
+                d.rejected_candidates = d.rejected_candidates + res.rejected.len()
+                for rr in res.rejected { d.junk.set_range(rr.0, rr.1) }
+                for dr in res.dead { d.dead.set_range(dr.0, dr.1) }
+                for a in res.accepted { accepted.push(a) }
+            }
+        } else {
+            // Greedy load-balanced buckets sorted by descending gap size.
+            let packed = Vec.with_capacity<u64>(ng)
+            for gi in 0u64..ng {
+                let gl = (gaps[gi].1 - gaps[gi].0).to_u64()
+                // Negate via xor to sort descending with sort_u64.
+                packed.push(((0xffff_ffffu64 ^ gl) << 32u64) | gi)
+            }
+            std.slice.sort_u64(mut packed.slice_mut(0u64, ng))
+            let nb = if w < ng { w } else { ng }
+            let buckets = Vec.with_capacity<Vec<u64>>(nb)
+            let loads = Vec.with_capacity<u64>(nb)
+            for _b in 0u64..nb {
+                buckets.push(Vec.new<u64>())
+                loads.push(0u64)
+            }
+            for pk in packed {
+                let gi = pk & 0xffff_ffffu64
+                let gl = 0xffff_ffffu64 ^ (pk >> 32u64)
+                let best: u64 = 0u64
+                for b in 1u64..nb {
+                    if loads[b] < loads[best] { best = b }
+                }
+                buckets[best].push(gi)
+                loads[best] = loads[best] + gl
+            }
+            let gv = gaps.view_of()
+            let ctx_ref = d.ctx
+            let junk_ref = d.junk
+            let dead_ref = d.dead
+            let nr_ref = d.noreturn_ends
+            let results = std.tasks.par_map_dynamic(buckets.view_of(), 1u64) { bkt =>
+                let wexp = Explorer.new(ctx_ref)
+                let wtmp = core.Insn.invalid(0u64)
+                let out = Vec.with_capacity<GapOut>(bkt.len())
+                for gi in bkt {
+                    out.push(scan_one_gap(mut wexp, snap, img_bytes, ctx_ref, junk_ref, dead_ref, nr_ref, data_view, hint_view, gi, gv[gi], mut wtmp))
+                }
+                out
+            }
+            // Collect in deterministic gap_idx order.
+            let flat = Vec.with_capacity<GapOut>(ng)
+            for bres in move results {
+                for go in move bres {
+                    flat.push(move go)
+                }
+            }
+            let ord = Vec.with_capacity<u64>(flat.len())
+            for i in 0u64..flat.len() {
+                ord.push((flat[i].gap_idx << 32u64) | i)
+            }
+            std.slice.sort_u64(mut ord.slice_mut(0u64, ord.len()))
+            for pk in ord {
+                let i = pk & 0xffff_ffffu64
+                d.explorations = d.explorations + flat[i].explorations
+                d.instructions_decoded = d.instructions_decoded + flat[i].decoded
+                d.rejected_candidates = d.rejected_candidates + flat[i].rejected.len()
+                for rr in flat[i].rejected { d.junk.set_range(rr.0, rr.1) }
+                for dr in flat[i].dead { d.dead.set_range(dr.0, dr.1) }
+                for a in flat[i].accepted { accepted.push(a) }
+            }
+        }
+        exp.overlay_reset()
+        if accepted.len() == 0u64 { break }
+        for rva in accepted {
+            d.add_function(rva, SRC_GAP_SCAN, EV_WEAK)
+            let at = d.entry_depth_outside_records(rva)
+            d.ctx.set_entry_depth(rva, at)
+        }
+        d.settle(snap, img_bytes, mut exp)
+    }
+}
+
+fn coverage_gap(
+    ctx: Ctx,
+    img_bytes: [u8],
+    data_view: [(u32, u32)],
+    hint_view: [(u32, u32)],
+    dead: Bits,
+    gap: (u32, u32),
+    mut tmp: core.Insn,
+) -> [u64; 5] {
+    let counts: [u64; 5] = [0u64; 5]
+    let at = gap.0
+    let end = gap.1
+    let dlen = data_view.len()
+    let hlen = hint_view.len()
+    let di: u64 = 0u64
+    let hi: u64 = 0u64
+    while di < dlen && data_view[di].1 <= at { di = di + 1u64 }
+    while hi < hlen && hint_view[hi].1 <= at { hi = hi + 1u64 }
+    while at < end {
+        while di < dlen && data_view[di].1 <= at { di = di + 1u64 }
+        if di < dlen && data_view[di].0 <= at {
+            let stop = if data_view[di].1 < end { data_view[di].1 } else { end }
+            counts[1] = counts[1] + (stop - at).to_u64()
+            at = stop
+            continue
+        }
+        let bs = ctx.space.slice_from(img_bytes, at)
+        let rem = (end - at).to_u64()
+        let slice = if bs.len() > rem { bs[0u64..rem] } else { bs }
+        let pl = padding_len(slice, mut tmp)
+        if pl > 0u64 {
+            counts[0] = counts[0] + pl
+            at = at + pl.to_u32()
+            continue
+        }
+        let len = decode_one(slice, 0u64, ctx.space.va(at), mut tmp)
+        let step = if len == 0u32 || tmp.flow == core.FLOW_INVALID { 1u32 } else { len }
+        while hi < hlen && hint_view[hi].1 <= at { hi = hi + 1u64 }
+        if hi < hlen && hint_view[hi].0 <= at {
+            counts[2] = counts[2] + step.to_u64()
+        } else if dead.get(at) {
+            counts[3] = counts[3] + step.to_u64()
+        } else {
+            counts[4] = counts[4] + step.to_u64()
+        }
+        at = at + step
+    }
+    counts
+}
+
+fn Driver.coverage(mut d: Driver, img_bytes: [u8]) -> [u64; 6] needs { std.tasks.Tasks } {
+    d.freeze()
+    let in_funcs = d.ctx.frozen.count()
+    let gaps = d.gaps()
+    let counts: [u64; 5] = [0u64; 5]
+    let data_view = d.ctx.data.view_of()
+    let hint_view = d.hint_ranges.view_of()
+    let ng = gaps.len()
+    let nb = bucket_count(ng, 64u64)
+    if nb <= 1u64 {
+        let tmp = core.Insn.invalid(0u64)
+        for gap in gaps {
+            let c = coverage_gap(d.ctx, img_bytes, data_view, hint_view, d.dead, gap, mut tmp)
+            for k in 0u64..5u64 { counts[k] = counts[k] + c[k] }
+        }
+    } else {
+        let spans = Vec.with_capacity<(u64, u64)>(nb)
+        let chunk = (ng + nb - 1u64) / nb
+        for b in 0u64..nb {
+            let lo = b * chunk
+            if lo >= ng { break }
+            let hi = if lo + chunk < ng { lo + chunk } else { ng }
+            spans.push((lo, hi))
+        }
+        let gv = gaps.view_of()
+        let ctx_ref = d.ctx
+        let dead_ref = d.dead
+        let parts = std.tasks.par_map_dynamic(spans.view_of(), 1u64) { sp =>
+            let acc: [u64; 5] = [0u64; 5]
+            let wtmp = core.Insn.invalid(0u64)
+            for gi in sp.0..sp.1 {
+                let c = coverage_gap(ctx_ref, img_bytes, data_view, hint_view, dead_ref, gv[gi], mut wtmp)
+                for k in 0u64..5u64 { acc[k] = acc[k] + c[k] }
+            }
+            acc
+        }
+        for c in parts {
+            for k in 0u64..5u64 { counts[k] = counts[k] + c[k] }
+        }
+    }
+    [in_funcs, counts[0], counts[1], counts[2], counts[3], counts[4]]
+}
+
+fn thunk_import_of(f: FuncState) -> u32 {
+    if f.data.blocks.len() != 1u64 { return NONE }
+    let b = f.data.blocks[0u64]
+    if b.kind() == KIND_TAIL_CALL && b.start == f.entry && b.payload != NONE
+        && (b.payload & IMPORT_TAG) != 0u32 && f.data.calls.len() == 0u64
+    {
+        b.payload & (0xffff_ffffu32 ^ IMPORT_TAG)
+    } else {
+        NONE
+    }
+}
+
+fn Driver.finish(mut d: Driver, img: image.Image, img_bytes: [u8]) -> Program needs { std.tasks.Tasks } {
+    let cov = d.coverage(img_bytes)
+    let order = Vec.new<u32>()
+    for i in 0u64..d.funcs.len() {
+        if !d.funcs[i].alive { continue }
+        if d.funcs[i].data.blocks.len() == 0u64 {
+            d.diags.push(Diag { code: .InvalidInstruction, at: d.funcs[i].entry, msg_id: DMSG_INVALID_ENTRY })
+        } else {
+            order.push(i.to_u32())
+        }
+    }
+    // Sort live functions by entry address.
+    let packed = Vec.with_capacity<u64>(order.len())
+    for id in order {
+        packed.push((d.funcs[id.to_u64()].entry.to_u64() << 32u64) | id.to_u64())
+    }
+    std.slice.sort_u64(mut packed.slice_mut(0u64, packed.len()))
+    let nf = packed.len()
+    order.clear()
+    let entries = Vec.with_capacity<u32>(nf)
+    let entry_to_id = core.U64Map.with_capacity(nf)
+    for i in 0u64..nf {
+        let id = (packed[i] & 0xffff_ffffu64).to_u32()
+        let ent = (packed[i] >> 32u64).to_u32()
+        order.push(id)
+        entries.push(ent)
+        entry_to_id.insert(ent.to_u64(), i.to_u32())
+    }
+
+    let thunks = Vec.with_capacity<u32>(nf)
+    for i in 0u64..nf {
+        thunks.push(thunk_import_of(d.funcs[order[i].to_u64()]))
+    }
+
+    let forwarders = Vec.new<(u32, Thunk)>()
+    for i in 0u64..nf {
+        let f = d.funcs[order[i].to_u64()]
+        if f.data.blocks.len() != 1u64 { continue }
+        let b = f.data.blocks[0u64]
+        let blen = b.end() - b.start
+        if b.start == f.entry && blen <= 16u32 && b.kind() == KIND_TAIL_CALL
+            && thunks[i] == NONE && f.data.calls.len() == 0u64
+        {
+            let bs = d.ctx.space.slice_from(img_bytes, b.start)
+            if bs.len() >= blen.to_u64() {
+                if thunk_shape_bytes(bs[0u64..blen.to_u64()], d.ctx.space.va(b.start)) is .Some(tk) {
+                    forwarders.push((i.to_u32(), tk))
+                }
+            }
+        }
+    }
+
+    let funclets = Vec.new<(u32, u32, u8)>()
+    let raw_fl = img.funclets()
+    for i in 0u64..raw_fl.len() {
+        let fl = raw_fl[i]
+        if d.ctx.space.code_rva(fl.start) is .Some(sr) {
+            if d.ctx.space.code_rva(fl.parent) is .Some(pr) {
+                let fid = entry_to_id.get_or_none(sr.to_u64())
+                let pid = entry_to_id.get_or_none(pr.to_u64())
+                if fid != core.NONE && pid != core.NONE && fid != pid {
+                    let kind_u8: u8 = match fl.kind {
+                        .Catch => 0u8
+                        .Unwind => 1u8
+                        .SehFilter => 2u8
+                        .SehFinally => 3u8
+                    }
+                    funclets.push((fid, pid, kind_u8))
+                }
+            }
+        }
+    }
+
+    let prog = Program.empty(d.ctx.space.base)
+    let callers_of = Vec.with_capacity<u32>(nf + 1u64)
+    for _i in 0u64..(nf + 1u64) { callers_of.push(0u32) }
+
+    let stats = Stats.empty()
+    stats.functions = nf
+    stats.explorations = d.explorations
+    stats.instructions_decoded = d.instructions_decoded
+    stats.merged_fragments = d.merged_fragments
+    stats.interior_calls = d.interior_calls
+    stats.rejected_candidates = d.rejected_candidates
+    stats.code_bytes = d.ctx.space.total_bytes()
+    stats.bytes_in_functions = cov[0]
+    stats.bytes_padding = cov[1]
+    stats.bytes_data = cov[2]
+    stats.bytes_unreached = cov[3]
+    stats.bytes_unreachable = cov[4]
+    stats.bytes_unexplained = cov[5]
+    let explained = cov[0] + cov[1] + cov[2] + cov[3] + cov[4] + cov[5]
+    stats.bytes_linker_stubs = if stats.code_bytes > explained { stats.code_bytes - explained } else { 0u64 }
+
+    let sym_rows = img.symbol_rows()
+    let sym_cur: u64 = 0u64
+    let sym_n = sym_rows.len()
+    let edges = Vec.new<u32>()
+    for i in 0u64..nf {
+        let f = d.funcs[order[i].to_u64()]
+        let fdata = f.data
+        let va = d.ctx.space.va(f.entry)
+        let name_start = prog.names.len().to_u32()
+        let name_len: u32 = 0u32
+        while sym_cur < sym_n && sym_rows[sym_cur].va < va { sym_cur = sym_cur + 1u64 }
+        let sc = sym_cur
+        while sc < sym_n && sym_rows[sc].va == va {
+            let sr = sym_rows[sc]
+            if !(sr.kind is .Object) {
+                let nb = img.symbol_name_bytes(sr)
+                if nb.len() > 0u64 {
+                    prog.names.push_bytes(nb)
+                    name_len = nb.len().to_u32()
+                    break
+                }
+            }
+            sc = sc + 1u64
+        }
+        let flags: u16 = 0u16
+        if d.ctx.noreturn.get(f.entry) { flags = flags | FFLAG_NORETURN }
+        if (fdata.flags & DFLAG_INVALID) != 0u16 { flags = flags | FFLAG_INVALID }
+        if (fdata.flags & DFLAG_UNKNOWN) != 0u16 { flags = flags | FFLAG_UNKNOWN }
+        if (fdata.flags & DFLAG_UNRESOLVED) != 0u16 { flags = flags | FFLAG_UNRESOLVED }
+        if (fdata.flags & DFLAG_DANGLING) != 0u16 { flags = flags | FFLAG_DANGLING }
+        if (fdata.flags & DFLAG_TRUNCATED_TABLE) != 0u16 { flags = flags | FFLAG_TRUNCATED_TABLE }
+        if f.overlap { flags = flags | FFLAG_OVERLAP }
+        if f.evidence == EV_STRONG { flags = flags | FFLAG_STRONG }
+
+        prog.funcs.push(FuncRec {
+            entry: f.entry,
+            blocks: prog.blocks.len().to_u32(),
+            calls: prog.calls.len().to_u32(),
+            tables: prog.tables.len().to_u32(),
+            targets: prog.table_targets.len().to_u32(),
+            name_start,
+            name_len,
+            source: f.source,
+            stage: f.stage,
+            flags,
+            thunk: thunks[i],
+            insns: fdata.insns,
+        })
+        for b in fdata.blocks {
+            prog.blocks.push(b)
+            let k = b.kind()
+            if k == KIND_INVALID { stats.invalid_blocks = stats.invalid_blocks + 1u64 }
+            if k == KIND_UNKNOWN || k == KIND_COND_OUT { stats.unknown_blocks = stats.unknown_blocks + 1u64 }
+        }
+        for c in fdata.calls { prog.calls.push(c) }
+        for t in fdata.tables {
+            prog.tables.push(t)
+            if t.truncated { stats.jump_tables_unproven = stats.jump_tables_unproven + 1u64 }
+        }
+        for tt in fdata.table_targets { prog.table_targets.push(tt) }
+
+        edges.clear()
+        for ij in fdata.import_jumps { prog.import_sites.push(ij) }
+        for c in fdata.calls {
+            let im = c.import_index()
+            if im != NONE {
+                prog.import_sites.push((c.va, im))
+            } else {
+                let dt = c.direct()
+                if dt != NONE {
+                    let cid = entry_to_id.get_or_none(dt.to_u64())
+                    if cid != core.NONE {
+                        edges.push(CallEdge.new(cid, false).raw)
+                        if thunks[cid.to_u64()] != NONE {
+                            prog.import_sites.push((c.va, thunks[cid.to_u64()]))
+                        }
+                    }
+                }
+            }
+        }
+        for ex in fdata.exits {
+            let cid = entry_to_id.get_or_none(ex.0.to_u64())
+            if cid != core.NONE {
+                edges.push(CallEdge.new(cid, true).raw)
+            }
+        }
+        sort_dedup_u32(mut edges)
+        prog.callee_start.push(prog.callees.len().to_u32())
+        for eraw in edges {
+            let ce = CallEdge { raw: eraw }
+            prog.callees.push(ce)
+            let tid = ce.function_id().to_u64() + 1u64
+            callers_of[tid] = callers_of[tid] + 1u32
+        }
+
+        let sr = f.source.to_u64()
+        if sr < SOURCE_COUNT { stats.by_source[sr] = stats.by_source[sr] + 1u64 }
+        if (flags & FFLAG_NORETURN) != 0u16 { stats.noreturn_functions = stats.noreturn_functions + 1u64 }
+        if thunks[i] != NONE { stats.import_thunks = stats.import_thunks + 1u64 }
+        stats.instructions = stats.instructions + fdata.insns.to_u64()
+        stats.call_sites = stats.call_sites + fdata.calls.len()
+        stats.jump_tables = stats.jump_tables + fdata.tables.len()
+        stats.unresolved_table_like = stats.unresolved_table_like + fdata.unresolved_table_like.to_u64()
+        stats.unresolved_other = stats.unresolved_other + fdata.unresolved_other.to_u64()
+        stats.import_tail_jumps = stats.import_tail_jumps + fdata.import_jumps.len()
+        stats.indirect_tail_calls = stats.indirect_tail_calls + fdata.indirect_tail_calls.to_u64()
+        stats.tail_exits = stats.tail_exits + fdata.exits.len()
+        stats.exits_depth_unknown = stats.exits_depth_unknown + fdata.exits_depth_unknown.to_u64()
+        stats.exits_on_frame = stats.exits_on_frame + fdata.exits_on_frame.to_u64()
+        for dg in fdata.diags {
+            if dg.msg_id == DMSG_CALL_CUT { stats.calls_cut = stats.calls_cut + 1u64 }
+            prog.diagnostics.push(dg)
+        }
+    }
+    prog.callee_start.push(prog.callees.len().to_u32())
+
+    if prog.import_sites.len() > 1u64 {
+        std.slice.sort_unstable_by(mut prog.import_sites.slice_mut(0u64, prog.import_sites.len())) { a, b =>
+            if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
+        }
+        let w: u64 = 1u64
+        for i in 1u64..prog.import_sites.len() {
+            if prog.import_sites[i].0 != prog.import_sites[w - 1u64].0 {
+                prog.import_sites[w] = prog.import_sites[i]
+                w = w + 1u64
+            }
+        }
+        prog.import_sites.truncate(w)
+    }
+    stats.blocks = prog.blocks.len()
+    stats.import_sites = prog.import_sites.len()
+
+    // Reverse call-graph edges by counting sort.
+    for i in 1u64..callers_of.len() {
+        callers_of[i] = callers_of[i] + callers_of[i - 1u64]
+    }
+    let fill = Vec.with_capacity<u32>(callers_of.len())
+    for x in callers_of {
+        prog.caller_start.push(x)
+        fill.push(x)
+    }
+    for _i in 0u64..prog.callees.len() {
+        prog.callers.push(CallEdge { raw: 0u32 })
+    }
+    for caller in 0u64..nf {
+        let cs = prog.callee_start[caller].to_u64()
+        let ce = prog.callee_start[caller + 1u64].to_u64()
+        for at in cs..ce {
+            let e = prog.callees[at]
+            let tid = e.function_id().to_u64()
+            let slot = fill[tid].to_u64()
+            prog.callers[slot] = CallEdge.new(caller.to_u32(), e.is_tail())
+            fill[tid] = fill[tid] + 1u32
+        }
+    }
+    for i in 0u64..nf {
+        let nc = prog.caller_start[i + 1u64] - prog.caller_start[i]
+        if prog.funcs[i].source == SRC_CALL_TARGET && nc == 0u32 {
+            prog.funcs[i].flags = prog.funcs[i].flags | FFLAG_ORPHAN
+        }
+    }
+
+    for dg in d.diags { prog.diagnostics.push(dg) }
+    prog.funclets = move funclets
+    prog.thunks = move forwarders
+    prog.stats = stats
+    prog.index()
+    prog
+}
+
+// Public entry point: discover all functions of an x86-64 ELF64 or PE32+ image.
+pub fn discover(img: image.Image, opts: Options) -> Option<Program> needs { std.tasks.Tasks } {
+    if !(img.arch() is .X86_64) {
+        return .None
+    }
+    let img_bytes = img.data()
+    let d = Driver.new(img, opts)
+    if d.ctx.space.dropped > 0u64 {
+        d.diags.push(Diag { code: .Other, at: NONE, msg_id: DMSG_RVA_LIMIT })
+    }
+    let snap = ImgSnap.build(img, d.ctx.imports.slots.view_of())
+    let exp = Explorer.new(d.ctx)
+    d.find_noreturn_thunks(img_bytes)
+    d.find_pointer_targets(img, img_bytes)
+    d.seed(img, opts)
+    d.settle(snap, img_bytes, mut exp)
+    if opts.pointer_scan {
+        d.stage = 2u8
+        d.pointer_stage(snap, img_bytes, mut exp)
+    }
+    if opts.gap_scan {
+        d.stage = 3u8
+        d.gap_stage(snap, img_bytes, mut exp)
+    }
+    .Some(d.finish(img, img_bytes))
+}

@@ -1,0 +1,1171 @@
+namespace emu
+
+// Full tier-1 AArch64 (ARM64) micro-emulator reusing `arm64.decode_one`, plus direct
+// handling for additional AArch64 encodings emitted by Clang -O2 (BIC/ORN/EON, EXTR,
+// UMULL/SMULL/UMADDL/SMADDL/UMULH/SMULH, BFM, CLZ/RBIT/REV, pre/post-index writeback,
+// and core NEON ops).
+
+@overflow(wrap)
+priv fn a64_mask(sf: bool) -> u64 {
+    if sf { 0xffff_ffff_ffff_ffffu64 } else { 0xffff_ffffu64 }
+}
+
+@overflow(wrap)
+priv fn a64_sext(val: u64, bits: u64) -> u64 {
+    if bits >= 64u64 { return val }
+    let sh = 64u64 - bits
+    std.i64.cast_unsigned(std.u64.cast_signed(val << sh) >> sh.to_i64())
+}
+
+priv fn a64_r_zr(cpu: EmuCpu, reg: u8, sf: bool) -> u64 {
+    if reg >= 31u8 { return 0u64 }
+    cpu.xregs[reg.to_u64()] & a64_mask(sf)
+}
+
+priv fn a64_r_sp(cpu: EmuCpu, reg: u8, sf: bool) -> u64 {
+    cpu.xregs[reg.to_u64()] & a64_mask(sf)
+}
+
+priv fn a64_w_zr(mut cpu: EmuCpu, reg: u8, val: u64, sf: bool) {
+    if reg >= 31u8 { return }
+    cpu.xregs[reg.to_u64()] = val & a64_mask(sf)
+}
+
+priv fn a64_w_sp(mut cpu: EmuCpu, reg: u8, val: u64, sf: bool) {
+    cpu.xregs[reg.to_u64()] = val & a64_mask(sf)
+}
+
+priv fn a64_cond(flags: u64, cond: u8) -> bool {
+    let n = (flags & NZCV_N) != 0u64
+    let z = (flags & NZCV_Z) != 0u64
+    let c = (flags & NZCV_C) != 0u64
+    let v = (flags & NZCV_V) != 0u64
+    match cond & 0xfu8 {
+        0u8 => z,                    // EQ
+        1u8 => !z,                   // NE
+        2u8 => c,                    // CS/HS
+        3u8 => !c,                   // CC/LO
+        4u8 => n,                    // MI
+        5u8 => !n,                   // PL
+        6u8 => v,                    // VS
+        7u8 => !v,                   // VC
+        8u8 => c && !z,              // HI
+        9u8 => !c || z,              // LS
+        10u8 => n == v,              // GE
+        11u8 => n != v,              // LT
+        12u8 => !z && (n == v),      // GT
+        13u8 => z || (n != v),       // LE
+        _ => true,                   // AL / NV
+    }
+}
+
+@overflow(wrap)
+priv fn a64_set_add_flags(mut cpu: EmuCpu, a: u64, b: u64, sf: bool) -> u64 {
+    let m = a64_mask(sf)
+    let sb = if sf { 1u64 << 63u64 } else { 1u64 << 31u64 }
+    let ua = a & m
+    let ub = b & m
+    let res = (ua + ub) & m
+    let nf = (res & sb) != 0u64
+    let zf = res == 0u64
+    let cf = res < ua
+    let vf = (((ua ^ res) & (ub ^ res)) & sb) != 0u64
+    let f: u64 = 0u64
+    if nf { f = f | NZCV_N }
+    if zf { f = f | NZCV_Z }
+    if cf { f = f | NZCV_C }
+    if vf { f = f | NZCV_V }
+    cpu.flags = f
+    res
+}
+
+@overflow(wrap)
+priv fn a64_set_sub_flags(mut cpu: EmuCpu, a: u64, b: u64, sf: bool) -> u64 {
+    let m = a64_mask(sf)
+    let sb = if sf { 1u64 << 63u64 } else { 1u64 << 31u64 }
+    let ua = a & m
+    let ub = b & m
+    let res = (ua - ub) & m
+    let nf = (res & sb) != 0u64
+    let zf = res == 0u64
+    let cf = ua >= ub // ARM64 borrow inverted: C=1 when no borrow
+    let vf = (((ua ^ ub) & (ua ^ res)) & sb) != 0u64
+    let f: u64 = 0u64
+    if nf { f = f | NZCV_N }
+    if zf { f = f | NZCV_Z }
+    if cf { f = f | NZCV_C }
+    if vf { f = f | NZCV_V }
+    cpu.flags = f
+    res
+}
+
+priv fn a64_set_logic_flags(mut cpu: EmuCpu, res: u64, sf: bool) {
+    let m = a64_mask(sf)
+    let sb = if sf { 1u64 << 63u64 } else { 1u64 << 31u64 }
+    let r = res & m
+    let f: u64 = 0u64
+    if (r & sb) != 0u64 { f = f | NZCV_N }
+    if r == 0u64 { f = f | NZCV_Z }
+    cpu.flags = f
+}
+
+@overflow(wrap)
+priv fn a64_apply_shift(val: u64, shift_kind: u32, amt: u64, sf: bool) -> u64 {
+    let bits: u64 = if sf { 64u64 } else { 32u64 }
+    let m = a64_mask(sf)
+    let v = val & m
+    let sh = amt % bits
+    if sh == 0u64 { return v }
+    match shift_kind {
+        0u32 => (v << sh) & m, // LSL
+        1u32 => v >> sh,       // LSR
+        2u32 => {              // ASR
+            let sv = std.u64.cast_signed(a64_sext(v, bits))
+            std.i64.cast_unsigned(sv >> sh.to_i64()) & m
+        }
+        _ => ((v >> sh) | (v << (bits - sh))) & m, // ROR
+    }
+}
+
+@overflow(wrap)
+priv fn a64_apply_extend(val: u64, opt: u8, sh: u8, sf: bool) -> u64 {
+    let ext = match opt & 7u8 {
+        0u8 => val & 0xffu64,               // UXTB
+        1u8 => val & 0xffffu64,             // UXTH
+        2u8 => val & 0xffff_ffffu64,        // UXTW
+        3u8 => val,                         // UXTX
+        4u8 => a64_sext(val & 0xffu64, 8u64),    // SXTB
+        5u8 => a64_sext(val & 0xffffu64, 16u64), // SXTH
+        6u8 => a64_sext(val & 0xffff_ffffu64, 32u64), // SXTW
+        _ => val,                           // SXTX
+    }
+    (ext << sh.to_u64()) & a64_mask(sf)
+}
+
+@overflow(wrap)
+priv fn a64_mulhi_u64(a: u64, b: u64) -> u64 {
+    let a_lo = a & 0xffff_ffffu64
+    let a_hi = a >> 32u64
+    let b_lo = b & 0xffff_ffffu64
+    let b_hi = b >> 32u64
+    let p0 = a_lo * b_lo
+    let p1 = a_lo * b_hi
+    let p2 = a_hi * b_lo
+    let p3 = a_hi * b_hi
+    let mid = (p0 >> 32u64) + (p1 & 0xffff_ffffu64) + (p2 & 0xffff_ffffu64)
+    p3 + (p1 >> 32u64) + (p2 >> 32u64) + (mid >> 32u64)
+}
+
+@overflow(wrap)
+priv fn a64_mulhi_s64(a: u64, b: u64) -> u64 {
+    let hi = a64_mulhi_u64(a, b)
+    let sa = std.u64.cast_signed(a)
+    let sb = std.u64.cast_signed(b)
+    let adj_a = if sa < 0i64 { b } else { 0u64 }
+    let adj_b = if sb < 0i64 { a } else { 0u64 }
+    hi - adj_a - adj_b
+}
+
+@overflow(wrap)
+priv fn a64_eval_ubfm(src: u64, sf: bool, immr: u64, imms: u64) -> u64 {
+    let bits: u64 = if sf { 64u64 } else { 32u64 }
+    let m = a64_mask(sf)
+    let s_val = src & m
+    if imms >= immr {
+        let width = imms - immr + 1u64
+        let wmask = if width >= 64u64 { 0xffff_ffff_ffff_ffffu64 } else { (1u64 << width) - 1u64 }
+        return (s_val >> immr) & wmask
+    }
+    let width = imms + 1u64
+    let wmask = if width >= 64u64 { 0xffff_ffff_ffff_ffffu64 } else { (1u64 << width) - 1u64 }
+    ((s_val & wmask) << (bits - immr)) & m
+}
+
+@overflow(wrap)
+priv fn a64_eval_sbfm(src: u64, sf: bool, immr: u64, imms: u64) -> u64 {
+    let bits: u64 = if sf { 64u64 } else { 32u64 }
+    let m = a64_mask(sf)
+    let s_val = src & m
+    if imms >= immr {
+        let width = imms - immr + 1u64
+        return a64_sext(s_val >> immr, width) & m
+    }
+    let width = imms + 1u64
+    let shifted = (s_val << (bits - immr)) & m
+    let top_bit = (s_val >> imms) & 1u64
+    if top_bit != 0u64 {
+        let sign_pos = width + (bits - immr)
+        if sign_pos < 64u64 {
+            let smask = (0xffff_ffff_ffff_ffffu64 << sign_pos) & m
+            return (shifted | smask) & m
+        }
+    }
+    shifted & m
+}
+
+@overflow(wrap)
+priv fn a64_eval_bfm(dst_old: u64, src: u64, sf: bool, immr: u64, imms: u64) -> u64 {
+    let bits: u64 = if sf { 64u64 } else { 32u64 }
+    let m = a64_mask(sf)
+    let d = dst_old & m
+    let s = src & m
+    if imms >= immr {
+        let width = imms - immr + 1u64
+        let wmask = if width >= 64u64 { 0xffff_ffff_ffff_ffffu64 } else { (1u64 << width) - 1u64 }
+        return ((d & (m ^ wmask)) | ((s >> immr) & wmask)) & m
+    }
+    let width = imms + 1u64
+    let wmask = if width >= 64u64 { 0xffff_ffff_ffff_ffffu64 } else { (1u64 << width) - 1u64 }
+    let pos = bits - immr
+    let pmask = (wmask << pos) & m
+    ((d & (m ^ pmask)) | ((s & wmask) << pos)) & m
+}
+
+@overflow(wrap)
+priv fn a64_load_mem(mut cpu: EmuCpu, pc: u64, addr: u64, size: u8, is_signed: bool, sf: bool) -> Result<u64, StopReason> {
+    let .Some(v) = cpu.mem.read_sized(addr, size) else {
+        return .Err(.UnmappedMem { va: addr, pc, is_write: false })
+    }
+    cpu.check_watch(pc, addr, size, v, false)
+    let out = if is_signed {
+        a64_sext(v, size.to_u64() * 8u64) & a64_mask(sf)
+    } else {
+        v
+    }
+    .Ok(out)
+}
+
+@overflow(wrap)
+priv fn a64_store_mem(mut cpu: EmuCpu, pc: u64, addr: u64, size: u8, val: u64) -> Option<StopReason> {
+    if !cpu.mem.write_sized(addr, size, val) {
+        return .Some(.UnmappedMem { va: addr, pc, is_write: true })
+    }
+    cpu.check_watch(pc, addr, size, val, true)
+    .None
+}
+
+// Fallback handler for extra AArch64 encodings not yet covered by arm64.decode_one.
+@overflow(wrap)
+priv fn step_arm64_extra(mut cpu: EmuCpu, pc: u64, raw: u32) -> Result<bool, StopReason> {
+    let sf = ((raw >> 31u32) & 1u32) != 0u32
+    let rd = (raw & 0x1fu32).to_u8()
+    let rn = ((raw >> 5u32) & 0x1fu32).to_u8()
+    let rm = ((raw >> 16u32) & 0x1fu32).to_u8()
+    let ra = ((raw >> 10u32) & 0x1fu32).to_u8()
+    let next_pc = pc + 4u64
+
+    // Logical shifted register with N=1: BIC / ORN / EON / BICS
+    if (raw & 0x1f200000u32) == 0x0a200000u32 {
+        let opc = (raw >> 29u32) & 3u32
+        let sh_type = (raw >> 22u32) & 3u32
+        let sh_amt = ((raw >> 10u32) & 0x3fu32).to_u64()
+        let a = a64_r_zr(cpu, rn, sf)
+        let b = a64_apply_shift(a64_r_zr(cpu, rm, sf), sh_type, sh_amt, sf) ^ a64_mask(sf)
+        let res = if opc == 0u32 || opc == 3u32 { a & b }
+            else if opc == 1u32 { a | b }
+            else { a ^ b }
+        if opc == 3u32 { a64_set_logic_flags(mut cpu, res, sf) }
+        a64_w_zr(mut cpu, rd, res, sf)
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+
+    // BFM (BFI / BFXIL)
+    if (raw & 0x7f800000u32) == 0x33000000u32 {
+        let immr = ((raw >> 16u32) & 0x3fu32).to_u64()
+        let imms = ((raw >> 10u32) & 0x3fu32).to_u64()
+        let res = a64_eval_bfm(a64_r_zr(cpu, rd, sf), a64_r_zr(cpu, rn, sf), sf, immr, imms)
+        a64_w_zr(mut cpu, rd, res, sf)
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+
+    // EXTR (includes ROR immediate alias!)
+    if (raw & 0x7fa00000u32) == 0x13800000u32 {
+        let lsb = ((raw >> 10u32) & 0x3fu32).to_u64()
+        let bits: u64 = if sf { 64u64 } else { 32u64 }
+        let hi = a64_r_zr(cpu, rn, sf)
+        let lo = a64_r_zr(cpu, rm, sf)
+        let res = if lsb == 0u64 { lo } else { ((lo >> lsb) | (hi << (bits - lsb))) & a64_mask(sf) }
+        a64_w_zr(mut cpu, rd, res, sf)
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+
+    // 3-source 64-bit widening multiply: SMADDL/SMSUBL/UMADDL/UMSUBL/SMULH/UMULH
+    if (raw & 0xffe00000u32) == 0x9b200000u32 || (raw & 0xffe00000u32) == 0x9ba00000u32 {
+        let is_u = ((raw >> 23u32) & 1u32) != 0u32
+        let o0 = ((raw >> 15u32) & 1u32) != 0u32
+        let n = a64_r_zr(cpu, rn, false)
+        let m = a64_r_zr(cpu, rm, false)
+        let a = a64_r_zr(cpu, ra, true)
+        let prod = if is_u { n * m } else { a64_sext(n, 32u64) * a64_sext(m, 32u64) }
+        let res = if o0 { a - prod } else { a + prod }
+        a64_w_zr(mut cpu, rd, res, true)
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+    if (raw & 0xffe0fc00u32) == 0x9b407c00u32 || (raw & 0xffe0fc00u32) == 0x9bc07c00u32 {
+        let is_u = ((raw >> 23u32) & 1u32) != 0u32
+        let n = a64_r_zr(cpu, rn, true)
+        let m = a64_r_zr(cpu, rm, true)
+        let res = if is_u { a64_mulhi_u64(n, m) } else { a64_mulhi_s64(n, m) }
+        a64_w_zr(mut cpu, rd, res, true)
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+
+    // Data-processing 1-source: CLZ / CLS / RBIT / REV / REV16 / REV32
+    if (raw & 0x7fe00000u32) == 0x5ac00000u32 {
+        let opcode = (raw >> 10u32) & 0x3fu32
+        let v = a64_r_zr(cpu, rn, sf)
+        let bits: u64 = if sf { 64u64 } else { 32u64 }
+        let res: u64 = v
+        if opcode == 4u32 { // CLZ
+            res = if v == 0u64 { bits } else { v.leading_zeros() - (64u64 - bits) }
+        } else if opcode == 0u32 { // RBIT
+            let r: u64 = 0u64
+            for i in 0u64..bits {
+                if ((v >> i) & 1u64) != 0u64 { r = r | (1u64 << (bits - 1u64 - i)) }
+            }
+            res = r
+        } else if opcode == 3u32 && sf { res = v.swap_bytes() } // REV64
+        else if opcode == 2u32 && !sf { res = v.to_u32().swap_bytes().to_u64() } // REV32
+        else if opcode == 1u32 { // REV16
+            let r: u64 = 0u64
+            let nh = bits / 16u64
+            for i in 0u64..nh {
+                let sh = i * 16u64
+                let h = (v >> sh) & 0xffffu64
+                let sw = ((h & 0xffu64) << 8u64) | (h >> 8u64)
+                r = r | (sw << sh)
+            }
+            res = r
+        }
+        a64_w_zr(mut cpu, rd, res, sf)
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+
+    // CCMP / CCMN (register & immediate)
+    if (raw & 0x1fe00c10u32) == 0x1a400000u32 || (raw & 0x1fe00c10u32) == 0x1a400800u32 {
+        let is_sub = ((raw >> 30u32) & 1u32) != 0u32
+        let is_imm = ((raw >> 11u32) & 1u32) != 0u32
+        let cond = ((raw >> 12u32) & 0xfu32).to_u8()
+        let nzcv = (raw & 0xfu32).to_u64() << 28u64
+        if a64_cond(cpu.flags, cond) {
+            let a = a64_r_zr(cpu, rn, sf)
+            let b = if is_imm { ((raw >> 16u32) & 0x1fu32).to_u64() } else { a64_r_zr(cpu, rm, sf) }
+            if is_sub { let _ = a64_set_sub_flags(mut cpu, a, b, sf) }
+            else { let _ = a64_set_add_flags(mut cpu, a, b, sf) }
+        } else {
+            cpu.flags = nzcv
+        }
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+
+    // NEON MOVI vD.2d, #imm (0x6f00e400..0x6f07e7ff / 0x2f00e400..0x2f07e7ff)
+    if (raw & 0x9ff8fc00u32) == 0x2f00e400u32 {
+        let abc = (raw >> 16u32) & 7u32
+        let defgh = (raw >> 5u32) & 0x1fu32
+        let imm8 = ((abc << 5u32) | defgh).to_u64()
+        let val: u64 = 0u64
+        for bi in 0u64..8u64 {
+            if ((imm8 >> bi) & 1u64) != 0u64 { val = val | (0xffu64 << (bi * 8u64)) }
+        }
+        cpu.vregs_lo[rd.to_u64()] = val
+        cpu.vregs_hi[rd.to_u64()] = if ((raw >> 30u32) & 1u32) != 0u32 { val } else { 0u64 }
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+    // NEON INS (general): mov.b/h/s/d vD[idx], rN (0x4e001c00 mask 0xbfe0fc00)
+    if (raw & 0xbfe0fc00u32) == 0x0e001c00u32 {
+        let imm5 = (raw >> 16u32) & 0x1fu32
+        let src = a64_r_zr(cpu, rn, true)
+        if (imm5 & 1u32) != 0u32 {
+            let idx = (imm5 >> 1u32).to_u64()
+            let sh = (idx & 7u64) * 8u64
+            let m = 0xffu64 << sh
+            if idx < 8u64 { cpu.vregs_lo[rd.to_u64()] = (cpu.vregs_lo[rd.to_u64()] & (m ^ 0xffff_ffff_ffff_ffffu64)) | ((src & 0xffu64) << sh) }
+            else { cpu.vregs_hi[rd.to_u64()] = (cpu.vregs_hi[rd.to_u64()] & (m ^ 0xffff_ffff_ffff_ffffu64)) | ((src & 0xffu64) << sh) }
+        } else if (imm5 & 2u32) != 0u32 {
+            let idx = (imm5 >> 2u32).to_u64()
+            let sh = (idx & 3u64) * 16u64
+            let m = 0xffffu64 << sh
+            if idx < 4u64 { cpu.vregs_lo[rd.to_u64()] = (cpu.vregs_lo[rd.to_u64()] & (m ^ 0xffff_ffff_ffff_ffffu64)) | ((src & 0xffffu64) << sh) }
+            else { cpu.vregs_hi[rd.to_u64()] = (cpu.vregs_hi[rd.to_u64()] & (m ^ 0xffff_ffff_ffff_ffffu64)) | ((src & 0xffffu64) << sh) }
+        } else if (imm5 & 4u32) != 0u32 {
+            let idx = (imm5 >> 3u32).to_u64()
+            let sh = (idx & 1u64) * 32u64
+            let m = 0xffff_ffffu64 << sh
+            if idx < 2u64 { cpu.vregs_lo[rd.to_u64()] = (cpu.vregs_lo[rd.to_u64()] & (m ^ 0xffff_ffff_ffff_ffffu64)) | ((src & 0xffff_ffffu64) << sh) }
+            else { cpu.vregs_hi[rd.to_u64()] = (cpu.vregs_hi[rd.to_u64()] & (m ^ 0xffff_ffff_ffff_ffffu64)) | ((src & 0xffff_ffffu64) << sh) }
+        } else if (imm5 & 8u32) != 0u32 {
+            let idx = (imm5 >> 4u32).to_u64()
+            if idx == 0u64 { cpu.vregs_lo[rd.to_u64()] = src } else { cpu.vregs_hi[rd.to_u64()] = src }
+        }
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+    // NEON INS (element): mov.b/h/s/d vD[d_idx], vN[s_idx] (0x6e000400 mask 0xffe08400)
+    if (raw & 0xffe08400u32) == 0x6e000400u32 {
+        let imm5 = (raw >> 16u32) & 0x1fu32
+        let imm4 = (raw >> 11u32) & 0xfu32
+        if (imm5 & 4u32) != 0u32 { // .s (32-bit element)
+            let d_idx = (imm5 >> 3u32).to_u64()
+            let s_idx = (imm4 >> 2u32).to_u64()
+            let s_word = if s_idx < 2u64 { cpu.vregs_lo[rn.to_u64()] >> (s_idx * 32u64) } else { cpu.vregs_hi[rn.to_u64()] >> ((s_idx - 2u64) * 32u64) }
+            let sv = s_word & 0xffff_ffffu64
+            let sh = (d_idx & 1u64) * 32u64
+            let m = 0xffff_ffffu64 << sh
+            if d_idx < 2u64 { cpu.vregs_lo[rd.to_u64()] = (cpu.vregs_lo[rd.to_u64()] & (m ^ 0xffff_ffff_ffff_ffffu64)) | (sv << sh) }
+            else { cpu.vregs_hi[rd.to_u64()] = (cpu.vregs_hi[rd.to_u64()] & (m ^ 0xffff_ffff_ffff_ffffu64)) | (sv << sh) }
+        } else if (imm5 & 8u32) != 0u32 { // .d (64-bit element)
+            let d_idx = (imm5 >> 4u32).to_u64()
+            let s_idx = (imm4 >> 3u32).to_u64()
+            let sv = if s_idx == 0u64 { cpu.vregs_lo[rn.to_u64()] } else { cpu.vregs_hi[rn.to_u64()] }
+            if d_idx == 0u64 { cpu.vregs_lo[rd.to_u64()] = sv } else { cpu.vregs_hi[rd.to_u64()] = sv }
+        }
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+    // NEON ADDV.4h hD, vN.4h (0x0e71b800) / ADDV.8h (0x4e71b800)
+    if (raw & 0xbffffc00u32) == 0x0e71b800u32 {
+        let is_q = ((raw >> 30u32) & 1u32) != 0u32
+        let l = cpu.vregs_lo[rn.to_u64()]
+        let sum: u64 = (l & 0xffffu64) + ((l >> 16u64) & 0xffffu64) + ((l >> 32u64) & 0xffffu64) + ((l >> 48u64) & 0xffffu64)
+        if is_q {
+            let h = cpu.vregs_hi[rn.to_u64()]
+            sum = sum + (h & 0xffffu64) + ((h >> 16u64) & 0xffffu64) + ((h >> 32u64) & 0xffffu64) + ((h >> 48u64) & 0xffffu64)
+        }
+        cpu.vregs_lo[rd.to_u64()] = sum & 0xffffu64
+        cpu.vregs_hi[rd.to_u64()] = 0u64
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+    // NEON ADDP.2d dD, vN.2d (0x5ef1b800)
+    if (raw & 0xfffffc00u32) == 0x5ef1b800u32 {
+        cpu.vregs_lo[rd.to_u64()] = cpu.vregs_lo[rn.to_u64()] + cpu.vregs_hi[rn.to_u64()]
+        cpu.vregs_hi[rd.to_u64()] = 0u64
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+    // NEON ADD vD.{8b,16b,4h,8h,2s,4s,2d}, vN, vM
+    if (raw & 0xbf20fc00u32) == 0x0e208400u32 {
+        let is_q = ((raw >> 30u32) & 1u32) != 0u32
+        let sz = (raw >> 22u32) & 3u32
+        let l0 = cpu.vregs_lo[rn.to_u64()]; let l1 = cpu.vregs_lo[rm.to_u64()]
+        let h0 = cpu.vregs_hi[rn.to_u64()]; let h1 = cpu.vregs_hi[rm.to_u64()]
+        let rl: u64 = 0u64
+        let rh: u64 = 0u64
+        if sz == 0u32 {
+            for bi in 0u64..8u64 { let sh = bi * 8u64; rl = rl | ((((l0 >> sh) + (l1 >> sh)) & 0xffu64) << sh) }
+            if is_q { for bi in 0u64..8u64 { let sh = bi * 8u64; rh = rh | ((((h0 >> sh) + (h1 >> sh)) & 0xffu64) << sh) } }
+        } else if sz == 1u32 {
+            for bi in 0u64..4u64 { let sh = bi * 16u64; rl = rl | ((((l0 >> sh) + (l1 >> sh)) & 0xffffu64) << sh) }
+            if is_q { for bi in 0u64..4u64 { let sh = bi * 16u64; rh = rh | ((((h0 >> sh) + (h1 >> sh)) & 0xffffu64) << sh) } }
+        } else if sz == 2u32 {
+            for bi in 0u64..2u64 { let sh = bi * 32u64; rl = rl | ((((l0 >> sh) + (l1 >> sh)) & 0xffff_ffffu64) << sh) }
+            if is_q { for bi in 0u64..2u64 { let sh = bi * 32u64; rh = rh | ((((h0 >> sh) + (h1 >> sh)) & 0xffff_ffffu64) << sh) } }
+        } else {
+            rl = l0 + l1
+            if is_q { rh = h0 + h1 }
+        }
+        cpu.vregs_lo[rd.to_u64()] = rl
+        cpu.vregs_hi[rd.to_u64()] = rh
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+    // NEON MOVI vD.16b/.8b, #imm8 (e.g. 0x4f00e400..0x4f07e7ff, 0x0f00e400..0x0f07e7ff)
+    if (raw & 0x9ff80c00u32) == 0x0f000400u32 {
+        let abc = (raw >> 16u32) & 7u32
+        let defgh = (raw >> 5u32) & 0x1fu32
+        let imm8 = ((abc << 5u32) | defgh).to_u64()
+        let rep = imm8 * 0x0101_0101_0101_0101u64
+        let is_q = ((raw >> 30u32) & 1u32) != 0u32
+        cpu.vregs_lo[rd.to_u64()] = rep
+        cpu.vregs_hi[rd.to_u64()] = if is_q { rep } else { 0u64 }
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+    // NEON ADD vD.16b/.8b, vN, vM (0x4e208400 / 0x0e208400)
+    if (raw & 0xbf20fc00u32) == 0x0e208400u32 {
+        let is_q = ((raw >> 30u32) & 1u32) != 0u32
+        let l0 = cpu.vregs_lo[rn.to_u64()]; let l1 = cpu.vregs_lo[rm.to_u64()]
+        let rl: u64 = 0u64
+        for bi in 0u64..8u64 {
+            let sh = bi * 8u64
+            let s = (((l0 >> sh) & 0xffu64) + ((l1 >> sh) & 0xffu64)) & 0xffu64
+            rl = rl | (s << sh)
+        }
+        let rh: u64 = 0u64
+        if is_q {
+            let h0 = cpu.vregs_hi[rn.to_u64()]; let h1 = cpu.vregs_hi[rm.to_u64()]
+            for bi in 0u64..8u64 {
+                let sh = bi * 8u64
+                let s = (((h0 >> sh) & 0xffu64) + ((h1 >> sh) & 0xffu64)) & 0xffu64
+                rh = rh | (s << sh)
+            }
+        }
+        cpu.vregs_lo[rd.to_u64()] = rl
+        cpu.vregs_hi[rd.to_u64()] = rh
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+    // NEON bitwise EOR / ORR / AND / BIC (0x2e201c00, 0x0ea01c00, 0x0e201c00, etc.)
+    if (raw & 0xbf20fc00u32) == 0x2e201c00u32 { // EOR vD, vN, vM
+        cpu.vregs_lo[rd.to_u64()] = cpu.vregs_lo[rn.to_u64()] ^ cpu.vregs_lo[rm.to_u64()]
+        cpu.vregs_hi[rd.to_u64()] = cpu.vregs_hi[rn.to_u64()] ^ cpu.vregs_hi[rm.to_u64()]
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+    if (raw & 0xbf20fc00u32) == 0x0ea01c00u32 { // ORR vD, vN, vM
+        cpu.vregs_lo[rd.to_u64()] = cpu.vregs_lo[rn.to_u64()] | cpu.vregs_lo[rm.to_u64()]
+        cpu.vregs_hi[rd.to_u64()] = cpu.vregs_hi[rn.to_u64()] | cpu.vregs_hi[rm.to_u64()]
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+    if (raw & 0xbf20fc00u32) == 0x0e201c00u32 { // AND vD, vN, vM
+        cpu.vregs_lo[rd.to_u64()] = cpu.vregs_lo[rn.to_u64()] & cpu.vregs_lo[rm.to_u64()]
+        cpu.vregs_hi[rd.to_u64()] = cpu.vregs_hi[rn.to_u64()] & cpu.vregs_hi[rm.to_u64()]
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+    // DUP vD, Xn/Wn (0x4e080c00 / 0x4e040c00 / 0x0e040c00)
+    if (raw & 0xbf00fc00u32) == 0x0e000c00u32 {
+        let imm5 = (raw >> 16u32) & 0x1fu32
+        let v = a64_r_zr(cpu, rn, true)
+        if imm5 == 8u32 {
+            cpu.vregs_lo[rd.to_u64()] = v
+            cpu.vregs_hi[rd.to_u64()] = v
+        } else if imm5 == 4u32 {
+            let d = v & 0xffff_ffffu64
+            let p = d | (d << 32u64)
+            cpu.vregs_lo[rd.to_u64()] = p
+            cpu.vregs_hi[rd.to_u64()] = p
+        } else {
+            let b = v & 0xffu64
+            let p = b * 0x0101_0101_0101_0101u64
+            cpu.vregs_lo[rd.to_u64()] = p
+            cpu.vregs_hi[rd.to_u64()] = p
+        }
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+    // LDR/STR literal/misc barrier/mrs tpidr_el0 (0xd53bd040+rd -> returns fs_base!)
+    if (raw & 0xffffffe0u32) == 0xd53bd040u32 {
+        a64_w_zr(mut cpu, rd, cpu.fs_base, true)
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+    // DMB/DSB/ISB barriers -> NOP
+    if (raw & 0xfffff01fu32) == 0xd503301fu32 {
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+    // PAC / BTI hints & AUTIASP / PACIASP
+    if (raw & 0xfffff000u32) == 0xd5032000u32 {
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+    // ADCS / SBCS / ADC / SBC
+    if (raw & 0x1fe0fc00u32) == 0x1a000000u32 {
+        let is_sub = ((raw >> 30u32) & 1u32) != 0u32
+        let set_fl = ((raw >> 29u32) & 1u32) != 0u32
+        let cin: u64 = if (cpu.flags & NZCV_C) != 0u64 { 1u64 } else { 0u64 }
+        let a = a64_r_zr(cpu, rn, sf)
+        let b = a64_r_zr(cpu, rm, sf)
+        let res = if is_sub {
+            (a - b - (1u64 - cin)) & a64_mask(sf)
+        } else {
+            (a + b + cin) & a64_mask(sf)
+        }
+        if set_fl {
+            let _ = if is_sub { a64_set_sub_flags(mut cpu, a, b + (1u64 - cin), sf) }
+                else { a64_set_add_flags(mut cpu, a, b + cin, sf) }
+        }
+        a64_w_zr(mut cpu, rd, res, sf)
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+    // UMOV / SMOV / INS (basic element copy to/from GPR)
+    if (raw & 0xffe0fc00u32) == 0x4e083c00u32 { // UMOV xD, vN.d[0]
+        a64_w_zr(mut cpu, rd, cpu.vregs_lo[rn.to_u64()], true)
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+    if (raw & 0xffe0fc00u32) == 0x0e043c00u32 { // UMOV wD, vN.s[0]
+        a64_w_zr(mut cpu, rd, cpu.vregs_lo[rn.to_u64()] & 0xffff_ffffu64, false)
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+    // LDURSW / LDRSW (signed 32->64 load)
+    if (raw & 0xffc00000u32) == 0xb9800000u32 {
+        let imm12 = ((raw >> 10u32) & 0xfffu32).to_u64() * 4u64
+        let addr = a64_r_sp(cpu, rn, true) + imm12
+        let v = a64_load_mem(mut cpu, pc, addr, 4u8, true, true)?
+        a64_w_zr(mut cpu, rd, v, true)
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+    // LDRSW literal (0x98xxxxxx)
+    if (raw & 0xff000000u32) == 0x98000000u32 {
+        let off = a64_sext(((raw >> 5u32) & 0x7ffffu32).to_u64(), 19u64) << 2u64
+        let addr = pc + off
+        let v = a64_load_mem(mut cpu, pc, addr, 4u8, true, true)?
+        a64_w_zr(mut cpu, rd, v, true)
+        cpu.pc = next_pc
+        return .Ok(true)
+    }
+    .Ok(false)
+}
+
+@overflow(wrap)
+pub fn step_arm64(mut cpu: EmuCpu) -> Option<StopReason> {
+    let pc = cpu.pc
+    let .Some(raw) = cpu.mem.read_u32(pc) else {
+        return .Some(.UnmappedMem { va: pc, pc, is_write: false })
+    }
+    let ins = arm64.decode_one(pc, raw)
+    let next_pc = pc + 4u64
+
+    let dst_reg: u8 = ins.rd
+    let src_a: u8 = ins.rn
+    let src_b: u8 = ins.rm
+    let mem_addr: u64 = 0u64
+    let mem_val: u64 = 0u64
+    let mem_size: u8 = ins.size
+    let is_load = false
+    let is_store = false
+    let is_indirect = false
+    let is_branch = false
+    let is_call = false
+    let is_ret = false
+    let cond_taken = false
+
+    match ins.op {
+        arm64.OP_NOP | arm64.OP_HINT => {
+            cpu.pc = next_pc
+        }
+        arm64.OP_BRK => {
+            return .Some(.Breakpoint { va: pc })
+        }
+        arm64.OP_SVC => {
+            // macOS uses X16 for syscall number; Linux uses X8.
+            let sys_num = if cpu.xregs[16] != 0u64 { cpu.xregs[16] } else { cpu.xregs[8] }
+            cpu.pc = next_pc
+            if handle_syscall_or_stop(mut cpu, sys_num, pc) is .Some(sr) {
+                return .Some(sr)
+            }
+        }
+        arm64.OP_RET => {
+            let target = a64_r_zr(cpu, ins.rn, true)
+            is_ret = true
+            is_indirect = true
+            is_branch = true
+            cpu.trace.record_edge(pc, target, true, false)
+            cpu.pc = target
+        }
+        arm64.OP_B => {
+            is_branch = true
+            cond_taken = true
+            cpu.pc = ins.target
+        }
+        arm64.OP_BL => {
+            is_branch = true
+            is_call = true
+            cond_taken = true
+            cpu.xregs[30] = next_pc
+            cpu.trace.record_edge(pc, ins.target, false, true)
+            cpu.pc = ins.target
+        }
+        arm64.OP_BR => {
+            let target = a64_r_zr(cpu, ins.rn, true)
+            is_branch = true
+            is_indirect = true
+            cond_taken = true
+            cpu.trace.record_edge(pc, target, true, false)
+            cpu.trace.record_hub_snapshot(pc, cpu.trace.total_steps, cpu.xregs, cpu.flags)
+            cpu.pc = target
+        }
+        arm64.OP_BLR => {
+            let target = a64_r_zr(cpu, ins.rn, true)
+            is_branch = true
+            is_indirect = true
+            is_call = true
+            cond_taken = true
+            cpu.xregs[30] = next_pc
+            cpu.trace.record_edge(pc, target, true, true)
+            cpu.trace.record_hub_snapshot(pc, cpu.trace.total_steps, cpu.xregs, cpu.flags)
+            cpu.pc = target
+        }
+        arm64.OP_B_COND => {
+            is_branch = true
+            if a64_cond(cpu.flags, ins.cond) {
+                cond_taken = true
+                cpu.pc = ins.target
+            } else {
+                cpu.pc = next_pc
+            }
+        }
+        arm64.OP_CBZ | arm64.OP_CBNZ => {
+            is_branch = true
+            let v = a64_r_zr(cpu, ins.rd, ins.sf)
+            let take = if ins.op == arm64.OP_CBZ { v == 0u64 } else { v != 0u64 }
+            cond_taken = take
+            cpu.pc = if take { ins.target } else { next_pc }
+        }
+        arm64.OP_TBZ | arm64.OP_TBNZ => {
+            is_branch = true
+            let v = a64_r_zr(cpu, ins.rd, true)
+            let bit = (v >> ins.shift.to_u64()) & 1u64
+            let take = if ins.op == arm64.OP_TBZ { bit == 0u64 } else { bit != 0u64 }
+            cond_taken = take
+            cpu.pc = if take { ins.target } else { next_pc }
+        }
+        arm64.OP_ADR | arm64.OP_ADRP => {
+            a64_w_zr(mut cpu, ins.rd, ins.target, true)
+            cpu.pc = next_pc
+        }
+        arm64.OP_MOVZ => {
+            let v = (std.i64.cast_unsigned(ins.imm) << ins.shift.to_u64()) & a64_mask(ins.sf)
+            a64_w_zr(mut cpu, ins.rd, v, ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_MOVN => {
+            let v = ((std.i64.cast_unsigned(ins.imm) << ins.shift.to_u64()) ^ 0xffff_ffff_ffff_ffffu64) & a64_mask(ins.sf)
+            a64_w_zr(mut cpu, ins.rd, v, ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_MOVK => {
+            let sh = ins.shift.to_u64()
+            let cur = a64_r_zr(cpu, ins.rd, ins.sf)
+            let mask = (0xffffu64 << sh) ^ 0xffff_ffff_ffff_ffffu64
+            let nv = ((cur & mask) | ((std.i64.cast_unsigned(ins.imm) & 0xffffu64) << sh)) & a64_mask(ins.sf)
+            a64_w_zr(mut cpu, ins.rd, nv, ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_ADD_IMM => {
+            let a = a64_r_sp(cpu, ins.rn, ins.sf)
+            let b = std.i64.cast_unsigned(ins.imm)
+            let res = if ins.set_flags { a64_set_add_flags(mut cpu, a, b, ins.sf) } else { (a + b) & a64_mask(ins.sf) }
+            if ins.set_flags { a64_w_zr(mut cpu, ins.rd, res, ins.sf) } else { a64_w_sp(mut cpu, ins.rd, res, ins.sf) }
+            cpu.pc = next_pc
+        }
+        arm64.OP_SUB_IMM => {
+            let a = a64_r_sp(cpu, ins.rn, ins.sf)
+            let b = std.i64.cast_unsigned(ins.imm)
+            let res = if ins.set_flags { a64_set_sub_flags(mut cpu, a, b, ins.sf) } else { (a - b) & a64_mask(ins.sf) }
+            if ins.set_flags { a64_w_zr(mut cpu, ins.rd, res, ins.sf) } else { a64_w_sp(mut cpu, ins.rd, res, ins.sf) }
+            cpu.pc = next_pc
+        }
+        arm64.OP_AND_IMM => {
+            let res = (a64_r_zr(cpu, ins.rn, ins.sf) & std.i64.cast_unsigned(ins.imm)) & a64_mask(ins.sf)
+            if ins.set_flags {
+                a64_set_logic_flags(mut cpu, res, ins.sf)
+                a64_w_zr(mut cpu, ins.rd, res, ins.sf)
+            } else {
+                a64_w_sp(mut cpu, ins.rd, res, ins.sf)
+            }
+            cpu.pc = next_pc
+        }
+        arm64.OP_ORR_IMM => {
+            let res = (a64_r_zr(cpu, ins.rn, ins.sf) | std.i64.cast_unsigned(ins.imm)) & a64_mask(ins.sf)
+            a64_w_sp(mut cpu, ins.rd, res, ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_EOR_IMM => {
+            let res = (a64_r_zr(cpu, ins.rn, ins.sf) ^ std.i64.cast_unsigned(ins.imm)) & a64_mask(ins.sf)
+            a64_w_sp(mut cpu, ins.rd, res, ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_ADD_REG => {
+            let sh_type = (raw >> 22u32) & 3u32
+            let a = a64_r_zr(cpu, ins.rn, ins.sf)
+            let b = a64_apply_shift(a64_r_zr(cpu, ins.rm, ins.sf), sh_type, ins.shift.to_u64(), ins.sf)
+            let res = if ins.set_flags { a64_set_add_flags(mut cpu, a, b, ins.sf) } else { (a + b) & a64_mask(ins.sf) }
+            a64_w_zr(mut cpu, ins.rd, res, ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_SUB_REG => {
+            let sh_type = (raw >> 22u32) & 3u32
+            let a = a64_r_zr(cpu, ins.rn, ins.sf)
+            let b = a64_apply_shift(a64_r_zr(cpu, ins.rm, ins.sf), sh_type, ins.shift.to_u64(), ins.sf)
+            let res = if ins.set_flags { a64_set_sub_flags(mut cpu, a, b, ins.sf) } else { (a - b) & a64_mask(ins.sf) }
+            a64_w_zr(mut cpu, ins.rd, res, ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_ADD_EXT => {
+            let a = a64_r_sp(cpu, ins.rn, ins.sf)
+            let b = a64_apply_extend(a64_r_zr(cpu, ins.rm, true), ins.cond, ins.shift, ins.sf)
+            let res = if ins.set_flags { a64_set_add_flags(mut cpu, a, b, ins.sf) } else { (a + b) & a64_mask(ins.sf) }
+            if ins.set_flags { a64_w_zr(mut cpu, ins.rd, res, ins.sf) } else { a64_w_sp(mut cpu, ins.rd, res, ins.sf) }
+            cpu.pc = next_pc
+        }
+        arm64.OP_SUB_EXT => {
+            let a = a64_r_sp(cpu, ins.rn, ins.sf)
+            let b = a64_apply_extend(a64_r_zr(cpu, ins.rm, true), ins.cond, ins.shift, ins.sf)
+            let res = if ins.set_flags { a64_set_sub_flags(mut cpu, a, b, ins.sf) } else { (a - b) & a64_mask(ins.sf) }
+            if ins.set_flags { a64_w_zr(mut cpu, ins.rd, res, ins.sf) } else { a64_w_sp(mut cpu, ins.rd, res, ins.sf) }
+            cpu.pc = next_pc
+        }
+        arm64.OP_AND_REG => {
+            let sh_type = (raw >> 22u32) & 3u32
+            let neg_m = ((raw >> 21u32) & 1u32) != 0u32
+            let a = a64_r_zr(cpu, ins.rn, ins.sf)
+            let b = a64_apply_shift(a64_r_zr(cpu, ins.rm, ins.sf), sh_type, ins.shift.to_u64(), ins.sf)
+            if neg_m { b = b ^ a64_mask(ins.sf) } // BIC / BICS
+            let res = (a & b) & a64_mask(ins.sf)
+            if ins.set_flags { a64_set_logic_flags(mut cpu, res, ins.sf) }
+            a64_w_zr(mut cpu, ins.rd, res, ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_ORR_REG => {
+            let sh_type = (raw >> 22u32) & 3u32
+            let neg_m = ((raw >> 21u32) & 1u32) != 0u32
+            let a = a64_r_zr(cpu, ins.rn, ins.sf)
+            let b = a64_apply_shift(a64_r_zr(cpu, ins.rm, ins.sf), sh_type, ins.shift.to_u64(), ins.sf)
+            if neg_m { b = b ^ a64_mask(ins.sf) } // ORN / MVN
+            a64_w_zr(mut cpu, ins.rd, a | b, ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_EOR_REG => {
+            let sh_type = (raw >> 22u32) & 3u32
+            let neg_m = ((raw >> 21u32) & 1u32) != 0u32
+            let a = a64_r_zr(cpu, ins.rn, ins.sf)
+            let b = a64_apply_shift(a64_r_zr(cpu, ins.rm, ins.sf), sh_type, ins.shift.to_u64(), ins.sf)
+            if neg_m { b = b ^ a64_mask(ins.sf) } // EON
+            a64_w_zr(mut cpu, ins.rd, a ^ b, ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_UBFM => {
+            let res = a64_eval_ubfm(a64_r_zr(cpu, ins.rn, ins.sf), ins.sf, ins.shift.to_u64(), std.i64.cast_unsigned(ins.imm))
+            a64_w_zr(mut cpu, ins.rd, res, ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_SBFM => {
+            let res = a64_eval_sbfm(a64_r_zr(cpu, ins.rn, ins.sf), ins.sf, ins.shift.to_u64(), std.i64.cast_unsigned(ins.imm))
+            a64_w_zr(mut cpu, ins.rd, res, ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_CSEL | arm64.OP_CSINC | arm64.OP_CSINV | arm64.OP_CSNEG => {
+            let m = a64_mask(ins.sf)
+            let res = if a64_cond(cpu.flags, ins.cond) {
+                a64_r_zr(cpu, ins.rn, ins.sf)
+            } else {
+                let rv = a64_r_zr(cpu, ins.rm, ins.sf)
+                if ins.op == arm64.OP_CSEL { rv }
+                else if ins.op == arm64.OP_CSINC { (rv + 1u64) & m }
+                else if ins.op == arm64.OP_CSINV { (rv ^ m) & m }
+                else { (0u64 - rv) & m }
+            }
+            a64_w_zr(mut cpu, ins.rd, res, ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_MUL => {
+            let res = a64_r_zr(cpu, ins.rn, ins.sf) * a64_r_zr(cpu, ins.rm, ins.sf)
+            a64_w_zr(mut cpu, ins.rd, res, ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_MADD => {
+            let res = a64_r_zr(cpu, ins.rt2, ins.sf) + a64_r_zr(cpu, ins.rn, ins.sf) * a64_r_zr(cpu, ins.rm, ins.sf)
+            a64_w_zr(mut cpu, ins.rd, res, ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_MSUB => {
+            let res = a64_r_zr(cpu, ins.rt2, ins.sf) - a64_r_zr(cpu, ins.rn, ins.sf) * a64_r_zr(cpu, ins.rm, ins.sf)
+            a64_w_zr(mut cpu, ins.rd, res, ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_UDIV => {
+            let n = a64_r_zr(cpu, ins.rn, ins.sf)
+            let d = a64_r_zr(cpu, ins.rm, ins.sf)
+            let res = if d == 0u64 { 0u64 } else { n / d }
+            a64_w_zr(mut cpu, ins.rd, res, ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_SDIV => {
+            let bits: u64 = if ins.sf { 64u64 } else { 32u64 }
+            let sn = std.u64.cast_signed(a64_sext(a64_r_zr(cpu, ins.rn, ins.sf), bits))
+            let sd = std.u64.cast_signed(a64_sext(a64_r_zr(cpu, ins.rm, ins.sf), bits))
+            let res = if sd == 0i64 { 0u64 } else { std.i64.cast_unsigned(sn / sd) }
+            a64_w_zr(mut cpu, ins.rd, res, ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_LSLV => {
+            let bits: u64 = if ins.sf { 64u64 } else { 32u64 }
+            let sh = a64_r_zr(cpu, ins.rm, ins.sf) & (bits - 1u64)
+            a64_w_zr(mut cpu, ins.rd, a64_r_zr(cpu, ins.rn, ins.sf) << sh, ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_LSRV => {
+            let bits: u64 = if ins.sf { 64u64 } else { 32u64 }
+            let sh = a64_r_zr(cpu, ins.rm, ins.sf) & (bits - 1u64)
+            a64_w_zr(mut cpu, ins.rd, a64_r_zr(cpu, ins.rn, ins.sf) >> sh, ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_ASRV => {
+            let bits: u64 = if ins.sf { 64u64 } else { 32u64 }
+            let sh = a64_r_zr(cpu, ins.rm, ins.sf) & (bits - 1u64)
+            let sv = std.u64.cast_signed(a64_sext(a64_r_zr(cpu, ins.rn, ins.sf), bits))
+            a64_w_zr(mut cpu, ins.rd, std.i64.cast_unsigned(sv >> sh.to_i64()), ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_RORV => {
+            let bits: u64 = if ins.sf { 64u64 } else { 32u64 }
+            let sh = a64_r_zr(cpu, ins.rm, ins.sf) & (bits - 1u64)
+            let v = a64_r_zr(cpu, ins.rn, ins.sf)
+            let res = if sh == 0u64 { v } else { (v >> sh) | (v << (bits - sh)) }
+            a64_w_zr(mut cpu, ins.rd, res, ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_LDR_LIT => {
+            is_load = true
+            mem_addr = ins.target
+            let v = match a64_load_mem(mut cpu, pc, ins.target, ins.size, ins.is_signed, ins.sf) {
+                .Ok(x) => x
+                .Err(sr) => return .Some(sr)
+            }
+            mem_val = v
+            a64_w_zr(mut cpu, ins.rd, v, ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_LDR_IMM => {
+            is_load = true
+            let base = a64_r_sp(cpu, ins.rn, true)
+            let off = std.i64.cast_unsigned(ins.imm)
+            let is_unsigned = (raw & 0x3b000000u32) == 0x39000000u32
+            let low2 = (raw >> 10u32) & 3u32
+            let is_post = !is_unsigned && low2 == 1u32
+            let is_pre = !is_unsigned && low2 == 3u32
+            mem_addr = if is_post { base } else { base + off }
+            let v = match a64_load_mem(mut cpu, pc, mem_addr, ins.size, ins.is_signed, ins.sf) {
+                .Ok(x) => x
+                .Err(sr) => return .Some(sr)
+            }
+            mem_val = v
+            a64_w_zr(mut cpu, ins.rd, v, ins.sf)
+            if is_post || is_pre { a64_w_sp(mut cpu, ins.rn, base + off, true) }
+            cpu.pc = next_pc
+        }
+        arm64.OP_STR_IMM => {
+            is_store = true
+            let base = a64_r_sp(cpu, ins.rn, true)
+            let off = std.i64.cast_unsigned(ins.imm)
+            let is_unsigned = (raw & 0x3b000000u32) == 0x39000000u32
+            let low2 = (raw >> 10u32) & 3u32
+            let is_post = !is_unsigned && low2 == 1u32
+            let is_pre = !is_unsigned && low2 == 3u32
+            mem_addr = if is_post { base } else { base + off }
+            let v = a64_r_zr(cpu, ins.rd, ins.sf)
+            mem_val = v
+            if a64_store_mem(mut cpu, pc, mem_addr, ins.size, v) is .Some(sr) {
+                return .Some(sr)
+            }
+            if is_post || is_pre { a64_w_sp(mut cpu, ins.rn, base + off, true) }
+            cpu.pc = next_pc
+        }
+        arm64.OP_LDR_REG => {
+            is_load = true
+            let base = a64_r_sp(cpu, ins.rn, true)
+            let idx = a64_apply_extend(a64_r_zr(cpu, ins.rm, true), ins.cond, ins.shift, true)
+            mem_addr = base + idx
+            let v = match a64_load_mem(mut cpu, pc, mem_addr, ins.size, ins.is_signed, ins.sf) {
+                .Ok(x) => x
+                .Err(sr) => return .Some(sr)
+            }
+            mem_val = v
+            a64_w_zr(mut cpu, ins.rd, v, ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_STR_REG => {
+            is_store = true
+            let base = a64_r_sp(cpu, ins.rn, true)
+            let idx = a64_apply_extend(a64_r_zr(cpu, ins.rm, true), ins.cond, ins.shift, true)
+            mem_addr = base + idx
+            let v = a64_r_zr(cpu, ins.rd, ins.sf)
+            mem_val = v
+            if a64_store_mem(mut cpu, pc, mem_addr, ins.size, v) is .Some(sr) {
+                return .Some(sr)
+            }
+            cpu.pc = next_pc
+        }
+        arm64.OP_LDP => {
+            is_load = true
+            let mode = (raw >> 23u32) & 3u32 // 1=post, 2=offset, 3=pre
+            let base = a64_r_sp(cpu, ins.rn, true)
+            let off = std.i64.cast_unsigned(ins.imm)
+            mem_addr = if mode == 1u32 { base } else { base + off }
+            let sz = ins.size
+            let v1 = match a64_load_mem(mut cpu, pc, mem_addr, sz, false, ins.sf) {
+                .Ok(x) => x
+                .Err(sr) => return .Some(sr)
+            }
+            let v2 = match a64_load_mem(mut cpu, pc, mem_addr + sz.to_u64(), sz, false, ins.sf) {
+                .Ok(x) => x
+                .Err(sr) => return .Some(sr)
+            }
+            mem_val = v1
+            a64_w_zr(mut cpu, ins.rd, v1, ins.sf)
+            a64_w_zr(mut cpu, ins.rt2, v2, ins.sf)
+            if mode == 1u32 || mode == 3u32 { a64_w_sp(mut cpu, ins.rn, base + off, true) }
+            cpu.pc = next_pc
+        }
+        arm64.OP_STP => {
+            is_store = true
+            let mode = (raw >> 23u32) & 3u32
+            let base = a64_r_sp(cpu, ins.rn, true)
+            let off = std.i64.cast_unsigned(ins.imm)
+            mem_addr = if mode == 1u32 { base } else { base + off }
+            let sz = ins.size
+            let v1 = a64_r_zr(cpu, ins.rd, ins.sf)
+            let v2 = a64_r_zr(cpu, ins.rt2, ins.sf)
+            mem_val = v1
+            if a64_store_mem(mut cpu, pc, mem_addr, sz, v1) is .Some(sr) { return .Some(sr) }
+            if a64_store_mem(mut cpu, pc, mem_addr + sz.to_u64(), sz, v2) is .Some(sr) { return .Some(sr) }
+            if mode == 1u32 || mode == 3u32 { a64_w_sp(mut cpu, ins.rn, base + off, true) }
+            cpu.pc = next_pc
+        }
+        arm64.OP_LDR_V => {
+            is_load = true
+            let addr = a64_r_sp(cpu, ins.rn, true) + std.i64.cast_unsigned(ins.imm)
+            mem_addr = addr
+            if ins.size == 16u8 {
+                let lo = match a64_load_mem(mut cpu, pc, addr, 8u8, false, true) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+                let hi = match a64_load_mem(mut cpu, pc, addr + 8u64, 8u8, false, true) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+                cpu.vregs_lo[ins.rd.to_u64()] = lo
+                cpu.vregs_hi[ins.rd.to_u64()] = hi
+            } else {
+                let v = match a64_load_mem(mut cpu, pc, addr, ins.size, false, true) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+                cpu.vregs_lo[ins.rd.to_u64()] = v
+                cpu.vregs_hi[ins.rd.to_u64()] = 0u64
+            }
+            cpu.pc = next_pc
+        }
+        arm64.OP_STR_V => {
+            is_store = true
+            let addr = a64_r_sp(cpu, ins.rn, true) + std.i64.cast_unsigned(ins.imm)
+            mem_addr = addr
+            if ins.size == 16u8 {
+                if a64_store_mem(mut cpu, pc, addr, 8u8, cpu.vregs_lo[ins.rd.to_u64()]) is .Some(sr) { return .Some(sr) }
+                if a64_store_mem(mut cpu, pc, addr + 8u64, 8u8, cpu.vregs_hi[ins.rd.to_u64()]) is .Some(sr) { return .Some(sr) }
+            } else {
+                if a64_store_mem(mut cpu, pc, addr, ins.size, cpu.vregs_lo[ins.rd.to_u64()]) is .Some(sr) { return .Some(sr) }
+            }
+            cpu.pc = next_pc
+        }
+        arm64.OP_LDP_V => {
+            is_load = true
+            let mode = (raw >> 23u32) & 3u32
+            let base = a64_r_sp(cpu, ins.rn, true)
+            let off = std.i64.cast_unsigned(ins.imm)
+            let addr = if mode == 1u32 { base } else { base + off }
+            mem_addr = addr
+            if ins.size == 16u8 {
+                let l0 = match a64_load_mem(mut cpu, pc, addr, 8u8, false, true) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+                let h0 = match a64_load_mem(mut cpu, pc, addr + 8u64, 8u8, false, true) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+                let l1 = match a64_load_mem(mut cpu, pc, addr + 16u64, 8u8, false, true) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+                let h1 = match a64_load_mem(mut cpu, pc, addr + 24u64, 8u8, false, true) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+                cpu.vregs_lo[ins.rd.to_u64()] = l0; cpu.vregs_hi[ins.rd.to_u64()] = h0
+                cpu.vregs_lo[ins.rt2.to_u64()] = l1; cpu.vregs_hi[ins.rt2.to_u64()] = h1
+            } else {
+                let v0 = match a64_load_mem(mut cpu, pc, addr, ins.size, false, true) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+                let v1 = match a64_load_mem(mut cpu, pc, addr + ins.size.to_u64(), ins.size, false, true) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+                cpu.vregs_lo[ins.rd.to_u64()] = v0; cpu.vregs_hi[ins.rd.to_u64()] = 0u64
+                cpu.vregs_lo[ins.rt2.to_u64()] = v1; cpu.vregs_hi[ins.rt2.to_u64()] = 0u64
+            }
+            if mode == 1u32 || mode == 3u32 { a64_w_sp(mut cpu, ins.rn, base + off, true) }
+            cpu.pc = next_pc
+        }
+        arm64.OP_STP_V => {
+            is_store = true
+            let mode = (raw >> 23u32) & 3u32
+            let base = a64_r_sp(cpu, ins.rn, true)
+            let off = std.i64.cast_unsigned(ins.imm)
+            let addr = if mode == 1u32 { base } else { base + off }
+            mem_addr = addr
+            if ins.size == 16u8 {
+                if a64_store_mem(mut cpu, pc, addr, 8u8, cpu.vregs_lo[ins.rd.to_u64()]) is .Some(sr) { return .Some(sr) }
+                if a64_store_mem(mut cpu, pc, addr + 8u64, 8u8, cpu.vregs_hi[ins.rd.to_u64()]) is .Some(sr) { return .Some(sr) }
+                if a64_store_mem(mut cpu, pc, addr + 16u64, 8u8, cpu.vregs_lo[ins.rt2.to_u64()]) is .Some(sr) { return .Some(sr) }
+                if a64_store_mem(mut cpu, pc, addr + 24u64, 8u8, cpu.vregs_hi[ins.rt2.to_u64()]) is .Some(sr) { return .Some(sr) }
+            } else {
+                if a64_store_mem(mut cpu, pc, addr, ins.size, cpu.vregs_lo[ins.rd.to_u64()]) is .Some(sr) { return .Some(sr) }
+                if a64_store_mem(mut cpu, pc, addr + ins.size.to_u64(), ins.size, cpu.vregs_lo[ins.rt2.to_u64()]) is .Some(sr) { return .Some(sr) }
+            }
+            if mode == 1u32 || mode == 3u32 { a64_w_sp(mut cpu, ins.rn, base + off, true) }
+            cpu.pc = next_pc
+        }
+        arm64.OP_MOVI_ZERO => {
+            cpu.vregs_lo[ins.rd.to_u64()] = 0u64
+            cpu.vregs_hi[ins.rd.to_u64()] = 0u64
+            cpu.pc = next_pc
+        }
+        arm64.OP_SIMD_UMAX => {
+            let l0 = cpu.vregs_lo[ins.rn.to_u64()]; let h0 = cpu.vregs_hi[ins.rn.to_u64()]
+            let l1 = cpu.vregs_lo[ins.rm.to_u64()]; let h1 = cpu.vregs_hi[ins.rm.to_u64()]
+            let lo_a = l0 & 0xffff_ffffu64; let lo_b = l1 & 0xffff_ffffu64
+            let hi_a = l0 >> 32u64; let hi_b = l1 >> 32u64
+            let rl = (if lo_a > lo_b { lo_a } else { lo_b }) | ((if hi_a > hi_b { hi_a } else { hi_b }) << 32u64)
+            let lo_c = h0 & 0xffff_ffffu64; let lo_d = h1 & 0xffff_ffffu64
+            let hi_c = h0 >> 32u64; let hi_d = h1 >> 32u64
+            let rh = if ins.sf {
+                (if lo_c > lo_d { lo_c } else { lo_d }) | ((if hi_c > hi_d { hi_c } else { hi_d }) << 32u64)
+            } else { 0u64 }
+            cpu.vregs_lo[ins.rd.to_u64()] = rl
+            cpu.vregs_hi[ins.rd.to_u64()] = rh
+            cpu.pc = next_pc
+        }
+        arm64.OP_SIMD_UMAXV => {
+            let l = cpu.vregs_lo[ins.rn.to_u64()]
+            let h = cpu.vregs_hi[ins.rn.to_u64()]
+            let mx = l & 0xffff_ffffu64
+            let c1 = l >> 32u64
+            let c2 = h & 0xffff_ffffu64
+            let c3 = h >> 32u64
+            if c1 > mx { mx = c1 }
+            if ins.sf && c2 > mx { mx = c2 }
+            if ins.sf && c3 > mx { mx = c3 }
+            cpu.vregs_lo[ins.rd.to_u64()] = mx
+            cpu.vregs_hi[ins.rd.to_u64()] = 0u64
+            cpu.pc = next_pc
+        }
+        arm64.OP_FMOV_G => {
+            a64_w_zr(mut cpu, ins.rd, cpu.vregs_lo[ins.rn.to_u64()], ins.sf)
+            cpu.pc = next_pc
+        }
+        _ => {
+            let handled = match step_arm64_extra(mut cpu, pc, raw) {
+                .Ok(b) => b
+                .Err(sr) => return .Some(sr)
+            }
+            if !handled {
+                return .Some(.UnknownInsn { va: pc, raw: raw.to_u64() })
+            }
+        }
+    }
+
+    if cpu.trace.record_insns {
+        cpu.trace.record_insn(TraceInsn {
+            pc,
+            next_pc: cpu.pc,
+            opcode: ins.op,
+            dst_reg,
+            src_a,
+            src_b,
+            imm: ins.imm,
+            mem_addr,
+            mem_val,
+            mem_size,
+            is_load,
+            is_store,
+            is_indirect,
+            is_branch,
+            is_call,
+            is_ret,
+            cond_taken,
+        })
+    }
+    .None
+}

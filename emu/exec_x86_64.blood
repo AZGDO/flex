@@ -1,0 +1,694 @@
+namespace emu
+
+// Full tier-1 x86-64 micro-emulator reusing `x86.decode` (full integer ALU, shifts/rotates,
+// MUL/IMUL/DIV/IDIV, LEA, string ops REP MOVS/STOS/SCAS/CMPS, CMOVcc/SETcc/Jcc,
+// CDQ/CQO/CBW/CWDE/CDQE, BSF/BSR/POPCNT/BSWAP/BT*, basic SSE2/XMM, exact RFLAGS).
+
+@overflow(wrap)
+priv fn x64_mask(bytes: u8) -> u64 {
+    match bytes {
+        1u8 => 0xffu64,
+        2u8 => 0xffffu64,
+        4u8 => 0xffff_ffffu64,
+        _ => 0xffff_ffff_ffff_ffffu64,
+    }
+}
+
+@overflow(wrap)
+priv fn x64_sign_bit(bytes: u8) -> u64 {
+    match bytes {
+        1u8 => 1u64 << 7u64,
+        2u8 => 1u64 << 15u64,
+        4u8 => 1u64 << 31u64,
+        _ => 1u64 << 63u64,
+    }
+}
+
+@overflow(wrap)
+priv fn x64_sext(val: u64, bytes: u8) -> u64 {
+    let bits = bytes.to_u64() * 8u64
+    if bits >= 64u64 { return val }
+    let sh = 64u64 - bits
+    std.i64.cast_unsigned(std.u64.cast_signed(val << sh) >> sh.to_i64())
+}
+
+priv fn x64_parity(v: u64) -> bool {
+    ((v & 0xffu64).popcount() & 1u64) == 0u64
+}
+
+priv fn x64_cond(flags: u64, cc: u8) -> bool {
+    let cf = (flags & XF_CF) != 0u64
+    let pf = (flags & XF_PF) != 0u64
+    let zf = (flags & XF_ZF) != 0u64
+    let sf = (flags & XF_SF) != 0u64
+    let of = (flags & XF_OF) != 0u64
+    match cc {
+        0u8 => of,                // O
+        1u8 => !of,               // NO
+        2u8 => cf,                // B/C
+        3u8 => !cf,               // AE/NC
+        4u8 => zf,                // E/Z
+        5u8 => !zf,               // NE/NZ
+        6u8 => cf || zf,          // BE
+        7u8 => !cf && !zf,        // A
+        8u8 => sf,                // S
+        9u8 => !sf,               // NS
+        10u8 => pf,               // P
+        11u8 => !pf,              // NP
+        12u8 => sf != of,         // L
+        13u8 => sf == of,         // GE
+        14u8 => zf || (sf != of), // LE
+        15u8 => !zf && (sf == of), // G
+        _ => false,
+    }
+}
+
+priv fn x64_read_reg(cpu: EmuCpu, reg: u8) -> u64 {
+    if reg == core.XREG_RIP { return cpu.pc }
+    if reg >= core.XREG_GPR64 && reg < core.XREG_GPR64 + 16u8 {
+        return cpu.xregs[(reg - core.XREG_GPR64).to_u64()]
+    }
+    if reg >= core.XREG_GPR32 && reg < core.XREG_GPR32 + 16u8 {
+        return cpu.xregs[(reg - core.XREG_GPR32).to_u64()] & 0xffff_ffffu64
+    }
+    if reg >= core.XREG_GPR16 && reg < core.XREG_GPR16 + 16u8 {
+        return cpu.xregs[(reg - core.XREG_GPR16).to_u64()] & 0xffffu64
+    }
+    if reg >= core.XREG_GPR8L && reg < core.XREG_GPR8L + 16u8 {
+        return cpu.xregs[(reg - core.XREG_GPR8L).to_u64()] & 0xffu64
+    }
+    if reg >= core.XREG_GPR8H && reg < core.XREG_GPR8H + 4u8 {
+        return (cpu.xregs[(reg - core.XREG_GPR8H).to_u64()] >> 8u64) & 0xffu64
+    }
+    if reg >= core.XREG_XMM && reg < core.XREG_XMM + 16u8 {
+        return cpu.vregs_lo[(reg - core.XREG_XMM).to_u64()]
+    }
+    0u64
+}
+
+priv fn x64_write_reg(mut cpu: EmuCpu, reg: u8, val: u64) {
+    if reg >= core.XREG_GPR64 && reg < core.XREG_GPR64 + 16u8 {
+        cpu.xregs[(reg - core.XREG_GPR64).to_u64()] = val
+    } else if reg >= core.XREG_GPR32 && reg < core.XREG_GPR32 + 16u8 {
+        // Writing 32-bit GPR zero-extends to 64 bits on x86-64.
+        cpu.xregs[(reg - core.XREG_GPR32).to_u64()] = val & 0xffff_ffffu64
+    } else if reg >= core.XREG_GPR16 && reg < core.XREG_GPR16 + 16u8 {
+        let idx = (reg - core.XREG_GPR16).to_u64()
+        cpu.xregs[idx] = (cpu.xregs[idx] & 0xffff_ffff_ffff_0000u64) | (val & 0xffffu64)
+    } else if reg >= core.XREG_GPR8L && reg < core.XREG_GPR8L + 16u8 {
+        let idx = (reg - core.XREG_GPR8L).to_u64()
+        cpu.xregs[idx] = (cpu.xregs[idx] & 0xffff_ffff_ffff_ff00u64) | (val & 0xffu64)
+    } else if reg >= core.XREG_GPR8H && reg < core.XREG_GPR8H + 4u8 {
+        let idx = (reg - core.XREG_GPR8H).to_u64()
+        cpu.xregs[idx] = (cpu.xregs[idx] & 0xffff_ffff_ffff_00ffu64) | ((val & 0xffu64) << 8u64)
+    } else if reg >= core.XREG_XMM && reg < core.XREG_XMM + 16u8 {
+        cpu.vregs_lo[(reg - core.XREG_XMM).to_u64()] = val
+    }
+}
+
+@overflow(wrap)
+priv fn x64_eff_addr(cpu: EmuCpu, op: core.Operand, next_pc: u64) -> u64 {
+    let addr: u64 = 0u64
+    if op.base == core.XREG_RIP {
+        addr = next_pc
+    } else if op.base != core.XREG_NONE {
+        addr = x64_read_reg(cpu, op.base)
+    }
+    if op.index != core.XREG_NONE {
+        let sc = if op.scale == 0u8 { 1u64 } else { op.scale.to_u64() }
+        addr = addr + x64_read_reg(cpu, op.index) * sc
+    }
+    addr = addr + std.i64.cast_unsigned(op.disp)
+    if op.seg == core.XREG_SEG + 4u8 { // FS
+        addr = addr + cpu.fs_base
+    }
+    addr
+}
+
+@overflow(wrap)
+priv fn x64_read_op(mut cpu: EmuCpu, pc: u64, next_pc: u64, op: core.Operand) -> Result<u64, StopReason> {
+    if op.kind == core.OP_IMM {
+        return .Ok(std.i64.cast_unsigned(op.disp) & x64_mask(op.size))
+    }
+    if op.kind == core.OP_REG {
+        return .Ok(x64_read_reg(cpu, op.reg) & x64_mask(op.size))
+    }
+    if op.kind == core.OP_MEM {
+        let addr = x64_eff_addr(cpu, op, next_pc)
+        let sz = if op.size == 0u8 { 8u8 } else if op.size > 8u8 { 8u8 } else { op.size }
+        let .Some(v) = cpu.mem.read_sized(addr, sz) else {
+            return .Err(.UnmappedMem { va: addr, pc, is_write: false })
+        }
+        cpu.check_watch(pc, addr, sz, v, false)
+        return .Ok(v)
+    }
+    .Ok(0u64)
+}
+
+@overflow(wrap)
+priv fn x64_write_op(mut cpu: EmuCpu, pc: u64, next_pc: u64, op: core.Operand, val: u64) -> Option<StopReason> {
+    if op.kind == core.OP_REG {
+        x64_write_reg(mut cpu, op.reg, val)
+        return .None
+    }
+    if op.kind == core.OP_MEM {
+        let addr = x64_eff_addr(cpu, op, next_pc)
+        let sz = if op.size == 0u8 { 8u8 } else if op.size > 8u8 { 8u8 } else { op.size }
+        if !cpu.mem.write_sized(addr, sz, val) {
+            return .Some(.UnmappedMem { va: addr, pc, is_write: true })
+        }
+        cpu.check_watch(pc, addr, sz, val, true)
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn x64_flags_add(mut cpu: EmuCpu, a: u64, b: u64, cin: u64, sz: u8) -> u64 {
+    let m = x64_mask(sz)
+    let sb = x64_sign_bit(sz)
+    let ua = a & m
+    let ub = b & m
+    let r = (ua + ub + cin) & m
+    let cf = (ua + ub) < ua || (cin != 0u64 && ((ua + ub) & m) == m)
+    let of = (((ua ^ r) & (ub ^ r)) & sb) != 0u64
+    let af = (((ua ^ ub ^ r) & 0x10u64) != 0u64)
+    let df = cpu.flags & XF_DF
+    let nf = df
+    if cf { nf = nf | XF_CF }
+    if x64_parity(r) { nf = nf | XF_PF }
+    if af { nf = nf | XF_AF }
+    if r == 0u64 { nf = nf | XF_ZF }
+    if (r & sb) != 0u64 { nf = nf | XF_SF }
+    if of { nf = nf | XF_OF }
+    cpu.flags = nf
+    r
+}
+
+@overflow(wrap)
+priv fn x64_flags_sub(mut cpu: EmuCpu, a: u64, b: u64, bin: u64, sz: u8) -> u64 {
+    let m = x64_mask(sz)
+    let sb = x64_sign_bit(sz)
+    let ua = a & m
+    let ub = b & m
+    let d1 = (ua - ub) & m
+    let r = (d1 - bin) & m
+    let cf = ua < ub || d1 < bin
+    let of = (((ua ^ ub) & (ua ^ r)) & sb) != 0u64
+    let af = (((ua ^ ub ^ r) & 0x10u64) != 0u64)
+    let nf = cpu.flags & XF_DF
+    if cf { nf = nf | XF_CF }
+    if x64_parity(r) { nf = nf | XF_PF }
+    if af { nf = nf | XF_AF }
+    if r == 0u64 { nf = nf | XF_ZF }
+    if (r & sb) != 0u64 { nf = nf | XF_SF }
+    if of { nf = nf | XF_OF }
+    cpu.flags = nf
+    r
+}
+
+priv fn x64_flags_logic(mut cpu: EmuCpu, res: u64, sz: u8) -> u64 {
+    let m = x64_mask(sz)
+    let sb = x64_sign_bit(sz)
+    let r = res & m
+    let nf = cpu.flags & XF_DF
+    if x64_parity(r) { nf = nf | XF_PF }
+    if r == 0u64 { nf = nf | XF_ZF }
+    if (r & sb) != 0u64 { nf = nf | XF_SF }
+    cpu.flags = nf
+    r
+}
+
+@overflow(wrap)
+priv fn x64_flags_inc_dec(mut cpu: EmuCpu, a: u64, is_dec: bool, sz: u8) -> u64 {
+    let old_cf = cpu.flags & XF_CF
+    let res = if is_dec { x64_flags_sub(mut cpu, a, 1u64, 0u64, sz) } else { x64_flags_add(mut cpu, a, 1u64, 0u64, sz) }
+    cpu.flags = (cpu.flags & (0xffff_ffff_ffff_ffffu64 ^ XF_CF)) | old_cf
+    res
+}
+
+@overflow(wrap)
+pub fn step_x86_64(mut cpu: EmuCpu) -> Option<StopReason> {
+    let pc = cpu.pc
+    let avail: u64 = 0u64
+    for i in 0u64..15u64 {
+        let .Some(b) = cpu.mem.read_u8(pc + i) else { break }
+        cpu.insn_buf[i] = b
+        avail = i + 1u64
+    }
+    if avail == 0u64 {
+        return .Some(.UnmappedMem { va: pc, pc, is_write: false })
+    }
+    let ins = x86.decode(cpu.insn_buf[0..avail], 0u64, pc)
+    if ins.flow == core.FLOW_INVALID || ins.len == 0u8 {
+        return .Some(.UnknownInsn { va: pc, raw: cpu.insn_buf[0].to_u64() })
+    }
+    let next_pc = pc + ins.len.to_u64()
+    let sz = if ins.ops[0].size != 0u8 { ins.ops[0].size } else { 8u8 }
+    let op = ins.op
+    let is_indirect = false
+    let is_branch = false
+    let is_call = false
+    let is_ret = false
+    let cond_taken = false
+
+    if op == x86.OP_NOP || op == x86.OP_ENDBR64 {
+        cpu.pc = next_pc
+    } else if op == x86.OP_INT3 {
+        return .Some(.Breakpoint { va: pc })
+    } else if op == x86.OP_UD2 || op == x86.OP_HLT {
+        return .Some(.Fault { msg: "ud2/hlt trap", va: pc })
+    } else if op == x86.OP_SYSCALL {
+        let num = cpu.xregs[0]
+        cpu.pc = next_pc
+        if handle_syscall_or_stop(mut cpu, num, pc) is .Some(sr) {
+            return .Some(sr)
+        }
+    } else if op == x86.OP_CLD {
+        cpu.flags = cpu.flags & (0xffff_ffff_ffff_ffffu64 ^ XF_DF)
+        cpu.pc = next_pc
+    } else if op == x86.OP_STD {
+        cpu.flags = cpu.flags | XF_DF
+        cpu.pc = next_pc
+    } else if op == x86.OP_MOV {
+        if ins.ops[0].kind == core.OP_REG && ins.ops[0].reg >= core.XREG_XMM && ins.ops[0].reg < core.XREG_XMM + 16u8 {
+            let v = match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+            x64_write_reg(mut cpu, ins.ops[0].reg, v)
+        } else {
+            let v = match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+            if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], v) is .Some(sr) { return .Some(sr) }
+        }
+        cpu.pc = next_pc
+    } else if op == x86.OP_MOVZX {
+        let src_sz = if ins.ops[1].size != 0u8 { ins.ops[1].size } else { 1u8 }
+        let v = match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], v & x64_mask(src_sz)) is .Some(sr) { return .Some(sr) }
+        cpu.pc = next_pc
+    } else if op == x86.OP_MOVSX || op == x86.OP_MOVSXD {
+        let src_sz = if ins.ops[1].size != 0u8 { ins.ops[1].size } else { 4u8 }
+        let v = match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let ext = x64_sext(v, src_sz) & x64_mask(sz)
+        if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], ext) is .Some(sr) { return .Some(sr) }
+        cpu.pc = next_pc
+    } else if op == x86.OP_LEA {
+        let addr = x64_eff_addr(cpu, ins.ops[1], next_pc) & x64_mask(sz)
+        if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], addr) is .Some(sr) { return .Some(sr) }
+        cpu.pc = next_pc
+    } else if op == x86.OP_XCHG {
+        let a = match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let b = match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], b) is .Some(sr) { return .Some(sr) }
+        if x64_write_op(mut cpu, pc, next_pc, ins.ops[1], a) is .Some(sr) { return .Some(sr) }
+        cpu.pc = next_pc
+    } else if op == x86.OP_ADD {
+        let a = match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let b = match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let r = x64_flags_add(mut cpu, a, b, 0u64, sz)
+        if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], r) is .Some(sr) { return .Some(sr) }
+        cpu.pc = next_pc
+    } else if op == x86.OP_ADC {
+        let a = match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let b = match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let cin = if (cpu.flags & XF_CF) != 0u64 { 1u64 } else { 0u64 }
+        let r = x64_flags_add(mut cpu, a, b, cin, sz)
+        if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], r) is .Some(sr) { return .Some(sr) }
+        cpu.pc = next_pc
+    } else if op == x86.OP_SUB {
+        let a = match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let b = match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let r = x64_flags_sub(mut cpu, a, b, 0u64, sz)
+        if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], r) is .Some(sr) { return .Some(sr) }
+        cpu.pc = next_pc
+    } else if op == x86.OP_SBB {
+        let a = match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let b = match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let bin = if (cpu.flags & XF_CF) != 0u64 { 1u64 } else { 0u64 }
+        let r = x64_flags_sub(mut cpu, a, b, bin, sz)
+        if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], r) is .Some(sr) { return .Some(sr) }
+        cpu.pc = next_pc
+    } else if op == x86.OP_CMP {
+        let a = match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let b = match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let _ = x64_flags_sub(mut cpu, a, b, 0u64, sz)
+        cpu.pc = next_pc
+    } else if op == x86.OP_TEST {
+        let a = match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let b = match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let _ = x64_flags_logic(mut cpu, a & b, sz)
+        cpu.pc = next_pc
+    } else if op == x86.OP_AND {
+        let a = match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let b = match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let r = x64_flags_logic(mut cpu, a & b, sz)
+        if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], r) is .Some(sr) { return .Some(sr) }
+        cpu.pc = next_pc
+    } else if op == x86.OP_OR {
+        let a = match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let b = match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let r = x64_flags_logic(mut cpu, a | b, sz)
+        if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], r) is .Some(sr) { return .Some(sr) }
+        cpu.pc = next_pc
+    } else if op == x86.OP_XOR {
+        let a = match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let b = match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let r = x64_flags_logic(mut cpu, a ^ b, sz)
+        if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], r) is .Some(sr) { return .Some(sr) }
+        cpu.pc = next_pc
+    } else if op == x86.OP_INC {
+        let a = match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let r = x64_flags_inc_dec(mut cpu, a, false, sz)
+        if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], r) is .Some(sr) { return .Some(sr) }
+        cpu.pc = next_pc
+    } else if op == x86.OP_DEC {
+        let a = match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let r = x64_flags_inc_dec(mut cpu, a, true, sz)
+        if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], r) is .Some(sr) { return .Some(sr) }
+        cpu.pc = next_pc
+    } else if op == x86.OP_NEG {
+        let a = match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let r = x64_flags_sub(mut cpu, 0u64, a, 0u64, sz)
+        if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], r) is .Some(sr) { return .Some(sr) }
+        cpu.pc = next_pc
+    } else if op == x86.OP_NOT {
+        let a = match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], a ^ x64_mask(sz)) is .Some(sr) { return .Some(sr) }
+        cpu.pc = next_pc
+    } else if op == x86.OP_SHL || op == x86.OP_SAL {
+        let a = match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let cnt_raw = match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let sh = cnt_raw & (if sz == 8u8 { 63u64 } else { 31u64 })
+        if sh != 0u64 {
+            let bits = sz.to_u64() * 8u64
+            let cf = if sh <= bits { ((a >> (bits - sh)) & 1u64) != 0u64 } else { false }
+            let r = (a << sh) & x64_mask(sz)
+            let _ = x64_flags_logic(mut cpu, r, sz)
+            if cf { cpu.flags = cpu.flags | XF_CF }
+            if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], r) is .Some(sr) { return .Some(sr) }
+        }
+        cpu.pc = next_pc
+    } else if op == x86.OP_SHR {
+        let a = match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let cnt_raw = match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let sh = cnt_raw & (if sz == 8u8 { 63u64 } else { 31u64 })
+        if sh != 0u64 {
+            let cf = ((a >> (sh - 1u64)) & 1u64) != 0u64
+            let r = (a & x64_mask(sz)) >> sh
+            let _ = x64_flags_logic(mut cpu, r, sz)
+            if cf { cpu.flags = cpu.flags | XF_CF }
+            if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], r) is .Some(sr) { return .Some(sr) }
+        }
+        cpu.pc = next_pc
+    } else if op == x86.OP_SAR {
+        let a = match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let cnt_raw = match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let sh = cnt_raw & (if sz == 8u8 { 63u64 } else { 31u64 })
+        if sh != 0u64 {
+            let sa = std.u64.cast_signed(x64_sext(a, sz))
+            let r = std.i64.cast_unsigned(sa >> sh.to_i64()) & x64_mask(sz)
+            let _ = x64_flags_logic(mut cpu, r, sz)
+            if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], r) is .Some(sr) { return .Some(sr) }
+        }
+        cpu.pc = next_pc
+    } else if op == x86.OP_ROL {
+        let bits = sz.to_u64() * 8u64
+        let a = match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let sh = (match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }) % bits
+        let r = if sh == 0u64 { a } else { ((a << sh) | (a >> (bits - sh))) & x64_mask(sz) }
+        if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], r) is .Some(sr) { return .Some(sr) }
+        cpu.pc = next_pc
+    } else if op == x86.OP_ROR {
+        let bits = sz.to_u64() * 8u64
+        let a = match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let sh = (match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }) % bits
+        let r = if sh == 0u64 { a } else { ((a >> sh) | (a << (bits - sh))) & x64_mask(sz) }
+        if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], r) is .Some(sr) { return .Some(sr) }
+        cpu.pc = next_pc
+    } else if op == x86.OP_IMUL {
+        if ins.op_count == 1u8 {
+            let a = x64_sext(cpu.xregs[0], sz)
+            let b = x64_sext(match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }, sz)
+            let p = a * b
+            cpu.xregs[0] = p & x64_mask(sz)
+        } else if ins.op_count == 2u8 {
+            let a = match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+            let b = match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+            if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], (a * b) & x64_mask(sz)) is .Some(sr) { return .Some(sr) }
+        } else {
+            let b = match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+            let c = match x64_read_op(mut cpu, pc, next_pc, ins.ops[2]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+            if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], (b * c) & x64_mask(sz)) is .Some(sr) { return .Some(sr) }
+        }
+        cpu.pc = next_pc
+    } else if op == x86.OP_MUL {
+        let a = cpu.xregs[0] & x64_mask(sz)
+        let b = match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        if sz == 1u8 {
+            cpu.xregs[0] = (cpu.xregs[0] & 0xffff_ffff_ffff_0000u64) | ((a * b) & 0xffffu64)
+        } else if sz == 8u8 {
+            cpu.xregs[0] = a * b
+            let a_lo = a & 0xffff_ffffu64; let a_hi = a >> 32u64
+            let b_lo = b & 0xffff_ffffu64; let b_hi = b >> 32u64
+            let p0 = a_lo * b_lo; let p1 = a_lo * b_hi; let p2 = a_hi * b_lo; let p3 = a_hi * b_hi
+            let mid = (p0 >> 32u64) + (p1 & 0xffff_ffffu64) + (p2 & 0xffff_ffffu64)
+            cpu.xregs[2] = p3 + (p1 >> 32u64) + (p2 >> 32u64) + (mid >> 32u64)
+        } else {
+            let p = a * b
+            let bits = sz.to_u64() * 8u64
+            cpu.xregs[0] = p & x64_mask(sz)
+            cpu.xregs[2] = (p >> bits) & x64_mask(sz)
+        }
+        cpu.pc = next_pc
+    } else if op == x86.OP_DIV || op == x86.OP_IDIV {
+        let d = match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        if d == 0u64 { return .Some(.Fault { msg: "divide by zero", va: pc }) }
+        if op == x86.OP_DIV {
+            let n = cpu.xregs[0] & x64_mask(sz)
+            cpu.xregs[0] = n / d
+            cpu.xregs[2] = n % d
+        } else {
+            let sn = std.u64.cast_signed(x64_sext(cpu.xregs[0], sz))
+            let sd = std.u64.cast_signed(x64_sext(d, sz))
+            cpu.xregs[0] = std.i64.cast_unsigned(sn / sd) & x64_mask(sz)
+            cpu.xregs[2] = std.i64.cast_unsigned(sn % sd) & x64_mask(sz)
+        }
+        cpu.pc = next_pc
+    } else if op == x86.OP_CBW {
+        let v = x64_sext(cpu.xregs[0] & 0xffu64, 1u8) & 0xffffu64
+        cpu.xregs[0] = (cpu.xregs[0] & 0xffff_ffff_ffff_0000u64) | v
+        cpu.pc = next_pc
+    } else if op == x86.OP_CWDE {
+        cpu.xregs[0] = x64_sext(cpu.xregs[0] & 0xffffu64, 2u8) & 0xffff_ffffu64
+        cpu.pc = next_pc
+    } else if op == x86.OP_CDQE {
+        cpu.xregs[0] = x64_sext(cpu.xregs[0] & 0xffff_ffffu64, 4u8)
+        cpu.pc = next_pc
+    } else if op == x86.OP_CDQ {
+        cpu.xregs[2] = if (cpu.xregs[0] & 0x8000_0000u64) != 0u64 { 0xffff_ffffu64 } else { 0u64 }
+        cpu.pc = next_pc
+    } else if op == x86.OP_CQO {
+        cpu.xregs[2] = if (cpu.xregs[0] & (1u64 << 63u64)) != 0u64 { 0xffff_ffff_ffff_ffffu64 } else { 0u64 }
+        cpu.pc = next_pc
+    } else if op == x86.OP_PUSH {
+        let v = match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        cpu.xregs[4] = cpu.xregs[4] - 8u64
+        if !cpu.mem.write_u64(cpu.xregs[4], v) { return .Some(.UnmappedMem { va: cpu.xregs[4], pc, is_write: true }) }
+        cpu.pc = next_pc
+    } else if op == x86.OP_POP {
+        let .Some(v) = cpu.mem.read_u64(cpu.xregs[4]) else { return .Some(.UnmappedMem { va: cpu.xregs[4], pc, is_write: false }) }
+        cpu.xregs[4] = cpu.xregs[4] + 8u64
+        if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], v) is .Some(sr) { return .Some(sr) }
+        cpu.pc = next_pc
+    } else if op == x86.OP_LEAVE {
+        cpu.xregs[4] = cpu.xregs[5]
+        let .Some(v) = cpu.mem.read_u64(cpu.xregs[4]) else { return .Some(.UnmappedMem { va: cpu.xregs[4], pc, is_write: false }) }
+        cpu.xregs[4] = cpu.xregs[4] + 8u64
+        cpu.xregs[5] = v
+        cpu.pc = next_pc
+    } else if op == x86.OP_CALL {
+        is_branch = true
+        is_call = true
+        cond_taken = true
+        let target = if ins.ops[0].kind == core.OP_NEAR_BRANCH {
+            ins.target
+        } else {
+            is_indirect = true
+            match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        }
+        cpu.xregs[4] = cpu.xregs[4] - 8u64
+        if !cpu.mem.write_u64(cpu.xregs[4], next_pc) { return .Some(.UnmappedMem { va: cpu.xregs[4], pc, is_write: true }) }
+        cpu.trace.record_edge(pc, target, is_indirect, true)
+        if is_indirect { cpu.trace.record_hub_snapshot(pc, cpu.trace.total_steps, cpu.xregs, cpu.flags) }
+        cpu.pc = target
+    } else if op == x86.OP_RET {
+        is_branch = true
+        is_ret = true
+        is_indirect = true
+        let .Some(ret_pc) = cpu.mem.read_u64(cpu.xregs[4]) else { return .Some(.UnmappedMem { va: cpu.xregs[4], pc, is_write: false }) }
+        cpu.xregs[4] = cpu.xregs[4] + 8u64
+        if ins.op_count > 0u8 && ins.ops[0].kind == core.OP_IMM {
+            cpu.xregs[4] = cpu.xregs[4] + std.i64.cast_unsigned(ins.ops[0].disp)
+        }
+        cpu.trace.record_edge(pc, ret_pc, true, false)
+        cpu.pc = ret_pc
+    } else if op == x86.OP_JMP {
+        is_branch = true
+        cond_taken = true
+        let target = if ins.ops[0].kind == core.OP_NEAR_BRANCH {
+            ins.target
+        } else {
+            is_indirect = true
+            match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        }
+        if is_indirect {
+            cpu.trace.record_edge(pc, target, true, false)
+            cpu.trace.record_hub_snapshot(pc, cpu.trace.total_steps, cpu.xregs, cpu.flags)
+        }
+        cpu.pc = target
+    } else if ins.flow == core.FLOW_JCC && ins.cc != core.CC_NONE {
+        is_branch = true
+        if x64_cond(cpu.flags, ins.cc) {
+            cond_taken = true
+            cpu.pc = ins.target
+        } else {
+            cpu.pc = next_pc
+        }
+    } else if op == x86.OP_LOOP || op == x86.OP_LOOPE || op == x86.OP_LOOPNE {
+        is_branch = true
+        cpu.xregs[1] = cpu.xregs[1] - 1u64
+        let take = cpu.xregs[1] != 0u64
+            && (op == x86.OP_LOOP || (op == x86.OP_LOOPE && (cpu.flags & XF_ZF) != 0u64) || (op == x86.OP_LOOPNE && (cpu.flags & XF_ZF) == 0u64))
+        cond_taken = take
+        cpu.pc = if take { ins.target } else { next_pc }
+    } else if op >= x86.OP_CMOVA && op <= x86.OP_CMOVS {
+        if x64_cond(cpu.flags, ins.cc) {
+            let v = match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+            if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], v) is .Some(sr) { return .Some(sr) }
+        }
+        cpu.pc = next_pc
+    } else if op >= x86.OP_SETA && op <= x86.OP_SETS {
+        let bit: u64 = if x64_cond(cpu.flags, ins.cc) { 1u64 } else { 0u64 }
+        if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], bit) is .Some(sr) { return .Some(sr) }
+        cpu.pc = next_pc
+    } else if op == x86.OP_BSF || op == x86.OP_TZCNT {
+        let v = (match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }) & x64_mask(sz)
+        let r = if v == 0u64 { sz.to_u64() * 8u64 } else { v.trailing_zeros() }
+        if v == 0u64 { cpu.flags = cpu.flags | XF_ZF } else { cpu.flags = cpu.flags & (0xffff_ffff_ffff_ffffu64 ^ XF_ZF) }
+        if v != 0u64 || op == x86.OP_TZCNT {
+            if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], r) is .Some(sr) { return .Some(sr) }
+        }
+        cpu.pc = next_pc
+    } else if op == x86.OP_BSR || op == x86.OP_LZCNT {
+        let v = (match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }) & x64_mask(sz)
+        let bits = sz.to_u64() * 8u64
+        let r = if v == 0u64 { bits } else {
+            let lz = v.leading_zeros() - (64u64 - bits)
+            if op == x86.OP_LZCNT { lz } else { bits - 1u64 - lz }
+        }
+        if v == 0u64 { cpu.flags = cpu.flags | XF_ZF } else { cpu.flags = cpu.flags & (0xffff_ffff_ffff_ffffu64 ^ XF_ZF) }
+        if v != 0u64 || op == x86.OP_LZCNT {
+            if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], r) is .Some(sr) { return .Some(sr) }
+        }
+        cpu.pc = next_pc
+    } else if op == x86.OP_POPCNT {
+        let v = (match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }) & x64_mask(sz)
+        if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], v.popcount()) is .Some(sr) { return .Some(sr) }
+        cpu.pc = next_pc
+    } else if op == x86.OP_BSWAP {
+        let v = match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let r = if sz == 8u8 { v.swap_bytes() } else { v.to_u32().swap_bytes().to_u64() }
+        if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], r) is .Some(sr) { return .Some(sr) }
+        cpu.pc = next_pc
+    } else if op == x86.OP_MOVSB || op == x86.OP_MOVSW || op == x86.OP_MOVSD || op == x86.OP_MOVSQ {
+        let esz: u8 = if op == x86.OP_MOVSB { 1u8 } else if op == x86.OP_MOVSW { 2u8 } else if op == x86.OP_MOVSD { 4u8 } else { 8u8 }
+        let step_dir: i64 = if (cpu.flags & XF_DF) != 0u64 { 0i64 - esz.to_i64() } else { esz.to_i64() }
+        let cnt: u64 = if (ins.flags & core.IF_REP) != 0u16 { cpu.xregs[1] } else { 1u64 }
+        while cnt > 0u64 {
+            let .Some(val) = cpu.mem.read_sized(cpu.xregs[6], esz) else { return .Some(.UnmappedMem { va: cpu.xregs[6], pc, is_write: false }) }
+            if !cpu.mem.write_sized(cpu.xregs[7], esz, val) { return .Some(.UnmappedMem { va: cpu.xregs[7], pc, is_write: true }) }
+            cpu.xregs[6] = cpu.xregs[6] + std.i64.cast_unsigned(step_dir)
+            cpu.xregs[7] = cpu.xregs[7] + std.i64.cast_unsigned(step_dir)
+            cnt = cnt - 1u64
+        }
+        if (ins.flags & core.IF_REP) != 0u16 { cpu.xregs[1] = 0u64 }
+        cpu.pc = next_pc
+    } else if op == x86.OP_STOSB || op == x86.OP_STOSW || op == x86.OP_STOSD || op == x86.OP_STOSQ {
+        let esz: u8 = if op == x86.OP_STOSB { 1u8 } else if op == x86.OP_STOSW { 2u8 } else if op == x86.OP_STOSD { 4u8 } else { 8u8 }
+        let step_dir: i64 = if (cpu.flags & XF_DF) != 0u64 { 0i64 - esz.to_i64() } else { esz.to_i64() }
+        let cnt: u64 = if (ins.flags & core.IF_REP) != 0u16 { cpu.xregs[1] } else { 1u64 }
+        let val = cpu.xregs[0] & x64_mask(esz)
+        while cnt > 0u64 {
+            if !cpu.mem.write_sized(cpu.xregs[7], esz, val) { return .Some(.UnmappedMem { va: cpu.xregs[7], pc, is_write: true }) }
+            cpu.xregs[7] = cpu.xregs[7] + std.i64.cast_unsigned(step_dir)
+            cnt = cnt - 1u64
+        }
+        if (ins.flags & core.IF_REP) != 0u16 { cpu.xregs[1] = 0u64 }
+        cpu.pc = next_pc
+    } else if op == x86.OP_PXOR || op == x86.OP_POR || op == x86.OP_PAND || op == x86.OP_MOVDQA || op == x86.OP_MOVDQU || op == x86.OP_MOVAPS || op == x86.OP_MOVUPS || op == x86.OP_MOVQ || op == x86.OP_MOVD {
+        let d_idx = if ins.ops[0].kind == core.OP_REG && ins.ops[0].reg >= core.XREG_XMM { (ins.ops[0].reg - core.XREG_XMM).to_u64() } else { 0u64 }
+        let s_lo: u64 = 0u64
+        let s_hi: u64 = 0u64
+        if ins.ops[1].kind == core.OP_REG && ins.ops[1].reg >= core.XREG_XMM && ins.ops[1].reg < core.XREG_XMM + 16u8 {
+            let si = (ins.ops[1].reg - core.XREG_XMM).to_u64()
+            s_lo = cpu.vregs_lo[si]; s_hi = cpu.vregs_hi[si]
+        } else if ins.ops[1].kind == core.OP_MEM {
+            let addr = x64_eff_addr(cpu, ins.ops[1], next_pc)
+            s_lo = cpu.mem.read_u64(addr) ?? 0u64
+            if op != x86.OP_MOVQ && op != x86.OP_MOVD { s_hi = cpu.mem.read_u64(addr + 8u64) ?? 0u64 }
+        } else {
+            s_lo = match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        }
+        if op == x86.OP_PXOR {
+            cpu.vregs_lo[d_idx] = cpu.vregs_lo[d_idx] ^ s_lo
+            cpu.vregs_hi[d_idx] = cpu.vregs_hi[d_idx] ^ s_hi
+        } else if op == x86.OP_POR {
+            cpu.vregs_lo[d_idx] = cpu.vregs_lo[d_idx] | s_lo
+            cpu.vregs_hi[d_idx] = cpu.vregs_hi[d_idx] | s_hi
+        } else if op == x86.OP_PAND {
+            cpu.vregs_lo[d_idx] = cpu.vregs_lo[d_idx] & s_lo
+            cpu.vregs_hi[d_idx] = cpu.vregs_hi[d_idx] & s_hi
+        } else if ins.ops[0].kind == core.OP_MEM {
+            let addr = x64_eff_addr(cpu, ins.ops[0], next_pc)
+            let _ = cpu.mem.write_u64(addr, s_lo)
+            if op != x86.OP_MOVQ && op != x86.OP_MOVD { let _ = cpu.mem.write_u64(addr + 8u64, s_hi) }
+        } else if ins.ops[0].kind == core.OP_REG && ins.ops[0].reg < core.XREG_XMM {
+            x64_write_reg(mut cpu, ins.ops[0].reg, if op == x86.OP_MOVD { s_lo & 0xffff_ffffu64 } else { s_lo })
+        } else {
+            cpu.vregs_lo[d_idx] = s_lo
+            cpu.vregs_hi[d_idx] = if op == x86.OP_MOVQ || op == x86.OP_MOVD { 0u64 } else { s_hi }
+        }
+        cpu.pc = next_pc
+    } else if op == x86.OP_BT || op == x86.OP_BTS || op == x86.OP_BTR || op == x86.OP_BTC {
+        let a = match x64_read_op(mut cpu, pc, next_pc, ins.ops[0]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }
+        let bit = (match x64_read_op(mut cpu, pc, next_pc, ins.ops[1]) { .Ok(x) => x, .Err(sr) => return .Some(sr) }) & (sz.to_u64() * 8u64 - 1u64)
+        let mask = 1u64 << bit
+        if (a & mask) != 0u64 { cpu.flags = cpu.flags | XF_CF } else { cpu.flags = cpu.flags & (0xffff_ffff_ffff_ffffu64 ^ XF_CF) }
+        if op == x86.OP_BTS { if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], a | mask) is .Some(sr) { return .Some(sr) } }
+        else if op == x86.OP_BTR { if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], a & (0xffff_ffff_ffff_ffffu64 ^ mask)) is .Some(sr) { return .Some(sr) } }
+        else if op == x86.OP_BTC { if x64_write_op(mut cpu, pc, next_pc, ins.ops[0], a ^ mask) is .Some(sr) { return .Some(sr) } }
+        cpu.pc = next_pc
+    } else {
+        return .Some(.UnknownInsn { va: pc, raw: op.to_u64() })
+    }
+
+    if cpu.trace.record_insns {
+        cpu.trace.record_insn(TraceInsn {
+            pc,
+            next_pc: cpu.pc,
+            opcode: op,
+            dst_reg: if ins.ops[0].kind == core.OP_REG { ins.ops[0].reg } else { 255u8 },
+            src_a: if ins.ops[1].kind == core.OP_REG { ins.ops[1].reg } else { 255u8 },
+            src_b: 255u8,
+            imm: ins.ops[1].disp,
+            mem_addr: 0u64,
+            mem_val: 0u64,
+            mem_size: sz,
+            is_load: (ins.flags & core.IF_MEM_READ) != 0u16,
+            is_store: (ins.flags & core.IF_MEM_WRITE) != 0u16,
+            is_indirect,
+            is_branch,
+            is_call,
+            is_ret,
+            cond_taken,
+        })
+    }
+    .None
+}

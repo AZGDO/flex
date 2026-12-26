@@ -1,0 +1,2135 @@
+namespace arm64
+
+// Structured C pseudocode emitter for AArch64 (ARM64).
+// - Stack-frame slot folding: [sp, #0x18] -> local_18 declared at function top
+// - ADRP + ADD/LDR/STR address-pair folding into a single hex constant or symbol name
+// - Structured control flow: forward diamond/single-branch if/else and simple back-edge
+//   while (true) loops, with goto L_<va> fallback for complex CFGs
+// - Explicit __unknown_arm64(0xRAW); for unmodeled instructions
+
+const CT_NONE: u8 = 0u8
+const CT_RET: u8 = 1u8
+const CT_B: u8 = 2u8
+const CT_COND: u8 = 3u8
+const CT_BR: u8 = 4u8
+const CT_TRAP: u8 = 5u8
+
+const FK_NONE: u8 = 0u8
+const FK_IMM: u8 = 1u8
+const FK_REG: u8 = 2u8
+const FK_AND: u8 = 3u8
+
+@derive(Copy, Eq)
+struct CBlock {
+    pub start: u64
+    pub end: u64
+    pub first: u64
+    pub count: u64
+    pub term: u8
+    pub target: u64
+    pub taken_idx: i64
+    pub cond_insn: ArmInsn
+}
+
+@derive(Copy, Eq)
+struct CSlot {
+    pub off: i64
+    pub size: u8
+}
+
+struct CGen {
+    pub blocks: Vec<CBlock>,
+    pub nblocks: u64,
+    pub visited: Vec<bool>,
+    pub branch_refs: Vec<i64>,
+    pub loop_latch: Vec<i64>,
+    pub slots: Vec<CSlot>,
+    pub reg_used: [bool; 32],
+    pub adrp_valid: [bool; 32],
+    pub adrp_page: [u64; 32],
+    pub stats: ArmStats,
+    pub indent: u32,
+    pub in_loop: bool,
+    pub loop_header: i64,
+    pub loop_exit: i64,
+    pub fl_valid: bool,
+    pub fl_kind: u8,
+    pub fl_is_add: bool,
+    pub fl_is_and: bool,
+    pub fl_sf: bool,
+    pub fl_rn: u8,
+    pub fl_rm: u8,
+    pub fl_has_imm: bool,
+    pub fl_imm: i64,
+}
+
+fn CGen.new() -> CGen {
+    CGen {
+        blocks: Vec.new<CBlock>(),
+        nblocks: 0u64,
+        visited: Vec.new<bool>(),
+        branch_refs: Vec.new<i64>(),
+        loop_latch: Vec.new<i64>(),
+        slots: Vec.new<CSlot>(),
+        reg_used: [false; 32],
+        adrp_valid: [false; 32],
+        adrp_page: [0u64; 32],
+        stats: ArmStats.zero(),
+        indent: 0u32,
+        in_loop: false,
+        loop_header: -1i64,
+        loop_exit: -1i64,
+        fl_valid: false,
+        fl_kind: FK_NONE,
+        fl_is_add: false,
+        fl_is_and: false,
+        fl_sf: true,
+        fl_rn: 0u8,
+        fl_rm: 0u8,
+        fl_has_imm: false,
+        fl_imm: 0i64,
+    }
+}
+
+@overflow(wrap)
+fn c_indent(mut out: std.bytes.Bytes, n: u32) {
+    let i = 0u32
+    while i < n {
+        out.push_str("    ")
+        i = i + 1u32
+    }
+}
+
+@overflow(wrap)
+fn c_push_hex(mut out: std.bytes.Bytes, v: u64) {
+    out.push_str("0x")
+    out.push_hex(v, 0u64, std.enc.Case.Lower)
+}
+
+@overflow(wrap)
+fn c_push_imm(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_str("-0x")
+        let mag = (0u64) - v.cast_unsigned()
+        out.push_hex(mag, 0u64, std.enc.Case.Lower)
+    } else if v == 0i64 {
+        out.push_byte('0')
+    } else {
+        c_push_hex(mut out, v.cast_unsigned())
+    }
+}
+
+@overflow(wrap)
+fn c_add_wrap(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+@overflow(wrap)
+fn c_push_ident(mut out: std.bytes.Bytes, raw: str, fallback_va: u64) {
+    let bv = std.bytes.of_str(raw)
+    let b = bv.view_of()
+    if b.len() == 0u64 {
+        out.push_str("sub_")
+        out.push_hex(fallback_va, 0u64, std.enc.Case.Lower)
+        return
+    }
+    let first = b[0u64]
+    if first >= '0' && first <= '9' {
+        out.push_byte('_')
+    }
+    let take = if b.len() > 96u64 { 96u64 } else { b.len() }
+    let i = 0u64
+    while i < take {
+        let ch = b[i]
+        if (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_' {
+            out.push_byte(ch)
+        } else {
+            out.push_byte('_')
+        }
+        i = i + 1u64
+    }
+}
+
+fn c_find_sym(syms: [ArmSym], va: u64) -> i64 {
+    let i = 0u64
+    while i < syms.len() {
+        if syms[i].va == va {
+            return i.to_i64()
+        }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+@overflow(wrap)
+fn c_push_sym_ident(mut out: std.bytes.Bytes, sym: ArmSym) {
+    let raw = if sym.raw_name.len() > 0u64 { sym.raw_name } else { sym.blood_name }
+    c_push_ident(mut out, raw, sym.va)
+}
+
+@overflow(wrap)
+fn c_push_local(mut out: std.bytes.Bytes, off: i64) {
+    out.push_str("local_")
+    if off < 0i64 {
+        out.push_byte('m')
+        let mag = (0u64) - off.cast_unsigned()
+        out.push_hex(mag, 0u64, std.enc.Case.Lower)
+    } else {
+        out.push_hex(off.cast_unsigned(), 0u64, std.enc.Case.Lower)
+    }
+}
+
+fn c_utype(sz: u8) -> str {
+    if sz == 1u8 { "uint8_t" }
+    else if sz == 2u8 { "uint16_t" }
+    else if sz == 4u8 { "uint32_t" }
+    else { "uint64_t" }
+}
+
+fn c_itype(sz: u8) -> str {
+    if sz == 1u8 { "int8_t" }
+    else if sz == 2u8 { "int16_t" }
+    else if sz == 4u8 { "int32_t" }
+    else { "int64_t" }
+}
+
+@overflow(wrap)
+fn c_record_slot(mut gen: CGen, off: i64, size: u8) {
+    let i = 0u64
+    while i < gen.slots.len() {
+        if gen.slots[i].off == off {
+            if size > gen.slots[i].size {
+                gen.slots[i].size = size
+            }
+            return
+        }
+        i = i + 1u64
+    }
+    gen.slots.push(CSlot { off: off, size: size })
+}
+
+@overflow(wrap)
+fn c_sort_slots(mut gen: CGen) {
+    let n = gen.slots.len()
+    let i = 1u64
+    while i < n {
+        let key = gen.slots[i]
+        let j = i
+        while j > 0u64 && gen.slots[j - 1u64].off < key.off {
+            gen.slots[j] = gen.slots[j - 1u64]
+            j = j - 1u64
+        }
+        gen.slots[j] = key
+        i = i + 1u64
+    }
+}
+
+fn c_mark_reg(mut gen: CGen, r: u8) {
+    if r < 31u8 {
+        gen.reg_used[r.to_u64()] = true
+    }
+}
+
+fn c_mark_call_args(mut gen: CGen) {
+    let r = 0u32
+    while r < 8u32 {
+        gen.reg_used[r.to_u64()] = true
+        r = r + 1u32
+    }
+}
+
+fn c_is_cond_term(op: u16) -> bool {
+    op == OP_B_COND || op == OP_CBZ || op == OP_CBNZ || op == OP_TBZ || op == OP_TBNZ
+}
+
+fn c_is_term_op(op: u16) -> bool {
+    op == OP_RET || op == OP_B || c_is_cond_term(op) || op == OP_BR || op == OP_BRK
+}
+
+fn c_is_flag_setter(ins: ArmInsn) -> bool {
+    if !ins.set_flags { return false }
+    ins.op == OP_ADD_IMM || ins.op == OP_SUB_IMM || ins.op == OP_ADD_REG || ins.op == OP_SUB_REG || ins.op == OP_AND_REG || ins.op == OP_AND_IMM || ins.op == OP_ADD_EXT || ins.op == OP_SUB_EXT
+}
+
+@overflow(wrap)
+fn c_prescan(entry_va: u64, insns: [ArmInsn], mut gen: CGen) {
+    let end_va = entry_va + insns.len() * 4u64
+    for ins in insns {
+        if ins.op == OP_MOVZ || ins.op == OP_MOVN || ins.op == OP_MOVK || ins.op == OP_ADRP || ins.op == OP_ADR {
+            c_mark_reg(mut gen, ins.rd)
+        } else if ins.op == OP_ADD_IMM || ins.op == OP_SUB_IMM {
+            if ins.rd != 31u8 { c_mark_reg(mut gen, ins.rd) }
+            if ins.rn != 31u8 { c_mark_reg(mut gen, ins.rn) }
+            if ins.rn == 31u8 && ins.rd != 31u8 && !ins.set_flags && ins.imm > 0i64 {
+                c_record_slot(mut gen, ins.imm, 8u8)
+            }
+        } else if ins.op == OP_ADD_REG || ins.op == OP_SUB_REG || ins.op == OP_AND_REG || ins.op == OP_ORR_REG || ins.op == OP_EOR_REG {
+            if ins.rd != 31u8 { c_mark_reg(mut gen, ins.rd) }
+            if ins.rn != 31u8 { c_mark_reg(mut gen, ins.rn) }
+            if ins.rm != 31u8 { c_mark_reg(mut gen, ins.rm) }
+        } else if ins.op == OP_LDR_IMM || ins.op == OP_STR_IMM {
+            if ins.rd != 31u8 { c_mark_reg(mut gen, ins.rd) }
+            if ins.rn == 31u8 {
+                if ins.imm >= 0i64 { c_record_slot(mut gen, ins.imm, ins.size) }
+            } else {
+                c_mark_reg(mut gen, ins.rn)
+            }
+        } else if ins.op == OP_LDP || ins.op == OP_STP {
+            if ins.rd != 31u8 { c_mark_reg(mut gen, ins.rd) }
+            if ins.rt2 != 31u8 { c_mark_reg(mut gen, ins.rt2) }
+            let mode = (ins.raw >> 23u32) & 3u32
+            if ins.rn == 31u8 {
+                if ins.imm >= 0i64 && mode == 2u32 {
+                    c_record_slot(mut gen, ins.imm, ins.size)
+                    c_record_slot(mut gen, ins.imm + ins.size.to_i64(), ins.size)
+                }
+            } else {
+                c_mark_reg(mut gen, ins.rn)
+            }
+        } else if ins.op == OP_LDP_V || ins.op == OP_STP_V || ins.op == OP_LDR_V || ins.op == OP_STR_V {
+            if ins.rn != 31u8 { c_mark_reg(mut gen, ins.rn) }
+        } else if ins.op == OP_FMOV_G {
+            if ins.rd != 31u8 { c_mark_reg(mut gen, ins.rd) }
+        } else if ins.op == OP_LDR_LIT {
+            c_mark_reg(mut gen, ins.rd)
+        } else if ins.op == OP_CSEL || ins.op == OP_CSINC || ins.op == OP_CSINV || ins.op == OP_CSNEG {
+            if ins.rd != 31u8 { c_mark_reg(mut gen, ins.rd) }
+            if ins.rn != 31u8 { c_mark_reg(mut gen, ins.rn) }
+            if ins.rm != 31u8 { c_mark_reg(mut gen, ins.rm) }
+        } else if ins.op == OP_AND_IMM || ins.op == OP_ORR_IMM || ins.op == OP_EOR_IMM {
+            if ins.rd != 31u8 { c_mark_reg(mut gen, ins.rd) }
+            if ins.rn != 31u8 { c_mark_reg(mut gen, ins.rn) }
+        } else if ins.op == OP_ADD_EXT || ins.op == OP_SUB_EXT {
+            if ins.rd != 31u8 { c_mark_reg(mut gen, ins.rd) }
+            if ins.rn != 31u8 { c_mark_reg(mut gen, ins.rn) }
+            if ins.rm != 31u8 { c_mark_reg(mut gen, ins.rm) }
+        } else if ins.op == OP_MUL || ins.op == OP_UDIV || ins.op == OP_SDIV || ins.op == OP_LSLV || ins.op == OP_LSRV || ins.op == OP_ASRV || ins.op == OP_RORV {
+            if ins.rd != 31u8 { c_mark_reg(mut gen, ins.rd) }
+            if ins.rn != 31u8 { c_mark_reg(mut gen, ins.rn) }
+            if ins.rm != 31u8 { c_mark_reg(mut gen, ins.rm) }
+        } else if ins.op == OP_MADD || ins.op == OP_MSUB {
+            if ins.rd != 31u8 { c_mark_reg(mut gen, ins.rd) }
+            if ins.rn != 31u8 { c_mark_reg(mut gen, ins.rn) }
+            if ins.rm != 31u8 { c_mark_reg(mut gen, ins.rm) }
+            if ins.rt2 != 31u8 { c_mark_reg(mut gen, ins.rt2) }
+        } else if ins.op == OP_LDR_REG || ins.op == OP_STR_REG {
+            if ins.rd != 31u8 { c_mark_reg(mut gen, ins.rd) }
+            if ins.rn != 31u8 { c_mark_reg(mut gen, ins.rn) }
+            if ins.rm != 31u8 { c_mark_reg(mut gen, ins.rm) }
+        } else if ins.op == OP_UBFM || ins.op == OP_SBFM {
+            if ins.rd != 31u8 { c_mark_reg(mut gen, ins.rd) }
+            if ins.rn != 31u8 { c_mark_reg(mut gen, ins.rn) }
+        } else if ins.op == OP_BL {
+            c_mark_call_args(mut gen)
+        } else if ins.op == OP_BLR {
+            c_mark_reg(mut gen, ins.rn)
+            c_mark_call_args(mut gen)
+        } else if ins.op == OP_BR {
+            c_mark_reg(mut gen, ins.rn)
+        } else if ins.op == OP_CBZ || ins.op == OP_CBNZ || ins.op == OP_TBZ || ins.op == OP_TBNZ {
+            c_mark_reg(mut gen, ins.rd)
+            if ins.target < entry_va || ins.target >= end_va {
+                c_mark_call_args(mut gen)
+            }
+        } else if ins.op == OP_B {
+            if ins.target < entry_va || ins.target >= end_va {
+                c_mark_call_args(mut gen)
+            }
+        } else if ins.op == OP_B_COND {
+            if ins.target < entry_va || ins.target >= end_va {
+                c_mark_call_args(mut gen)
+            }
+        } else if ins.op == OP_SVC {
+            c_mark_reg(mut gen, 8u8)
+            let r = 0u32
+            while r < 6u32 {
+                c_mark_reg(mut gen, r.to_u8())
+                r = r + 1u32
+            }
+        }
+    }
+    gen.reg_used[0u64] = true
+}
+
+fn c_find_block(gen: CGen, va: u64) -> i64 {
+    let i = 0u64
+    while i < gen.nblocks {
+        if gen.blocks[i].start == va {
+            return i.to_i64()
+        }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+@overflow(wrap)
+fn c_build_blocks(entry_va: u64, insns: [ArmInsn], mut gen: CGen) {
+    let n = insns.len()
+    if n == 0u64 { return }
+    let leaders: Vec<bool> = []
+    let z = 0u64
+    while z < n {
+        leaders.push(false)
+        z = z + 1u64
+    }
+    leaders[0u64] = true
+    let end_va = entry_va + n * 4u64
+    let i = 0u64
+    while i < n {
+        let ins = insns[i]
+        if ins.op == OP_B || c_is_cond_term(ins.op) {
+            if ins.target >= entry_va && ins.target < end_va && ((ins.target - entry_va) & 3u64) == 0u64 {
+                let ti = (ins.target - entry_va) / 4u64
+                if ti < n { leaders[ti] = true }
+            }
+            if c_is_cond_term(ins.op) && i + 1u64 < n {
+                leaders[i + 1u64] = true
+            }
+        }
+        if c_is_term_op(ins.op) {
+            if i + 1u64 < n {
+                leaders[i + 1u64] = true
+            }
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < n {
+        if leaders[i] {
+            let j = i + 1u64
+            while j < n && !leaders[j] {
+                j = j + 1u64
+            }
+            let last = insns[j - 1u64]
+            let term: u8 = CT_NONE
+            if last.op == OP_RET { term = CT_RET }
+            else if last.op == OP_B { term = CT_B }
+            else if c_is_cond_term(last.op) { term = CT_COND }
+            else if last.op == OP_BR { term = CT_BR }
+            else if last.op == OP_BRK { term = CT_TRAP }
+            let tgt = if term == CT_B || term == CT_COND { last.target } else { 0u64 }
+            gen.blocks.push(CBlock {
+                start: entry_va + i * 4u64,
+                end: entry_va + j * 4u64,
+                first: i,
+                count: j - i,
+                term: term,
+                target: tgt,
+                taken_idx: -1i64,
+                cond_insn: last,
+            })
+            i = j
+        } else {
+            i = i + 1u64
+        }
+    }
+    gen.nblocks = gen.blocks.len()
+    let b = 0u64
+    while b < gen.nblocks {
+        gen.visited.push(false)
+        gen.branch_refs.push(0i64)
+        gen.loop_latch.push(-1i64)
+        b = b + 1u64
+    }
+    b = 0u64
+    while b < gen.nblocks {
+        let blk = gen.blocks[b]
+        if blk.term == CT_B || blk.term == CT_COND {
+            let ti = c_find_block(gen, blk.target)
+            gen.blocks[b].taken_idx = ti
+            if ti >= 0i64 && ti.to_u64() < gen.nblocks {
+                let u = ti.to_u64()
+                gen.branch_refs[u] = gen.branch_refs[u] + 1i64
+            }
+        }
+        b = b + 1u64
+    }
+    b = 0u64
+    while b < gen.nblocks {
+        let maxj = -1i64
+        let j = b
+        while j < gen.nblocks {
+            let blk = gen.blocks[j]
+            if blk.term == CT_B || blk.term == CT_COND {
+                if blk.taken_idx == b.to_i64() {
+                    maxj = j.to_i64()
+                }
+            }
+            j = j + 1u64
+        }
+        gen.loop_latch[b] = maxj
+        b = b + 1u64
+    }
+}
+
+@overflow(wrap)
+fn c_flush_adrp(mut gen: CGen, reg: u8, mut out: std.bytes.Bytes) {
+    if reg < 31u8 {
+        let r = reg.to_u64()
+        if gen.adrp_valid[r] {
+            c_indent(mut out, gen.indent)
+            out.push_byte('x')
+            out.push_u64(r)
+            out.push_str(" = ")
+            c_push_hex(mut out, gen.adrp_page[r])
+            out.push_str(";\n")
+            gen.adrp_valid[r] = false
+        }
+    }
+}
+
+@overflow(wrap)
+fn c_flush_all_adrp(mut gen: CGen, mut out: std.bytes.Bytes) {
+    let r = 0u32
+    while r < 31u32 {
+        c_flush_adrp(mut gen, r.to_u8(), mut out)
+        r = r + 1u32
+    }
+}
+
+fn c_cond_invert(c: u8) -> u8 {
+    match c {
+        0u8 => 1u8, 1u8 => 0u8, 2u8 => 3u8, 3u8 => 2u8,
+        4u8 => 5u8, 5u8 => 4u8, 6u8 => 7u8, 7u8 => 6u8,
+        8u8 => 9u8, 9u8 => 8u8, 10u8 => 11u8, 11u8 => 10u8,
+        12u8 => 13u8, 13u8 => 12u8, 14u8 => 15u8, 15u8 => 14u8,
+        _ => c,
+    }
+}
+
+fn c_cond_str(c: u8) -> str {
+    match c {
+        0u8 => "eq", 1u8 => "ne", 2u8 => "cs", 3u8 => "cc",
+        4u8 => "mi", 5u8 => "pl", 6u8 => "vs", 7u8 => "vc",
+        8u8 => "hi", 9u8 => "ls", 10u8 => "ge", 11u8 => "lt",
+        12u8 => "gt", 13u8 => "le", 14u8 => "al", _ => "nv",
+    }
+}
+
+fn c_rel_str(c: u8) -> str {
+    match c {
+        2u8 => " >= ", 3u8 => " < ",
+        4u8 => " < ", 5u8 => " >= ",
+        8u8 => " > ", 9u8 => " <= ",
+        10u8 => " >= ", 11u8 => " < ",
+        12u8 => " > ", 13u8 => " <= ",
+        _ => " == ",
+    }
+}
+
+@overflow(wrap)
+fn c_push_flag_reg(mut out: std.bytes.Bytes, r: u8, sf: bool, signed_cast: bool) {
+    if r == 31u8 {
+        out.push_str(if sf { "sp" } else { "wsp" })
+        return
+    }
+    if sf {
+        if signed_cast { out.push_str("(int64_t)x") } else { out.push_byte('x') }
+    } else {
+        if signed_cast { out.push_str("(int32_t)(uint32_t)x") } else { out.push_str("(uint32_t)x") }
+    }
+    out.push_u64(r.to_u64())
+}
+
+@overflow(wrap)
+fn c_push_flag_b(mut out: std.bytes.Bytes, gen: CGen, signed_cast: bool) {
+    if gen.fl_has_imm {
+        if signed_cast {
+            out.push_str(if gen.fl_sf { "(int64_t)" } else { "(int32_t)" })
+        }
+        c_push_imm(mut out, gen.fl_imm)
+    } else {
+        c_push_flag_reg(mut out, gen.fl_rm, gen.fl_sf, signed_cast)
+    }
+}
+
+@overflow(wrap)
+fn c_push_flag_a(mut out: std.bytes.Bytes, gen: CGen, signed_cast: bool) {
+    c_push_flag_reg(mut out, gen.fl_rn, gen.fl_sf, signed_cast)
+}
+
+@overflow(wrap)
+fn c_push_cond_code(mut out: std.bytes.Bytes, cond: u8, gen: CGen, invert: bool) {
+    let c = if invert { c_cond_invert(cond) } else { cond }
+    if !gen.fl_valid {
+        out.push_str("__flags_")
+        out.push_str(c_cond_str(c))
+        out.push_str("()")
+        return
+    }
+    if gen.fl_is_add && gen.fl_kind != FK_AND {
+        if c == 0u8 || c == 1u8 {
+            out.push_byte('(')
+            c_push_flag_a(mut out, gen, false)
+            out.push_str(" + ")
+            c_push_flag_b(mut out, gen, false)
+            out.push_byte(')')
+            out.push_str(if c == 0u8 { " == 0" } else { " != 0" })
+            return
+        }
+        if c == 4u8 || c == 5u8 || c == 10u8 || c == 11u8 || c == 12u8 || c == 13u8 {
+            out.push_str("((")
+            out.push_str(if gen.fl_sf { "int64_t" } else { "int32_t" })
+            out.push_str(")(")
+            c_push_flag_a(mut out, gen, false)
+            out.push_str(" + ")
+            c_push_flag_b(mut out, gen, false)
+            out.push_str("))")
+            out.push_str(c_rel_str(c))
+            out.push_str("0")
+            return
+        }
+        out.push_str("__flags_")
+        out.push_str(c_cond_str(c))
+        out.push_str("()")
+        return
+    }
+    if gen.fl_kind == FK_AND {
+        if c == 0u8 || c == 1u8 {
+            out.push_byte('(')
+            c_push_flag_a(mut out, gen, false)
+            out.push_str(" & ")
+            c_push_flag_b(mut out, gen, false)
+            out.push_byte(')')
+            out.push_str(if c == 0u8 { " == 0" } else { " != 0" })
+            return
+        }
+        out.push_str("__flags_")
+        out.push_str(c_cond_str(c))
+        out.push_str("()")
+        return
+    }
+    if c == 0u8 || c == 1u8 {
+        c_push_flag_a(mut out, gen, false)
+        out.push_str(if c == 0u8 { " == " } else { " != " })
+        c_push_flag_b(mut out, gen, false)
+        return
+    }
+    let signed = c == 4u8 || c == 5u8 || c == 10u8 || c == 11u8 || c == 12u8 || c == 13u8
+    let uns = c == 2u8 || c == 3u8 || c == 8u8 || c == 9u8
+    if signed || uns {
+        c_push_flag_a(mut out, gen, signed)
+        out.push_str(c_rel_str(c))
+        c_push_flag_b(mut out, gen, signed)
+        return
+    }
+    if c == 14u8 {
+        out.push_byte('1')
+        return
+    }
+    if c == 15u8 {
+        out.push_byte('0')
+        return
+    }
+    out.push_str("__flags_")
+    out.push_str(c_cond_str(c))
+    out.push_str("()")
+}
+
+@overflow(wrap)
+fn c_push_cond(mut out: std.bytes.Bytes, ci: ArmInsn, gen: CGen, invert: bool) {
+    if ci.op == OP_CBZ || ci.op == OP_CBNZ {
+        let nz0 = ci.op == OP_CBNZ
+        let nz = if invert { !nz0 } else { nz0 }
+        if ci.rd == 31u8 {
+            out.push_byte('0')
+        } else {
+            c_push_flag_reg(mut out, ci.rd, ci.sf, false)
+        }
+        out.push_str(if nz { " != 0" } else { " == 0" })
+        return
+    }
+    if ci.op == OP_TBZ || ci.op == OP_TBNZ {
+        let nz0 = ci.op == OP_TBNZ
+        let nz = if invert { !nz0 } else { nz0 }
+        out.push_byte('(')
+        if ci.rd == 31u8 {
+            out.push_byte('0')
+        } else {
+            c_push_flag_reg(mut out, ci.rd, true, false)
+        }
+        out.push_str(" & (1ULL << ")
+        out.push_u64(ci.shift.to_u64())
+        out.push_str("))")
+        out.push_str(if nz { " != 0" } else { " == 0" })
+        return
+    }
+    c_push_cond_code(mut out, ci.cond, gen, invert)
+}
+
+@overflow(wrap)
+fn c_push_mem_ptr(mut out: std.bytes.Bytes, rn: u8, imm: i64) {
+    if imm == 0i64 {
+        if rn == 31u8 {
+            out.push_str("sp")
+        } else {
+            out.push_byte('x')
+            out.push_u64(rn.to_u64())
+        }
+        return
+    }
+    out.push_byte('(')
+    if rn == 31u8 {
+        out.push_str("sp")
+    } else {
+        out.push_byte('x')
+        out.push_u64(rn.to_u64())
+    }
+    if imm > 0i64 {
+        out.push_str(" + ")
+        c_push_hex(mut out, imm.cast_unsigned())
+    } else {
+        out.push_str(" - ")
+        let mag = (0u64) - imm.cast_unsigned()
+        c_push_hex(mut out, mag)
+    }
+    out.push_byte(')')
+}
+
+@overflow(wrap)
+fn c_push_load_at(mut out: std.bytes.Bytes, dst: u8, rn: u8, imm: i64, size: u8, is_signed: bool) {
+    out.push_byte('x')
+    out.push_u64(dst.to_u64())
+    out.push_str(" = *(")
+    out.push_str(if is_signed { c_itype(size) } else { c_utype(size) })
+    out.push_str(" *)")
+    c_push_mem_ptr(mut out, rn, imm)
+}
+
+@overflow(wrap)
+fn c_push_store_at(mut out: std.bytes.Bytes, src: u8, rn: u8, imm: i64, size: u8) {
+    out.push_str("*(")
+    out.push_str(c_utype(size))
+    out.push_str(" *)")
+    c_push_mem_ptr(mut out, rn, imm)
+    out.push_str(" = ")
+    if src == 31u8 {
+        out.push_byte('0')
+    } else {
+        out.push_byte('x')
+        out.push_u64(src.to_u64())
+    }
+}
+
+@overflow(wrap)
+fn c_push_slot_load(mut out: std.bytes.Bytes, dst: u8, off: i64, size: u8, is_signed: bool) {
+    out.push_byte('x')
+    out.push_u64(dst.to_u64())
+    out.push_str(" = ")
+    if is_signed {
+        out.push_byte('(')
+        out.push_str(c_itype(size))
+        out.push_byte(')')
+    }
+    c_push_local(mut out, off)
+}
+
+@overflow(wrap)
+fn c_push_slot_store(mut out: std.bytes.Bytes, src: u8, off: i64) {
+    c_push_local(mut out, off)
+    out.push_str(" = ")
+    if src == 31u8 {
+        out.push_byte('0')
+    } else {
+        out.push_byte('x')
+        out.push_u64(src.to_u64())
+    }
+}
+
+@overflow(wrap)
+fn c_push_addr_expr(mut out: std.bytes.Bytes, syms: [ArmSym], addr: u64) -> bool {
+    let si = c_find_sym(syms, addr)
+    if si >= 0i64 {
+        c_push_sym_ident(mut out, syms[si.to_u64()])
+        return true
+    }
+    c_push_hex(mut out, addr)
+    false
+}
+
+@overflow(wrap)
+fn c_push_call_args(mut out: std.bytes.Bytes) {
+    let i = 0u32
+    while i < 8u32 {
+        if i > 0u32 {
+            out.push_str(", ")
+        }
+        out.push_byte('x')
+        out.push_u64(i.to_u64())
+        i = i + 1u32
+    }
+}
+
+@overflow(wrap)
+fn c_emit_call_result(mut out: std.bytes.Bytes, target: u64, syms: [ArmSym], mut gen: CGen) {
+    let si = c_find_sym(syms, target)
+    if si >= 0i64 {
+        c_push_sym_ident(mut out, syms[si.to_u64()])
+        out.push_byte('(')
+    } else {
+        gen.stats.indirects = gen.stats.indirects + 1u32
+        out.push_str("__arm64_call(")
+        c_push_hex(mut out, target)
+        out.push_str(", ")
+    }
+    c_push_call_args(mut out)
+    out.push_byte(')')
+}
+
+@overflow(wrap)
+fn c_emit_tail_call(mut out: std.bytes.Bytes, target: u64, syms: [ArmSym], mut gen: CGen) {
+    gen.stats.calls = gen.stats.calls + 1u32
+    c_indent(mut out, gen.indent)
+    out.push_str("return ")
+    c_emit_call_result(mut out, target, syms, mut gen)
+    out.push_str(";\n")
+}
+
+fn c_set_flags_imm(mut gen: CGen, rn: u8, imm: i64, sf: bool, is_add: bool) {
+    gen.fl_valid = true
+    gen.fl_kind = FK_IMM
+    gen.fl_is_add = is_add
+    gen.fl_is_and = false
+    gen.fl_sf = sf
+    gen.fl_rn = rn
+    gen.fl_rm = 31u8
+    gen.fl_has_imm = true
+    gen.fl_imm = imm
+}
+
+fn c_set_flags_reg(mut gen: CGen, rn: u8, rm: u8, sf: bool, is_add: bool, is_and: bool) {
+    gen.fl_valid = true
+    gen.fl_kind = if is_and { FK_AND } else { FK_REG }
+    gen.fl_is_add = is_add
+    gen.fl_is_and = is_and
+    gen.fl_sf = sf
+    gen.fl_rn = rn
+    gen.fl_rm = rm
+    gen.fl_has_imm = false
+    gen.fl_imm = 0i64
+}
+
+@overflow(wrap)
+fn c_emit_insn(ins: ArmInsn, fold_flags: bool, syms: [ArmSym], mut gen: CGen, mut out: std.bytes.Bytes) {
+    if ins.op == OP_NOP || ins.op == OP_HINT { return }
+
+    // Control-flow opcodes are emitted by the block terminator.
+    if ins.op == OP_RET || ins.op == OP_B || c_is_cond_term(ins.op) || ins.op == OP_BR || ins.op == OP_BRK {
+        return
+    }
+
+    // ADRP is deferred so the following ADD/LDR/STR can fold page + offset.
+    if ins.op == OP_ADRP {
+        if ins.rd < 31u8 {
+            let r = ins.rd.to_u64()
+            gen.adrp_valid[r] = true
+            gen.adrp_page[r] = ins.target
+        }
+        return
+    }
+
+    // ADRP + ADD immediate fold.
+    if ins.op == OP_ADD_IMM && !ins.set_flags && ins.rd != 31u8 && ins.rn < 31u8 && gen.adrp_valid[ins.rn.to_u64()] {
+        let rn = ins.rn.to_u64()
+        let addr = c_add_wrap(gen.adrp_page[rn], ins.imm.cast_unsigned())
+        gen.adrp_valid[rn] = false
+        let rd = ins.rd.to_u64()
+        gen.adrp_valid[rd] = false
+        c_indent(mut out, gen.indent)
+        out.push_byte('x')
+        out.push_u64(rd)
+        out.push_str(" = ")
+        let si = c_find_sym(syms, addr)
+        if si >= 0i64 {
+            out.push_str("(uint64_t)")
+            c_push_sym_ident(mut out, syms[si.to_u64()])
+            out.push_str("; // ")
+            c_push_hex(mut out, addr)
+            out.push_str("\n")
+        } else {
+            c_push_hex(mut out, addr)
+            out.push_str(";\n")
+        }
+        return
+    }
+
+    // ADRP + LDR immediate fold.
+    if ins.op == OP_LDR_IMM && ins.rn < 31u8 && gen.adrp_valid[ins.rn.to_u64()] {
+        let rn = ins.rn.to_u64()
+        let addr = c_add_wrap(gen.adrp_page[rn], ins.imm.cast_unsigned())
+        gen.adrp_valid[rn] = false
+        let rd = ins.rd.to_u64()
+        gen.adrp_valid[rd] = false
+        if ins.rd != 31u8 {
+            c_indent(mut out, gen.indent)
+            out.push_byte('x')
+            out.push_u64(rd)
+            out.push_str(" = *(")
+            out.push_str(if ins.is_signed { c_itype(ins.size) } else { c_utype(ins.size) })
+            out.push_str(" *)")
+            let si = c_find_sym(syms, addr)
+            if si >= 0i64 {
+                c_push_sym_ident(mut out, syms[si.to_u64()])
+                out.push_str("; // ")
+                c_push_hex(mut out, addr)
+                out.push_str("\n")
+            } else {
+                c_push_hex(mut out, addr)
+                out.push_str(";\n")
+            }
+        }
+        return
+    }
+
+    // ADRP + STR immediate fold.
+    if ins.op == OP_STR_IMM && ins.rn < 31u8 && gen.adrp_valid[ins.rn.to_u64()] {
+        let rn = ins.rn.to_u64()
+        let addr = c_add_wrap(gen.adrp_page[rn], ins.imm.cast_unsigned())
+        gen.adrp_valid[rn] = false
+        let rd = ins.rd.to_u64()
+        gen.adrp_valid[rd] = false
+        c_indent(mut out, gen.indent)
+        out.push_str("*(")
+        out.push_str(c_utype(ins.size))
+        out.push_str(" *)")
+        let si = c_find_sym(syms, addr)
+        if si >= 0i64 {
+            c_push_sym_ident(mut out, syms[si.to_u64()])
+            out.push_str(" = ")
+            if ins.rd == 31u8 {
+                out.push_byte('0')
+            } else {
+                out.push_byte('x')
+                out.push_u64(rd)
+            }
+            out.push_str("; // ")
+            c_push_hex(mut out, addr)
+            out.push_str("\n")
+        } else {
+            c_push_hex(mut out, addr)
+            out.push_str(" = ")
+            if ins.rd == 31u8 {
+                out.push_byte('0')
+            } else {
+                out.push_byte('x')
+                out.push_u64(rd)
+            }
+            out.push_str(";\n")
+        }
+        return
+    }
+
+    // ADRP + LDP/STP fold.
+    if (ins.op == OP_LDP || ins.op == OP_STP) && ins.rn < 31u8 && gen.adrp_valid[ins.rn.to_u64()] {
+        let rn = ins.rn.to_u64()
+        let base = c_add_wrap(gen.adrp_page[rn], ins.imm.cast_unsigned())
+        gen.adrp_valid[rn] = false
+        let rd = ins.rd.to_u64()
+        gen.adrp_valid[rd] = false
+        let rt2 = ins.rt2.to_u64()
+        gen.adrp_valid[rt2] = false
+        if ins.op == OP_LDP {
+            if ins.rd != 31u8 {
+                c_indent(mut out, gen.indent)
+                out.push_byte('x')
+                out.push_u64(rd)
+                out.push_str(" = *(")
+                out.push_str(c_utype(ins.size))
+                out.push_str(" *)")
+                c_push_hex(mut out, base)
+                out.push_str(";\n")
+            }
+            if ins.rt2 != 31u8 {
+                c_indent(mut out, gen.indent)
+                out.push_byte('x')
+                out.push_u64(rt2)
+                out.push_str(" = *(")
+                out.push_str(c_utype(ins.size))
+                out.push_str(" *)")
+                c_push_hex(mut out, c_add_wrap(base, ins.size.to_u64()))
+                out.push_str(";\n")
+            }
+        } else {
+            c_indent(mut out, gen.indent)
+            out.push_str("*(")
+            out.push_str(c_utype(ins.size))
+            out.push_str(" *)")
+            c_push_hex(mut out, base)
+            out.push_str(" = ")
+            if ins.rd == 31u8 { out.push_byte('0') } else { out.push_byte('x'); out.push_u64(rd) }
+            out.push_str(";\n")
+            c_indent(mut out, gen.indent)
+            out.push_str("*(")
+            out.push_str(c_utype(ins.size))
+            out.push_str(" *)")
+            c_push_hex(mut out, c_add_wrap(base, ins.size.to_u64()))
+            out.push_str(" = ")
+            if ins.rt2 == 31u8 { out.push_byte('0') } else { out.push_byte('x'); out.push_u64(rt2) }
+            out.push_str(";\n")
+        }
+        return
+    }
+
+    // Any other instruction flushes deferred ADRPs.
+    c_flush_all_adrp(mut gen, mut out)
+
+    if ins.op == OP_ADD_IMM || ins.op == OP_SUB_IMM {
+        let is_sub = ins.op == OP_SUB_IMM
+        if ins.set_flags {
+            c_set_flags_imm(mut gen, ins.rn, ins.imm, ins.sf, !is_sub)
+            if ins.rd == 31u8 {
+                if !fold_flags {
+                    c_indent(mut out, gen.indent)
+                    out.push_str(if is_sub { "__cmp(" } else { "__cmn(" })
+                    c_push_flag_reg(mut out, ins.rn, ins.sf, false)
+                    out.push_str(", ")
+                    c_push_imm(mut out, ins.imm)
+                    out.push_str(");\n")
+                }
+                return
+            }
+            c_indent(mut out, gen.indent)
+            out.push_byte('x')
+            out.push_u64(ins.rd.to_u64())
+            out.push_str(" = ")
+            if !ins.sf { out.push_str("(uint32_t)(") }
+            if ins.rn == 31u8 { out.push_str("sp") } else { out.push_byte('x'); out.push_u64(ins.rn.to_u64()) }
+            out.push_str(if is_sub { " - " } else { " + " })
+            c_push_imm(mut out, ins.imm)
+            if !ins.sf { out.push_byte(')') }
+            out.push_str(";\n")
+            return
+        }
+        if ins.rd == 31u8 {
+            // Stack pointer adjustment: frame slots are folded to local_*.
+            return
+        }
+        if ins.rn == 31u8 {
+            if ins.imm == 0i64 && ins.rd == 29u8 {
+                // mov x29, sp (frame-pointer setup) is omitted.
+                return
+            }
+            c_indent(mut out, gen.indent)
+            out.push_byte('x')
+            out.push_u64(ins.rd.to_u64())
+            out.push_str(" = ")
+            if ins.imm == 0i64 {
+                out.push_str("0; // sp\n")
+            } else if ins.imm > 0i64 {
+                out.push_str("(uint64_t)&")
+                c_push_local(mut out, ins.imm)
+                out.push_str(";\n")
+            } else {
+                out.push_str("0; // sp - ")
+                c_push_hex(mut out, (0u64) - ins.imm.cast_unsigned())
+                out.push_str(";\n")
+            }
+            return
+        }
+        c_indent(mut out, gen.indent)
+        out.push_byte('x')
+        out.push_u64(ins.rd.to_u64())
+        out.push_str(" = ")
+        if !ins.sf { out.push_str("(uint32_t)(") }
+        out.push_byte('x')
+        out.push_u64(ins.rn.to_u64())
+        out.push_str(if is_sub { " - " } else { " + " })
+        c_push_imm(mut out, ins.imm)
+        if !ins.sf { out.push_byte(')') }
+        out.push_str(";\n")
+        return
+    }
+
+    if ins.op == OP_ADD_REG || ins.op == OP_SUB_REG || ins.op == OP_AND_REG || ins.op == OP_ORR_REG || ins.op == OP_EOR_REG {
+        let sym = if ins.op == OP_ADD_REG { " + " }
+            else if ins.op == OP_SUB_REG { " - " }
+            else if ins.op == OP_AND_REG { " & " }
+            else if ins.op == OP_ORR_REG { " | " }
+            else { " ^ " }
+        if ins.set_flags {
+            c_set_flags_reg(mut gen, ins.rn, ins.rm, ins.sf, ins.op == OP_ADD_REG, ins.op == OP_AND_REG)
+            if ins.rd == 31u8 {
+                if !fold_flags {
+                    c_indent(mut out, gen.indent)
+                    if ins.op == OP_AND_REG {
+                        out.push_str("__tst(")
+                    } else if ins.op == OP_ADD_REG {
+                        out.push_str("__cmn(")
+                    } else {
+                        out.push_str("__cmp(")
+                    }
+                    c_push_flag_reg(mut out, ins.rn, ins.sf, false)
+                    out.push_str(", ")
+                    c_push_flag_reg(mut out, ins.rm, ins.sf, false)
+                    out.push_str(");\n")
+                }
+                return
+            }
+        }
+        if ins.rd == 31u8 { return }
+        // Clean MOV alias: orr rd, xzr, rm -> rd = rm
+        if ins.op == OP_ORR_REG && ins.rn == 31u8 && ins.shift == 0u8 {
+            c_indent(mut out, gen.indent)
+            out.push_byte('x')
+            out.push_u64(ins.rd.to_u64())
+            out.push_str(" = ")
+            if !ins.sf { out.push_str("(uint32_t)") }
+            if ins.rm == 31u8 { out.push_byte('0') } else { out.push_byte('x'); out.push_u64(ins.rm.to_u64()) }
+            out.push_str(";\n")
+            return
+        }
+        c_indent(mut out, gen.indent)
+        out.push_byte('x')
+        out.push_u64(ins.rd.to_u64())
+        out.push_str(" = ")
+        if !ins.sf { out.push_str("(uint32_t)(") }
+        if ins.rn == 31u8 { out.push_byte('0') } else { out.push_byte('x'); out.push_u64(ins.rn.to_u64()) }
+        out.push_str(sym)
+        if ins.rm == 31u8 {
+            out.push_byte('0')
+        } else {
+            out.push_byte('x')
+            out.push_u64(ins.rm.to_u64())
+            if ins.shift != 0u8 {
+                let stype = (ins.raw >> 22u32) & 0x3u32
+                if stype == 0u32 { out.push_str(" << ") }
+                else if stype == 1u32 { out.push_str(" >> ") }
+                else { out.push_str(" >> ") }
+                out.push_u64(ins.shift.to_u64())
+            }
+        }
+        if !ins.sf { out.push_byte(')') }
+        out.push_str(";\n")
+        return
+    }
+
+    if ins.op == OP_AND_IMM || ins.op == OP_ORR_IMM || ins.op == OP_EOR_IMM {
+        if ins.op == OP_AND_IMM && ins.set_flags {
+            gen.fl_valid = true
+            gen.fl_kind = FK_AND
+            gen.fl_is_add = false
+            gen.fl_is_and = true
+            gen.fl_sf = ins.sf
+            gen.fl_rn = ins.rn
+            gen.fl_rm = 31u8
+            gen.fl_has_imm = true
+            gen.fl_imm = ins.imm
+            if ins.rd == 31u8 {
+                if !fold_flags {
+                    c_indent(mut out, gen.indent)
+                    out.push_str("__tst(")
+                    c_push_flag_reg(mut out, ins.rn, ins.sf, false)
+                    out.push_str(", ")
+                    c_push_hex(mut out, ins.imm.cast_unsigned())
+                    out.push_str(");\n")
+                }
+                return
+            }
+        }
+        if ins.rd == 31u8 { return }
+        c_indent(mut out, gen.indent)
+        out.push_byte('x')
+        out.push_u64(ins.rd.to_u64())
+        out.push_str(" = ")
+        if ins.op == OP_ORR_IMM && ins.rn == 31u8 {
+            c_push_hex(mut out, ins.imm.cast_unsigned())
+            out.push_str(";\n")
+            return
+        }
+        if !ins.sf { out.push_str("(uint32_t)(") }
+        if ins.rn == 31u8 { out.push_byte('0') } else { out.push_byte('x'); out.push_u64(ins.rn.to_u64()) }
+        out.push_str(if ins.op == OP_AND_IMM { " & " } else if ins.op == OP_ORR_IMM { " | " } else { " ^ " })
+        c_push_hex(mut out, ins.imm.cast_unsigned())
+        if !ins.sf { out.push_byte(')') }
+        out.push_str(";\n")
+        return
+    }
+
+    if ins.op == OP_ADD_EXT || ins.op == OP_SUB_EXT {
+        let is_sub = ins.op == OP_SUB_EXT
+        if ins.set_flags {
+            c_set_flags_reg(mut gen, ins.rn, ins.rm, ins.sf, !is_sub, false)
+            if ins.rd == 31u8 {
+                if !fold_flags {
+                    c_indent(mut out, gen.indent)
+                    out.push_str(if is_sub { "__cmp(" } else { "__cmn(" })
+                    c_push_flag_reg(mut out, ins.rn, ins.sf, false)
+                    out.push_str(", ")
+                    c_push_flag_reg(mut out, ins.rm, ins.sf, false)
+                    out.push_str(");\n")
+                }
+                return
+            }
+        }
+        if ins.rd == 31u8 { return }
+        c_indent(mut out, gen.indent)
+        out.push_byte('x')
+        out.push_u64(ins.rd.to_u64())
+        out.push_str(" = ")
+        if !ins.sf { out.push_str("(uint32_t)(") }
+        if ins.rn == 31u8 { out.push_str("sp") } else { out.push_byte('x'); out.push_u64(ins.rn.to_u64()) }
+        out.push_str(if is_sub { " - " } else { " + " })
+        let ext_signed = ins.cond >= 4u8
+        if ext_signed {
+            if ins.cond == 4u8 { out.push_str("(int64_t)(int8_t)") }
+            else if ins.cond == 5u8 { out.push_str("(int64_t)(int16_t)") }
+            else if ins.cond == 6u8 { out.push_str("(int64_t)(int32_t)") }
+            else { out.push_str("(int64_t)") }
+        }
+        if ins.rm == 31u8 { out.push_byte('0') } else { out.push_byte('x'); out.push_u64(ins.rm.to_u64()) }
+        if ins.shift != 0u8 {
+            out.push_str(" << ")
+            out.push_u64(ins.shift.to_u64())
+        }
+        if !ins.sf { out.push_byte(')') }
+        out.push_str(";\n")
+        return
+    }
+
+    if ins.op == OP_MOVZ || ins.op == OP_MOVN || ins.op == OP_MOVK {
+        if ins.rd == 31u8 { return }
+        c_indent(mut out, gen.indent)
+        out.push_byte('x')
+        out.push_u64(ins.rd.to_u64())
+        out.push_str(" = ")
+        if ins.op == OP_MOVZ {
+            let v0 = (ins.imm.cast_unsigned()) << ins.shift.to_u64()
+            let v = if ins.sf { v0 } else { v0 & 0xffffffffu64 }
+            c_push_hex(mut out, v)
+        } else if ins.op == OP_MOVN {
+            let v0 = ((ins.imm.cast_unsigned()) << ins.shift.to_u64()) ^ 0xffffffffffffffffu64
+            let v = if ins.sf { v0 } else { v0 & 0xffffffffu64 }
+            c_push_hex(mut out, v)
+        } else {
+            let mask = (0xffffu64 << ins.shift.to_u64()) ^ 0xffffffffffffffffu64
+            let val = (ins.imm.cast_unsigned()) << ins.shift.to_u64()
+            out.push_byte('(')
+            out.push_byte('x')
+            out.push_u64(ins.rd.to_u64())
+            out.push_str(" & ")
+            c_push_hex(mut out, mask)
+            out.push_str(") | ")
+            c_push_hex(mut out, val)
+        }
+        out.push_str(";\n")
+        return
+    }
+
+    if ins.op == OP_ADR {
+        if ins.rd == 31u8 { return }
+        c_indent(mut out, gen.indent)
+        out.push_byte('x')
+        out.push_u64(ins.rd.to_u64())
+        out.push_str(" = ")
+        let si = c_find_sym(syms, ins.target)
+        if si >= 0i64 {
+            out.push_str("(uint64_t)")
+            c_push_sym_ident(mut out, syms[si.to_u64()])
+            out.push_str("; // ")
+            c_push_hex(mut out, ins.target)
+            out.push_str("\n")
+        } else {
+            c_push_hex(mut out, ins.target)
+            out.push_str(";\n")
+        }
+        return
+    }
+
+    if ins.op == OP_LDR_IMM {
+        if ins.rd == 31u8 { return }
+        c_indent(mut out, gen.indent)
+        if ins.rn == 31u8 {
+            c_push_slot_load(mut out, ins.rd, ins.imm, ins.size, ins.is_signed)
+        } else {
+            c_push_load_at(mut out, ins.rd, ins.rn, ins.imm, ins.size, ins.is_signed)
+        }
+        out.push_str(";\n")
+        return
+    }
+
+    if ins.op == OP_STR_IMM {
+        c_indent(mut out, gen.indent)
+        if ins.rn == 31u8 {
+            c_push_slot_store(mut out, ins.rd, ins.imm)
+        } else {
+            c_push_store_at(mut out, ins.rd, ins.rn, ins.imm, ins.size)
+        }
+        out.push_str(";\n")
+        return
+    }
+
+    if ins.op == OP_LDP || ins.op == OP_STP {
+        let mode = (ins.raw >> 23u32) & 3u32
+        if ins.rn == 31u8 {
+            if ins.imm < 0i64 || mode != 2u32 {
+                // Pre/post-index stack save/restore (frame prologue/epilogue).
+                return
+            }
+            c_indent(mut out, gen.indent)
+            if ins.op == OP_LDP {
+                if ins.rd != 31u8 {
+                    c_push_slot_load(mut out, ins.rd, ins.imm, ins.size, false)
+                    out.push_str(";\n")
+                    c_indent(mut out, gen.indent)
+                }
+                if ins.rt2 != 31u8 {
+                    c_push_slot_load(mut out, ins.rt2, ins.imm + ins.size.to_i64(), ins.size, false)
+                    out.push_str(";\n")
+                }
+            } else {
+                c_push_slot_store(mut out, ins.rd, ins.imm)
+                out.push_str(";\n")
+                c_indent(mut out, gen.indent)
+                c_push_slot_store(mut out, ins.rt2, ins.imm + ins.size.to_i64())
+                out.push_str(";\n")
+            }
+            return
+        }
+        if ins.op == OP_LDP {
+            if ins.rd != 31u8 {
+                c_indent(mut out, gen.indent)
+                out.push_byte('x')
+                out.push_u64(ins.rd.to_u64())
+                out.push_str(" = *(")
+                out.push_str(c_utype(ins.size))
+                out.push_str(" *)")
+                c_push_mem_ptr(mut out, ins.rn, ins.imm)
+                out.push_str(";\n")
+            }
+            if ins.rt2 != 31u8 {
+                c_indent(mut out, gen.indent)
+                out.push_byte('x')
+                out.push_u64(ins.rt2.to_u64())
+                out.push_str(" = *(")
+                out.push_str(c_utype(ins.size))
+                out.push_str(" *)")
+                c_push_mem_ptr(mut out, ins.rn, ins.imm + ins.size.to_i64())
+                out.push_str(";\n")
+            }
+        } else {
+            c_indent(mut out, gen.indent)
+            out.push_str("*(")
+            out.push_str(c_utype(ins.size))
+            out.push_str(" *)")
+            c_push_mem_ptr(mut out, ins.rn, ins.imm)
+            out.push_str(" = ")
+            if ins.rd == 31u8 { out.push_byte('0') } else { out.push_byte('x'); out.push_u64(ins.rd.to_u64()) }
+            out.push_str(";\n")
+            c_indent(mut out, gen.indent)
+            out.push_str("*(")
+            out.push_str(c_utype(ins.size))
+            out.push_str(" *)")
+            c_push_mem_ptr(mut out, ins.rn, ins.imm + ins.size.to_i64())
+            out.push_str(" = ")
+            if ins.rt2 == 31u8 { out.push_byte('0') } else { out.push_byte('x'); out.push_u64(ins.rt2.to_u64()) }
+            out.push_str(";\n")
+        }
+        return
+    }
+
+    if ins.op == OP_LDR_LIT {
+        if ins.rd == 31u8 { return }
+        c_indent(mut out, gen.indent)
+        out.push_byte('x')
+        out.push_u64(ins.rd.to_u64())
+        out.push_str(" = *(")
+        out.push_str(c_utype(ins.size))
+        out.push_str(" *)")
+        let si = c_find_sym(syms, ins.target)
+        if si >= 0i64 {
+            c_push_sym_ident(mut out, syms[si.to_u64()])
+            out.push_str("; // ")
+            c_push_hex(mut out, ins.target)
+            out.push_str("\n")
+        } else {
+            c_push_hex(mut out, ins.target)
+            out.push_str(";\n")
+        }
+        return
+    }
+
+    if ins.op == OP_CSEL || ins.op == OP_CSINC || ins.op == OP_CSINV || ins.op == OP_CSNEG {
+        if ins.rd == 31u8 { return }
+        c_indent(mut out, gen.indent)
+        out.push_byte('x')
+        out.push_u64(ins.rd.to_u64())
+        out.push_str(" = ")
+        // CSET alias: csinc rd, xzr, xzr, inv(cond) -> (cond) ? 1 : 0
+        if ins.op == OP_CSINC && ins.rn == 31u8 && ins.rm == 31u8 {
+            out.push_byte('(')
+            c_push_cond_code(mut out, ins.cond, gen, true)
+            out.push_str(") ? 1 : 0;\n")
+            return
+        }
+        out.push_byte('(')
+        c_push_cond_code(mut out, ins.cond, gen, false)
+        out.push_str(") ? ")
+        if ins.rn == 31u8 { out.push_byte('0') } else { c_push_flag_reg(mut out, ins.rn, ins.sf, false) }
+        out.push_str(" : ")
+        if ins.op == OP_CSEL {
+            if ins.rm == 31u8 { out.push_byte('0') } else { c_push_flag_reg(mut out, ins.rm, ins.sf, false) }
+        } else if ins.op == OP_CSINC {
+            out.push_byte('(')
+            if ins.rm == 31u8 { out.push_byte('0') } else { c_push_flag_reg(mut out, ins.rm, ins.sf, false) }
+            out.push_str(" + 1)")
+        } else if ins.op == OP_CSINV {
+            out.push_byte('~')
+            if ins.rm == 31u8 { out.push_byte('0') } else { c_push_flag_reg(mut out, ins.rm, ins.sf, false) }
+        } else {
+            out.push_byte('-')
+            if ins.rm == 31u8 { out.push_byte('0') } else { c_push_flag_reg(mut out, ins.rm, ins.sf, false) }
+        }
+        out.push_str(";\n")
+        return
+    }
+
+    if ins.op == OP_MADD || ins.op == OP_MSUB {
+        if ins.rd == 31u8 { return }
+        c_indent(mut out, gen.indent)
+        out.push_byte('x')
+        out.push_u64(ins.rd.to_u64())
+        out.push_str(" = ")
+        if !ins.sf { out.push_str("(uint32_t)(") }
+        if ins.rt2 == 31u8 { out.push_byte('0') } else { out.push_byte('x'); out.push_u64(ins.rt2.to_u64()) }
+        out.push_str(if ins.op == OP_MADD { " + " } else { " - " })
+        out.push_byte('(')
+        if ins.rn == 31u8 { out.push_byte('0') } else { out.push_byte('x'); out.push_u64(ins.rn.to_u64()) }
+        out.push_str(" * ")
+        if ins.rm == 31u8 { out.push_byte('0') } else { out.push_byte('x'); out.push_u64(ins.rm.to_u64()) }
+        out.push_byte(')')
+        if !ins.sf { out.push_byte(')') }
+        out.push_str(";\n")
+        return
+    }
+
+    if ins.op == OP_LSLV || ins.op == OP_LSRV || ins.op == OP_ASRV || ins.op == OP_RORV {
+        if ins.rd == 31u8 { return }
+        c_indent(mut out, gen.indent)
+        out.push_byte('x')
+        out.push_u64(ins.rd.to_u64())
+        out.push_str(" = ")
+        if !ins.sf { out.push_str("(uint32_t)(") }
+        if ins.op == OP_ASRV {
+            out.push_str(if ins.sf { "(int64_t)" } else { "(int32_t)(uint32_t)" })
+        } else if !ins.sf {
+            out.push_str("(uint32_t)")
+        }
+        if ins.rn == 31u8 { out.push_byte('0') } else { out.push_byte('x'); out.push_u64(ins.rn.to_u64()) }
+        out.push_str(if ins.op == OP_LSLV { " << " } else { " >> " })
+        out.push_byte('(')
+        if ins.rm == 31u8 { out.push_byte('0') } else { out.push_byte('x'); out.push_u64(ins.rm.to_u64()) }
+        out.push_str(if ins.sf { " & 63)" } else { " & 31)" })
+        if !ins.sf { out.push_byte(')') }
+        out.push_str(";\n")
+        return
+    }
+
+    if ins.op == OP_LDR_REG || ins.op == OP_STR_REG {
+        c_indent(mut out, gen.indent)
+        if ins.op == OP_LDR_REG {
+            if ins.rd == 31u8 { return }
+            out.push_byte('x')
+            out.push_u64(ins.rd.to_u64())
+            out.push_str(" = *(")
+            out.push_str(if ins.is_signed { c_itype(ins.size) } else { c_utype(ins.size) })
+            out.push_str(" *)(")
+        } else {
+            out.push_str("*(")
+            out.push_str(c_utype(ins.size))
+            out.push_str(" *)(")
+        }
+        if ins.rn == 31u8 { out.push_str("sp") } else { out.push_byte('x'); out.push_u64(ins.rn.to_u64()) }
+        out.push_str(" + (")
+        if ins.cond == 6u8 {
+            out.push_str("(int64_t)(int32_t)")
+        } else if ins.cond == 2u8 {
+            out.push_str("(uint64_t)(uint32_t)")
+        }
+        if ins.rm == 31u8 { out.push_byte('0') } else { out.push_byte('x'); out.push_u64(ins.rm.to_u64()) }
+        if ins.shift != 0u8 {
+            out.push_str(" << ")
+            out.push_u64(ins.shift.to_u64())
+        }
+        out.push_str("))")
+        if ins.op == OP_STR_REG {
+            out.push_str(" = ")
+            if ins.rd == 31u8 { out.push_byte('0') } else { out.push_byte('x'); out.push_u64(ins.rd.to_u64()) }
+        }
+        out.push_str(";\n")
+        return
+    }
+
+    if ins.op == OP_MUL {
+        if ins.rd == 31u8 { return }
+        c_indent(mut out, gen.indent)
+        out.push_byte('x')
+        out.push_u64(ins.rd.to_u64())
+        out.push_str(" = ")
+        if !ins.sf { out.push_str("(uint32_t)(") }
+        out.push_byte('x')
+        out.push_u64(ins.rn.to_u64())
+        out.push_str(" * ")
+        out.push_byte('x')
+        out.push_u64(ins.rm.to_u64())
+        if !ins.sf { out.push_byte(')') }
+        out.push_str(";\n")
+        return
+    }
+
+    if ins.op == OP_UDIV || ins.op == OP_SDIV {
+        if ins.rd == 31u8 { return }
+        c_indent(mut out, gen.indent)
+        out.push_byte('x')
+        out.push_u64(ins.rd.to_u64())
+        out.push_str(" = ")
+        if ins.op == OP_UDIV {
+            if ins.sf {
+                out.push_byte('x')
+                out.push_u64(ins.rn.to_u64())
+                out.push_str(" / ")
+                out.push_byte('x')
+                out.push_u64(ins.rm.to_u64())
+            } else {
+                out.push_str("(uint32_t)x")
+                out.push_u64(ins.rn.to_u64())
+                out.push_str(" / (uint32_t)x")
+                out.push_u64(ins.rm.to_u64())
+            }
+        } else {
+            if ins.sf {
+                out.push_str("(int64_t)x")
+                out.push_u64(ins.rn.to_u64())
+                out.push_str(" / (int64_t)x")
+                out.push_u64(ins.rm.to_u64())
+            } else {
+                out.push_str("(uint32_t)((int32_t)(uint32_t)x")
+                out.push_u64(ins.rn.to_u64())
+                out.push_str(" / (int32_t)(uint32_t)x")
+                out.push_u64(ins.rm.to_u64())
+                out.push_byte(')')
+            }
+        }
+        out.push_str(";\n")
+        return
+    }
+
+    if ins.op == OP_UBFM || ins.op == OP_SBFM {
+        if ins.rd == 31u8 { return }
+        let bits: u64 = if ins.sf { 64u64 } else { 32u64 }
+        let immr = ins.shift.to_u64()
+        let imms = ins.imm.cast_unsigned()
+        c_indent(mut out, gen.indent)
+        out.push_byte('x')
+        out.push_u64(ins.rd.to_u64())
+        out.push_str(" = ")
+        if ins.op == OP_UBFM {
+            if imms >= immr {
+                let width = imms - immr + 1u64
+                if immr == 0u64 && width >= bits {
+                    out.push_byte('x')
+                    out.push_u64(ins.rn.to_u64())
+                    if !ins.sf {
+                        // Truncation is implicit via assignment, but keep the cast explicit.
+                    }
+                } else {
+                    out.push_byte('(')
+                    out.push_byte('x')
+                    out.push_u64(ins.rn.to_u64())
+                    if immr > 0u64 {
+                        out.push_str(" >> ")
+                        out.push_u64(immr)
+                    }
+                    if width < bits {
+                        out.push_str(") & ")
+                        let mask = (1u64 << width) - 1u64
+                        c_push_hex(mut out, mask)
+                    } else {
+                        out.push_byte(')')
+                    }
+                }
+            } else {
+                let sh = bits - immr
+                if !ins.sf { out.push_str("(uint32_t)(") }
+                out.push_byte('x')
+                out.push_u64(ins.rn.to_u64())
+                out.push_str(" << ")
+                out.push_u64(sh)
+                if !ins.sf { out.push_byte(')') }
+            }
+        } else {
+            if imms == bits - 1u64 {
+                if immr == 0u64 {
+                    out.push_byte('x')
+                    out.push_u64(ins.rn.to_u64())
+                } else if ins.sf {
+                    out.push_str("(int64_t)x")
+                    out.push_u64(ins.rn.to_u64())
+                    out.push_str(" >> ")
+                    out.push_u64(immr)
+                } else {
+                    out.push_str("(uint32_t)((int32_t)(uint32_t)x")
+                    out.push_u64(ins.rn.to_u64())
+                    out.push_str(" >> ")
+                    out.push_u64(immr)
+                    out.push_byte(')')
+                }
+            } else if immr == 0u64 && (imms == 7u64 || imms == 15u64 || imms == 31u64) {
+                if imms == 7u64 {
+                    out.push_str("(int8_t)x")
+                    out.push_u64(ins.rn.to_u64())
+                } else if imms == 15u64 {
+                    out.push_str("(int16_t)x")
+                    out.push_u64(ins.rn.to_u64())
+                } else {
+                    out.push_str("(int32_t)x")
+                    out.push_u64(ins.rn.to_u64())
+                }
+            } else {
+                out.push_str("__arm64_sbfm(x")
+                out.push_u64(ins.rn.to_u64())
+                out.push_str(", ")
+                out.push_u64(immr)
+                out.push_str(", ")
+                out.push_u64(imms)
+                out.push_byte(')')
+            }
+        }
+        out.push_str(";\n")
+        return
+    }
+
+    if ins.op == OP_LDP_V || ins.op == OP_STP_V {
+        let ty = if ins.size == 16u8 { "uint128_t" } else if ins.size == 8u8 { "uint64_t" } else { "uint32_t" }
+        if ins.op == OP_LDP_V {
+            c_indent(mut out, gen.indent)
+            out.push_byte('v'); out.push_u64(ins.rd.to_u64())
+            out.push_str(" = *("); out.push_str(ty); out.push_str(" *)")
+            c_push_mem_ptr(mut out, ins.rn, ins.imm); out.push_str(";\n")
+            c_indent(mut out, gen.indent)
+            out.push_byte('v'); out.push_u64(ins.rt2.to_u64())
+            out.push_str(" = *("); out.push_str(ty); out.push_str(" *)")
+            c_push_mem_ptr(mut out, ins.rn, ins.imm + ins.size.to_i64()); out.push_str(";\n")
+        } else {
+            c_indent(mut out, gen.indent)
+            out.push_str("*("); out.push_str(ty); out.push_str(" *)")
+            c_push_mem_ptr(mut out, ins.rn, ins.imm)
+            out.push_str(" = v"); out.push_u64(ins.rd.to_u64()); out.push_str(";\n")
+            c_indent(mut out, gen.indent)
+            out.push_str("*("); out.push_str(ty); out.push_str(" *)")
+            c_push_mem_ptr(mut out, ins.rn, ins.imm + ins.size.to_i64())
+            out.push_str(" = v"); out.push_u64(ins.rt2.to_u64()); out.push_str(";\n")
+        }
+        return
+    }
+    if ins.op == OP_LDR_V || ins.op == OP_STR_V {
+        let ty = if ins.size == 16u8 { "uint128_t" } else if ins.size == 8u8 { "uint64_t" } else if ins.size == 4u8 { "uint32_t" } else { "uint8_t" }
+        c_indent(mut out, gen.indent)
+        if ins.op == OP_LDR_V {
+            out.push_byte('v'); out.push_u64(ins.rd.to_u64())
+            out.push_str(" = *("); out.push_str(ty); out.push_str(" *)")
+            c_push_mem_ptr(mut out, ins.rn, ins.imm); out.push_str(";\n")
+        } else {
+            out.push_str("*("); out.push_str(ty); out.push_str(" *)")
+            c_push_mem_ptr(mut out, ins.rn, ins.imm)
+            out.push_str(" = v"); out.push_u64(ins.rd.to_u64()); out.push_str(";\n")
+        }
+        return
+    }
+    if ins.op == OP_MOVI_ZERO {
+        c_indent(mut out, gen.indent)
+        out.push_byte('v'); out.push_u64(ins.rd.to_u64()); out.push_str(" = 0; // movi #0 (16B zero)\n")
+        return
+    }
+    if ins.op == OP_SIMD_UMAX {
+        c_indent(mut out, gen.indent)
+        out.push_byte('v'); out.push_u64(ins.rd.to_u64()); out.push_str(" = __neon_umax_u32x4(v")
+        out.push_u64(ins.rn.to_u64()); out.push_str(", v"); out.push_u64(ins.rm.to_u64()); out.push_str(");\n")
+        return
+    }
+    if ins.op == OP_SIMD_UMAXV {
+        c_indent(mut out, gen.indent)
+        out.push_byte('v'); out.push_u64(ins.rd.to_u64()); out.push_str(" = __neon_umaxv_u32x4(v")
+        out.push_u64(ins.rn.to_u64()); out.push_str(");\n")
+        return
+    }
+    if ins.op == OP_FMOV_G {
+        if ins.rd != 31u8 {
+            c_indent(mut out, gen.indent)
+            out.push_byte('x'); out.push_u64(ins.rd.to_u64())
+            out.push_str(if ins.sf { " = (uint64_t)v" } else { " = (uint32_t)v" })
+            out.push_u64(ins.rn.to_u64()); out.push_str(";\n")
+        }
+        return
+    }
+
+    if ins.op == OP_BL {
+        gen.stats.calls = gen.stats.calls + 1u32
+        c_indent(mut out, gen.indent)
+        out.push_str("x0 = ")
+        c_emit_call_result(mut out, ins.target, syms, mut gen)
+        out.push_str(";\n")
+        return
+    }
+
+    if ins.op == OP_BLR {
+        gen.stats.calls = gen.stats.calls + 1u32
+        gen.stats.indirects = gen.stats.indirects + 1u32
+        c_indent(mut out, gen.indent)
+        out.push_str("x0 = __arm64_call_ptr(")
+        if ins.rn == 31u8 {
+            out.push_byte('0')
+        } else {
+            out.push_byte('x')
+            out.push_u64(ins.rn.to_u64())
+        }
+        out.push_str(", ")
+        c_push_call_args(mut out)
+        out.push_str(");\n")
+        return
+    }
+
+    if ins.op == OP_SVC {
+        c_indent(mut out, gen.indent)
+        out.push_str("x0 = __arm64_svc(x8, x0, x1, x2, x3, x4, x5);\n")
+        return
+    }
+
+    gen.stats.unknowns = gen.stats.unknowns + 1u32
+    c_indent(mut out, gen.indent)
+    out.push_str("__unknown_arm64(0x")
+    out.push_hex(ins.raw.to_u64(), 8u64, std.enc.Case.Lower)
+    out.push_str(");\n")
+}
+
+@overflow(wrap)
+fn c_emit_block_body(blk: CBlock, insns: [ArmInsn], syms: [ArmSym], mut gen: CGen, mut out: std.bytes.Bytes) {
+    let end_i = blk.first + blk.count
+    let body_end = if blk.term != CT_NONE { end_i - 1u64 } else { end_i }
+    let i = blk.first
+    while i < body_end {
+        let ins = insns[i]
+        let fold = blk.term == CT_COND && i + 1u64 == body_end && c_is_flag_setter(ins)
+        c_emit_insn(ins, fold, syms, mut gen, mut out)
+        i = i + 1u64
+    }
+}
+
+fn c_linear_to(gen: CGen, start: u64, target: u64) -> bool {
+    if start >= target { return false }
+    let i = start
+    while i < target {
+        let blk = gen.blocks[i]
+        if i + 1u64 < target {
+            if blk.term != CT_NONE { return false }
+        } else {
+            if blk.term == CT_NONE { return true }
+            if blk.term == CT_B && blk.taken_idx == target.to_i64() { return true }
+            return false
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn c_arm_ends_at(gen: CGen, start: u64, end_excl: u64, target: u64) -> bool {
+    if start >= end_excl { return false }
+    let i = start
+    while i + 1u64 < end_excl {
+        if gen.blocks[i].term != CT_NONE { return false }
+        i = i + 1u64
+    }
+    let last = gen.blocks[end_excl - 1u64]
+    last.term == CT_B && last.taken_idx == target.to_i64()
+}
+
+fn c_arm_terminates(gen: CGen, start: u64, end_excl: u64) -> bool {
+    if start >= end_excl { return false }
+    let i = start
+    while i + 1u64 < end_excl {
+        if gen.blocks[i].term != CT_NONE { return false }
+        i = i + 1u64
+    }
+    let t = gen.blocks[end_excl - 1u64].term
+    t == CT_RET || t == CT_BR || t == CT_TRAP
+}
+
+fn c_arm_extent_terminated(gen: CGen, start: u64, limit: u64) -> i64 {
+    let i = start
+    while i < limit {
+        let blk = gen.blocks[i]
+        if blk.term == CT_RET || blk.term == CT_BR || blk.term == CT_TRAP {
+            return (i + 1u64).to_i64()
+        }
+        if blk.term != CT_NONE {
+            return -1i64
+        }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+fn c_consume_ref(mut gen: CGen, idx: i64) {
+    if idx >= 0i64 {
+        let u = idx.to_u64()
+        if u < gen.branch_refs.len() && gen.branch_refs[u] > 0i64 {
+            gen.branch_refs[u] = gen.branch_refs[u] - 1i64
+        }
+    }
+}
+
+@overflow(wrap)
+fn c_emit_label(gen: CGen, b: u64, mut out: std.bytes.Bytes) {
+    if b < gen.nblocks && gen.branch_refs[b] > 0i64 {
+        c_indent(mut out, gen.indent)
+        out.push_str("L_")
+        out.push_hex(gen.blocks[b].start, 0u64, std.enc.Case.Lower)
+        out.push_str(":\n")
+    }
+}
+
+@overflow(wrap)
+fn c_emit_region(
+    start: u64,
+    stop: u64,
+    join: i64,
+    insns: [ArmInsn],
+    syms: [ArmSym],
+    mut gen: CGen,
+    mut out: std.bytes.Bytes,
+) {
+    let b = start
+    while b < stop && b < gen.nblocks {
+        if gen.visited[b] { return }
+
+        // Simple back-edge loop: header b with latch >= b inside this region.
+        let latch = gen.loop_latch[b]
+        if latch >= b.to_i64() && latch < stop.to_i64() && latch < gen.nblocks.to_i64() {
+            if !(gen.in_loop && gen.loop_header == b.to_i64()) {
+                // Consume all back-edge references into the header; they become continue/break.
+                let j = b
+                while j <= latch.to_u64() {
+                    let bj = gen.blocks[j]
+                    if (bj.term == CT_B || bj.term == CT_COND) && bj.taken_idx == b.to_i64() {
+                        c_consume_ref(mut gen, b.to_i64())
+                    }
+                    j = j + 1u64
+                }
+                c_indent(mut out, gen.indent)
+                out.push_str("while (true) {\n")
+                let old_in = gen.in_loop
+                let old_h = gen.loop_header
+                let old_e = gen.loop_exit
+                gen.in_loop = true
+                gen.loop_header = b.to_i64()
+                gen.loop_exit = latch + 1i64
+                gen.indent = gen.indent + 1u32
+                c_emit_region(b, latch.to_u64() + 1u64, latch + 1i64, insns, syms, mut gen, mut out)
+                gen.indent = gen.indent - 1u32
+                gen.in_loop = old_in
+                gen.loop_header = old_h
+                gen.loop_exit = old_e
+                c_indent(mut out, gen.indent)
+                out.push_str("}\n")
+                b = latch.to_u64() + 1u64
+                continue
+            }
+        }
+
+        gen.visited[b] = true
+        c_emit_label(gen, b, mut out)
+        let blk = gen.blocks[b]
+        c_emit_block_body(blk, insns, syms, mut gen, mut out)
+        c_flush_all_adrp(mut gen, mut out)
+
+        if blk.term == CT_RET {
+            c_indent(mut out, gen.indent)
+            out.push_str("return x0;\n")
+            return
+        }
+        if blk.term == CT_BR {
+            gen.stats.indirects = gen.stats.indirects + 1u32
+            c_indent(mut out, gen.indent)
+            out.push_str("return __arm64_jump_ptr(")
+            if blk.cond_insn.rn == 31u8 {
+                out.push_byte('0')
+            } else {
+                out.push_byte('x')
+                out.push_u64(blk.cond_insn.rn.to_u64())
+            }
+            out.push_str(");\n")
+            return
+        }
+        if blk.term == CT_TRAP {
+            c_indent(mut out, gen.indent)
+            out.push_str("__arm64_trap(")
+            c_push_imm(mut out, blk.cond_insn.imm)
+            out.push_str(");\n")
+            return
+        }
+        if blk.term == CT_B {
+            let ti = blk.taken_idx
+            if ti < 0i64 {
+                c_emit_tail_call(mut out, blk.target, syms, mut gen)
+                return
+            }
+            if ti == stop.to_i64() || ti == join {
+                c_consume_ref(mut gen, ti)
+                return
+            }
+            if ti == b.to_i64() + 1i64 {
+                c_consume_ref(mut gen, ti)
+                b = b + 1u64
+                continue
+            }
+            if gen.in_loop && ti == gen.loop_header {
+                c_indent(mut out, gen.indent)
+                out.push_str("continue;\n")
+                return
+            }
+            if gen.in_loop && ti == gen.loop_exit {
+                c_indent(mut out, gen.indent)
+                out.push_str("break;\n")
+                return
+            }
+            c_indent(mut out, gen.indent)
+            out.push_str("goto L_")
+            out.push_hex(gen.blocks[ti.to_u64()].start, 0u64, std.enc.Case.Lower)
+            out.push_str(";\n")
+            return
+        }
+        if blk.term == CT_COND {
+            let T = blk.taken_idx
+            let F = b.to_i64() + 1i64
+            if gen.in_loop && T == gen.loop_header {
+                c_indent(mut out, gen.indent)
+                out.push_str("if (")
+                c_push_cond(mut out, blk.cond_insn, gen, false)
+                out.push_str(") {\n")
+                gen.indent = gen.indent + 1u32
+                c_indent(mut out, gen.indent)
+                out.push_str("continue;\n")
+                gen.indent = gen.indent - 1u32
+                c_indent(mut out, gen.indent)
+                out.push_str("}\n")
+                if F == gen.loop_exit || F.to_u64() >= stop {
+                    c_indent(mut out, gen.indent)
+                    out.push_str("break;\n")
+                    return
+                }
+                b = F.to_u64()
+                continue
+            }
+            if gen.in_loop && T == gen.loop_exit {
+                c_consume_ref(mut gen, T)
+                c_indent(mut out, gen.indent)
+                out.push_str("if (")
+                c_push_cond(mut out, blk.cond_insn, gen, false)
+                out.push_str(") {\n")
+                gen.indent = gen.indent + 1u32
+                c_indent(mut out, gen.indent)
+                out.push_str("break;\n")
+                gen.indent = gen.indent - 1u32
+                c_indent(mut out, gen.indent)
+                out.push_str("}\n")
+                b = F.to_u64()
+                continue
+            }
+            if T == F {
+                c_consume_ref(mut gen, T)
+                b = F.to_u64()
+                continue
+            }
+            if T > b.to_i64() && T.to_u64() < gen.nblocks {
+                let tu = T.to_u64()
+                // Single-branch if: condition true jumps past a straight-line body.
+                if F < T && F.to_u64() < gen.nblocks && c_linear_to(gen, F.to_u64(), tu) {
+                    c_consume_ref(mut gen, T)
+                    c_indent(mut out, gen.indent)
+                    out.push_str("if (")
+                    c_push_cond(mut out, blk.cond_insn, gen, true)
+                    out.push_str(") {\n")
+                    gen.indent = gen.indent + 1u32
+                    c_emit_region(F.to_u64(), tu, T, insns, syms, mut gen, mut out)
+                    gen.indent = gen.indent - 1u32
+                    c_indent(mut out, gen.indent)
+                    out.push_str("}\n")
+                    b = tu
+                    continue
+                }
+                // Diamond if/else with a forward join.
+                if F < T && F.to_u64() < gen.nblocks {
+                    let last_else = gen.blocks[tu - 1u64]
+                    if last_else.term == CT_B && last_else.taken_idx > T {
+                        let J = last_else.taken_idx.to_u64()
+                        if J <= gen.nblocks && c_arm_ends_at(gen, F.to_u64(), tu, J) && c_linear_to(gen, tu, J) {
+                            c_consume_ref(mut gen, T)
+                            c_indent(mut out, gen.indent)
+                            out.push_str("if (")
+                            c_push_cond(mut out, blk.cond_insn, gen, false)
+                            out.push_str(") {\n")
+                            gen.indent = gen.indent + 1u32
+                            c_emit_region(tu, J, J.to_i64(), insns, syms, mut gen, mut out)
+                            gen.indent = gen.indent - 1u32
+                            c_indent(mut out, gen.indent)
+                            out.push_str("} else {\n")
+                            gen.indent = gen.indent + 1u32
+                            c_emit_region(F.to_u64(), tu, J.to_i64(), insns, syms, mut gen, mut out)
+                            gen.indent = gen.indent - 1u32
+                            c_indent(mut out, gen.indent)
+                            out.push_str("}\n")
+                            b = J
+                            continue
+                        }
+                    }
+                }
+                // Both arms terminate (ret/br/trap): no join block needed.
+                if F < T && F.to_u64() < gen.nblocks && c_arm_terminates(gen, F.to_u64(), tu) {
+                    let tend = c_arm_extent_terminated(gen, tu, gen.nblocks)
+                    if tend > T {
+                        c_consume_ref(mut gen, T)
+                        c_indent(mut out, gen.indent)
+                        out.push_str("if (")
+                        c_push_cond(mut out, blk.cond_insn, gen, false)
+                        out.push_str(") {\n")
+                        gen.indent = gen.indent + 1u32
+                        c_emit_region(tu, tend.to_u64(), -1i64, insns, syms, mut gen, mut out)
+                        gen.indent = gen.indent - 1u32
+                        c_indent(mut out, gen.indent)
+                        out.push_str("} else {\n")
+                        gen.indent = gen.indent + 1u32
+                        c_emit_region(F.to_u64(), tu, -1i64, insns, syms, mut gen, mut out)
+                        gen.indent = gen.indent - 1u32
+                        c_indent(mut out, gen.indent)
+                        out.push_str("}\n")
+                        b = tend.to_u64()
+                        continue
+                    }
+                }
+            }
+            // Complex CFG fallback: conditional goto.
+            c_indent(mut out, gen.indent)
+            out.push_str("if (")
+            c_push_cond(mut out, blk.cond_insn, gen, false)
+            out.push_str(") {\n")
+            gen.indent = gen.indent + 1u32
+            if T >= 0i64 && T.to_u64() < gen.nblocks {
+                c_indent(mut out, gen.indent)
+                out.push_str("goto L_")
+                out.push_hex(gen.blocks[T.to_u64()].start, 0u64, std.enc.Case.Lower)
+                out.push_str(";\n")
+            } else {
+                c_emit_tail_call(mut out, blk.target, syms, mut gen)
+            }
+            gen.indent = gen.indent - 1u32
+            c_indent(mut out, gen.indent)
+            out.push_str("}\n")
+            b = F.to_u64()
+            if b >= stop { return }
+            continue
+        }
+
+        // CT_NONE: fall through sequentially.
+        if b + 1u64 < stop {
+            b = b + 1u64
+            continue
+        }
+        if gen.in_loop && (b.to_i64() + 1i64) == gen.loop_exit {
+            c_indent(mut out, gen.indent)
+            out.push_str("break;\n")
+            return
+        }
+        if stop == gen.nblocks && join < 0i64 {
+            c_indent(mut out, gen.indent)
+            out.push_str("return x0;\n")
+        }
+        return
+    }
+}
+
+/// Decompiles one AArch64 function into readable structured C pseudocode.
+pub fn decompile_arm64_c(
+    entry_va: u64,
+    c_name: str,
+    raw_name: str,
+    demangled: str,
+    bytes: [u8],
+    syms: [ArmSym],
+    mut out: std.bytes.Bytes,
+) -> ArmStats {
+    let gen = CGen.new()
+    let insns: Vec<ArmInsn> = []
+    decode_range(entry_va, bytes, mut insns)
+    if insns.len() == 0u64 {
+        out.push_str("// ")
+        out.push_str(raw_name)
+        out.push_str(" @ ")
+        c_push_hex(mut out, entry_va)
+        out.push_str(" (empty)\n")
+        out.push_str("uint64_t ")
+        c_push_ident(mut out, c_name, entry_va)
+        out.push_str("(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7) {\n")
+        out.push_str("    uint64_t x0 = a0;\n    return x0;\n}\n\n")
+        return gen.stats
+    }
+    let insns_view: [ArmInsn] = insns.view_of()
+    c_prescan(entry_va, insns_view, mut gen)
+    c_build_blocks(entry_va, insns_view, mut gen)
+    c_sort_slots(mut gen)
+    gen.stats.insns = insns.len().to_u32()
+    gen.stats.blocks = gen.blocks.len().to_u32()
+
+    out.push_str("// ")
+    out.push_str(raw_name)
+    out.push_str(" @ ")
+    c_push_hex(mut out, entry_va)
+    out.push_str(" | arch=arm64 | insns=")
+    out.push_u64(insns.len())
+    out.push_str(" | blocks=")
+    out.push_u64(gen.blocks.len())
+    out.push_byte('\n')
+    if demangled.len() > 0u64 && demangled != raw_name {
+        out.push_str("// demangled: ")
+        out.push_str(demangled)
+        out.push_byte('\n')
+    }
+
+    out.push_str("uint64_t ")
+    c_push_ident(mut out, c_name, entry_va)
+    out.push_str("(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7) {\n")
+
+    let r = 0u32
+    while r < 31u32 {
+        if gen.reg_used[r.to_u64()] {
+            out.push_str("    uint64_t x")
+            out.push_u64(r.to_u64())
+            if r < 8u32 {
+                out.push_str(" = a")
+                out.push_u64(r.to_u64())
+            }
+            out.push_str(";\n")
+        }
+        r = r + 1u32
+    }
+    let si = 0u64
+    while si < gen.slots.len() {
+        let slot = gen.slots[si]
+        out.push_str("    ")
+        out.push_str(c_utype(slot.size))
+        out.push_byte(' ')
+        c_push_local(mut out, slot.off)
+        out.push_str(";\n")
+        si = si + 1u64
+    }
+    out.push_byte('\n')
+    gen.indent = 1u32
+
+    let b = 0u64
+    while b < gen.nblocks {
+        if !gen.visited[b] {
+            c_emit_region(b, gen.nblocks, -1i64, insns_view, syms, mut gen, mut out)
+        }
+        b = b + 1u64
+    }
+    out.push_str("}\n\n")
+    gen.stats
+}

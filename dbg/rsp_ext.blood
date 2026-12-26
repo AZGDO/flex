@@ -1,0 +1,1015 @@
+namespace dbg
+
+// Apple debugserver & GDB RSP extensions, memory map enumeration, ASLR slide discovery,
+// multi-region snapshot capture & diffing, import annotation, conditional breakpoint
+// expression evaluation, frame-pointer backtrace walking, and high-speed server-side
+// trace/watchpoint loops.
+
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub cputype: u32,
+    pub cpusubtype: u32,
+    pub ptrsize: u8,
+    pub is_be: bool,
+    pub ostype: str,
+    pub triple: str,
+}
+
+pub struct RegionInfo {
+    pub start: u64,
+    pub size: u64,
+    pub perm: u8,
+    pub name: str,
+    pub mapped: bool,
+}
+
+pub struct MemDiffRange {
+    pub va: u64,
+    pub len: u64,
+    pub region_name: str,
+    pub perm: u8,
+    pub before: Vec<u8>,
+    pub after: Vec<u8>,
+}
+
+pub struct ImportAnnotation {
+    pub slot_va: u64,
+    pub target_va: u64,
+    pub name: str,
+}
+
+pub struct TraceLoopConfig {
+    pub stop_va: u64,
+    pub has_stop_va: bool,
+    pub max_steps: u64,
+    pub stop_on_signal: bool,
+    pub watch_write_start: u64,
+    pub watch_write_end: u64,
+    pub watch_read_start: u64,
+    pub watch_read_end: u64,
+    pub cond_bps: Vec<Breakpoint>,
+    pub record_edges: bool,
+}
+
+pub fn TraceLoopConfig.steps(max_steps: u64) -> TraceLoopConfig {
+    TraceLoopConfig {
+        stop_va: 0u64,
+        has_stop_va: false,
+        max_steps,
+        stop_on_signal: true,
+        watch_write_start: 0u64,
+        watch_write_end: 0u64,
+        watch_read_start: 0u64,
+        watch_read_end: 0u64,
+        cond_bps: Vec.new<Breakpoint>(),
+        record_edges: true,
+    }
+}
+
+pub struct TraceLoopReport {
+    pub stop_reason: str,
+    pub final_pc: u64,
+    pub steps_executed: u64,
+    pub signal: u8,
+    pub hit_bp_id: u32,
+    pub watch_addr: u64,
+    pub pcs: Vec<u64>,
+    pub overlay: TraceOverlay,
+}
+
+// ---- Packet Builders ----
+
+pub fn pkt_qprocess_info() -> str { "qProcessInfo" }
+pub fn pkt_set_disable_aslr(disable: bool) -> str {
+    if disable { "QSetDisableASLR:1" } else { "QSetDisableASLR:0" }
+}
+pub fn pkt_list_threads_in_stop_reply() -> str { "QListThreadsInStopReply" }
+pub fn pkt_dyld_images_json() -> str { "jGetLoadedDynamicLibrariesInfos:{\"fetch_all_solibs\":true}" }
+
+pub fn pkt_memory_region_info(addr: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(40u64)
+    b.push_str("qMemoryRegionInfo:")
+    core.push_hex_u64(mut b, addr)
+    (try b.to_str()).ok() ?? "qMemoryRegionInfo:0"
+}
+
+// ---- Key:Value Parsers (qProcessInfo / qMemoryRegionInfo) ----
+
+priv fn parse_kv_pairs(payload: [u8]) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    let pos: u64 = 0u64
+    let n = payload.len()
+    while pos < n {
+        let semi = pos
+        while semi < n && payload[semi] != 59u8 { semi = semi + 1u64 } // ';'
+        let seg = payload[pos..semi]
+        pos = if semi < n { semi + 1u64 } else { n }
+        if seg.len() == 0u64 { continue }
+        let colon: u64 = 0u64
+        let found = false
+        for i in 0u64..seg.len() {
+            if seg[i] == 58u8 {
+                colon = i
+                found = true
+                break
+            }
+        }
+        if !found { continue }
+        let k = (try std.bytes.to_str(seg[0..colon])).ok() ?? ""
+        let v = (try std.bytes.to_str(seg[(colon + 1u64)..seg.len()])).ok() ?? ""
+        out.push((k, v))
+    }
+    out
+}
+
+priv fn parse_hex_field(s: str) -> u64 {
+    let b: [u8] = s
+    let start: u64 = 0u64
+    if b.len() > 2u64 && b[0] == 48u8 && (b[1] == 120u8 || b[1] == 88u8) {
+        start = 2u64
+    }
+    if start >= b.len() { return 0u64 }
+    (try parse_hex_u64_be(b[start..b.len()])).ok() ?? 0u64
+}
+
+pub fn parse_process_info(payload: [u8]) -> ProcessInfo {
+    let info = ProcessInfo {
+        pid: 0u32,
+        cputype: 0u32,
+        cpusubtype: 0u32,
+        ptrsize: 8u8,
+        is_be: false,
+        ostype: "",
+        triple: "",
+    }
+    let kv_list = parse_kv_pairs(payload)
+    for pair in kv_list {
+        let k = pair.0
+        let v = pair.1
+        if k == "pid" { info.pid = parse_hex_field(v).to_u32() }
+        else if k == "cputype" { info.cputype = parse_hex_field(v).to_u32() }
+        else if k == "cpusubtype" { info.cpusubtype = parse_hex_field(v).to_u32() }
+        else if k == "ptrsize" {
+            let ps = (try std.num.parse_u64(v)).ok() ?? 8u64
+            info.ptrsize = ps.to_u8()
+        }
+        else if k == "endian" { info.is_be = v == "big" }
+        else if k == "ostype" { info.ostype = v.clone() }
+        else if k == "triple" {
+            let vb: [u8] = v
+            let dec = (try hex_to_bytes(vb)).ok()
+            if dec is .Some(raw) {
+                info.triple = (try std.bytes.to_str(raw.view_of())).ok() ?? ""
+            } else {
+                info.triple = v.clone()
+            }
+        }
+    }
+    info
+}
+
+pub fn parse_memory_region_info(payload: [u8]) -> RegionInfo {
+    let start: u64 = 0u64
+    let size: u64 = 0u64
+    let perm: u8 = 0u8
+    let name = ""
+    let mapped = true
+    let has_start = false
+    let kv_list = parse_kv_pairs(payload)
+    for pair in kv_list {
+        let k = pair.0
+        let v = pair.1
+        if k == "start" {
+            start = parse_hex_field(v)
+            has_start = true
+        } else if k == "size" {
+            size = parse_hex_field(v)
+        } else if k == "permissions" {
+            let pb: [u8] = v
+            for ch in pb {
+                if ch == 114u8 { perm = perm | PERM_R } // 'r'
+                else if ch == 119u8 { perm = perm | PERM_W } // 'w'
+                else if ch == 120u8 { perm = perm | PERM_X } // 'x'
+            }
+        } else if k == "name" {
+            let nb: [u8] = v
+            let dec = (try hex_to_bytes(nb)).ok()
+            if dec is .Some(raw) {
+                name = (try std.bytes.to_str(raw.view_of())).ok() ?? ""
+            } else {
+                name = v.clone()
+            }
+        } else if k == "error" {
+            mapped = false
+        }
+    }
+    if !has_start || size == 0u64 {
+        mapped = false
+    }
+    RegionInfo { start, size, perm, name, mapped }
+}
+
+pub fn parse_dyld_images_json(json_bytes: [u8]) -> Vec<ModuleInfo> {
+    let out = Vec.new<ModuleInfo>()
+    let txt = (try std.bytes.to_str(json_bytes)).ok() ?? ""
+    if txt.len() == 0u64 { return out }
+    let root = (try std.json.Value.parse(txt)).ok()
+    let .Some(rv) = root else { return out }
+    let imgs_opt = rv.get_view("images")
+    let .Some(arr) = imgs_opt else { return out }
+    for i in 0u64..arr.len() {
+        let .Some(item) = arr.at_view(i) else { continue }
+        let load_addr: u64 = match item.get_view("load_address") {
+            .Some(v) => v.as_u64() ?? 0u64
+            .None => 0u64
+        }
+        let path: str = match item.get_view("pathname") {
+            .Some(v) => (v.as_str() ?? "").clone()
+            .None => ""
+        }
+        let name = path.clone()
+        let pb: [u8] = path
+        let last_slash: u64 = 0u64
+        let found_sl = false
+        for j in 0u64..pb.len() {
+            if pb[j] == 47u8 {
+                last_slash = j
+                found_sl = true
+            }
+        }
+        if found_sl && last_slash + 1u64 < pb.len() {
+            name = (try std.bytes.to_str(pb[(last_slash + 1u64)..pb.len()])).ok() ?? path
+        }
+        let size: u64 = 0u64
+        if item.get_view("segments") is .Some(segs) {
+            let max_end: u64 = 0u64
+            for si in 0u64..segs.len() {
+                if segs.at_view(si) is .Some(seg) {
+                    let va = match seg.get_view("vmaddr") {
+                        .Some(v) => v.as_u64() ?? 0u64
+                        .None => 0u64
+                    }
+                    let vs = match seg.get_view("vmsize") {
+                        .Some(v) => v.as_u64() ?? 0u64
+                        .None => 0u64
+                    }
+                    if va + vs > max_end { max_end = va + vs }
+                }
+            }
+            if max_end > load_addr { size = max_end - load_addr }
+        }
+        if load_addr != 0u64 {
+            out.push(ModuleInfo { name, base_va: load_addr, size, path })
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn compute_aslr_slide(modules: [ModuleInfo], static_base: u64, main_name: str) -> Option<i64> {
+    if modules.len() == 0u64 { return .None }
+    let chosen: u64 = 0u64
+    let found = false
+    if main_name.len() > 0u64 {
+        for m in modules {
+            if m.name == main_name || m.path == main_name || m.path.ends_with(main_name) {
+                chosen = m.base_va
+                found = true
+                break
+            }
+        }
+    }
+    if !found {
+        chosen = modules[0].base_va
+    }
+    .Some(std.u64.cast_signed(chosen - static_base))
+}
+
+// ---- Multi-Region Memory Enumeration & Snapshot Capture ----
+
+@overflow(wrap)
+pub fn GdbClient.process_info<T: RspTransport>(mut c: GdbClient<T>) -> ProcessInfo fails { DbgError } {
+    let resp = c.exchange("qProcessInfo")?
+    parse_process_info(resp.view_of())
+}
+
+@overflow(wrap)
+pub fn TcpGdbClient.process_info(mut c: TcpGdbClient) -> ProcessInfo needs { std.sys.Net } fails { DbgError } {
+    let resp = c.exchange("qProcessInfo")?
+    parse_process_info(resp.view_of())
+}
+
+pub fn GdbClient.loaded_modules<T: RspTransport>(mut c: GdbClient<T>) -> Vec<ModuleInfo> fails { DbgError } {
+    let cmd = pkt_dyld_images_json()
+    let cb: [u8] = cmd
+    let resp = c.exchange(cb)?
+    parse_dyld_images_json(resp.view_of())
+}
+
+pub fn TcpGdbClient.loaded_modules(mut c: TcpGdbClient) -> Vec<ModuleInfo> needs { std.sys.Net } fails { DbgError } {
+    let cmd = pkt_dyld_images_json()
+    let cb: [u8] = cmd
+    let resp = c.exchange(cb)?
+    parse_dyld_images_json(resp.view_of())
+}
+
+@overflow(wrap)
+pub fn GdbClient.enumerate_regions<T: RspTransport>(mut c: GdbClient<T>, start_addr: u64, max_regions: u64) -> Vec<RegionInfo> fails { DbgError } {
+    let out = Vec.new<RegionInfo>()
+    let addr = start_addr
+    let steps: u64 = 0u64
+    while steps < max_regions {
+        let cmd = pkt_memory_region_info(addr)
+        let cb: [u8] = cmd
+        let resp = c.exchange(cb)?
+        let info = parse_memory_region_info(resp.view_of())
+        if info.size == 0u64 && !info.mapped { break }
+        let next = info.start + info.size
+        if info.mapped {
+            out.push(info)
+        }
+        if next <= addr { break }
+        addr = next
+        steps = steps + 1u64
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn TcpGdbClient.enumerate_regions(mut c: TcpGdbClient, start_addr: u64, max_regions: u64) -> Vec<RegionInfo> needs { std.sys.Net } fails { DbgError } {
+    let out = Vec.new<RegionInfo>()
+    let addr = start_addr
+    let steps: u64 = 0u64
+    while steps < max_regions {
+        let cmd = pkt_memory_region_info(addr)
+        let cb: [u8] = cmd
+        let resp = c.exchange(cb)?
+        let info = parse_memory_region_info(resp.view_of())
+        if info.size == 0u64 && !info.mapped { break }
+        let next = info.start + info.size
+        if info.mapped {
+            out.push(info)
+        }
+        if next <= addr { break }
+        addr = next
+        steps = steps + 1u64
+    }
+    out
+}
+
+pub fn GdbClient.capture_snapshot<T: RspTransport>(
+    mut c: GdbClient<T>,
+    regions: [RegionInfo],
+    entry_va: u64,
+    max_per_region: u64,
+) -> MemorySnapshot fails { DbgError } {
+    let snap = MemorySnapshot.new(c.arch, entry_va)
+    for r in regions {
+        if !r.mapped || (r.perm & PERM_R) == 0u8 || r.size == 0u64 { continue }
+        let want = if r.size < max_per_region { r.size } else { max_per_region }
+        let buf = Vec.with_capacity<u8>(want)
+        let off: u64 = 0u64
+        while off < want {
+            let chunk = if want - off < 1024u64 { want - off } else { 1024u64 }
+            let got = (try c.read_memory(r.start + off, chunk)).ok()
+            if got is .Some(bs) {
+                if bs.len() == 0u64 { break }
+                for b in bs { buf.push(b) }
+                off = off + bs.len()
+            } else {
+                break
+            }
+        }
+        if buf.len() > 0u64 {
+            let rname = if r.name.len() > 0u64 { r.name.clone() } else { "mem_region" }
+            snap.add_region(r.start, r.perm, rname, buf.view_of())
+        }
+    }
+    snap
+}
+
+pub fn TcpGdbClient.capture_snapshot(
+    mut c: TcpGdbClient,
+    regions: [RegionInfo],
+    entry_va: u64,
+    max_per_region: u64,
+) -> MemorySnapshot needs { std.sys.Net } fails { DbgError } {
+    let snap = MemorySnapshot.new(c.arch, entry_va)
+    for r in regions {
+        if !r.mapped || (r.perm & PERM_R) == 0u8 || r.size == 0u64 { continue }
+        let want = if r.size < max_per_region { r.size } else { max_per_region }
+        let buf = Vec.with_capacity<u8>(want)
+        let off: u64 = 0u64
+        while off < want {
+            let chunk = if want - off < 1024u64 { want - off } else { 1024u64 }
+            let got = (try c.read_memory(r.start + off, chunk)).ok()
+            if got is .Some(bs) {
+                if bs.len() == 0u64 { break }
+                for b in bs { buf.push(b) }
+                off = off + bs.len()
+            } else {
+                break
+            }
+        }
+        if buf.len() > 0u64 {
+            let rname = if r.name.len() > 0u64 { r.name.clone() } else { "mem_region" }
+            snap.add_region(r.start, r.perm, rname, buf.view_of())
+        }
+    }
+    snap
+}
+
+// Diff two MemorySnapshots to automatically detect decrypted buffers, GOT patches, or unpacked payloads.
+pub fn diff_snapshots(before: MemorySnapshot, after: MemorySnapshot) -> Vec<MemDiffRange> {
+    let diffs = Vec.new<MemDiffRange>()
+    for ra in after.regions {
+        let matched = false
+        for rb in before.regions {
+            if rb.base_va == ra.base_va {
+                matched = true
+                let common = if ra.bytes.len() < rb.bytes.len() { ra.bytes.len() } else { rb.bytes.len() }
+                let i: u64 = 0u64
+                while i < common {
+                    if ra.bytes[i] != rb.bytes[i] {
+                        let start = i
+                        while i < common && ra.bytes[i] != rb.bytes[i] {
+                            i = i + 1u64
+                        }
+                        let len = i - start
+                        let bef = Vec.with_capacity<u8>(len)
+                        let aft = Vec.with_capacity<u8>(len)
+                        for k in start..i {
+                            bef.push(rb.bytes[k])
+                            aft.push(ra.bytes[k])
+                        }
+                        diffs.push(MemDiffRange {
+                            va: ra.base_va + start,
+                            len,
+                            region_name: ra.name.clone(),
+                            perm: ra.perm,
+                            before: bef,
+                            after: aft,
+                        })
+                    } else {
+                        i = i + 1u64
+                    }
+                }
+                if ra.bytes.len() > rb.bytes.len() {
+                    let start = rb.bytes.len()
+                    let len = ra.bytes.len() - start
+                    let aft = Vec.with_capacity<u8>(len)
+                    for k in start..ra.bytes.len() { aft.push(ra.bytes[k]) }
+                    diffs.push(MemDiffRange {
+                        va: ra.base_va + start,
+                        len,
+                        region_name: ra.name.clone(),
+                        perm: ra.perm,
+                        before: Vec.new<u8>(),
+                        after: aft,
+                    })
+                }
+                break
+            }
+        }
+        if !matched && ra.bytes.len() > 0u64 {
+            let aft = Vec.with_capacity<u8>(ra.bytes.len())
+            for b in ra.bytes { aft.push(b) }
+            diffs.push(MemDiffRange {
+                va: ra.base_va,
+                len: ra.bytes.len(),
+                region_name: ra.name.clone(),
+                perm: ra.perm,
+                before: Vec.new<u8>(),
+                after: aft,
+            })
+        }
+    }
+    diffs
+}
+
+// Match live pointer slots inside snapshot memory against known module export/import addresses.
+pub fn annotate_snapshot_imports(snap: MemorySnapshot, known_syms: [(u64, str)]) -> Vec<ImportAnnotation> {
+    let out = Vec.new<ImportAnnotation>()
+    let sym_map = Map.new<u64, str>()
+    for (va, nm) in known_syms {
+        if va != 0u64 { sym_map.insert(va, nm.clone()) }
+    }
+    if sym_map.len() == 0u64 { return out }
+    for r in snap.regions {
+        if (r.perm & PERM_R) == 0u8 || r.bytes.len() < 8u64 { continue }
+        let off: u64 = 0u64
+        while off + 8u64 <= r.bytes.len() {
+            let ptr = std.bytes.load_u64_le(r.bytes.view_of(), off)
+            if sym_map.get_view(ptr) is .Some(nm) {
+                out.push(ImportAnnotation {
+                    slot_va: r.base_va + off,
+                    target_va: ptr,
+                    name: nm.to_owned(),
+                })
+            }
+            off = off + 8u64
+        }
+    }
+    out
+}
+
+// ---- Conditional Breakpoint Expression Evaluator ----
+
+struct BpExprParser {
+    src: [u8],
+    pos: u64,
+    arch: u8,
+    regs: Vec<(u32, u64, u64)>,
+}
+
+priv fn bp_skip_ws(mut p: BpExprParser) {
+    while p.pos < p.src.len() && (p.src[p.pos] == 32u8 || p.src[p.pos] == 9u8) {
+        p.pos = p.pos + 1u64
+    }
+}
+
+priv fn bp_is_ident_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 36u8
+}
+
+priv fn bp_lookup_reg(p: BpExprParser, name: str) -> Option<u64> {
+    let lower = std.bytes.Bytes.with_capacity(name.len())
+    let nb: [u8] = name
+    for ch in nb {
+        if ch == 36u8 { continue } // strip optional leading '$'
+        if ch >= 65u8 && ch <= 90u8 { lower.push_byte(ch + 32u8) }
+        else { lower.push_byte(ch) }
+    }
+    let norm = (try lower.to_str()).ok() ?? ""
+    let layout = if p.arch == ARCH_AARCH64 { aarch64_reg_layout() } else { x86_64_reg_layout() }
+    for spec in layout {
+        if spec.name == norm {
+            for (rid, lo, _hi) in p.regs {
+                if rid == spec.id { return .Some(lo) }
+            }
+            return .Some(0u64)
+        }
+    }
+    // Common aliases
+    if p.arch == ARCH_AARCH64 && norm == "lr" {
+        for (rid, lo, _hi) in p.regs { if rid == 30u32 { return .Some(lo) } }
+    }
+    if p.arch == ARCH_AARCH64 && norm == "fp" {
+        for (rid, lo, _hi) in p.regs { if rid == 29u32 { return .Some(lo) } }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn bp_parse_primary(mut p: BpExprParser) -> u64 {
+    bp_skip_ws(mut p)
+    if p.pos >= p.src.len() { return 0u64 }
+    let ch = p.src[p.pos]
+    if ch == 40u8 { // '('
+        p.pos = p.pos + 1u64
+        let v = bp_parse_or(mut p)
+        bp_skip_ws(mut p)
+        if p.pos < p.src.len() && p.src[p.pos] == 41u8 {
+            p.pos = p.pos + 1u64
+        }
+        return v
+    }
+    if ch == 33u8 { // '!'
+        p.pos = p.pos + 1u64
+        return if bp_parse_primary(mut p) == 0u64 { 1u64 } else { 0u64 }
+    }
+    if ch == 126u8 { // '~'
+        p.pos = p.pos + 1u64
+        return bp_parse_primary(mut p) ^ 0xffff_ffff_ffff_ffffu64
+    }
+    if ch == 45u8 { // unary '-'
+        p.pos = p.pos + 1u64
+        return 0u64 - bp_parse_primary(mut p)
+    }
+    let start = p.pos
+    while p.pos < p.src.len() && bp_is_ident_char(p.src[p.pos]) {
+        p.pos = p.pos + 1u64
+    }
+    if p.pos == start { return 0u64 }
+    let tok = (try std.bytes.to_str(p.src[start..p.pos])).ok() ?? ""
+    if tok.starts_with("0x") || tok.starts_with("0X") {
+        return parse_hex_field(tok)
+    }
+    if tok.len() > 0u64 && p.src[start] >= 48u8 && p.src[start] <= 57u8 {
+        return (try std.num.parse_u64(tok)).ok() ?? 0u64
+    }
+    bp_lookup_reg(p, tok) ?? 0u64
+}
+
+@overflow(wrap)
+priv fn bp_parse_mul(mut p: BpExprParser) -> u64 {
+    let lhs = bp_parse_primary(mut p)
+    loop {
+        bp_skip_ws(mut p)
+        if p.pos >= p.src.len() { break }
+        let ch = p.src[p.pos]
+        if ch == 42u8 { p.pos = p.pos + 1u64; lhs = lhs * bp_parse_primary(mut p) }
+        else { break }
+    }
+    lhs
+}
+
+@overflow(wrap)
+priv fn bp_parse_add(mut p: BpExprParser) -> u64 {
+    let lhs = bp_parse_mul(mut p)
+    loop {
+        bp_skip_ws(mut p)
+        if p.pos >= p.src.len() { break }
+        let ch = p.src[p.pos]
+        if ch == 43u8 { p.pos = p.pos + 1u64; lhs = lhs + bp_parse_mul(mut p) }
+        else if ch == 45u8 { p.pos = p.pos + 1u64; lhs = lhs - bp_parse_mul(mut p) }
+        else { break }
+    }
+    lhs
+}
+
+@overflow(wrap)
+priv fn bp_parse_bit(mut p: BpExprParser) -> u64 {
+    let lhs = bp_parse_add(mut p)
+    loop {
+        bp_skip_ws(mut p)
+        if p.pos >= p.src.len() { break }
+        let ch = p.src[p.pos]
+        let next = if p.pos + 1u64 < p.src.len() { p.src[p.pos + 1u64] } else { 0u8 }
+        if ch == 38u8 && next != 38u8 { p.pos = p.pos + 1u64; lhs = lhs & bp_parse_add(mut p) }
+        else if ch == 94u8 { p.pos = p.pos + 1u64; lhs = lhs ^ bp_parse_add(mut p) }
+        else if ch == 124u8 && next != 124u8 { p.pos = p.pos + 1u64; lhs = lhs | bp_parse_add(mut p) }
+        else { break }
+    }
+    lhs
+}
+
+priv fn bp_parse_cmp(mut p: BpExprParser) -> u64 {
+    let lhs = bp_parse_bit(mut p)
+    bp_skip_ws(mut p)
+    if p.pos >= p.src.len() { return lhs }
+    let c0 = p.src[p.pos]
+    let c1 = if p.pos + 1u64 < p.src.len() { p.src[p.pos + 1u64] } else { 0u8 }
+    if c0 == 61u8 && c1 == 61u8 { p.pos = p.pos + 2u64; return if lhs == bp_parse_bit(mut p) { 1u64 } else { 0u64 } }
+    if c0 == 33u8 && c1 == 61u8 { p.pos = p.pos + 2u64; return if lhs != bp_parse_bit(mut p) { 1u64 } else { 0u64 } }
+    if c0 == 60u8 && c1 == 61u8 { p.pos = p.pos + 2u64; return if lhs <= bp_parse_bit(mut p) { 1u64 } else { 0u64 } }
+    if c0 == 62u8 && c1 == 61u8 { p.pos = p.pos + 2u64; return if lhs >= bp_parse_bit(mut p) { 1u64 } else { 0u64 } }
+    if c0 == 60u8 { p.pos = p.pos + 1u64; return if lhs < bp_parse_bit(mut p) { 1u64 } else { 0u64 } }
+    if c0 == 62u8 { p.pos = p.pos + 1u64; return if lhs > bp_parse_bit(mut p) { 1u64 } else { 0u64 } }
+    lhs
+}
+
+priv fn bp_parse_and(mut p: BpExprParser) -> u64 {
+    let lhs = bp_parse_cmp(mut p)
+    loop {
+        bp_skip_ws(mut p)
+        if p.pos + 1u64 < p.src.len() && p.src[p.pos] == 38u8 && p.src[p.pos + 1u64] == 38u8 {
+            p.pos = p.pos + 2u64
+            let rhs = bp_parse_cmp(mut p)
+            lhs = if lhs != 0u64 && rhs != 0u64 { 1u64 } else { 0u64 }
+        } else { break }
+    }
+    lhs
+}
+
+priv fn bp_parse_or(mut p: BpExprParser) -> u64 {
+    let lhs = bp_parse_and(mut p)
+    loop {
+        bp_skip_ws(mut p)
+        if p.pos + 1u64 < p.src.len() && p.src[p.pos] == 124u8 && p.src[p.pos + 1u64] == 124u8 {
+            p.pos = p.pos + 2u64
+            let rhs = bp_parse_and(mut p)
+            lhs = if lhs != 0u64 || rhs != 0u64 { 1u64 } else { 0u64 }
+        } else { break }
+    }
+    lhs
+}
+
+pub fn eval_bp_expr_u64(expr: str, arch: u8, regs: [(u32, u64, u64)]) -> u64 {
+    if expr.len() == 0u64 { return 1u64 }
+    let rcopy = Vec.with_capacity<(u32, u64, u64)>(regs.len())
+    for r in regs { rcopy.push(r) }
+    let eb: [u8] = expr
+    let parser = BpExprParser { src: eb, pos: 0u64, arch, regs: rcopy }
+    bp_parse_or(mut parser)
+}
+
+pub fn eval_bp_condition(expr: str, arch: u8, regs: [(u32, u64, u64)]) -> bool {
+    if expr.trim().len() == 0u64 { return true }
+    eval_bp_expr_u64(expr, arch, regs) != 0u64
+}
+
+// ---- Backtrace / Frame-Pointer Stack Walker ----
+
+priv fn find_reg_lo(regs: [(u32, u64, u64)], target_id: u32) -> u64 {
+    for (rid, lo, _hi) in regs {
+        if rid == target_id { return lo }
+    }
+    0u64
+}
+
+pub fn GdbClient.walk_backtrace<T: RspTransport>(mut c: GdbClient<T>, max_frames: u64) -> Vec<StackFrame> fails { DbgError } {
+    let regs = c.read_all_regs()?
+    let frames = Vec.new<StackFrame>()
+    let is_a64 = c.arch == ARCH_AARCH64
+    let pc = find_reg_lo(regs.view_of(), if is_a64 { 32u32 } else { 16u32 })
+    let sp = find_reg_lo(regs.view_of(), if is_a64 { 31u32 } else { 7u32 })
+    let fp = find_reg_lo(regs.view_of(), if is_a64 { 29u32 } else { 6u32 })
+    let lr = if is_a64 { find_reg_lo(regs.view_of(), 30u32) } else { 0u64 }
+    frames.push(StackFrame { index: 0u32, pc, sp, fp, symbol: "", module: "" })
+    let cur_fp = fp
+    let depth: u32 = 1u32
+    while cur_fp != 0u64 && (cur_fp & 7u64) == 0u64 && frames.len() < max_frames {
+        let mem = (try c.read_memory(cur_fp, 16u64)).ok()
+        let .Some(bs) = mem else {
+            if depth == 1u32 && lr != 0u64 {
+                frames.push(StackFrame { index: depth, pc: lr, sp: cur_fp, fp: 0u64, symbol: "", module: "" })
+            }
+            break
+        }
+        if bs.len() < 16u64 { break }
+        let next_fp = std.bytes.load_u64_le(bs.view_of(), 0u64)
+        let ret_pc = std.bytes.load_u64_le(bs.view_of(), 8u64)
+        if ret_pc == 0u64 { break }
+        frames.push(StackFrame { index: depth, pc: ret_pc, sp: cur_fp + 16u64, fp: next_fp, symbol: "", module: "" })
+        if next_fp <= cur_fp { break }
+        cur_fp = next_fp
+        depth = depth + 1u32
+    }
+    frames
+}
+
+pub fn TcpGdbClient.walk_backtrace(mut c: TcpGdbClient, max_frames: u64) -> Vec<StackFrame> needs { std.sys.Net } fails { DbgError } {
+    let regs = c.read_all_regs()?
+    let frames = Vec.new<StackFrame>()
+    let is_a64 = c.arch == ARCH_AARCH64
+    let pc = find_reg_lo(regs.view_of(), if is_a64 { 32u32 } else { 16u32 })
+    let sp = find_reg_lo(regs.view_of(), if is_a64 { 31u32 } else { 7u32 })
+    let fp = find_reg_lo(regs.view_of(), if is_a64 { 29u32 } else { 6u32 })
+    let lr = if is_a64 { find_reg_lo(regs.view_of(), 30u32) } else { 0u64 }
+    frames.push(StackFrame { index: 0u32, pc, sp, fp, symbol: "", module: "" })
+    let cur_fp = fp
+    let depth: u32 = 1u32
+    while cur_fp != 0u64 && (cur_fp & 7u64) == 0u64 && frames.len() < max_frames {
+        let mem = (try c.read_memory(cur_fp, 16u64)).ok()
+        let .Some(bs) = mem else {
+            if depth == 1u32 && lr != 0u64 {
+                frames.push(StackFrame { index: depth, pc: lr, sp: cur_fp, fp: 0u64, symbol: "", module: "" })
+            }
+            break
+        }
+        if bs.len() < 16u64 { break }
+        let next_fp = std.bytes.load_u64_le(bs.view_of(), 0u64)
+        let ret_pc = std.bytes.load_u64_le(bs.view_of(), 8u64)
+        if ret_pc == 0u64 { break }
+        frames.push(StackFrame { index: depth, pc: ret_pc, sp: cur_fp + 16u64, fp: next_fp, symbol: "", module: "" })
+        if next_fp <= cur_fp { break }
+        cur_fp = next_fp
+        depth = depth + 1u32
+    }
+    frames
+}
+
+// ---- High-Speed Server-Side Trace & Watchpoint Loop ----
+
+priv fn pc_reg_id_for_arch(arch: u8) -> u32 {
+    if arch == ARCH_AARCH64 { 32u32 } else { 16u32 }
+}
+
+pub fn GdbClient.run_until<T: RspTransport>(mut c: GdbClient<T>, cfg: TraceLoopConfig) -> TraceLoopReport fails { DbgError } {
+    let overlay = TraceOverlay.new()
+    let pcs = Vec.new<u64>()
+    let pc_rid = pc_reg_id_for_arch(c.arch)
+    let prev_pc: u64 = 0u64
+    let has_prev = false
+    let written_pages = Set.new<u64>()
+    let steps: u64 = 0u64
+    let stop_reason = "max_steps"
+    let last_sig: u8 = 0u8
+    let hit_bp_id: u32 = 0u32
+    let hit_watch: u64 = 0u64
+
+    while steps < cfg.max_steps {
+        let sr = c.step(.None)?
+        steps = steps + 1u64
+        match sr {
+            .Exited { code } => {
+                stop_reason = "exited:${code}"
+                break
+            }
+            .Terminated { sig } => {
+                stop_reason = "terminated:${sig}"
+                last_sig = sig
+                break
+            }
+            .Error { code } => {
+                stop_reason = "error:${code}"
+                break
+            }
+            .Signal { sig, reason, watch_addr, has_watch, regs, .. } => {
+                last_sig = sig
+                let cur_pc: u64 = 0u64
+                let found_pc = false
+                for (rid, val) in regs {
+                    if rid == pc_rid { cur_pc = val; found_pc = true; break }
+                }
+                if !found_pc {
+                    cur_pc = (try c.read_reg(pc_rid)).ok() ?? prev_pc
+                }
+                overlay.record_block(cur_pc)
+                if pcs.len() < 16384u64 { pcs.push(cur_pc) }
+                if cfg.record_edges && has_prev {
+                    let delta = if cur_pc >= prev_pc { cur_pc - prev_pc } else { prev_pc - cur_pc }
+                    if delta > 16u64 {
+                        overlay.record_edge(prev_pc, cur_pc)
+                    }
+                }
+                let page = cur_pc & 0xffff_ffff_ffff_f000u64
+                if written_pages.contains(page) {
+                    overlay.record_self_mod(cur_pc)
+                }
+                if has_watch {
+                    let _ = written_pages.insert(watch_addr & 0xffff_ffff_ffff_f000u64)
+                    if cfg.watch_write_end > cfg.watch_write_start && watch_addr >= cfg.watch_write_start && watch_addr < cfg.watch_write_end {
+                        stop_reason = "watch_write"
+                        hit_watch = watch_addr
+                        prev_pc = cur_pc
+                        break
+                    }
+                    if cfg.watch_read_end > cfg.watch_read_start && watch_addr >= cfg.watch_read_start && watch_addr < cfg.watch_read_end {
+                        stop_reason = "watch_read"
+                        hit_watch = watch_addr
+                        prev_pc = cur_pc
+                        break
+                    }
+                }
+                if cfg.has_stop_va && cur_pc == cfg.stop_va {
+                    stop_reason = "stop_va"
+                    prev_pc = cur_pc
+                    break
+                }
+                if cfg.cond_bps.len() > 0u64 {
+                    let has_addr_match = false
+                    for bp in cfg.cond_bps {
+                        if bp.enabled && bp.addr == cur_pc { has_addr_match = true; break }
+                    }
+                    if has_addr_match {
+                        let full_regs = (try c.read_all_regs()).ok() ?? Vec.new<(u32, u64, u64)>()
+                        let matched_bp = false
+                        for bp in cfg.cond_bps {
+                            if bp.enabled && bp.addr == cur_pc && eval_bp_condition(bp.condition, c.arch, full_regs.view_of()) {
+                                stop_reason = "breakpoint"
+                                hit_bp_id = bp.id
+                                matched_bp = true
+                                break
+                            }
+                        }
+                        if matched_bp {
+                            prev_pc = cur_pc
+                            break
+                        }
+                    }
+                }
+                if cfg.stop_on_signal && sig != 5u8 && sig != 0u8 {
+                    stop_reason = if reason.len() > 0u64 { reason } else { "signal:${sig}" }
+                    prev_pc = cur_pc
+                    break
+                }
+                prev_pc = cur_pc
+                has_prev = true
+            }
+            .Output { .. } => {}
+            .Empty => {}
+        }
+    }
+
+    TraceLoopReport {
+        stop_reason,
+        final_pc: prev_pc,
+        steps_executed: steps,
+        signal: last_sig,
+        hit_bp_id,
+        watch_addr: hit_watch,
+        pcs,
+        overlay,
+    }
+}
+
+pub fn TcpGdbClient.run_until(mut c: TcpGdbClient, cfg: TraceLoopConfig) -> TraceLoopReport needs { std.sys.Net } fails { DbgError } {
+    let overlay = TraceOverlay.new()
+    let pcs = Vec.new<u64>()
+    let pc_rid = pc_reg_id_for_arch(c.arch)
+    let prev_pc: u64 = 0u64
+    let has_prev = false
+    let written_pages = Set.new<u64>()
+    let steps: u64 = 0u64
+    let stop_reason = "max_steps"
+    let last_sig: u8 = 0u8
+    let hit_bp_id: u32 = 0u32
+    let hit_watch: u64 = 0u64
+
+    while steps < cfg.max_steps {
+        let sr = c.step(.None)?
+        steps = steps + 1u64
+        match sr {
+            .Exited { code } => {
+                stop_reason = "exited:${code}"
+                break
+            }
+            .Terminated { sig } => {
+                stop_reason = "terminated:${sig}"
+                last_sig = sig
+                break
+            }
+            .Error { code } => {
+                stop_reason = "error:${code}"
+                break
+            }
+            .Signal { sig, reason, watch_addr, has_watch, regs, .. } => {
+                last_sig = sig
+                let cur_pc: u64 = 0u64
+                let found_pc = false
+                for (rid, val) in regs {
+                    if rid == pc_rid { cur_pc = val; found_pc = true; break }
+                }
+                if !found_pc {
+                    cur_pc = (try c.read_reg(pc_rid)).ok() ?? prev_pc
+                }
+                overlay.record_block(cur_pc)
+                if pcs.len() < 16384u64 { pcs.push(cur_pc) }
+                if cfg.record_edges && has_prev {
+                    let delta = if cur_pc >= prev_pc { cur_pc - prev_pc } else { prev_pc - cur_pc }
+                    if delta > 16u64 {
+                        overlay.record_edge(prev_pc, cur_pc)
+                    }
+                }
+                let page = cur_pc & 0xffff_ffff_ffff_f000u64
+                if written_pages.contains(page) {
+                    overlay.record_self_mod(cur_pc)
+                }
+                if has_watch {
+                    let _ = written_pages.insert(watch_addr & 0xffff_ffff_ffff_f000u64)
+                    if cfg.watch_write_end > cfg.watch_write_start && watch_addr >= cfg.watch_write_start && watch_addr < cfg.watch_write_end {
+                        stop_reason = "watch_write"
+                        hit_watch = watch_addr
+                        prev_pc = cur_pc
+                        break
+                    }
+                    if cfg.watch_read_end > cfg.watch_read_start && watch_addr >= cfg.watch_read_start && watch_addr < cfg.watch_read_end {
+                        stop_reason = "watch_read"
+                        hit_watch = watch_addr
+                        prev_pc = cur_pc
+                        break
+                    }
+                }
+                if cfg.has_stop_va && cur_pc == cfg.stop_va {
+                    stop_reason = "stop_va"
+                    prev_pc = cur_pc
+                    break
+                }
+                if cfg.cond_bps.len() > 0u64 {
+                    let has_addr_match = false
+                    for bp in cfg.cond_bps {
+                        if bp.enabled && bp.addr == cur_pc { has_addr_match = true; break }
+                    }
+                    if has_addr_match {
+                        let full_regs = (try c.read_all_regs()).ok() ?? Vec.new<(u32, u64, u64)>()
+                        let matched_bp = false
+                        for bp in cfg.cond_bps {
+                            if bp.enabled && bp.addr == cur_pc && eval_bp_condition(bp.condition, c.arch, full_regs.view_of()) {
+                                stop_reason = "breakpoint"
+                                hit_bp_id = bp.id
+                                matched_bp = true
+                                break
+                            }
+                        }
+                        if matched_bp {
+                            prev_pc = cur_pc
+                            break
+                        }
+                    }
+                }
+                if cfg.stop_on_signal && sig != 5u8 && sig != 0u8 {
+                    stop_reason = if reason.len() > 0u64 { reason } else { "signal:${sig}" }
+                    prev_pc = cur_pc
+                    break
+                }
+                prev_pc = cur_pc
+                has_prev = true
+            }
+            .Output { .. } => {}
+            .Empty => {}
+        }
+    }
+
+    TraceLoopReport {
+        stop_reason,
+        final_pc: prev_pc,
+        steps_executed: steps,
+        signal: last_sig,
+        hit_bp_id,
+        watch_addr: hit_watch,
+        pcs,
+        overlay,
+    }
+}

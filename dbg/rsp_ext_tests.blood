@@ -1,0 +1,109 @@
+namespace dbg
+
+test "apple debugserver args detection process info memory regions and dyld slide" {
+    let ds = LocalServerCfg.default_debugserver(2345u16)
+    let extra: [str; 1] = ["--arg1"]
+    let launch_args = build_server_args_opts(ds, "/tmp/app", extra, true)
+    assert launch_args.len() == 5u64
+    assert launch_args[0] == "--disable-aslr"
+    assert launch_args[1] == "127.0.0.1:2345"
+    assert launch_args[2] == "--"
+    assert launch_args[3] == "/tmp/app"
+    assert launch_args[4] == "--arg1"
+
+    let attach_args = build_attach_args(ds, 1234u32)
+    assert attach_args.len() == 2u64
+    assert attach_args[0] == "127.0.0.1:2345"
+    assert attach_args[1] == "--attach=1234"
+
+    let pinfo = parse_process_info("pid:1a4;cputype:100000c;ptrsize:8;endian:little;ostype:macosx;")
+    assert pinfo.pid == 0x1a4u32
+    assert pinfo.cputype == 0x100000cu32
+    assert pinfo.ptrsize == 8u8
+    assert !pinfo.is_be
+    assert pinfo.ostype == "macosx"
+
+    let reg = parse_memory_region_info("start:100004000;size:4000;permissions:r-x;name:5f5f54455854;")
+    assert reg.mapped
+    assert reg.start == 0x100004000u64
+    assert reg.size == 0x4000u64
+    assert reg.perm == (PERM_R | PERM_X)
+    assert reg.name == "__TEXT"
+
+    let dyld = r#"{"images":[{"load_address":4300000000,"pathname":"/tmp/target","segments":[{"vmaddr":4300000000,"vmsize":16384}]}]}"#
+    let mods = parse_dyld_images_json(dyld)
+    assert mods.len() == 1u64
+    assert mods[0].name == "target"
+    assert mods[0].base_va == 4300000000u64
+    assert mods[0].size == 16384u64
+    let slide = compute_aslr_slide(mods.view_of(), 0x100000000u64, "target")
+    assert slide is .Some(s) && s == 5032704i64
+}
+
+test "snapshot diff import annotation bp expr and direct session open" {
+    let before = MemorySnapshot.new(ARCH_AARCH64, 0x10000u64)
+    let b0: [u8; 8] = [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    before.add_region(0x10000u64, PERM_R | PERM_W | PERM_X, ".text", b0)
+
+    let after = MemorySnapshot.new(ARCH_AARCH64, 0x10000u64)
+    let a0: [u8; 8] = [0x01u8, 0x22u8, 0x33u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    after.add_region(0x10000u64, PERM_R | PERM_W | PERM_X, ".text", a0)
+    let got_bytes: [u8; 8] = [0x80u8, 0x40u8, 0x20u8, 0x10u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    after.add_region(0x20000u64, PERM_R | PERM_W, ".got", got_bytes)
+
+    let diffs = diff_snapshots(before, after)
+    assert diffs.len() == 2u64
+    assert diffs[0].va == 0x10001u64 && diffs[0].len == 2u64
+    assert diffs[1].va == 0x20000u64 && diffs[1].len == 8u64
+
+    let syms: [(u64, str); 1] = [(0x10204080u64, "printf")]
+    let anns = annotate_snapshot_imports(after, syms)
+    assert anns.len() == 1u64 && anns[0].name == "printf" && anns[0].slot_va == 0x20000u64
+
+    let regs: [(u32, u64, u64); 2] = [(0u32, 0x42u64, 0u64), (1u32, 0x10u64, 0u64)]
+    assert eval_bp_condition("x0 == 0x42 && (x1 & 0xf) == 0", ARCH_AARCH64, regs)
+    assert !eval_bp_condition("x0 == 0x41", ARCH_AARCH64, regs)
+
+    provide { std.tasks.PoolTasks } {
+        let sess = open_from_snapshot(after, "snap_direct") catch { _ => { assert false; session.Session.new() } }
+        assert sess.entry_va == 0x10000u64
+        assert sess.segments.len() >= 1u64
+        sess.close()
+    }
+}
+
+test "mock server side run_until trace edges self_mod and conditional bp" {
+    let tr = MockTransport.new()
+    // 3 step replies: step 1 lands at 0x10000 with watch write; step 2 jumps to 0x10080 (indirect edge); step 3 triggers cond BP x0==7.
+    tr.queue_packet("T05thread:p1.1;watch:10040;20:0000010000000000;")
+    tr.queue_packet("T05thread:p1.1;20:8000010000000000;")
+    tr.queue_packet("T05thread:p1.1;20:0001010000000000;")
+    let vals = Vec.new<(u64, u64)>()
+    for i in 0u64..66u64 {
+        if i == 0u64 { vals.push((7u64, 0u64)) }
+        else if i == 32u64 { vals.push((0x10100u64, 0u64)) }
+        else { vals.push((0u64, 0u64)) }
+    }
+    let g_hex = encode_g_regs(ARCH_AARCH64, vals.view_of()) catch { _ => { assert false; "" } }
+    tr.queue_packet(g_hex)
+
+    let client = GdbClient.new<MockTransport>(move tr, ARCH_AARCH64)
+    let cfg = TraceLoopConfig.steps(10u64)
+    cfg.cond_bps.push(Breakpoint {
+        id: 42u32,
+        addr: 0x10100u64,
+        kind: BP_SW,
+        len: 4u8,
+        enabled: true,
+        condition: "x0 == 7",
+        hit_count: 0u32,
+        temporary: false,
+    })
+    let rep = client.run_until(cfg) catch { _ => { assert false; TraceLoopReport { stop_reason: "", final_pc: 0u64, steps_executed: 0u64, signal: 0u8, hit_bp_id: 0u32, watch_addr: 0u64, pcs: Vec.new<u64>(), overlay: TraceOverlay.new() } } }
+    assert rep.stop_reason == "breakpoint"
+    assert rep.hit_bp_id == 42u32
+    assert rep.steps_executed == 3u64
+    assert rep.overlay.unique_edge_count() == 2u64
+    assert rep.overlay.self_mod_pages.len() == 1u64
+    assert rep.overlay.self_mod_pages[0] == 0x10000u64
+}

@@ -1,0 +1,310 @@
+namespace image
+
+const EH_MAX_ENTRIES: u32 = 65536u32
+const FH4_LENGTHS: [u8; 16] = [1u8, 2u8, 1u8, 3u8, 1u8, 2u8, 1u8, 4u8, 1u8, 2u8, 1u8, 3u8, 1u8, 2u8, 1u8, 5u8]
+
+@derive(Copy)
+pub struct EhRecord {
+    pub start: u64
+    pub handler: u64
+    pub data: u64
+}
+
+struct EhReader {
+    budget: u64
+}
+
+fn EhReader.spend(mut r: EhReader) -> Option<()> {
+    if r.budget == 0u64 { return .None }
+    r.budget -= 1u64
+    .Some(())
+}
+
+fn EhReader.u32(mut r: EhReader, b: Builder, data: [u8], va: u64) -> Option<u32> {
+    r.spend()?
+    b.va_u32(data, va)
+}
+
+fn EhReader.u8(mut r: EhReader, b: Builder, data: [u8], va: u64) -> Option<u8> {
+    r.spend()?
+    let s = b.va_slice(data, va, 1u64)?
+    .Some(s[0u64])
+}
+
+fn EhReader.code(r: EhReader, b: Builder, rva: u32) -> Option<u64> {
+    let va = checked_add(b.t.image_base, rva.to_u64())?
+    if b.t.map.is_executable(va) { .Some(va) } else { .None }
+}
+
+fn EhReader.table(r: EhReader, b: Builder, data: [u8], rva: u32) -> Option<u64> {
+    let va = checked_add(b.t.image_base, rva.to_u64())?
+    let p = b.t.map.perm(va)
+    if p.readable() && !p.writable() && !p.executable() && b.va_slice(data, va, 1u64).is_some() {
+        .Some(va)
+    } else {
+        .None
+    }
+}
+
+fn EhReader.compressed(mut r: EhReader, b: Builder, data: [u8], mut at: u64) -> Option<u32> {
+    let first = r.u8(b, data, at)?
+    let len = FH4_LENGTHS[(first & 15u8).to_u64()].to_u64()
+    let value: u32 = 0u32
+    if len == 5u64 {
+        let next = checked_add(at, 1u64)?
+        value = r.u32(b, data, next)?
+    } else {
+        let bytes = b.va_slice(data, at, len)?
+        let raw: u32 = 0u32
+        let i = len
+        while i > 0u64 {
+            i -= 1u64
+            raw = (raw << 8u32) | bytes[i].to_u32()
+        }
+        value = raw >> len.to_u32()
+    }
+    at = checked_add(at, len)?
+    .Some(value)
+}
+
+fn EhReader.int(mut r: EhReader, b: Builder, data: [u8], mut at: u64) -> Option<u32> {
+    let v = r.u32(b, data, at)?
+    at = checked_add(at, 4u64)?
+    .Some(v)
+}
+
+fn EhReader.count(mut r: EhReader, b: Builder, data: [u8], mut at: u64) -> Option<u32> {
+    let n = r.compressed(b, data, mut at)?
+    if n <= EH_MAX_ENTRIES { .Some(n) } else { .None }
+}
+
+fn eh_fh3(mut r: EhReader, b: Builder, data: [u8], info: u64, emit: bool, parent: u64, mut out: Vec<Funclet>) -> Option<()> {
+    let magic = r.u32(b, data, info)?
+    if magic < 0x19930520u32 || magic > 0x19930522u32 { return .None }
+    let states = r.u32(b, data, checked_add(info, 4u64)?)?
+    let unwind_map = r.u32(b, data, checked_add(info, 8u64)?)?
+    let tries = r.u32(b, data, checked_add(info, 12u64)?)?
+    let try_map = r.u32(b, data, checked_add(info, 16u64)?)?
+    if states > EH_MAX_ENTRIES || tries > EH_MAX_ENTRIES { return .None }
+    if states > 0u32 {
+        let map = r.table(b, data, unwind_map)?
+        for i in 0u64..states.to_u64() {
+            let off = checked_add(map, 8u64 * i + 4u64)?
+            let action = r.u32(b, data, off)?
+            if action != 0u32 {
+                let va = r.code(b, action)?
+                if emit { out.push(Funclet { start: va, parent, kind: .Unwind }) }
+            }
+        }
+    }
+    if tries > 0u32 {
+        let map = r.table(b, data, try_map)?
+        for i in 0u64..tries.to_u64() {
+            let entry = checked_add(map, 20u64 * i)?
+            let catches = r.u32(b, data, checked_add(entry, 12u64)?)?
+            let arr_rva = r.u32(b, data, checked_add(entry, 16u64)?)?
+            if catches > EH_MAX_ENTRIES { return .None }
+            let arr = r.table(b, data, arr_rva)?
+            for k in 0u64..catches.to_u64() {
+                let hoff = checked_add(arr, 20u64 * k + 12u64)?
+                let handler = r.u32(b, data, hoff)?
+                let va = r.code(b, handler)?
+                if emit { out.push(Funclet { start: va, parent, kind: .Catch }) }
+            }
+        }
+    }
+    .Some(())
+}
+
+fn eh_ip_to_state(mut r: EhReader, b: Builder, data: [u8], map_rva: u32, states: u32, check_states: bool) -> Option<()> {
+    let at = r.table(b, data, map_rva)?
+    let n = r.count(b, data, mut at)?
+    for _ in 0u32..n {
+        r.compressed(b, data, mut at)?
+        let state = r.compressed(b, data, mut at)?
+        if check_states && state > states {
+            return .None
+        }
+    }
+    .Some(())
+}
+
+fn eh_fh4_handler(mut r: EhReader, b: Builder, data: [u8], mut at: u64, emit: bool, parent: u64, mut out: Vec<Funclet>) -> Option<()> {
+    let header = r.u8(b, data, at)?
+    at = checked_add(at, 1u64)?
+    let continuations = (header >> 4u8) & 3u8
+    if (header & 0xc0u8) != 0u8 || continuations == 3u8 { return .None }
+    if (header & 1u8) != 0u8 { r.compressed(b, data, mut at)? }
+    if (header & 2u8) != 0u8 { r.int(b, data, mut at)? }
+    if (header & 4u8) != 0u8 { r.compressed(b, data, mut at)? }
+    let handler_rva = r.int(b, data, mut at)?
+    let va = r.code(b, handler_rva)?
+    if emit { out.push(Funclet { start: va, parent, kind: .Catch }) }
+    for _ in 0u8..continuations {
+        if (header & 8u8) != 0u8 {
+            r.code(b, r.int(b, data, mut at)?)?
+        } else {
+            r.compressed(b, data, mut at)?
+        }
+    }
+    .Some(())
+}
+
+fn eh_fh4(mut r: EhReader, b: Builder, data: [u8], info: u64, emit: bool, parent: u64, mut out: Vec<Funclet>) -> Option<()> {
+    let header = r.u8(b, data, info)?
+    if (header & 0x80u8) != 0u8 { return .None }
+    let at = checked_add(info, 1u64)?
+    if (header & 4u8) != 0u8 { r.compressed(b, data, mut at)? }
+    let unwind_map: Option<u32> = if (header & 8u8) != 0u8 { .Some(r.int(b, data, mut at)?) } else { .None }
+    let try_map: Option<u32> = if (header & 16u8) != 0u8 { .Some(r.int(b, data, mut at)?) } else { .None }
+    let ip_map = r.int(b, data, mut at)?
+    if (header & 1u8) != 0u8 { r.compressed(b, data, mut at)? }
+    let states: u32 = 0u32
+    if unwind_map is .Some(um) {
+        let uat = r.table(b, data, um)?
+        states = r.count(b, data, mut uat)?
+        for _ in 0u32..states {
+            let next_and_type = r.compressed(b, data, mut uat)?
+            let t = next_and_type & 3u32
+            if t == 1u32 || t == 2u32 {
+                r.code(b, r.int(b, data, mut uat)?)?
+                r.compressed(b, data, mut uat)?
+            } else if t == 3u32 {
+                let va = r.code(b, r.int(b, data, mut uat)?)?
+                if emit { out.push(Funclet { start: va, parent, kind: .Unwind }) }
+            }
+        }
+    }
+    if try_map is .Some(tm) {
+        let tat = r.table(b, data, tm)?
+        let tc = r.count(b, data, mut tat)?
+        for _ in 0u32..tc {
+            r.compressed(b, data, mut tat)?
+            r.compressed(b, data, mut tat)?
+            r.compressed(b, data, mut tat)?
+            let handlers = r.table(b, data, r.int(b, data, mut tat)?)?
+            let hc = r.count(b, data, mut handlers)?
+            for _ in 0u32..hc {
+                eh_fh4_handler(mut r, b, data, mut handlers, emit, parent, mut out)?
+            }
+        }
+    }
+    if (header & 2u8) != 0u8 {
+        let sat = r.table(b, data, ip_map)?
+        let sc = r.count(b, data, mut sat)?
+        for _ in 0u32..sc {
+            r.code(b, r.int(b, data, mut sat)?)?
+            eh_ip_to_state(mut r, b, data, r.int(b, data, mut sat)?, states, unwind_map.is_some())?
+        }
+        return .Some(())
+    }
+    eh_ip_to_state(mut r, b, data, ip_map, states, unwind_map.is_some())
+}
+
+fn eh_scopes(mut r: EhReader, b: Builder, data: [u8], table_va: u64, emit: bool, parent: u64, mut out: Vec<Funclet>) -> Option<()> {
+    let count = r.u32(b, data, table_va)?
+    if count == 0u32 || count > EH_MAX_ENTRIES { return .None }
+    for i in 0u64..count.to_u64() {
+        let entry = checked_add(table_va, 4u64 + 16u64 * i)?
+        let begin = r.u32(b, data, entry)?
+        let end = r.u32(b, data, checked_add(entry, 4u64)?)?
+        let handler = r.u32(b, data, checked_add(entry, 8u64)?)?
+        let target = r.u32(b, data, checked_add(entry, 12u64)?)?
+        if begin >= end { return .None }
+        r.code(b, begin)?
+        r.code(b, end - 1u32)?
+        if handler == 1u32 && target == 0u32 {
+            return .None
+        } else if handler == 1u32 {
+            r.code(b, target)?
+        } else if target == 0u32 {
+            let va = r.code(b, handler)?
+            if emit { out.push(Funclet { start: va, parent, kind: .SehFinally }) }
+        } else {
+            r.code(b, target)?
+            let va = r.code(b, handler)?
+            if emit { out.push(Funclet { start: va, parent, kind: .SehFilter }) }
+        }
+    }
+    .Some(())
+}
+
+fn eh_parse_one(mut r: EhReader, b: Builder, data: [u8], kind: HandlerKind, rec: EhRecord, emit: bool, mut out: Vec<Funclet>) -> Option<()> {
+    match kind {
+        .CxxFh3 => {
+            let info = r.table(b, data, r.u32(b, data, rec.data)?)?
+            eh_fh3(mut r, b, data, info, emit, rec.start, mut out)
+        }
+        .CxxFh4 => {
+            let info = r.table(b, data, r.u32(b, data, rec.data)?)?
+            eh_fh4(mut r, b, data, info, emit, rec.start, mut out)
+        }
+        .Seh => eh_scopes(mut r, b, data, rec.data, emit, rec.start, mut out)
+    }
+}
+
+pub fn msvc_eh_analyse(mut b: Builder, data: [u8], mut records: Vec<EhRecord>) {
+    std.slice.sort_unstable_by(mut records.items.slice_mut(0u64, records.len())) { a, c =>
+        match a.handler.cmp(c.handler) {
+            .Equal => a.start.cmp(c.start)
+            o => o
+        }
+    }
+    let funclets: Vec<Funclet> = []
+    let handlers: Vec<ExceptionHandler> = []
+    let dlen = data.len()
+    let reader = EhReader { budget: sat_add(sat_add(dlen, dlen), sat_add(sat_add(dlen, dlen), 4096u64)) }
+    let at: u64 = 0u64
+    let n = records.len()
+    while at < n {
+        let handler = records[at].handler
+        let end = at
+        while end < n && records[end].handler == handler {
+            end += 1u64
+        }
+        let found_kind: Option<HandlerKind> = .None
+        let kinds: [HandlerKind; 3] = [.CxxFh3, .CxxFh4, .Seh]
+        for ki in 0u64..3u64 {
+            let k = kinds[ki]
+            let all_ok: bool = true
+            for j in at..end {
+                if eh_parse_one(mut reader, b, data, k, records[j], false, mut funclets).is_none() {
+                    all_ok = false
+                    break
+                }
+            }
+            if all_ok {
+                found_kind = .Some(k)
+                break
+            }
+        }
+        if found_kind is .Some(kind) {
+            for j in at..end {
+                eh_parse_one(mut reader, b, data, kind, records[j], true, mut funclets)
+            }
+            handlers.push(ExceptionHandler { va: handler, kind, functions: (end - at).to_u32() })
+        }
+        at = end
+    }
+    std.slice.sort_unstable_by(mut funclets.items.slice_mut(0u64, funclets.len())) { a, c =>
+        match a.start.cmp(c.start) {
+            .Equal => match a.parent.cmp(c.parent) {
+                .Equal => a.kind.cmp(c.kind)
+                o => o
+            }
+            o => o
+        }
+    }
+    if funclets.len() > 1u64 {
+        let w: u64 = 1u64
+        for r in 1u64..funclets.len() {
+            if funclets[r] != funclets[w - 1u64] {
+                if w != r { funclets[w] = funclets[r] }
+                w += 1u64
+            }
+        }
+        funclets.truncate(w)
+    }
+    b.t.exception_handlers = handlers
+    b.t.funclets = funclets
+}

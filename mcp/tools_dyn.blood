@@ -1,0 +1,956 @@
+namespace mcp
+
+// MCP handlers for pure-Blood CPU micro-emulator (`flex_emu`), upgraded debugger
+// (`flex_dbg`), MBA/deobfuscation engine (`flex_deobf`), and VM devirtualizer (`flex_vm`).
+
+priv fn write_emu_stop(sr: emu.StopReason, mut w: std.json.Writer) {
+    w.field_str("stop_reason", sr.kind_name())
+    match sr {
+        .Returned { ret_val } => {
+            w.field_str("ret_val", format_hex_va(ret_val))
+            w.field_u64("ret_val_dec", ret_val)
+        }
+        .Breakpoint { va } => w.field_str("va", format_hex_va(va))
+        .HookHit { va, tag } => {
+            w.field_str("va", format_hex_va(va))
+            w.field_str("tag", tag)
+        }
+        .WatchWrite { va, pc, val, size } => {
+            w.field_str("va", format_hex_va(va))
+            w.field_str("pc", format_hex_va(pc))
+            w.field_str("val", format_hex_va(val))
+            w.field_u64("size", size.to_u64())
+        }
+        .WatchRead { va, pc, size } => {
+            w.field_str("va", format_hex_va(va))
+            w.field_str("pc", format_hex_va(pc))
+            w.field_u64("size", size.to_u64())
+        }
+        .MaxSteps { steps } => w.field_u64("steps", steps)
+        .SelfModifyExec { va, page } => {
+            w.field_str("va", format_hex_va(va))
+            w.field_str("page", format_hex_va(page))
+        }
+        .UnmappedMem { va, pc, is_write } => {
+            w.field_str("va", format_hex_va(va))
+            w.field_str("pc", format_hex_va(pc))
+            w.field_bool("is_write", is_write)
+        }
+        .ImportCall { name, va, pc } => {
+            w.field_str("name", name)
+            w.field_str("va", format_hex_va(va))
+            w.field_str("pc", format_hex_va(pc))
+        }
+        .Syscall { num, pc } => {
+            w.field_u64("syscall_num", num)
+            w.field_str("pc", format_hex_va(pc))
+        }
+        .UnknownInsn { va, raw } => {
+            w.field_str("va", format_hex_va(va))
+            w.field_str("raw", format_hex_va(raw))
+        }
+        .Fault { msg, va } => {
+            w.field_str("msg", msg)
+            w.field_str("va", format_hex_va(va))
+        }
+    }
+}
+
+priv fn write_emu_regs(cpu: emu.EmuCpu, mut w: std.json.Writer) {
+    w.field_str("pc", format_hex_va(cpu.pc))
+    w.field_str("flags", format_hex_va(cpu.flags))
+    w.key("regs")
+    w.begin_object()
+    if cpu.arch == session.ARCH_ARM64 {
+        for i in 0u64..31u64 {
+            w.field_str("x${i}", format_hex_va(cpu.xregs[i]))
+        }
+        w.field_str("sp", format_hex_va(cpu.xregs[31]))
+    } else if cpu.arch == session.ARCH_X86_64 {
+        let names: [str; 16] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
+        for i in 0u64..16u64 {
+            w.field_str(names[i], format_hex_va(cpu.xregs[i]))
+        }
+    } else {
+        for i in 0u64..32u64 {
+            w.field_str("r${i}", format_hex_va(cpu.xregs[i]))
+        }
+    }
+    w.end_object()
+}
+
+priv fn clone_emu_trace(t: emu.EmuTrace) -> emu.EmuTrace {
+    let out = emu.EmuTrace.new()
+    out.enabled = t.enabled
+    out.record_insns = t.record_insns
+    out.record_hub_snaps = t.record_hub_snaps
+    out.total_steps = t.total_steps
+    out.max_hits = t.max_hits
+    out.elapsed_ns = t.elapsed_ns
+    for va in t.hot_path { out.hot_path.push(va) }
+    for e in t.edges {
+        out.edges.push(emu.EdgeRec { src_va: e.src_va, dst_va: e.dst_va, count: e.count, is_indirect: e.is_indirect, is_call: e.is_call })
+    }
+    for sn in t.hub_snapshots {
+        out.hub_snapshots.push(emu.RegSnapshot { pc: sn.pc, step: sn.step, xregs: sn.xregs, flags: sn.flags })
+    }
+    for p in t.self_mod_pages { out.self_mod_pages.push(p) }
+    for ti in t.insns {
+        out.insns.push(emu.TraceInsn {
+            pc: ti.pc, next_pc: ti.next_pc, opcode: ti.opcode,
+            dst_reg: ti.dst_reg, src_a: ti.src_a, src_b: ti.src_b,
+            imm: ti.imm, mem_addr: ti.mem_addr, mem_val: ti.mem_val, mem_size: ti.mem_size,
+            is_load: ti.is_load, is_store: ti.is_store, is_indirect: ti.is_indirect,
+            is_branch: ti.is_branch, is_call: ti.is_call, is_ret: ti.is_ret, cond_taken: ti.cond_taken,
+        })
+    }
+    out
+}
+
+pub fn tool_emu(
+    mut st: McpServerState,
+    args: std.json.Value,
+    mut w: std.json.Writer,
+) -> Result<(), str> needs { std.sys.Clock } {
+    let idx = st.resolve_idx_from_args(args)?
+    let action = opt_str(args, "action", "regs")
+
+    if action == "init" {
+        let cpu = emu.EmuCpu.load_from_session(mut st.slots[idx].sess)
+        cpu.stop_on_self_mod = opt_bool(args, "stop_on_self_mod", false)
+        cpu.trace.record_insns = opt_bool(args, "record_insns", true)
+        cpu.trace.record_hub_snaps = opt_bool(args, "record_hub_snaps", true)
+        cpu.mem.track_events = opt_bool(args, "track_mem", false)
+        if args.get_view("entry_va") is .Some(ev) {
+            let owned = std.json.Value.parse(ev.encode()) catch { _ => return .Err("bad entry_va") }
+            if resolve_slot_va(st.slots[idx], owned) is .Some(va) {
+                let call_args: Vec<u64> = []
+                if args.get_view("call_args") is .Some(arr) {
+                    for i in 0u64..arr.len() {
+                        if arr.at_view(i) is .Some(av) {
+                            let av_o = std.json.Value.parse(av.encode()) catch { _ => continue }
+                            if parse_u64_val(av_o) is .Some(n) { call_args.push(n) }
+                        }
+                    }
+                }
+                cpu.prepare_call(va, call_args.view_of())
+            }
+        }
+        let pc_init = cpu.pc
+        let arch_init = cpu.arch
+        let pages_init = cpu.mem.pages.len()
+        st.slots[idx].emu_checkpoints.clear()
+        st.slots[idx].emu_cpu = .Some(move cpu)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("arch", session.arch_display_name(arch_init))
+        w.field_str("pc", format_hex_va(pc_init))
+        w.field_u64("mapped_pages", pages_init)
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "close" {
+        st.slots[idx].emu_cpu = .None
+        st.slots[idx].emu_checkpoints.clear()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.end_object()
+        return .Ok(())
+    }
+
+    let .Some(cpu_ref) = st.slots[idx].emu_cpu else {
+        return .Err("no active emulator — call flex_emu(action='init') first")
+    }
+    let _ = cpu_ref
+
+    // Move out temporarily so we can mutate freely without borrowing conflicts.
+    let cpu_opt = std.mem.replace(mut st.slots[idx].emu_cpu, .None)
+    let .Some(cpu) = move cpu_opt else { return .Err("emulator unavailable") }
+
+    if action == "run" || action == "run_until" || action == "step" {
+        if action == "run_until" {
+            if args.get_view("stop_va") is .Some(sv) {
+                let sv_o = std.json.Value.parse(sv.encode()) catch { _ => { st.slots[idx].emu_cpu = .Some(move cpu); return .Err("bad stop_va") } }
+                if parse_u64_val(sv_o) is .Some(stop_va) {
+                    cpu.add_breakpoint(stop_va)
+                }
+            }
+        }
+        let max_steps = if action == "step" { opt_u64(args, "max_steps", 1u64) } else { opt_u64(args, "max_steps", 100000u64) }
+        let sr = cpu.run(max_steps)
+        let saved_tr = clone_emu_trace(cpu.trace)
+        if st.slots[idx].emu_traces.len() >= 16u64 {
+            let _ = (try st.slots[idx].emu_traces.swap_remove(0u64)).ok()
+        }
+        st.slots[idx].emu_traces.push(move saved_tr)
+        let stdout_txt = cpu.trace.stdout_text()
+        let ips = cpu.trace.insns_per_sec()
+        let elapsed_us = cpu.trace.elapsed_ns / 1000u64
+        let steps_total = cpu.trace.total_steps
+        let sm_len = cpu.mem.self_mod_pages.len()
+        let edge_len = cpu.trace.edges.len()
+        w.begin_object()
+        w.field_bool("ok", true)
+        write_emu_stop(sr, mut w)
+        w.field_u64("total_steps", steps_total)
+        w.field_u64("elapsed_us", elapsed_us)
+        w.field_u64("insns_per_sec", ips)
+        w.field_u64("unique_edges", edge_len)
+        w.field_u64("self_mod_pages", sm_len)
+        if stdout_txt.len() > 0u64 { w.field_str("stdout", stdout_txt) }
+        write_emu_regs(cpu, mut w)
+        w.end_object()
+        st.slots[idx].emu_cpu = .Some(move cpu)
+        return .Ok(())
+    }
+
+    if action == "regs" {
+        w.begin_object()
+        w.field_bool("ok", true)
+        write_emu_regs(cpu, mut w)
+        w.end_object()
+        st.slots[idx].emu_cpu = .Some(move cpu)
+        return .Ok(())
+    }
+
+    if action == "set_reg" {
+        let rname = opt_str(args, "reg", "")
+        let val = opt_u64(args, "value", 0u64)
+        let ok = cpu.set_reg_by_name(rname.clone(), val)
+        st.slots[idx].emu_cpu = .Some(move cpu)
+        if !ok { return .Err("unknown register '${rname}'") }
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("reg", rname)
+        w.field_str("value", format_hex_va(val))
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "read_mem" {
+        let va = opt_u64(args, "va", 0u64)
+        let len = opt_u64(args, "len", 64u64)
+        if len > 65536u64 { len = 65536u64 }
+        let bs = cpu.mem.read_bytes(va, len)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("va", format_hex_va(va))
+        w.field_u64("len", bs.len())
+        w.field_str("hex", format_hex_bytes(bs.view_of(), true))
+        w.field_str("ascii", format_ascii_preview(bs.view_of()))
+        w.end_object()
+        st.slots[idx].emu_cpu = .Some(move cpu)
+        return .Ok(())
+    }
+
+    if action == "write_mem" {
+        let va = opt_u64(args, "va", 0u64)
+        let hex = opt_str(args, "hex_bytes", "")
+        let bs = match parse_hex_bytes_flex(hex) {
+            .Ok(b) => b
+            .Err(e) => { st.slots[idx].emu_cpu = .Some(move cpu); return .Err(e) }
+        }
+        cpu.mem.map_region(va, bs.len(), emu.PERM_RWX, "[user]")
+        let wrote = cpu.mem.write_bytes(va, bs.view_of())
+        st.slots[idx].emu_cpu = .Some(move cpu)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_u64("written", wrote)
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "add_hook" || action == "stub_import" {
+        let va = opt_u64(args, "va", 0u64)
+        let name = opt_str(args, "name", "hook")
+        if action == "add_hook" {
+            cpu.add_hook(va, name.clone())
+        } else {
+            if va != 0u64 {
+                cpu.register_import_stub(va, name.clone())
+            }
+            if args.get_view("ret_val") is .Some(rv) {
+                let rv_o = std.json.Value.parse(rv.encode()) catch { _ => { st.slots[idx].emu_cpu = .Some(move cpu); return .Err("bad ret_val") } }
+                if parse_u64_val(rv_o) is .Some(val) {
+                    cpu.ret_overrides.insert(name.clone(), val)
+                }
+            }
+        }
+        st.slots[idx].emu_cpu = .Some(move cpu)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("name", name)
+        w.field_str("va", format_hex_va(va))
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "checkpoint" {
+        let cp = cpu.checkpoint()
+        let cp_id = st.slots[idx].emu_checkpoints.len()
+        st.slots[idx].emu_checkpoints.push(move cp)
+        st.slots[idx].emu_cpu = .Some(move cpu)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_u64("checkpoint_id", cp_id)
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "restore" {
+        let cp_id = opt_u64(args, "checkpoint_id", 0u64)
+        if cp_id < st.slots[idx].emu_checkpoints.len() {
+            let cp = st.slots[idx].emu_checkpoints[cp_id]
+            cpu.restore(cp)
+            let pc_now = cpu.pc
+            st.slots[idx].emu_cpu = .Some(move cpu)
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_u64("checkpoint_id", cp_id)
+            w.field_str("pc", format_hex_va(pc_now))
+            w.end_object()
+            return .Ok(())
+        }
+        st.slots[idx].emu_cpu = .Some(move cpu)
+        return .Err("invalid checkpoint_id")
+    }
+
+    if action == "trace" {
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_u64("total_steps", cpu.trace.total_steps)
+        w.field_u64("insns_recorded", cpu.trace.insns.len())
+        w.field_u64("hub_snapshots", cpu.trace.hub_snapshots.len())
+        w.field_u64("insns_per_sec", cpu.trace.insns_per_sec())
+        w.key("self_mod_pages")
+        w.begin_array()
+        for p in cpu.mem.self_mod_pages { w.str(format_hex_va(p)) }
+        w.end_array()
+        w.key("indirect_edges")
+        w.begin_array()
+        let max_e = if cpu.trace.edges.len() < 64u64 { cpu.trace.edges.len() } else { 64u64 }
+        for i in 0u64..max_e {
+            let e = cpu.trace.edges[i]
+            w.begin_object()
+            w.field_str("from", format_hex_va(e.src_va))
+            w.field_str("to", format_hex_va(e.dst_va))
+            w.field_u64("count", e.count.to_u64())
+            w.field_bool("indirect", e.is_indirect)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        st.slots[idx].emu_cpu = .Some(move cpu)
+        return .Ok(())
+    }
+
+    if action == "diff_memory" {
+        let diffs = cpu.mem.diff_dirty_ranges()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_u64("dirty_ranges", diffs.len())
+        w.key("ranges")
+        w.begin_array()
+        let lim = if diffs.len() < 32u64 { diffs.len() } else { 32u64 }
+        for i in 0u64..lim {
+            let d = diffs[i]
+            let preview_len = if d.after.len() < 64u64 { d.after.len() } else { 64u64 }
+            w.begin_object()
+            w.field_str("va", format_hex_va(d.va))
+            w.field_u64("len", d.len)
+            w.field_str("region", d.region_name)
+            w.field_str("after_hex", format_hex_bytes(d.after.view_of()[0..preview_len], true))
+            w.field_str("after_ascii", format_ascii_preview(d.after.view_of()[0..preview_len]))
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        st.slots[idx].emu_cpu = .Some(move cpu)
+        return .Ok(())
+    }
+
+    if action == "commit_to_session" {
+        let diffs = cpu.mem.diff_dirty_ranges()
+        let committed_bytes: u64 = 0u64
+        for d in diffs {
+            committed_bytes += st.slots[idx].sess.apply_memory_commit(d.va, d.after.view_of(), "emu_unpack")
+        }
+        let edges_v: Vec<(u64, u64)> = []
+        for e in cpu.trace.edges {
+            if e.is_indirect || e.is_call {
+                edges_v.push((e.src_va, e.dst_va))
+            }
+        }
+        let edges_added = st.slots[idx].sess.add_discovered_edges(edges_v.view_of(), 2u8)
+        let ov = cpu.trace.to_dbg_trace_overlay()
+        let _ = dbg.apply_trace_to_session(mut st.slots[idx].sess, ov)
+        st.slots[idx].emu_cpu = .Some(move cpu)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_u64("ranges_committed", diffs.len())
+        w.field_u64("bytes_committed", committed_bytes)
+        w.field_u64("edges_added", edges_added.to_u64())
+        w.end_object()
+        return .Ok(())
+    }
+
+    st.slots[idx].emu_cpu = .Some(move cpu)
+    .Err("unknown flex_emu action '${action}'")
+}
+
+priv fn put_local_dbg_ext(mut slot: McpSessionSlot, move ld: dbg.LocalDebugSession) needs { std.sys.Net, std.sys.Process } {
+    let old = std.mem.replace(mut slot.dbg_local, .Some(move ld))
+    match old { .Some(o) => o.stop(), .None => {} }
+}
+
+priv fn put_tcp_dbg_ext(mut slot: McpSessionSlot, move tc: dbg.TcpGdbClient) needs { std.sys.Net } {
+    let old = std.mem.replace(mut slot.dbg_tcp, .Some(move tc))
+    match old { .Some(o) => o.close(), .None => {} }
+}
+
+pub fn tool_dbg_ext(
+    mut st: McpServerState,
+    args: std.json.Value,
+    mut w: std.json.Writer,
+) -> Result<(), str> needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+    let idx = st.resolve_idx_from_args(args)?
+    let action = opt_str(args, "action", "status")
+
+    if action == "launch" {
+        let host = opt_str(args, "host", "127.0.0.1")
+        let port = opt_u64(args, "port", 12345u64).to_u16()
+        let is_a64 = st.slots[idx].sess.arch == session.ARCH_ARM64
+        let req_backend = opt_str(args, "backend", "auto")
+        let backend = if req_backend == "auto" { dbg.detect_local_backend() } else { req_backend }
+        let darch = if is_a64 { dbg.ARCH_AARCH64 } else { dbg.ARCH_X86_64 }
+        let cfg = dbg.LocalServerCfg { backend: backend.clone(), host, port, arch: darch }
+        let disable_aslr = opt_bool(args, "disable_aslr", true)
+        let targs: Vec<str> = []
+        if args.get_view("args") is .Some(arr) {
+            for i in 0u64..arr.len() {
+                if arr.at_view(i) is .Some(v) {
+                    if v.as_str() is .Some(s) { targs.push(s) }
+                }
+            }
+        }
+        let target_path = st.slots[idx].sess.path.clone()
+        let ld = dbg.launch_and_connect_opts(cfg, target_path, targs.view_of(), disable_aslr) catch {
+            e => {
+                let msg = match e {
+                    .Io { msg } => msg
+                    _ => "debug server launch failed"
+                }
+                return .Err("failed to launch local debug server (${backend}): ${msg}")
+            }
+        }
+        let is_ds = ld.is_debugserver
+        let old = std.mem.replace(mut st.slots[idx].dbg_local, .Some(move ld))
+        match old { .Some(o) => o.stop(), .None => {} }
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("backend", backend)
+        w.field_bool("is_debugserver", is_ds)
+        w.field_bool("disable_aslr", disable_aslr)
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "backend_info" {
+        let detected = dbg.detect_local_backend()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("auto_backend", detected.clone())
+        w.field_bool("is_debugserver", dbg.is_debugserver_backend(detected))
+        w.field_str("debugserver_clt_path", dbg.DEBUGSERVER_CLT_PATH)
+        w.end_object()
+        return .Ok(())
+    }
+
+    let is_local = st.slots[idx].dbg_local is .Some(_)
+    let is_tcp = st.slots[idx].dbg_tcp is .Some(_)
+
+    if action == "process_info" || action == "modules" || action == "regions" || action == "backtrace" || action == "trace_until" || action == "snapshot_open" || action == "rebase_to_live" {
+        if !is_local && !is_tcp {
+            return .Err("no active debugger session — call flex_dbg(action='launch'|'connect'|'attach') first")
+        }
+        if action == "process_info" {
+            let pinfo = if is_local {
+                let .Some(ld) = std.mem.replace(mut st.slots[idx].dbg_local, .None) else { return .Err("no local dbg") }
+                let r = try ld.client.process_info()
+                put_local_dbg_ext(mut st.slots[idx], move ld)
+                match r { .Ok(v) => v, .Err(_) => return .Err("qProcessInfo failed") }
+            } else {
+                let .Some(tc) = std.mem.replace(mut st.slots[idx].dbg_tcp, .None) else { return .Err("no tcp dbg") }
+                let r = try tc.process_info()
+                put_tcp_dbg_ext(mut st.slots[idx], move tc)
+                match r { .Ok(v) => v, .Err(_) => return .Err("qProcessInfo failed") }
+            }
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_u64("pid", pinfo.pid.to_u64())
+            w.field_str("cputype", format_hex_va(pinfo.cputype.to_u64()))
+            w.field_u64("ptrsize", pinfo.ptrsize.to_u64())
+            w.field_str("ostype", pinfo.ostype)
+            w.field_str("triple", pinfo.triple)
+            w.end_object()
+            return .Ok(())
+        }
+        if action == "modules" || action == "rebase_to_live" {
+            let mods = if is_local {
+                let .Some(ld) = std.mem.replace(mut st.slots[idx].dbg_local, .None) else { return .Err("no local dbg") }
+                let r = try ld.client.loaded_modules()
+                put_local_dbg_ext(mut st.slots[idx], move ld)
+                match r { .Ok(v) => v, .Err(_) => return .Err("loaded_modules failed") }
+            } else {
+                let .Some(tc) = std.mem.replace(mut st.slots[idx].dbg_tcp, .None) else { return .Err("no tcp dbg") }
+                let r = try tc.loaded_modules()
+                put_tcp_dbg_ext(mut st.slots[idx], move tc)
+                match r { .Ok(v) => v, .Err(_) => return .Err("loaded_modules failed") }
+            }
+            if action == "rebase_to_live" {
+                let sbase = st.slots[idx].sess.image_base
+                let slide = dbg.sync_live_rebase(mut st.slots[idx].sess, mods.view_of(), sbase, opt_str(args, "module_name", ""))
+                let new_base = st.slots[idx].sess.image_base
+                let xrefs_rebased: u64 = 0u64
+                if new_base != sbase {
+                    xrefs_rebased = rebase_slot_after_session(mut st.slots[idx], sbase, new_base)
+                }
+                w.begin_object()
+                w.field_bool("ok", slide is .Some(_))
+                w.field_str("new_base", format_hex_va(new_base))
+                w.field_u64("xrefs_rebased", xrefs_rebased)
+                if slide is .Some(sl) { w.field_i64("slide", sl) }
+                w.end_object()
+                return .Ok(())
+            }
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.key("modules")
+            w.begin_array()
+            for m in mods {
+                w.begin_object()
+                w.field_str("name", m.name)
+                w.field_str("base_va", format_hex_va(m.base_va))
+                w.field_u64("size", m.size)
+                w.field_str("path", m.path)
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+            return .Ok(())
+        }
+        if action == "regions" {
+            let start = opt_u64(args, "va", 0u64)
+            let max_r = opt_u64(args, "limit", 64u64)
+            let regs = if is_local {
+                let .Some(ld) = std.mem.replace(mut st.slots[idx].dbg_local, .None) else { return .Err("no local dbg") }
+                let r = try ld.client.enumerate_regions(start, max_r)
+                put_local_dbg_ext(mut st.slots[idx], move ld)
+                match r { .Ok(v) => v, .Err(_) => return .Err("enumerate_regions failed") }
+            } else {
+                let .Some(tc) = std.mem.replace(mut st.slots[idx].dbg_tcp, .None) else { return .Err("no tcp dbg") }
+                let r = try tc.enumerate_regions(start, max_r)
+                put_tcp_dbg_ext(mut st.slots[idx], move tc)
+                match r { .Ok(v) => v, .Err(_) => return .Err("enumerate_regions failed") }
+            }
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.key("regions")
+            w.begin_array()
+            for r in regs {
+                w.begin_object()
+                w.field_str("start", format_hex_va(r.start))
+                w.field_u64("size", r.size)
+                w.field_u64("perm", r.perm.to_u64())
+                w.field_str("name", r.name)
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+            return .Ok(())
+        }
+        if action == "backtrace" {
+            let max_f = opt_u64(args, "limit", 32u64)
+            let frames = if is_local {
+                let .Some(ld) = std.mem.replace(mut st.slots[idx].dbg_local, .None) else { return .Err("no local dbg") }
+                let r = try ld.client.walk_backtrace(max_f)
+                put_local_dbg_ext(mut st.slots[idx], move ld)
+                match r { .Ok(v) => v, .Err(_) => return .Err("walk_backtrace failed") }
+            } else {
+                let .Some(tc) = std.mem.replace(mut st.slots[idx].dbg_tcp, .None) else { return .Err("no tcp dbg") }
+                let r = try tc.walk_backtrace(max_f)
+                put_tcp_dbg_ext(mut st.slots[idx], move tc)
+                match r { .Ok(v) => v, .Err(_) => return .Err("walk_backtrace failed") }
+            }
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.key("frames")
+            w.begin_array()
+            for fr in frames {
+                w.begin_object()
+                w.field_u64("index", fr.index.to_u64())
+                w.field_str("pc", format_hex_va(fr.pc))
+                w.field_str("sp", format_hex_va(fr.sp))
+                w.field_str("fp", format_hex_va(fr.fp))
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+            return .Ok(())
+        }
+        if action == "trace_until" {
+            let cfg = dbg.TraceLoopConfig.steps(opt_u64(args, "max_steps", 256u64))
+            if args.get_view("stop_va") is .Some(sv) {
+                let sv_o = std.json.Value.parse(sv.encode()) catch { _ => return .Err("bad stop_va") }
+                if parse_u64_val(sv_o) is .Some(v) { cfg.stop_va = v; cfg.has_stop_va = true }
+            }
+            let rep = if is_local {
+                let .Some(ld) = std.mem.replace(mut st.slots[idx].dbg_local, .None) else { return .Err("no local dbg") }
+                let r = try ld.client.run_until(cfg)
+                put_local_dbg_ext(mut st.slots[idx], move ld)
+                match r { .Ok(v) => v, .Err(_) => return .Err("trace_until failed") }
+            } else {
+                let .Some(tc) = std.mem.replace(mut st.slots[idx].dbg_tcp, .None) else { return .Err("no tcp dbg") }
+                let r = try tc.run_until(cfg)
+                put_tcp_dbg_ext(mut st.slots[idx], move tc)
+                match r { .Ok(v) => v, .Err(_) => return .Err("trace_until failed") }
+            }
+            let s_reason = rep.stop_reason
+            let s_pc = rep.final_pc
+            let s_steps = rep.steps_executed
+            let s_edges = rep.overlay.unique_edge_count()
+            let s_sm = rep.overlay.self_mod_pages.len()
+            st.slots[idx].dbg_trace = rep.overlay
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("stop_reason", s_reason)
+            w.field_str("final_pc", format_hex_va(s_pc))
+            w.field_u64("steps_executed", s_steps)
+            w.field_u64("unique_edges", s_edges)
+            w.field_u64("self_mod_pages", s_sm)
+            w.end_object()
+            return .Ok(())
+        }
+        if action == "snapshot_open" {
+            let va = opt_u64(args, "va", st.slots[idx].sess.entry_va)
+            let len = opt_u64(args, "len", 4096u64)
+            let darch = if st.slots[idx].sess.arch == session.ARCH_ARM64 { dbg.ARCH_AARCH64 } else { dbg.ARCH_X86_64 }
+            let reg_info = dbg.RegionInfo { start: va, size: len, perm: dbg.PERM_R | dbg.PERM_W | dbg.PERM_X, name: ".text", mapped: true }
+            let snap = if is_local {
+                let .Some(ld) = std.mem.replace(mut st.slots[idx].dbg_local, .None) else { return .Err("no local dbg") }
+                let r = try ld.client.capture_snapshot([reg_info], va, len)
+                put_local_dbg_ext(mut st.slots[idx], move ld)
+                match r { .Ok(v) => v, .Err(_) => return .Err("capture_snapshot failed") }
+            } else {
+                let .Some(tc) = std.mem.replace(mut st.slots[idx].dbg_tcp, .None) else { return .Err("no tcp dbg") }
+                let r = try tc.capture_snapshot([reg_info], va, len)
+                put_tcp_dbg_ext(mut st.slots[idx], move tc)
+                match r { .Ok(v) => v, .Err(_) => return .Err("capture_snapshot failed") }
+            }
+            let _ = darch
+            let new_sess = dbg.open_from_snapshot(snap, "live_snapshot") catch { _ => return .Err("open_from_snapshot failed") }
+            let new_sid = st.alloc_session_id(opt_str(args, "new_session_id", ""))
+            let fmap = db.FlexMapDb.new("")
+            let slot = McpSessionSlot.new(new_sid.clone(), move new_sess, move fmap)
+            sync_session_and_flxm(mut slot)
+            let segs = slot.sess.segments.len()
+            st.slots.push_linear(move slot)
+            st.active_id = new_sid.clone()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("new_session_id", new_sid)
+            w.field_u64("segments", segs)
+            w.field_str("entry_va", format_hex_va(va))
+            w.end_object()
+            return .Ok(())
+        }
+    }
+
+    tool_dbg(mut st, args, mut w)
+}
+
+pub fn tool_deobf(
+    mut st: McpServerState,
+    args: std.json.Value,
+    mut w: std.json.Writer,
+) -> Result<(), str> needs { std.sys.Clock } {
+    let action = opt_str(args, "action", "expr")
+
+    if action == "expr" {
+        let expr = opt_str(args, "expr", "")
+        if expr.len() == 0u64 { return .Err("missing 'expr'") }
+        let res = opt.simplify_expr_text(expr)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("original", res.original)
+        w.field_str("simplified", res.simplified)
+        w.field_bool("verified", res.verified)
+        w.field_u64("test_vectors", res.test_vectors.to_u64())
+        w.key("rules_applied")
+        w.begin_array()
+        for r in res.rules_applied { w.str(r) }
+        w.end_array()
+        w.end_object()
+        return .Ok(())
+    }
+
+    let idx = st.resolve_idx_from_args(args)?
+
+    if action == "decrypt_buf" {
+        let buf_va = opt_u64(args, "va", 0u64)
+        let buf_len = opt_u64(args, "len", 64u64)
+        let max_steps = opt_u64(args, "max_steps", 50000u64)
+        let commit = opt_bool(args, "commit", true)
+        let cpu = emu.EmuCpu.load_from_session(mut st.slots[idx].sess)
+        if args.get_view("entry_va") is .Some(ev) {
+            let ev_o = std.json.Value.parse(ev.encode()) catch { _ => return .Err("bad entry_va") }
+            if resolve_slot_va(st.slots[idx], ev_o) is .Some(va) {
+                cpu.prepare_call(va, [])
+            }
+        }
+        let sr = cpu.run(max_steps)
+        let diffs = cpu.mem.diff_dirty_ranges()
+        let committed: u64 = 0u64
+        if commit {
+            for d in diffs {
+                committed += st.slots[idx].sess.apply_memory_commit(d.va, d.after.view_of(), "deobf_decrypt")
+            }
+        }
+        let out_bytes = if buf_va != 0u64 { cpu.mem.read_bytes(buf_va, buf_len) } else { Vec.new<u8>() }
+        w.begin_object()
+        w.field_bool("ok", true)
+        write_emu_stop(sr, mut w)
+        w.field_u64("dirty_ranges", diffs.len())
+        w.field_u64("bytes_committed", committed)
+        if out_bytes.len() > 0u64 {
+            w.field_str("hex", format_hex_bytes(out_bytes.view_of(), true))
+            w.field_str("ascii", format_ascii_preview(out_bytes.view_of()))
+        }
+        w.key("ranges")
+        w.begin_array()
+        let lim = if diffs.len() < 16u64 { diffs.len() } else { 16u64 }
+        for i in 0u64..lim {
+            let d = diffs[i]
+            let plen = if d.after.len() < 64u64 { d.after.len() } else { 64u64 }
+            w.begin_object()
+            w.field_str("va", format_hex_va(d.va))
+            w.field_u64("len", d.len)
+            w.field_str("ascii", format_ascii_preview(d.after.view_of()[0..plen]))
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "func" {
+        let .Some(fid) = resolve_slot_func_id(st.slots[idx], args) else {
+            return .Err("function not found")
+        }
+        let .Some(fv) = st.slots[idx].sess.decompile_func(fid) else {
+            return .Err("decompilation failed")
+        }
+        let ir_len = fv.ir_text.len()
+        let c_txt = fv.c_text.clone()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_u64("ir_bytes", ir_len)
+        w.field_str("c_text", c_txt)
+        w.end_object()
+        return .Ok(())
+    }
+
+    .Err("unknown flex_deobf action '${action}'")
+}
+
+pub fn tool_vm(
+    mut st: McpServerState,
+    args: std.json.Value,
+    mut w: std.json.Writer,
+) -> Result<(), str> needs { std.sys.Clock } {
+    let idx = st.resolve_idx_from_args(args)?
+    let action = opt_str(args, "action", "detect_dispatchers")
+
+    if action == "trace_vm" {
+        let max_steps = opt_u64(args, "max_steps", 50000u64)
+        let cpu = emu.EmuCpu.load_from_session(mut st.slots[idx].sess)
+        cpu.trace.record_insns = true
+        cpu.trace.record_hub_snaps = true
+        if args.get_view("entry_va") is .Some(ev) {
+            let ev_o = std.json.Value.parse(ev.encode()) catch { _ => return .Err("bad entry_va") }
+            if resolve_slot_va(st.slots[idx], ev_o) is .Some(va) {
+                let cargs: Vec<u64> = []
+                if args.get_view("call_args") is .Some(arr) {
+                    for i in 0u64..arr.len() {
+                        if arr.at_view(i) is .Some(av) {
+                            let av_o = std.json.Value.parse(av.encode()) catch { _ => continue }
+                            if parse_u64_val(av_o) is .Some(n) { cargs.push(n) }
+                        }
+                    }
+                }
+                cpu.prepare_call(va, cargs.view_of())
+            }
+        }
+        let sr = cpu.run(max_steps)
+        let tr = clone_emu_trace(cpu.trace)
+        let disps = vm.detect_dispatchers_from_trace(tr, st.slots[idx].sess.arch)
+        let n_edges = tr.edges.len()
+        let n_snaps = tr.hub_snapshots.len()
+        st.slots[idx].emu_traces.push(move tr)
+        st.slots[idx].vm_disps = move disps
+        w.begin_object()
+        w.field_bool("ok", true)
+        write_emu_stop(sr, mut w)
+        w.field_u64("edges", n_edges)
+        w.field_u64("hub_snapshots", n_snaps)
+        w.field_u64("dispatchers_found", st.slots[idx].vm_disps.len())
+        w.end_object()
+        return .Ok(())
+    }
+
+    if action == "detect_dispatchers" {
+        let arch = st.slots[idx].sess.arch
+        let disps = if st.slots[idx].emu_traces.len() > 0u64 {
+            let last = st.slots[idx].emu_traces[st.slots[idx].emu_traces.len() - 1u64]
+            vm.detect_dispatchers_from_trace(last, arch)
+        } else {
+            vm.detect_dispatchers_from_session(mut st.slots[idx].sess)
+        }
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.key("dispatchers")
+        w.begin_array()
+        for d in disps {
+            w.begin_object()
+            w.field_str("hub_va", format_hex_va(d.hub_va))
+            w.field_u64("hit_count", d.hit_count)
+            w.field_u64("unique_targets", d.unique_targets)
+            w.field_str("vm_style", d.vm_style)
+            w.field_str("vip_reg", vm.reg_label(arch, d.vip_reg))
+            w.field_str("vsp_reg", vm.reg_label(arch, d.vsp_reg))
+            w.field_str("vctx_reg", vm.reg_label(arch, d.vctx_reg))
+            w.field_str("vkey_reg", vm.reg_label(arch, d.vkey_reg))
+            w.field_u64("confidence", d.confidence.to_u64())
+            w.field_str("notes", d.notes)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        st.slots[idx].vm_disps = move disps
+        return .Ok(())
+    }
+
+    if action == "cluster_handlers" || action == "recover_isa" {
+        if st.slots[idx].emu_traces.len() == 0u64 {
+            return .Err("no VM trace recorded — call flex_vm(action='trace_vm') first")
+        }
+        let arch = st.slots[idx].sess.arch
+        if st.slots[idx].vm_disps.len() == 0u64 {
+            let last = st.slots[idx].emu_traces[st.slots[idx].emu_traces.len() - 1u64]
+            st.slots[idx].vm_disps = vm.detect_dispatchers_from_trace(last, arch)
+        }
+        if st.slots[idx].vm_disps.len() == 0u64 {
+            return .Err("no VM dispatcher detected in trace")
+        }
+        let last_tr = st.slots[idx].emu_traces[st.slots[idx].emu_traces.len() - 1u64]
+        let handlers = vm.cluster_handlers_from_trace(last_tr, st.slots[idx].vm_disps[0], arch)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_u64("handler_count", handlers.len())
+        w.key("handlers")
+        w.begin_array()
+        for h in handlers {
+            w.begin_object()
+            w.field_u64("id", h.id.to_u64())
+            w.field_str("entry_va", format_hex_va(h.entry_va))
+            w.field_u64("hit_count", h.hit_count.to_u64())
+            w.field_u64("insn_count", h.insn_count.to_u64())
+            w.field_str("semantic_op", h.semantic_name)
+            w.field_str("expr_template", h.expr_template)
+            w.field_u64("mba_rewrites", h.mba_rewrites.to_u64())
+            w.field_bool("uses_encryption", h.uses_encryption)
+            w.field_str("simplified_ir", h.simplified_ir)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        st.slots[idx].vm_handlers = move handlers
+        return .Ok(())
+    }
+
+    if action == "recover_vcfg" || action == "lift_devirt" {
+        if st.slots[idx].emu_traces.len() == 0u64 || st.slots[idx].vm_disps.len() == 0u64 {
+            return .Err("run flex_vm(action='trace_vm') and cluster_handlers first")
+        }
+        if st.slots[idx].vm_handlers.len() == 0u64 {
+            let last_tr = st.slots[idx].emu_traces[st.slots[idx].emu_traces.len() - 1u64]
+            st.slots[idx].vm_handlers = vm.cluster_handlers_from_trace(last_tr, st.slots[idx].vm_disps[0], st.slots[idx].sess.arch)
+        }
+        let vcfg = vm.recover_vcfg(st.slots[idx].emu_traces.view_of(), st.slots[idx].vm_disps[0], st.slots[idx].vm_handlers.view_of())
+        if action == "recover_vcfg" {
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("vm_style", vcfg.vm_style)
+            w.field_u64("insn_count", vcfg.insns.len())
+            w.field_u64("block_count", vcfg.blocks.len())
+            w.field_u64("edge_count", vcfg.edges.len())
+            w.field_u64("loop_count", vcfg.loop_count.to_u64())
+            w.field_bool("encrypted_bytecode", vcfg.encrypted_bytecode)
+            w.key("virtual_insns")
+            w.begin_array()
+            let lim = if vcfg.insns.len() < 128u64 { vcfg.insns.len() } else { 128u64 }
+            for i in 0u64..lim {
+                let vi = vcfg.insns[i]
+                w.begin_object()
+                w.field_str("vip", format_hex_va(vi.vip))
+                w.field_str("op", vi.semantic_name)
+                w.field_str("handler", format_hex_va(vi.handler_va))
+                w.field_str("next_vip", format_hex_va(vi.next_vip))
+                w.field_u64("hits", vi.hit_count.to_u64())
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+            return .Ok(())
+        }
+        let fname = opt_str(args, "func_name", "devirt_vm")
+        let rep = vm.lift_devirt(vcfg, st.slots[idx].vm_handlers.view_of(), fname)
+        let func_va = opt_u64(args, "va", st.slots[idx].vm_disps[0].hub_va)
+        let reg_edges = vm.register_vm_in_session_and_flxm(
+            mut st.slots[idx].sess,
+            mut st.slots[idx].fmap,
+            func_va,
+            st.slots[idx].vm_disps[0],
+            st.slots[idx].vm_handlers.view_of(),
+            mut rep,
+        )
+        // Persist VM metadata into .flxm if path is configured
+        st.slots[idx].fmap.upsert_vm_meta_mem(db.VmMetaRec {
+            dispatcher_va: st.slots[idx].vm_disps[0].hub_va,
+            vip_reg: st.slots[idx].vm_disps[0].vip_reg,
+            vsp_reg: st.slots[idx].vm_disps[0].vsp_reg,
+            vctx_reg: st.slots[idx].vm_disps[0].vctx_reg,
+            vkey_reg: st.slots[idx].vm_disps[0].vkey_reg,
+            handler_count: rep.handler_count.to_u32(),
+            insn_count: rep.insn_count.to_u32(),
+            mba_rewrites: rep.mba_simplified,
+            vm_style: rep.vm_style.clone(),
+            isa_summary: "handlers=${rep.handler_count} blocks=${rep.block_count}",
+        })
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("vm_style", rep.vm_style)
+        w.field_u64("handler_count", rep.handler_count)
+        w.field_u64("insn_count", rep.insn_count)
+        w.field_u64("block_count", rep.block_count)
+        w.field_u64("mba_simplified", rep.mba_simplified.to_u64())
+        w.field_u64("registered_edges", reg_edges.to_u64())
+        w.field_str("c_code", rep.c_code)
+        w.field_str("blood_code", rep.blood_code)
+        w.end_object()
+        return .Ok(())
+    }
+
+    .Err("unknown flex_vm action '${action}'")
+}

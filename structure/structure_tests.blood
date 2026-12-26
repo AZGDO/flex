@@ -1,0 +1,1064 @@
+namespace structure
+
+// Port of fast-decomp's crates/fd-structure/tests/{shapes,copies,options}.rs,
+// loops.rs unit + random-graph tests, verify.rs fault + random-damage tests,
+// and arbitrary random-graph fuzzing.
+
+// ---- Minimal RNG (xorshift64*) ----
+@derive(Copy, Eq)
+struct Rng {
+    state: u64,
+}
+
+fn rng_new(seed: u64) -> Rng {
+    Rng { state: seed ^ 0x9e37_79b9_7f4a_7c15u64 }
+}
+
+@overflow(wrap)
+fn rng_next(mut r: Rng) -> u64 {
+    let x = r.state
+    let x1 = x ^ (x >> 12u64)
+    let x2 = x1 ^ (x1 << 25u64)
+    let x3 = x2 ^ (x2 >> 27u64)
+    r.state = x3
+    x3 * 0x2545_f491_4f6c_dd1du64
+}
+
+fn rng_below(mut r: Rng, n: u64) -> u64 {
+    if n == 0u64 { return 0u64 }
+    rng_next(mut r) % n
+}
+
+// ---- Spec parser mirroring fd-structure/tests/support/mod.rs cfg_ir ----
+fn spec_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
+}
+
+fn spec_skip_ws(bs: [u8], pos: u64, end: u64) -> u64 {
+    loop (i: u64 = pos) {
+        if i >= end || !spec_is_ws(bs[i]) { break i }
+        continue(i + 1u64)
+    }
+}
+
+fn spec_find_byte(bs: [u8], pos: u64, end: u64, ch: u8) -> u64 {
+    loop (i: u64 = pos) {
+        if i >= end { break end }
+        if bs[i] == ch { break i }
+        continue(i + 1u64)
+    }
+}
+
+fn spec_parse_u64(bs: [u8], pos: u64, end: u64) -> u64 {
+    loop (i: u64 = pos, acc: u64 = 0u64) {
+        if i >= end { break acc }
+        let c = bs[i]
+        if c < 48u8 || c > 57u8 { break acc }
+        continue(i + 1u64, acc * 10u64 + (c - 48u8).to_u64())
+    }
+}
+
+fn spec_eq_slice(bs: [u8], s: u64, e: u64, lit: [u8]) -> bool {
+    if e - s != lit.len() { return false }
+    loop (i: u64 = 0u64) {
+        if i >= lit.len() { break true }
+        if bs[s + i] != lit[i] { break false }
+        continue(i + 1u64)
+    }
+}
+
+fn spec_next_tok_end(bs: [u8], pos: u64, end: u64) -> u64 {
+    loop (i: u64 = pos) {
+        if i >= end || spec_is_ws(bs[i]) { break i }
+        continue(i + 1u64)
+    }
+}
+
+fn spec_lookup_name(name_ids: Vec<u64>, val: u64) -> u32 {
+    let n = name_ids.len()
+    loop (i: u64 = 0u64) {
+        if i >= n { break NONE }
+        if name_ids[i] == val { break i.to_u32() }
+        continue(i + 1u64)
+    }
+}
+
+fn parse_spec(spec: str) -> Graph {
+    let bs: [u8] = spec
+    let total = bs.len()
+    // Pass 1: assign sequential block indices to each `bN:` line
+    let name_ids: Vec<u64> = Vec.new()
+    let line_starts: Vec<u64> = Vec.new()
+    let line_ends: Vec<u64> = Vec.new()
+    loop (pos: u64 = 0u64) {
+        if pos >= total { break }
+        let nl = spec_find_byte(bs, pos, total, 10u8)
+        let s = spec_skip_ws(bs, pos, nl)
+        let e = loop (t: u64 = nl) {
+            if t <= s || !spec_is_ws(bs[t - 1u64]) { break t }
+            continue(t - 1u64)
+        }
+        if e > s {
+            let colon = spec_find_byte(bs, s, e, 58u8)
+            assert(colon < e && bs[s] == 98u8)
+            let bnum = spec_parse_u64(bs, s + 1u64, colon)
+            name_ids.push(bnum)
+            line_starts.push(spec_skip_ws(bs, colon + 1u64, e))
+            line_ends.push(e)
+        }
+        continue(nl + 1u64)
+    }
+
+    let g = Graph.new()
+    let nb = name_ids.len()
+    for i in 0u64..nb {
+        let s0 = line_starts[i]
+        let e = line_ends[i]
+        let insts: u32 = 0u32
+        let eff: u32 = 0u32
+        let rest = s0
+        loop {
+            let c = spec_skip_ws(bs, rest, e)
+            if c + 2u64 <= e && bs[c] == 83u8 && bs[c + 1u64] == 59u8 {
+                insts = insts + 1u32
+                eff = eff + 1u32
+                rest = c + 2u64
+                continue
+            }
+            if c + 2u64 <= e && bs[c] == 80u8 && bs[c + 1u64] == 59u8 {
+                insts = insts + 1u32
+                rest = c + 2u64
+                continue
+            }
+            rest = c
+            break
+        }
+        if i == 0u64 {
+            // b0 gets entryreg r1 (pure, removable-when-unused)
+            insts = insts + 1u32
+        }
+        let te = spec_next_tok_end(bs, rest, e)
+        let fe = g.num_edges().to_u32()
+        let tk = TERM_NONE
+        let ne: u32 = 0u32
+        let is_cond = false
+        if spec_eq_slice(bs, rest, te, b"if") {
+            let t1s = spec_skip_ws(bs, te, e)
+            let t1e = spec_next_tok_end(bs, t1s, e)
+            let t2s = spec_skip_ws(bs, t1e, e)
+            let t2e = spec_next_tok_end(bs, t2s, e)
+            let b1 = spec_lookup_name(name_ids, spec_parse_u64(bs, t1s + 1u64, t1e))
+            let b2 = spec_lookup_name(name_ids, spec_parse_u64(bs, t2s + 1u64, t2e))
+            let _ = g.push_edge(b1, 0u32, 0u32, 0u64)
+            let _ = g.push_edge(b2, 0u32, 0u32, 0u64)
+            insts = insts + 2u32
+            tk = TERM_BRANCH
+            ne = 2u32
+            is_cond = eff == 0u32
+        } else if spec_eq_slice(bs, rest, te, b"jump") {
+            let t1s = spec_skip_ws(bs, te, e)
+            let t1e = spec_next_tok_end(bs, t1s, e)
+            let b1 = spec_lookup_name(name_ids, spec_parse_u64(bs, t1s + 1u64, t1e))
+            let _ = g.push_edge(b1, 0u32, 0u32, 0u64)
+            tk = TERM_JUMP
+            ne = 1u32
+        } else if spec_eq_slice(bs, rest, te, b"switch") {
+            tk = TERM_SWITCH
+            loop (cur: u64 = te) {
+                let cs = spec_skip_ws(bs, cur, e)
+                if cs >= e { break }
+                let ce = spec_next_tok_end(bs, cs, e)
+                let col = spec_find_byte(bs, cs, ce, 58u8)
+                let is_def = spec_eq_slice(bs, cs, col, b"default")
+                let cval = if is_def { 0u64 } else { spec_parse_u64(bs, cs, col) }
+                let tgt = spec_lookup_name(name_ids, spec_parse_u64(bs, col + 2u64, ce))
+                let _ = g.push_edge(tgt, 0u32, 0u32, cval)
+                ne = ne + 1u32
+                continue(ce)
+            }
+        } else if spec_eq_slice(bs, rest, te, b"ret") {
+            tk = TERM_RETURN
+        } else if spec_eq_slice(bs, rest, te, b"trap") {
+            tk = TERM_TRAP
+        } else if spec_eq_slice(bs, rest, te, b"unreachable") {
+            tk = TERM_UNREACHABLE
+        } else if spec_eq_slice(bs, rest, te, b"ijump") {
+            tk = TERM_INDIRECT_JUMP
+        } else if spec_eq_slice(bs, rest, te, b"tailcall") {
+            tk = TERM_TAIL_CALL
+        } else {
+            assert(false)
+        }
+        let _ = g.push_block(true, tk, fe, ne, 0u32, insts, eff, is_cond, 0x1000u64 + i * 16u64)
+    }
+    if nb > 0u64 { g.entry = 0u32 }
+    g
+}
+
+fn check_graph_all_modes(g: Graph) -> Regions {
+    let s = StructureScratch.new()
+    let vs = VerifyScratch.new()
+    let r = Regions.new()
+
+    // Flat fallback
+    let flat_opts = Options { max_depth: DEFAULT_MAX_DEPTH, max_blocks: 0u64, short_circuit: true, tail_copies: true }
+    structure_with(g, flat_opts, mut r, mut s)
+    assert(r.is_flat)
+    assert(verify_regions_with(g, s.cfg, r, mut vs).is_ok())
+
+    // No short-circuit
+    let nosc_opts = Options { max_depth: DEFAULT_MAX_DEPTH, max_blocks: 0xffff_ffff_ffff_ffffu64, short_circuit: false, tail_copies: true }
+    structure_with(g, nosc_opts, mut r, mut s)
+    assert(verify_regions_with(g, s.cfg, r, mut vs).is_ok())
+
+    // Shallow depths 0, 1, 2
+    for md in 0u32..3u32 {
+        let sh_opts = Options { max_depth: md, max_blocks: 0xffff_ffff_ffff_ffffu64, short_circuit: true, tail_copies: true }
+        structure_with(g, sh_opts, mut r, mut s)
+        assert(verify_regions_with(g, s.cfg, r, mut vs).is_ok())
+        let m = Metrics.of(g, r)
+        assert(m.max_depth <= md)
+    }
+
+    // Default
+    structure(g, mut r, mut s)
+    assert(verify_regions_with(g, s.cfg, r, mut vs).is_ok())
+    r
+}
+
+fn check_shape(spec: str, expected: str, gotos: u32) {
+    let g = parse_spec(spec)
+    let r = check_graph_all_modes(g)
+    let text = dump(g, r)
+    assert(text == expected)
+    let m = Metrics.of(g, r)
+    assert(m.c_gotos() == gotos)
+}
+
+fn check_copy(spec: str, expected: str, gotos: u32, copies: u32) {
+    let g = parse_spec(spec)
+    let r = check_graph_all_modes(g)
+    let text = dump(g, r)
+    assert(text == expected)
+    let m = Metrics.of(g, r)
+    assert(m.c_gotos() == gotos)
+    assert(m.copies == copies)
+}
+
+// ---- Shapes (exact dump expectations from fd-structure/tests/shapes.rs) ----
+
+test "shape_if_then" {
+    check_shape(
+        "b0: S; if b1 b2\nb1: S; jump b2\nb2: ret",
+        "if (b0) {\n  b1\n}\nb2 return\n",
+        0u32,
+    )
+}
+
+test "shape_if_else" {
+    check_shape(
+        "b0: if b1 b2\nb1: S; jump b3\nb2: S; jump b3\nb3: ret",
+        "if (b0) {\n  b1\n} else {\n  b2\n}\nb3 return\n",
+        0u32,
+    )
+}
+
+test "shape_else_if_chain" {
+    check_shape(
+        "b0: if b1 b2\nb1: S; jump b6\nb2: S; if b3 b4\nb3: S; jump b6\nb4: S; if b5 b6\nb5: S; jump b6\nb6: ret",
+        "if (b0) {\n  b1\n} else {\n  if (b2) {\n    b3\n  } else {\n    if (b4) {\n      b5\n    }\n  }\n}\nb6 return\n",
+        0u32,
+    )
+}
+
+test "shape_nested_ifs_shared_exit" {
+    check_shape(
+        "b0: S; if b1 b4\nb1: S; if b2 b4\nb2: S; if b3 b4\nb3: S; jump b4\nb4: ret",
+        "if (b0) {\n  if (b1) {\n    if (b2) {\n      b3\n    }\n  }\n}\nb4 return\n",
+        0u32,
+    )
+}
+
+test "shape_short_circuit_and" {
+    check_shape(
+        "b0: if b1 b3\nb1: if b2 b3\nb2: S; jump b3\nb3: ret",
+        "if (b0 && b1) {\n  b2\n}\nb3 return\n",
+        0u32,
+    )
+}
+
+test "shape_short_circuit_or" {
+    check_shape(
+        "b0: if b2 b1\nb1: if b2 b3\nb2: S; jump b3\nb3: ret",
+        "if (b0 || b1) {\n  b2\n}\nb3 return\n",
+        0u32,
+    )
+}
+
+test "shape_short_circuit_mixed" {
+    check_shape(
+        "b0: if b1 b2\nb1: if b4 b2\nb2: if b3 b5\nb3: if b4 b5\nb4: S; jump b6\nb5: S; jump b6\nb6: ret",
+        "if ((b0 && b1) || (b2 && b3)) {\n  b4\n} else {\n  b5\n}\nb6 return\n",
+        0u32,
+    )
+}
+
+test "shape_short_circuit_negated" {
+    check_shape(
+        "b0: if b3 b1\nb1: if b3 b2\nb2: S; jump b3\nb3: ret",
+        "if (b0 || b1) {} else {\n  b2\n}\nb3 return\n",
+        0u32,
+    )
+}
+
+test "shape_impure_operand_stays_nested" {
+    check_shape(
+        "b0: if b1 b3\nb1: S; if b2 b3\nb2: S; jump b3\nb3: ret",
+        "if (b0) {\n  if (b1) {\n    b2\n  }\n}\nb3 return\n",
+        0u32,
+    )
+}
+
+test "shape_impure_operand_with_else" {
+    check_shape(
+        "b0: if b1 b3\nb1: S; if b2 b3\nb2: S; jump b4\nb3: S; jump b4\nb4: S; S; S; S; S; S; S; ret",
+        "if (b0) {\n  if (b1) {\n    b2 goto b4\n  }\n}\nb3\nb4:\nb4 return\n",
+        1u32,
+    )
+}
+
+test "shape_early_returns" {
+    check_shape(
+        "b0: if b1 b2\nb1: ret\nb2: S; if b3 b4\nb3: ret\nb4: S; jump b5\nb5: ret",
+        "if (b0) {\n  b1 return\n}\nif (b2) {\n  b3 return\n}\nb4\nb5 return\n",
+        0u32,
+    )
+}
+
+test "shape_while_loop" {
+    check_shape(
+        "b0: S; jump b1\nb1: if b2 b3\nb2: S; jump b1\nb3: ret",
+        "b0\nloop L0 while continue=b2 step=b2 {\n  if (b1) {} else break L0\n  b2\n}\nb3 return\n",
+        0u32,
+    )
+}
+
+test "shape_while_compound_condition" {
+    check_shape(
+        "b0: S; jump b1\nb1: if b2 b4\nb2: if b3 b4\nb3: S; jump b1\nb4: ret",
+        "b0\nloop L0 while continue=b3 step=b3 {\n  if (b1 && b2) {} else break L0\n  b3\n}\nb4 return\n",
+        0u32,
+    )
+}
+
+test "shape_negated_chain_within_max_cond_depth" {
+    let n: u64 = 30u64
+    let t: u32 = 30u32
+    let f: u32 = 31u32
+    let g = Graph.new()
+    for i in 0u64..(n - 1u64) {
+        let shared = if ((n - 2u64 - i) & 1u64) == 0u64 { t } else { f }
+        let fe = g.num_edges().to_u32()
+        let _ = g.push_edge((i + 1u64).to_u32(), 0u32, 0u32, 0u64)
+        let _ = g.push_edge(shared, 0u32, 0u32, 0u64)
+        let _ = g.push_block(true, TERM_BRANCH, fe, 2u32, 0u32, 2u32, 0u32, true, 0u64)
+    }
+    let fe_last = g.num_edges().to_u32()
+    let _ = g.push_edge(t, 0u32, 0u32, 0u64)
+    let _ = g.push_edge(f, 0u32, 0u32, 0u64)
+    let _ = g.push_block(true, TERM_BRANCH, fe_last, 2u32, 0u32, 2u32, 0u32, true, 0u64)
+    let _ = g.push_block(true, TERM_RETURN, 0u32, 0u32, 0u32, 1u32, 0u32, false, 0u64)
+    let _ = g.push_block(true, TERM_RETURN, 0u32, 0u32, 0u32, 1u32, 0u32, false, 0u64)
+    g.entry = 0u32
+    let r = check_graph_all_modes(g)
+    let m = Metrics.of(g, r)
+    assert(m.c_gotos() == 0u32)
+    // Max ` && ` count in longest condition is 12 (13 tests, 12 `&&`, 11 `!`, height 24)
+    let text = dump(g, r)
+    let bs: [u8] = text
+    let blen = bs.len()
+    let best: u32 = 0u32
+    let cur: u32 = 0u32
+    for i in 0u64..blen {
+        if bs[i] == 10u8 {
+            if cur > best { best = cur }
+            cur = 0u32
+        } else if i + 4u64 <= blen && bs[i] == 32u8 && bs[i + 1u64] == 38u8 && bs[i + 2u64] == 38u8 && bs[i + 3u64] == 32u8 {
+            cur = cur + 1u32
+        }
+    }
+    assert(best == 12u32)
+}
+
+test "shape_do_while_loop" {
+    check_shape(
+        "b0: S; jump b1\nb1: S; jump b2\nb2: S; if b1 b3\nb3: ret",
+        "b0\nloop L0 do-while continue=b2 {\n  b1\n  if (b2) {} else break L0\n}\nb3 return\n",
+        0u32,
+    )
+}
+
+test "shape_do_while_with_continue" {
+    check_shape(
+        "b0: jump b1\nb1: S; if b2 b4\nb2: S; if b4 b3\nb3: S; jump b4\nb4: if b1 b5\nb5: ret",
+        "b0\nloop L0 do-while continue=b4 {\n  if (b1) {} else continue L0\n  if (b2) {} else {\n    b3\n  }\n  if (b4) {} else break L0\n}\nb5 return\n",
+        0u32,
+    )
+}
+
+test "shape_for_loop_with_continue" {
+    check_shape(
+        "b0: S; jump b1\nb1: if b2 b6\nb2: S; if b5 b3\nb3: S; if b5 b4\nb4: S; jump b5\nb5: S; jump b1\nb6: ret",
+        "b0\nloop L0 while continue=b5 step=b5 {\n  if (b1) {} else break L0\n  if (b2) continue L0\n  if (b3) {} else {\n    b4\n  }\n  b5\n}\nb6 return\n",
+        0u32,
+    )
+}
+
+test "shape_loop_break_continue" {
+    check_shape(
+        "b0: jump b1\nb1: if b2 b5\nb2: S; if b1 b3\nb3: S; if b5 b4\nb4: S; jump b1\nb5: S; ret",
+        "b0\nloop L0 while {\n  if (b1) {} else break L0\n  if (b2) continue L0\n  if (b3) break L0\n  b4\n}\nb5 return\n",
+        0u32,
+    )
+}
+
+test "shape_nested_loops_two_level_break" {
+    check_shape(
+        "b0: jump b1\nb1: S; if b2 b6\nb2: S; if b3 b5\nb3: S; if b6 b4\nb4: S; jump b2\nb5: S; jump b1\nb6: ret",
+        "b0\nloop L0 continue=b5 {\n  if (b1) {} else {\n    b6 return\n  }\n  loop L1 continue=b4 {\n    if (b2) {} else continue L0\n    if (b3) break L1\n    b4\n  }\n  b6 return (copy)\n  b5:\n  b5\n}\n",
+        1u32,
+    )
+}
+
+test "shape_loop_two_latches" {
+    check_shape(
+        "b0: jump b1\nb1: S; if b2 b5\nb2: S; if b1 b3\nb3: S; if b1 b4\nb4: S; jump b5\nb5: ret",
+        "b0\nloop L0 {\n  if (b1) {} else break L0\n  if (b2) continue L0\n  if (b3) {} else {\n    b4 break L0\n  }\n}\nb5 return\n",
+        0u32,
+    )
+}
+
+test "shape_infinite_loop" {
+    check_shape(
+        "b0: jump b1\nb1: S; jump b2\nb2: S; jump b1",
+        "b0\nloop L0 continue=b2 {\n  b1\n  b2\n}\n",
+        0u32,
+    )
+}
+
+test "shape_infinite_loop_with_return" {
+    check_shape(
+        "b0: jump b1\nb1: S; if b2 b3\nb2: S; ret\nb3: S; jump b1",
+        "b0\nloop L0 continue=b3 {\n  if (b1) break L0\n  b3\n}\nb2 return\n",
+        0u32,
+    )
+}
+
+test "shape_self_loop" {
+    check_shape(
+        "b0: jump b1\nb1: S; if b1 b2\nb2: ret",
+        "b0\nloop L0 do-while {\n  if (b1) {} else break L0\n}\nb2 return\n",
+        0u32,
+    )
+}
+
+test "shape_self_loop_pure" {
+    check_shape(
+        "b0: S; jump b1\nb1: if b1 b2\nb2: ret",
+        "b0\nloop L0 while {\n  if (b1) {} else break L0\n}\nb2 return\n",
+        0u32,
+    )
+}
+
+test "shape_entry_is_loop_header" {
+    check_shape(
+        "b0: S; if b0 b1\nb1: ret",
+        "loop L0 do-while {\n  if (b0) {} else break L0\n}\nb1 return\n",
+        0u32,
+    )
+}
+
+test "shape_loop_exit_to_outer_join" {
+    check_shape(
+        "b0: if b1 b4\nb1: if b2 b4\nb2: S; if b4 b3\nb3: S; jump b1\nb4: S; ret",
+        "if (b0) {\n  loop L0 while continue=b3 step=b3 {\n    if (b1) {} else break L0\n    if (b2) break L0\n    b3\n  }\n}\nb4 return\n",
+        0u32,
+    )
+}
+
+test "shape_switch_dense" {
+    check_shape(
+        "b0: switch 0:b1 1:b2 2:b3 default:b4\nb1: S; jump b5\nb2: S; jump b5\nb3: S; jump b5\nb4: S; jump b5\nb5: ret",
+        "switch b0 {\n  case 0: {\n    b1\n  }\n  case 1: {\n    b2\n  }\n  case 2: {\n    b3\n  }\n  default: {\n    b4\n  }\n}\nb5 return\n",
+        0u32,
+    )
+}
+
+test "shape_switch_default_to_follow" {
+    check_shape(
+        "b0: switch 0:b1 1:b2 default:b3\nb1: S; jump b3\nb2: S; jump b3\nb3: ret",
+        "switch b0 {\n  case 0: {\n    b1\n  }\n  case 1: {\n    b2\n  }\n  default: {}\n}\nb3 return\n",
+        0u32,
+    )
+}
+
+test "shape_switch_shared_targets" {
+    check_shape(
+        "b0: switch 0:b1 1:b1 2:b2 3:b1 default:b3\nb1: S; jump b3\nb2: S; jump b3\nb3: ret",
+        "switch b0 {\n  case 0, 1, 3: {\n    b1\n  }\n  case 2: {\n    b2\n  }\n  default: {}\n}\nb3 return\n",
+        0u32,
+    )
+}
+
+test "shape_switch_fallthrough" {
+    check_shape(
+        "b0: switch 0:b1 1:b2 2:b3 default:b4\nb1: S; jump b2\nb2: S; jump b4\nb3: S; jump b4\nb4: ret",
+        "switch b0 {\n  case 0: {\n    b1\n  } fallthrough\n  case 1: {\n    b2\n  }\n  case 2: {\n    b3\n  }\n  default: {}\n}\nb4 return\n",
+        0u32,
+    )
+}
+
+test "shape_switch_fallthrough_chain" {
+    check_shape(
+        "b0: switch 0:b1 1:b2 2:b3 default:b5\nb1: S; jump b2\nb2: S; jump b3\nb3: S; jump b5\nb5: ret",
+        "switch b0 {\n  case 0: {\n    b1\n  } fallthrough\n  case 1: {\n    b2\n  } fallthrough\n  case 2: {\n    b3\n  } fallthrough\n  default: {\n    b4 return\n  }\n}\n",
+        0u32,
+    )
+}
+
+test "shape_switch_cases_return" {
+    check_shape(
+        "b0: switch 0:b1 1:b2 default:b3\nb1: ret\nb2: ret\nb3: S; jump b4\nb4: S; ret",
+        "switch b0 {\n  case 0: {\n    b1 return\n  }\n  case 1: {\n    b2 return\n  }\n  default: {\n    b3\n    b4 return\n  }\n}\n",
+        0u32,
+    )
+}
+
+test "shape_switch_case_with_break_in_if" {
+    check_shape(
+        "b0: switch 0:b1 default:b4\nb1: S; if b4 b2\nb2: S; jump b4\nb4: ret",
+        "switch b0 {\n  case 0: {\n    if (b1) {} else {\n      b2\n    }\n  }\n  default: {}\n}\nb3 return\n",
+        0u32,
+    )
+}
+
+test "shape_switch_in_loop" {
+    check_shape(
+        "b0: jump b1\nb1: S; switch 0:b2 1:b3 2:b6 default:b4\nb2: S; jump b1\nb3: S; jump b4\nb4: S; if b1 b5\nb5: S; jump b6\nb6: ret",
+        "b0\nloop L0 {\n  switch b1 {\n    case 0: {\n      b2\n    }\n    case 1: {\n      b3\n    } fallthrough\n    default: {\n      if (b4) break switch(b1)\n      b5\n    } fallthrough\n    case 2: {\n      b6 return\n    }\n  }\n}\n",
+        0u32,
+    )
+}
+
+test "shape_switch_in_loop_continue_and_break" {
+    check_shape(
+        "b0: jump b1\nb1: if b2 b6\nb2: S; switch 0:b3 1:b4 default:b5\nb3: S; jump b1\nb4: S; jump b5\nb5: S; jump b1\nb6: ret",
+        "b0\nloop L0 while {\n  if (b1) {} else break L0\n  switch b2 {\n    case 0: {\n      b3 continue L0\n    }\n    case 1: {\n      b4\n    }\n    default: {}\n  }\n  b5\n}\nb6 return\n",
+        0u32,
+    )
+}
+
+test "shape_loop_in_switch_case" {
+    check_shape(
+        "b0: switch 0:b1 default:b4\nb1: if b2 b3\nb2: S; jump b1\nb3: S; jump b4\nb4: ret",
+        "switch b0 {\n  case 0: {\n    loop L0 while continue=b2 step=b2 {\n      if (b1) {} else break L0\n      b2\n    }\n    b3\n  } fallthrough\n  default: {\n    b4 return\n  }\n}\n",
+        0u32,
+    )
+}
+
+test "shape_irreducible_two_entries" {
+    check_shape(
+        "b0: if b1 b2\nb1: S; jump b2\nb2: S; if b1 b3\nb3: ret",
+        "if (b0) {\n  b1:\n  b1\n}\nif (b2) goto b1\nb3 return\n",
+        1u32,
+    )
+}
+
+test "shape_irreducible_in_loop" {
+    check_shape(
+        "b0: jump b1\nb1: S; if b2 b3\nb2: S; jump b3\nb3: S; if b2 b4\nb4: S; if b1 b5\nb5: ret",
+        "b0\nloop L0 do-while continue=b4 {\n  if (b1) {\n    b2:\n    b2\n  }\n  if (b3) goto b2\n  if (b4) {} else break L0\n}\nb5 return\n",
+        1u32,
+    )
+}
+
+test "shape_unreachable_blocks" {
+    check_shape(
+        "b0: ret\nb1: S; jump b2\nb2: if b1 b0\nb3: switch 0:b1 default:b3",
+        "b0:\nb0 return\nunreachable:\nb1:\nb1\nif (b2) goto b1 else goto b0\nb3:\nswitch b3 {\n  case 0: goto b1\n  default: goto b3\n}\n",
+        4u32,
+    )
+}
+
+test "shape_goto_fail_tail" {
+    check_shape(
+        "b0: S; if b5 b1\nb1: S; if b5 b2\nb2: S; if b3 b4\nb3: S; jump b4\nb4: S; ret\nb5: P; ret",
+        "if (b0) {\n  b5 return\n}\nif (b1) {} else {\n  if (b2) {\n    b3\n  }\n  b4 return\n}\nb5 return (copy)\n",
+        0u32,
+    )
+}
+
+test "shape_terminal_kinds" {
+    check_shape(
+        "b0: switch 0:b1 1:b2 2:b3 default:b4\nb1: trap\nb2: unreachable\nb3: ijump\nb4: tailcall",
+        "switch b0 {\n  case 0: {\n    b1 trap\n  }\n  case 1: {\n    b2 unreachable\n  }\n  case 2: {\n    b3 ijump\n  }\n  default: {\n    b4 tailcall\n  }\n}\n",
+        0u32,
+    )
+}
+
+test "shape_jump_chain" {
+    check_shape(
+        "b0: S; jump b1\nb1: S; jump b2\nb2: ret",
+        "b0\nb1\nb2 return\n",
+        0u32,
+    )
+}
+
+test "shape_branch_both_edges_same_target" {
+    check_shape(
+        "b0: S; if b1 b1\nb1: ret",
+        "if (b0) {}\nb1 return\n",
+        0u32,
+    )
+}
+
+// ---- Copies & Guards (exact port of fd-structure/tests/copies.rs) ----
+
+test "copy_early_exits_from_two_arms" {
+    check_copy(
+        "b0: S; if b1 b3\nb1: S; if b6 b2\nb2: S; jump b5\nb3: S; if b6 b4\nb4: S; jump b5\nb5: S; if b6 b7\nb6: ret\nb7: S; ret",
+        "if (b0) {\n  if (b1) {\n    b6 return\n  }\n  b2\n} else {\n  if (b3) {\n    b6 return (copy)\n  }\n  b4\n}\nif (b5) {\n  b6 return (copy)\n}\nb7 return\n",
+        0u32,
+        2u32,
+    )
+}
+
+test "copy_join_at_end_not_copied" {
+    check_copy(
+        "b0: S; if b1 b2\nb1: S; jump b3\nb2: S; jump b3\nb3: S; ret",
+        "if (b0) {\n  b1\n} else {\n  b2\n}\nb3 return\n",
+        0u32,
+        0u32,
+    )
+}
+
+test "copy_loop_exit_is_break_not_copy" {
+    check_copy(
+        "b0: jump b1\nb1: if b2 b4\nb2: S; if b4 b3\nb3: S; jump b1\nb4: S; ret",
+        "b0\nloop L0 while continue=b3 step=b3 {\n  if (b1) {} else break L0\n  if (b2) break L0\n  b3\n}\nb4 return\n",
+        0u32,
+        0u32,
+    )
+}
+
+test "copy_return_inside_loop" {
+    check_copy(
+        "b0: jump b1\nb1: S; if b2 b5\nb2: S; if b6 b3\nb3: S; if b6 b4\nb4: S; jump b1\nb5: S; ret\nb6: ret",
+        "b0\nloop L0 continue=b4 {\n  if (b1) {} else break L0\n  if (b2) {} else {\n    if (b3) {} else continue L0\n  }\n  b6 return\n  b4\n}\nb5 return\n",
+        0u32,
+        0u32,
+    )
+}
+
+test "copy_chains_copied_whole" {
+    check_copy(
+        "b0: S; if b1 b3\nb1: S; if b6 b2\nb2: S; jump b5\nb3: S; if b6 b4\nb4: S; jump b5\nb5: S; if b6 b7\nb6: P; jump b8\nb7: S; ret\nb8: P; ret",
+        "if (b0) {\n  if (b1) {\n    b6\n    b8 return\n  }\n  b2\n} else {\n  if (b3) {\n    b6 (copy)\n    b8 return (copy)\n  }\n  b4\n}\nif (b5) {} else {\n  b7 return\n}\nb6 (copy)\nb8 return (copy)\n",
+        0u32,
+        4u32,
+    )
+}
+
+test "copy_effects_and_size_keep_goto" {
+    let g1 = parse_spec("b0: S; if b1 b3\nb1: S; if b6 b2\nb2: S; jump b5\nb3: S; if b6 b4\nb4: S; jump b5\nb5: S; if b6 b7\nb6: S; S; ret\nb7: S; ret")
+    let r1 = check_graph_all_modes(g1)
+    let m1 = Metrics.of(g1, r1)
+    assert(m1.c_gotos() == 2u32 && m1.copies == 0u32)
+
+    let g2 = parse_spec("b0: S; if b1 b3\nb1: S; if b6 b2\nb2: S; jump b5\nb3: S; if b6 b4\nb4: S; jump b5\nb5: S; if b6 b7\nb6: if b8 b9\nb7: S; ret\nb8: S; ret\nb9: P; ret")
+    let r2 = check_graph_all_modes(g2)
+    let m2 = Metrics.of(g2, r2)
+    assert(m2.c_gotos() == 2u32 && m2.copies == 0u32)
+
+    // 41 pure computations (> TAIL_INSTS=40)
+    let g3 = parse_spec("b0: S; if b1 b3\nb1: S; if b6 b2\nb2: S; jump b5\nb3: S; if b6 b4\nb4: S; jump b5\nb5: S; if b6 b7\nb6: ret\nb7: S; ret")
+    g3.insts[6u64] = 41u32
+    let r3 = check_graph_all_modes(g3)
+    let m3 = Metrics.of(g3, r3)
+    assert(m3.c_gotos() == 2u32 && m3.copies == 0u32)
+}
+
+test "copy_one_statement_exit_copied" {
+    let g = parse_spec("b0: S; if b1 b3\nb1: S; if b6 b2\nb2: S; jump b5\nb3: S; if b6 b4\nb4: S; jump b5\nb5: S; if b6 b7\nb6: S; ret\nb7: S; ret")
+    let r = check_graph_all_modes(g)
+    let m = Metrics.of(g, r)
+    assert(m.c_gotos() == 0u32 && m.copies == 2u32)
+}
+
+test "copy_guards_return_on_the_spot" {
+    check_copy(
+        "b0: S; if b1 b6\nb1: S; if b2 b3\nb2: S; jump b4\nb3: S; jump b4\nb4: S; jump b5\nb5: S; jump b6\nb6: P; ret",
+        "if (b0) {} else {\n  b6 return\n}\nif (b1) {\n  b2\n} else {\n  b3\n}\nb4\nb5\nb6 return (copy)\n",
+        0u32,
+        1u32,
+    )
+    check_copy(
+        "b0: S; if b1 b3\nb1: S; jump b2\nb2: S; jump b3\nb3: S; ret",
+        "if (b0) {\n  b1\n  b2\n}\nb3 return\n",
+        0u32,
+        0u32,
+    )
+}
+
+test "copy_branching_tails_copied" {
+    check_copy(
+        "b0: S; if b1 b3\nb1: S; if b5 b2\nb2: S; jump b8\nb3: S; if b5 b4\nb4: S; jump b8\nb5: P; if b6 b7\nb6: P; ret\nb7: P; ret\nb8: S; if b5 b9\nb9: S; ret",
+        "if (b0) {\n  if (b1) {\n    if (b5) {\n      b6 return\n    }\n    b7 return\n  }\n  b2\n} else {\n  if (b3) {\n    if (b5) (copy) {\n      b6 return (copy)\n    }\n    b7 return (copy)\n  }\n  b4\n}\nif (b8) {} else {\n  b9 return\n}\nif (b5) (copy) {\n  b6 return (copy)\n}\nb7 return (copy)\n",
+        0u32,
+        6u32,
+    )
+}
+
+test "copy_unentered_copies_pruned" {
+    check_copy(
+        "b0: if b6 b1\nb1: S; if b7 b2\nb2: if b5 b3\nb3: S; ret\nb4: if b8 b5\nb5: if b4 b6\nb6: P; ret\nb7: S; ret\nb8: S; ret",
+        "if (b0) {\n  b6 return\n}\nif (b1) {\n  b7 return\n}\nif (b2) {} else {\n  b3 return\n}\nloop L0 do-while continue=b4 {\n  if (b5) {} else {\n    b6 return (copy)\n  }\n  if (b4) break L0\n}\nb8 return\n",
+        0u32,
+        1u32,
+    )
+}
+
+// ---- Options & block args tests (options.rs) ----
+
+test "opt_short_circuit_needs_equal_args" {
+    let g_same = Graph.new()
+    g_same.args.push(1u32)
+    g_same.args.push(1u32)
+    let _ = g_same.push_edge(1u32, 0u32, 0u32, 0u64)
+    let _ = g_same.push_edge(3u32, 0u32, 1u32, 0u64)
+    let _ = g_same.push_edge(2u32, 0u32, 0u32, 0u64)
+    let _ = g_same.push_edge(3u32, 1u32, 1u32, 0u64)
+    let _ = g_same.push_edge(3u32, 0u32, 1u32, 0u64)
+    let _ = g_same.push_block(true, TERM_BRANCH, 0u32, 2u32, 0u32, 2u32, 0u32, true, 0u64)
+    let _ = g_same.push_block(true, TERM_BRANCH, 2u32, 2u32, 0u32, 2u32, 0u32, true, 0u64)
+    let _ = g_same.push_block(true, TERM_JUMP, 4u32, 1u32, 0u32, 1u32, 1u32, false, 0u64)
+    let _ = g_same.push_block(true, TERM_RETURN, 0u32, 0u32, 1u32, 0u32, 0u32, false, 0u64)
+    g_same.entry = 0u32
+    let r_same = check_graph_all_modes(g_same)
+    assert(dump(g_same, r_same) == "if (b0 && b1) {\n  b2\n}\nb3 return\n")
+
+    g_same.args[1u64] = 99u32
+    let r_diff = check_graph_all_modes(g_same)
+    assert(dump(g_same, r_diff) == "if (b0) {\n  if (b1) {\n    b2\n  }\n}\nb3 return\n")
+    assert(Metrics.of(g_same, r_diff).short_circuit_conditions == 0u32)
+}
+
+test "opt_flat_fallback_and_depth_limit" {
+    let g = parse_spec("b0: S; jump b1\nb1: if b2 b3\nb2: S; jump b1\nb3: ret")
+    let s = StructureScratch.new()
+    let r = Regions.new()
+    structure_with(g, Options { max_depth: DEFAULT_MAX_DEPTH, max_blocks: 3u64, short_circuit: true, tail_copies: true }, mut r, mut s)
+    assert(r.is_flat)
+    assert(verify_regions(g, s.cfg, r).is_ok())
+    assert(dump(g, r) == "b0\nb1:\nif (b1) goto b2\nb3 return\nb2:\nb2 goto b1\n")
+    let mf = Metrics.of(g, r)
+    assert(mf.gotos == 2u32 && mf.labels == 2u32 && mf.loops() == 0u32)
+
+    structure_with(g, Options { max_depth: DEFAULT_MAX_DEPTH, max_blocks: 4u64, short_circuit: true, tail_copies: true }, mut r, mut s)
+    assert(!r.is_flat)
+    assert(Metrics.of(g, r).gotos == 0u32)
+
+    let gd = parse_spec("b0: S; if b1 b4\nb1: S; if b2 b4\nb2: S; if b3 b4\nb3: S; jump b4\nb4: ret")
+    structure_with(gd, Options { max_depth: 1u32, max_blocks: 0xffff_ffff_ffff_ffffu64, short_circuit: true, tail_copies: true }, mut r, mut s)
+    assert(verify_regions(gd, s.cfg, r).is_ok())
+    assert(dump(gd, r) == "if (b0) {\n  if (b1) goto b2\n}\nb4 return\nb2:\nif (b2) {\n  b3\n}\nb4 return (copy)\n")
+    assert(Metrics.of(gd, r).max_depth == 1u32)
+}
+
+test "opt_metrics_count_every_construct" {
+    let g = parse_spec("b0: S; jump b1\nb1: if b2 b9\nb2: S; if b8 b3\nb3: S; switch 0:b4 1:b5 default:b6\nb4: S; jump b5\nb5: S; jump b6\nb6: if b7 b8\nb7: if b10 b8\nb8: S; jump b1\nb9: ret\nb10: S; jump b8\nb11: S; jump b9")
+    let r = check_graph_all_modes(g)
+    let m = Metrics.of(g, r)
+    assert(m.blocks == 12u32)
+    assert(m.unreachable_blocks == 1u32)
+    assert(m.nodes == 12u32)
+    assert(m.ifs == 3u32)
+    assert(m.switches == 1u32)
+    assert(m.cases == 3u32)
+    assert(m.case_fallthroughs == 1u32)
+    assert(m.loops_while == 1u32)
+    assert(m.loops_with_step == 1u32)
+    assert(m.short_circuit_conditions == 1u32)
+    assert(m.condition_operators == 1u32)
+    assert(m.gotos == 1u32)
+    assert(m.labels == 1u32)
+    assert(m.breaks == 1u32)
+    assert(m.continues == 1u32)
+    assert(m.max_depth == 2u32)
+}
+
+test "opt_empty_and_open_graphs" {
+    let empty = Graph.new()
+    let r = Regions.new()
+    let s = StructureScratch.new()
+    structure(empty, mut r, mut s)
+    assert(verify_regions(empty, s.cfg, r).is_ok())
+
+    let open = Graph.new()
+    let _ = open.push_edge(0u32, 0u32, 0u32, 0u64)
+    let _ = open.push_block(true, TERM_NONE, 0u32, 0u32, 0u32, 1u32, 0u32, false, 0u64)
+    let _ = open.push_block(true, TERM_JUMP, 0u32, 1u32, 0u32, 0u32, 0u32, false, 0u64)
+    open.entry = 0u32
+    structure(open, mut r, mut s)
+    assert(verify_regions(open, s.cfg, r).is_ok())
+}
+
+// ---- Verifier fault tests (verify.rs) ----
+
+fn damaged_spec(spec: str, mode: u32) -> RegionErrorKind {
+    let g = parse_spec(spec)
+    let s = StructureScratch.new()
+    let r = Regions.new()
+    let opts = Options { max_depth: DEFAULT_MAX_DEPTH, max_blocks: 0xffff_ffff_ffff_ffffu64, short_circuit: true, tail_copies: false }
+    structure_with(g, opts, mut r, mut s)
+    assert(verify_regions(g, s.cfg, r).is_ok())
+    if mode == 1u32 {
+        // WrongTarget: b2's goto turned into Next
+        r.transfers[g.first_edge[2u64].to_u64()] = Transfer.Next
+    } else if mode == 2u32 {
+        // BadLabel: b1's Next turned into Goto without label
+        r.transfers[g.first_edge[1u64].to_u64()] = Transfer.Goto
+    } else if mode == 3u32 {
+        // BadLabel: spurious label on b3
+        r.labels.insert(3u32)
+    } else if mode == 4u32 {
+        // BodyNotEntered: swap arms
+        match r.nodes[r.root.to_u64()] {
+            .If { head, cond, then_body, else_body } => {
+                r.nodes[r.root.to_u64()] = Node.If { head: head, cond: cond, then_body: else_body, else_body: then_body }
+            }
+            .Block { .. } => {}
+            .Switch { .. } => {}
+            .Loop { .. } => {}
+        }
+    } else if mode == 5u32 {
+        // BadNode: cycle
+        let last = loop (c: u32 = r.root) {
+            let n = r.next[c.to_u64()]
+            if n == NONE { break c }
+            continue(n)
+        }
+        r.next[last.to_u64()] = r.root
+    } else if mode == 6u32 {
+        // BadLoopInfo: wrong continue_target
+        r.loops[0u64].continue_target = 0u32
+    } else if mode == 7u32 {
+        // BadLoopInfo: wrong form
+        r.loops[0u64].form = LoopForm.DoWhile
+    } else if mode == 8u32 {
+        // BadJumpScope: break of non-enclosing node
+        r.transfers[(g.first_edge[1u64] + 1u32).to_u64()] = Transfer.Break { node: r.root }
+    } else if mode == 9u32 {
+        // BadFallthrough: mark last switch case falls_through
+        r.cases[3u64].falls_through = true
+    } else if mode == 10u32 {
+        // BadCases: case with 0 edges
+        r.cases[2u64].num_edges = 0u32
+    }
+    verify_regions(g, s.cfg, r).kind
+}
+
+test "verify_rejects_fault_kinds" {
+    let go = "b0: if b1 b3\nb1: S; if b2 b3\nb2: S; jump b4\nb3: S; jump b4\nb4: ret"
+    let ie = "b0: if b1 b2\nb1: S; jump b3\nb2: S; jump b3\nb3: ret"
+    let wh = "b0: S; jump b1\nb1: if b2 b3\nb2: S; jump b1\nb3: ret"
+    let sw = "b0: switch 0:b1 1:b2 2:b3 default:b4\nb1: S; jump b2\nb2: S; jump b4\nb3: S; jump b4\nb4: ret"
+    assert(damaged_spec(go, 1u32) == RegionErrorKind.WrongTarget)
+    assert(damaged_spec(ie, 2u32) == RegionErrorKind.BadLabel)
+    assert(damaged_spec(ie, 3u32) == RegionErrorKind.BadLabel)
+    assert(damaged_spec(ie, 4u32) == RegionErrorKind.BodyNotEntered)
+    assert(damaged_spec(ie, 5u32) == RegionErrorKind.BadNode)
+    assert(damaged_spec(wh, 6u32) == RegionErrorKind.BadLoopInfo)
+    assert(damaged_spec(wh, 7u32) == RegionErrorKind.BadLoopInfo)
+    assert(damaged_spec(wh, 8u32) == RegionErrorKind.BadJumpScope)
+    assert(damaged_spec(sw, 9u32) == RegionErrorKind.BadFallthrough)
+    assert(damaged_spec(sw, 10u32) == RegionErrorKind.BadCases)
+}
+
+// ---- Random graph generator & fuzz ----
+
+fn build_random_graph(mut rng: Rng, n: u64, allow_switches: bool, mut g: Graph) {
+    g.clear()
+    let max_b = n.to_u32()
+    for i in 0u64..n {
+        let roll = rng_below(mut rng, 100u64)
+        let fe = g.num_edges().to_u32()
+        let eff = rng_below(mut rng, 2u64).to_u32()
+        if roll < 18u64 {
+            let _ = g.push_block(true, TERM_RETURN, fe, 0u32, 0u32, eff, eff, false, 0u64)
+        } else if roll < 52u64 {
+            let t = rng_below(mut rng, n).to_u32()
+            let _ = g.push_edge(t, 0u32, 0u32, 0u64)
+            let _ = g.push_block(true, TERM_JUMP, fe, 1u32, 0u32, eff, eff, false, 0u64)
+        } else if allow_switches && roll < 64u64 {
+            let nc = 2u64 + rng_below(mut rng, 4u64)
+            for k in 0u64..nc {
+                let t = rng_below(mut rng, n).to_u32()
+                let _ = g.push_edge(t, 0u32, 0u32, k)
+            }
+            let _ = g.push_block(true, TERM_SWITCH, fe, nc.to_u32(), 0u32, eff, eff, false, 0u64)
+        } else {
+            let t0 = rng_below(mut rng, n).to_u32()
+            let t1 = rng_below(mut rng, n).to_u32()
+            let _ = g.push_edge(t0, 0u32, 0u32, 0u64)
+            let _ = g.push_edge(t1, 0u32, 0u32, 0u64)
+            let is_c = eff == 0u32
+            let _ = g.push_block(true, TERM_BRANCH, fe, 2u32, 0u32, 2u32 + eff, eff, is_c, 0u64)
+        }
+    }
+    if max_b > 0u32 { g.entry = 0u32 }
+}
+
+test "fuzz_loop_forest_matches_definition" {
+    let g = Graph.new()
+    let cfg = Cfg.new()
+    let dom = DomTree.new()
+    let lf = LoopForest.new()
+    let total_loops: u64 = 0u64
+    let body: Vec<bool> = Vec.new()
+    let stk: Vec<u32> = Vec.new()
+    for seed in 0u64..200u64 {
+        let rng = rng_new(seed + 1u64)
+        let n = 2u64 + rng_below(mut rng, 28u64)
+        build_random_graph(mut rng, n, (seed & 1u64) == 0u64, mut g)
+        cfg.compute(g)
+        dom.compute(g, cfg)
+        lf.compute(g, cfg, dom)
+        let nl = lf.len()
+        total_loops = total_loops + nl
+        for li in 0u64..nl {
+            let lp = li.to_u32()
+            let hdr = lf.header_of(lp)
+            reset_vec_bool(mut body, n, false)
+            body[hdr.to_u64()] = true
+            stk.clear()
+            let ls = lf.latch_range_start(lp)
+            let le = lf.latch_range_end(lp)
+            for k in ls..le { stk.push(lf.latch_blocks[k]) }
+            loop {
+                let sl = stk.len()
+                if sl == 0u64 { break }
+                let b = stk[sl - 1u64]
+                stk.truncate(sl - 1u64)
+                let bi = b.to_u64()
+                if !body[bi] {
+                    body[bi] = true
+                    let ps = cfg.pred_range_start(b)
+                    let pe = cfg.pred_range_end(b)
+                    for pi in ps..pe {
+                        let p = cfg.preds[pi]
+                        if cfg.is_reachable(p) { stk.push(p) }
+                    }
+                }
+            }
+            for bi in 0u64..n {
+                assert(lf.contains(lp, bi.to_u32()) == body[bi])
+            }
+        }
+    }
+    assert(total_loops > 100u64)
+}
+
+test "fuzz_random_graphs_all_verify_and_copies_bounded" {
+    let g = Graph.new()
+    let s = StructureScratch.new()
+    let r = Regions.new()
+    let vs = VerifyScratch.new()
+    for seed in 0u64..400u64 {
+        let rng = rng_new(seed + 1000u64)
+        let n = 1u64 + rng_below(mut rng, 40u64)
+        build_random_graph(mut rng, n, (seed & 1u64) == 0u64, mut g)
+        structure(g, mut r, mut s)
+        let e = verify_regions_with(g, s.cfg, r, mut vs)
+        assert(e.is_ok())
+        let m = Metrics.of(g, r)
+        assert(m.copies <= m.blocks)
+    }
+}
+
+test "fuzz_random_single_faults_detected" {
+    let g = Graph.new()
+    let s = StructureScratch.new()
+    let r = Regions.new()
+    let vs = VerifyScratch.new()
+    let detected: u32 = 0u32
+    for seed in 0u64..200u64 {
+        let rng = rng_new(seed + 5000u64)
+        let n = 2u64 + rng_below(mut rng, 25u64)
+        build_random_graph(mut rng, n, true, mut g)
+        structure(g, mut r, mut s)
+        assert(verify_regions_with(g, s.cfg, r, mut vs).is_ok())
+        let ne = g.num_edges()
+        if ne == 0u64 { continue }
+        let e = rng_below(mut rng, ne).to_u32()
+        let tr = r.transfer(e)
+        match tr {
+            .Goto => {
+                let d = clone_regions(r)
+                d.transfers[e.to_u64()] = Transfer.Next
+                assert(!verify_regions_with(g, s.cfg, d, mut vs).is_ok())
+                detected = detected + 1u32
+            }
+            .Break { .. } => {
+                let d = clone_regions(r)
+                d.transfers[e.to_u64()] = Transfer.Next
+                assert(!verify_regions_with(g, s.cfg, d, mut vs).is_ok())
+                detected = detected + 1u32
+            }
+            .Continue { .. } => {
+                let d = clone_regions(r)
+                d.transfers[e.to_u64()] = Transfer.Next
+                assert(!verify_regions_with(g, s.cfg, d, mut vs).is_ok())
+                detected = detected + 1u32
+            }
+            .Next => {
+                let tgt = g.target[e.to_u64()]
+                if !r.has_label(tgt) {
+                    let d = clone_regions(r)
+                    d.transfers[e.to_u64()] = Transfer.Goto
+                    assert(!verify_regions_with(g, s.cfg, d, mut vs).is_ok())
+                    detected = detected + 1u32
+                }
+            }
+            .Operand => {}
+            .Unset => {}
+        }
+        // Flip label
+        let tgt = g.target[e.to_u64()]
+        let d2 = clone_regions(r)
+        if d2.has_label(tgt) { d2.labels.remove(tgt) } else { d2.labels.insert(tgt) }
+        assert(!verify_regions_with(g, s.cfg, d2, mut vs).is_ok())
+        detected = detected + 1u32
+    }
+    assert(detected > 200u32)
+}
+
+test "steady_state_zero_heap_allocs" {
+    let g = parse_spec("b0: S; jump b1\nb1: if b2 b9\nb2: S; if b8 b3\nb3: S; switch 0:b4 1:b5 default:b6\nb4: S; jump b5\nb5: S; jump b6\nb6: if b7 b8\nb7: if b10 b8\nb8: S; jump b1\nb9: ret\nb10: S; jump b8\nb11: S; jump b9")
+    let r = Regions.new()
+    let s = StructureScratch.new()
+    let vs = VerifyScratch.new()
+    // Warm up capacities once
+    structure(g, mut r, mut s)
+    assert(verify_regions_with(g, s.cfg, r, mut vs).is_ok())
+    let a0 = std.perf.heap_allocs()
+    let b0 = std.perf.buffer_copies()
+    for _ in 0u64..100u64 {
+        structure(g, mut r, mut s)
+        assert(verify_regions_with(g, s.cfg, r, mut vs).is_ok())
+    }
+    let a1 = std.perf.heap_allocs()
+    let b1 = std.perf.buffer_copies()
+    assert(a1 == a0)
+    assert(b1 == b0)
+}

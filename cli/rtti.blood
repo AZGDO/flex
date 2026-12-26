@@ -1,0 +1,214 @@
+namespace cli
+
+// Itanium C++ ABI RTTI & vtable class recovery (evidence-only, works on stripped ELFs).
+// Scans relocated pointer slots for (offset-to-top, typeinfo*, vfn0, vfn1, ...) tables
+// whose `typeinfo+8` points to a valid NUL-terminated Itanium mangled type name in `.rodata`.
+// Also follows `typeinfo+16` for single-inheritance base class typeinfo pointers.
+
+fn is_itanium_type_name(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n < 2u64 || n > 256u64 {
+        return false
+    }
+    let b0 = bytes[0u64]
+    // Simple class: <digits><name> (e.g. "4Rect", "6Square")
+    if b0 >= 49u8 && b0 <= 57u8 {
+        let len: u64 = 0u64
+        let i: u64 = 0u64
+        while i < n && bytes[i] >= 48u8 && bytes[i] <= 57u8 {
+            len = len * 10u64 + (bytes[i] - 48u8).to_u64()
+            if len > 256u64 { return false }
+            i = i + 1u64
+        }
+        if len == 0u64 || i + len != n {
+            return false
+        }
+        for k in i..n {
+            let c = bytes[k]
+            let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+                || (c >= 48u8 && c <= 57u8) || c == 95u8
+            if !ok { return false }
+        }
+        return true
+    }
+    // Nested name: N...E (e.g. "N5blink7ElementE")
+    if b0 == 78u8 && bytes[n - 1u64] == 69u8 && n >= 4u64 {
+        let i: u64 = 1u64
+        let segs: u64 = 0u64
+        while i < n - 1u64 {
+            if bytes[i] < 49u8 || bytes[i] > 57u8 {
+                return false
+            }
+            let len: u64 = 0u64
+            while i < n - 1u64 && bytes[i] >= 48u8 && bytes[i] <= 57u8 {
+                len = len * 10u64 + (bytes[i] - 48u8).to_u64()
+                if len > 256u64 { return false }
+                i = i + 1u64
+            }
+            if len == 0u64 || i + len > n - 1u64 {
+                return false
+            }
+            for k in i..(i + len) {
+                let c = bytes[k]
+                let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+                    || (c >= 48u8 && c <= 57u8) || c == 95u8
+                if !ok { return false }
+            }
+            i = i + len
+            segs = segs + 1u64
+        }
+        return segs >= 1u64
+    }
+    false
+}
+
+fn read_rodata_cstr(img: image.Image, va: u64, mut buf: std.bytes.Bytes) -> bool {
+    buf.clear()
+    if va == 0u64 { return false }
+    match img.bytes_at(va, 260u64) {
+        .Mapped(bs) => {
+            let n = bs.len()
+            for i in 0u64..n {
+                let b = bs[i]
+                if b == 0u8 {
+                    return i > 0u64
+                }
+                if b < 32u8 || b >= 127u8 {
+                    return false
+                }
+                buf.push_byte(b)
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+fn format_itanium_type_name(mangled: [u8], mut out: std.bytes.Bytes) {
+    let n = mangled.len()
+    if n == 0u64 { return }
+    if mangled[0u64] >= 49u8 && mangled[0u64] <= 57u8 {
+        let i: u64 = 0u64
+        while i < n && mangled[i] >= 48u8 && mangled[i] <= 57u8 { i = i + 1u64 }
+        out.push_bytes(mangled[i..n])
+        return
+    }
+    if mangled[0u64] == 78u8 && mangled[n - 1u64] == 69u8 {
+        let i: u64 = 1u64
+        let first = true
+        while i < n - 1u64 {
+            let len: u64 = 0u64
+            while i < n - 1u64 && mangled[i] >= 48u8 && mangled[i] <= 57u8 {
+                len = len * 10u64 + (mangled[i] - 48u8).to_u64()
+                i = i + 1u64
+            }
+            if len == 0u64 || i + len > n - 1u64 { break }
+            if !first { out.push_str("::") }
+            out.push_bytes(mangled[i..(i + len)])
+            first = false
+            i = i + len
+        }
+        return
+    }
+    out.push_bytes(mangled)
+}
+
+fn read_typeinfo_name(
+    img: image.Image,
+    slot_map: core.U64Map,
+    ptrs: [image.PointerSlot],
+    ti_va: u64,
+    mut raw_buf: std.bytes.Bytes,
+) -> bool {
+    let idx = slot_map.get_or_none(ti_va + 8u64)
+    if idx == core.NONE { return false }
+    let name_va = ptrs[idx.to_u64()].target
+    if !read_rodata_cstr(img, name_va, mut raw_buf) {
+        return false
+    }
+    is_itanium_type_name(raw_buf.view_of())
+}
+
+// Emits `fear_classes.tsv` containing recovered C++ RTTI class hierarchy and vtable slots.
+pub fn emit_fear_classes_tsv(
+    img: image.Image,
+    prog: discover.Program,
+    bnames: BloodNameMap,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_str("class\tbase\tvtable_va\ttypeinfo_va\tslot\tmethod_va\tmethod_blood_name\n")
+    let ptrs = img.pointer_slots()
+    if ptrs.len() == 0u64 {
+        return
+    }
+    let nf = prog.num_functions()
+    let base = prog.image_base
+    let va_to_fid = core.U64Map.with_capacity(nf)
+    for id in 0u64..nf {
+        let va = base + prog.funcs[id].entry.to_u64()
+        let _ = va_to_fid.insert(va, id.to_u32())
+    }
+    let slot_map = core.U64Map.with_capacity(ptrs.len() + 16u64)
+    for i in 0u64..ptrs.len() {
+        let _ = slot_map.insert(ptrs[i].slot, i.to_u32())
+    }
+
+    let name_buf = std.bytes.Bytes.with_capacity(128u64)
+    let base_buf = std.bytes.Bytes.with_capacity(128u64)
+    let cls_buf = std.bytes.Bytes.with_capacity(128u64)
+    let bcls_buf = std.bytes.Bytes.with_capacity(128u64)
+
+    // `ptrs` is already sorted by slot VA, guaranteeing deterministic output order.
+    for p in ptrs {
+        let ti_slot_va = p.slot
+        let ti_va = p.target
+        let vt_va = ti_slot_va + 8u64
+        // Quick reject: slot immediately after typeinfo* must point to a discovered function.
+        let s0_idx = slot_map.get_or_none(vt_va)
+        if s0_idx == core.NONE { continue }
+        let m0_va = ptrs[s0_idx.to_u64()].target
+        if va_to_fid.get_or_none(m0_va) == core.NONE { continue }
+        // Confirm `ti_va + 8` points to a valid Itanium C++ ABI mangled type name.
+        if !read_typeinfo_name(img, slot_map, ptrs, ti_va, mut name_buf) {
+            continue
+        }
+        cls_buf.clear()
+        format_itanium_type_name(name_buf.view_of(), mut cls_buf)
+
+        // Optional single-inheritance base class at `ti_va + 16`.
+        bcls_buf.clear()
+        let base_idx = slot_map.get_or_none(ti_va + 16u64)
+        if base_idx != core.NONE {
+            let bti_va = ptrs[base_idx.to_u64()].target
+            if read_typeinfo_name(img, slot_map, ptrs, bti_va, mut base_buf) {
+                format_itanium_type_name(base_buf.view_of(), mut bcls_buf)
+            }
+        }
+
+        // Walk contiguous virtual method slots starting at `vt_va`.
+        let slot_i: u64 = 0u64
+        while slot_i < 512u64 {
+            let cur_slot = vt_va + slot_i * 8u64
+            let si = slot_map.get_or_none(cur_slot)
+            if si == core.NONE { break }
+            let mva = ptrs[si.to_u64()].target
+            let fid = va_to_fid.get_or_none(mva)
+            if fid == core.NONE { break }
+            out.push_bytes(cls_buf.view_of())
+            out.push_byte('\t')
+            out.push_bytes(bcls_buf.view_of())
+            out.push_byte('\t')
+            core.push_hex_0x(mut out, vt_va)
+            out.push_byte('\t')
+            core.push_hex_0x(mut out, ti_va)
+            out.push_byte('\t')
+            out.push_u64(slot_i)
+            out.push_byte('\t')
+            core.push_hex_0x(mut out, mva)
+            out.push_byte('\t')
+            bnames.push_name(fid.to_u64(), mut out)
+            out.push_byte('\n')
+            slot_i = slot_i + 1u64
+        }
+    }
+}

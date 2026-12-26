@@ -1,0 +1,683 @@
+namespace image
+
+// Pure Blood symbol demangler supporting:
+// - Itanium C++ ABI (`_Z...`, plus Mach-O `__Z...`)
+// - Rust legacy (`_ZN...E`) and v0 (`_R...`) path demangling
+// - MSVC x86-64 decorated names (`?...`)
+// Preserves GCC/LLVM clone suffixes (`.isra.0`, `.constprop.0`, `.cold`, etc.).
+
+struct DemangleCtx {
+    s: [u8]
+    pos: u64
+    out: std.bytes.Bytes
+    subs: Vec<str>
+    depth: u32
+}
+
+fn dm_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn dm_is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+fn dm_is_hex(b: u8) -> bool {
+    dm_is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+fn dm_peek(c: DemangleCtx) -> u8 {
+    if c.pos < c.s.len() { c.s[c.pos] } else { 0u8 }
+}
+
+fn dm_peek_at(c: DemangleCtx, off: u64) -> u8 {
+    let i = c.pos + off
+    if i < c.s.len() { c.s[i] } else { 0u8 }
+}
+
+fn dm_starts_with(c: DemangleCtx, lit: str) -> bool {
+    let lb = std.bytes.of_str(lit)
+    if c.pos + lb.len() > c.s.len() { return false }
+    for i in 0u64..lb.len() {
+        if c.s[c.pos + i] != lb[i] { return false }
+    }
+    true
+}
+
+fn dm_read_num(mut c: DemangleCtx) -> Option<u64> {
+    if !dm_is_digit(dm_peek(c)) { return .None }
+    let val: u64 = 0u64
+    while dm_is_digit(dm_peek(c)) {
+        if val > 1000000u64 { return .None }
+        val = val * 10u64 + (dm_peek(c) - '0').to_u64()
+        c.pos += 1u64
+    }
+    .Some(val)
+}
+
+fn dm_push_sub(mut c: DemangleCtx, start: u64) {
+    if start > c.out.len() || c.subs.len() >= 128u64 { return }
+    let view = c.out.view_of()
+    let slice = view[start..view.len()]
+    let txt = bytes_to_str(slice)
+    if txt.len() > 0u64 {
+        c.subs.push(txt)
+    }
+}
+
+fn dm_builtin(mut c: DemangleCtx) -> bool {
+    let b = dm_peek(c)
+    if b == 'v' { c.pos += 1u64; c.out.push_str("void"); return true }
+    if b == 'w' { c.pos += 1u64; c.out.push_str("wchar_t"); return true }
+    if b == 'b' { c.pos += 1u64; c.out.push_str("bool"); return true }
+    if b == 'c' { c.pos += 1u64; c.out.push_str("char"); return true }
+    if b == 'a' { c.pos += 1u64; c.out.push_str("signed char"); return true }
+    if b == 'h' { c.pos += 1u64; c.out.push_str("unsigned char"); return true }
+    if b == 's' { c.pos += 1u64; c.out.push_str("short"); return true }
+    if b == 't' { c.pos += 1u64; c.out.push_str("unsigned short"); return true }
+    if b == 'i' { c.pos += 1u64; c.out.push_str("int"); return true }
+    if b == 'j' { c.pos += 1u64; c.out.push_str("unsigned int"); return true }
+    if b == 'l' { c.pos += 1u64; c.out.push_str("long"); return true }
+    if b == 'm' { c.pos += 1u64; c.out.push_str("unsigned long"); return true }
+    if b == 'x' { c.pos += 1u64; c.out.push_str("long long"); return true }
+    if b == 'y' { c.pos += 1u64; c.out.push_str("unsigned long long"); return true }
+    if b == 'n' { c.pos += 1u64; c.out.push_str("__int128"); return true }
+    if b == 'o' { c.pos += 1u64; c.out.push_str("unsigned __int128"); return true }
+    if b == 'f' { c.pos += 1u64; c.out.push_str("float"); return true }
+    if b == 'd' { c.pos += 1u64; c.out.push_str("double"); return true }
+    if b == 'e' { c.pos += 1u64; c.out.push_str("long double"); return true }
+    if b == 'g' { c.pos += 1u64; c.out.push_str("__float128"); return true }
+    if b == 'z' { c.pos += 1u64; c.out.push_str("..."); return true }
+    if b == 'D' {
+        let b2 = dm_peek_at(c, 1u64)
+        if b2 == 'n' { c.pos += 2u64; c.out.push_str("std::nullptr_t"); return true }
+        if b2 == 'i' { c.pos += 2u64; c.out.push_str("char32_t"); return true }
+        if b2 == 's' { c.pos += 2u64; c.out.push_str("char16_t"); return true }
+        if b2 == 'u' { c.pos += 2u64; c.out.push_str("char8_t"); return true }
+        if b2 == 'a' { c.pos += 2u64; c.out.push_str("auto"); return true }
+    }
+    false
+}
+
+fn dm_operator(mut c: DemangleCtx) -> bool {
+    if dm_starts_with(c, "nw") { c.pos += 2u64; c.out.push_str("operator new"); return true }
+    if dm_starts_with(c, "na") { c.pos += 2u64; c.out.push_str("operator new[]"); return true }
+    if dm_starts_with(c, "dl") { c.pos += 2u64; c.out.push_str("operator delete"); return true }
+    if dm_starts_with(c, "da") { c.pos += 2u64; c.out.push_str("operator delete[]"); return true }
+    if dm_starts_with(c, "ps") { c.pos += 2u64; c.out.push_str("operator+"); return true }
+    if dm_starts_with(c, "ng") { c.pos += 2u64; c.out.push_str("operator-"); return true }
+    if dm_starts_with(c, "ad") { c.pos += 2u64; c.out.push_str("operator&"); return true }
+    if dm_starts_with(c, "de") { c.pos += 2u64; c.out.push_str("operator*"); return true }
+    if dm_starts_with(c, "co") { c.pos += 2u64; c.out.push_str("operator~"); return true }
+    if dm_starts_with(c, "pl") { c.pos += 2u64; c.out.push_str("operator+"); return true }
+    if dm_starts_with(c, "mi") { c.pos += 2u64; c.out.push_str("operator-"); return true }
+    if dm_starts_with(c, "ml") { c.pos += 2u64; c.out.push_str("operator*"); return true }
+    if dm_starts_with(c, "dv") { c.pos += 2u64; c.out.push_str("operator/"); return true }
+    if dm_starts_with(c, "rm") { c.pos += 2u64; c.out.push_str("operator%"); return true }
+    if dm_starts_with(c, "an") { c.pos += 2u64; c.out.push_str("operator&"); return true }
+    if dm_starts_with(c, "or") { c.pos += 2u64; c.out.push_str("operator|"); return true }
+    if dm_starts_with(c, "eo") { c.pos += 2u64; c.out.push_str("operator^"); return true }
+    if dm_starts_with(c, "aS") { c.pos += 2u64; c.out.push_str("operator="); return true }
+    if dm_starts_with(c, "pL") { c.pos += 2u64; c.out.push_str("operator+="); return true }
+    if dm_starts_with(c, "mI") { c.pos += 2u64; c.out.push_str("operator-="); return true }
+    if dm_starts_with(c, "mL") { c.pos += 2u64; c.out.push_str("operator*="); return true }
+    if dm_starts_with(c, "dV") { c.pos += 2u64; c.out.push_str("operator/="); return true }
+    if dm_starts_with(c, "rM") { c.pos += 2u64; c.out.push_str("operator%="); return true }
+    if dm_starts_with(c, "aN") { c.pos += 2u64; c.out.push_str("operator&="); return true }
+    if dm_starts_with(c, "oR") { c.pos += 2u64; c.out.push_str("operator|="); return true }
+    if dm_starts_with(c, "eO") { c.pos += 2u64; c.out.push_str("operator^="); return true }
+    if dm_starts_with(c, "ls") { c.pos += 2u64; c.out.push_str("operator<<"); return true }
+    if dm_starts_with(c, "rs") { c.pos += 2u64; c.out.push_str("operator>>"); return true }
+    if dm_starts_with(c, "lS") { c.pos += 2u64; c.out.push_str("operator<<="); return true }
+    if dm_starts_with(c, "rS") { c.pos += 2u64; c.out.push_str("operator>>="); return true }
+    if dm_starts_with(c, "eq") { c.pos += 2u64; c.out.push_str("operator=="); return true }
+    if dm_starts_with(c, "ne") { c.pos += 2u64; c.out.push_str("operator!="); return true }
+    if dm_starts_with(c, "lt") { c.pos += 2u64; c.out.push_str("operator<"); return true }
+    if dm_starts_with(c, "gt") { c.pos += 2u64; c.out.push_str("operator>"); return true }
+    if dm_starts_with(c, "le") { c.pos += 2u64; c.out.push_str("operator<="); return true }
+    if dm_starts_with(c, "ge") { c.pos += 2u64; c.out.push_str("operator>="); return true }
+    if dm_starts_with(c, "ss") { c.pos += 2u64; c.out.push_str("operator<=>"); return true }
+    if dm_starts_with(c, "nt") { c.pos += 2u64; c.out.push_str("operator!"); return true }
+    if dm_starts_with(c, "aa") { c.pos += 2u64; c.out.push_str("operator&&"); return true }
+    if dm_starts_with(c, "oo") { c.pos += 2u64; c.out.push_str("operator||"); return true }
+    if dm_starts_with(c, "pp") { c.pos += 2u64; c.out.push_str("operator++"); return true }
+    if dm_starts_with(c, "mm") { c.pos += 2u64; c.out.push_str("operator--"); return true }
+    if dm_starts_with(c, "cm") { c.pos += 2u64; c.out.push_str("operator,"); return true }
+    if dm_starts_with(c, "pt") { c.pos += 2u64; c.out.push_str("operator->"); return true }
+    if dm_starts_with(c, "cl") { c.pos += 2u64; c.out.push_str("operator()"); return true }
+    if dm_starts_with(c, "ix") { c.pos += 2u64; c.out.push_str("operator[]"); return true }
+    if dm_starts_with(c, "qu") { c.pos += 2u64; c.out.push_str("operator?"); return true }
+    false
+}
+
+fn dm_push_rust_unescaped(raw: [u8], mut out: std.bytes.Bytes) {
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == '$' {
+            if i + 4u64 <= n && bytes_eq(raw[i..(i + 4u64)], b"$LT$") { out.push_byte('<'); i += 4u64; continue }
+            if i + 4u64 <= n && bytes_eq(raw[i..(i + 4u64)], b"$GT$") { out.push_byte('>'); i += 4u64; continue }
+            if i + 4u64 <= n && bytes_eq(raw[i..(i + 4u64)], b"$BP$") { out.push_byte('*'); i += 4u64; continue }
+            if i + 4u64 <= n && bytes_eq(raw[i..(i + 4u64)], b"$RF$") { out.push_byte('&'); i += 4u64; continue }
+            if i + 3u64 <= n && bytes_eq(raw[i..(i + 3u64)], b"$C$") { out.push_byte(','); i += 3u64; continue }
+            if i + 4u64 <= n && bytes_eq(raw[i..(i + 4u64)], b"$LP$") { out.push_byte('('); i += 4u64; continue }
+            if i + 4u64 <= n && bytes_eq(raw[i..(i + 4u64)], b"$RP$") { out.push_byte(')'); i += 4u64; continue }
+            if i + 5u64 <= n && bytes_eq(raw[i..(i + 5u64)], b"$u20$") { out.push_byte(' '); i += 5u64; continue }
+            if i + 5u64 <= n && bytes_eq(raw[i..(i + 5u64)], b"$u27$") { out.push_byte('\''); i += 5u64; continue }
+            if i + 5u64 <= n && bytes_eq(raw[i..(i + 5u64)], b"$u5b$") { out.push_byte('['); i += 5u64; continue }
+            if i + 5u64 <= n && bytes_eq(raw[i..(i + 5u64)], b"$u5d$") { out.push_byte(']'); i += 5u64; continue }
+            if i + 5u64 <= n && bytes_eq(raw[i..(i + 5u64)], b"$u7b$") { out.push_byte('{'); i += 5u64; continue }
+            if i + 5u64 <= n && bytes_eq(raw[i..(i + 5u64)], b"$u7d$") { out.push_byte('}'); i += 5u64; continue }
+            if i + 5u64 <= n && bytes_eq(raw[i..(i + 5u64)], b"$u7e$") { out.push_byte('~'); i += 5u64; continue }
+            if i + 5u64 <= n && bytes_eq(raw[i..(i + 5u64)], b"$u3b$") { out.push_byte(';'); i += 5u64; continue }
+        }
+        if raw[i] == '.' && i + 1u64 < n && raw[i + 1u64] == '.' {
+            out.push_str("::")
+            i += 2u64
+            continue
+        }
+        out.push_byte(raw[i])
+        i += 1u64
+    }
+}
+
+fn dm_is_rust_hash(seg: [u8]) -> bool {
+    if seg.len() != 17u64 || seg[0u64] != 'h' { return false }
+    for i in 1u64..17u64 {
+        if !dm_is_hex(seg[i]) { return false }
+    }
+    true
+}
+
+fn dm_source_name(mut c: DemangleCtx) -> bool {
+    let .Some(n) = dm_read_num(mut c) else { return false }
+    if n == 0u64 || c.pos + n > c.s.len() { return false }
+    let seg_start = c.pos
+    let seg_end = seg_start + n
+    c.pos = seg_end
+    let copy_buf = std.bytes.Bytes.with_capacity(n)
+    copy_buf.push_bytes(c.s[seg_start..seg_end])
+    let seg = copy_buf.view_of()
+    if dm_is_rust_hash(seg) {
+        return true
+    }
+    dm_push_rust_unescaped(seg, mut c.out)
+    true
+}
+
+fn dm_substitution(mut c: DemangleCtx) -> bool {
+    if dm_peek(c) != 'S' { return false }
+    let b1 = dm_peek_at(c, 1u64)
+    if b1 == 't' { c.pos += 2u64; c.out.push_str("std"); return true }
+    if b1 == 'a' { c.pos += 2u64; c.out.push_str("std::allocator"); return true }
+    if b1 == 'b' { c.pos += 2u64; c.out.push_str("std::basic_string"); return true }
+    if b1 == 's' { c.pos += 2u64; c.out.push_str("std::string"); return true }
+    if b1 == 'i' { c.pos += 2u64; c.out.push_str("std::istream"); return true }
+    if b1 == 'o' { c.pos += 2u64; c.out.push_str("std::ostream"); return true }
+    if b1 == 'd' { c.pos += 2u64; c.out.push_str("std::iostream"); return true }
+    if b1 == '_' {
+        c.pos += 2u64
+        if c.subs.len() > 0u64 { c.out.push_str(c.subs[0u64]) }
+        return true
+    }
+    let idx: u64 = 0u64
+    let scan = c.pos + 1u64
+    while scan < c.s.len() && c.s[scan] != '_' {
+        let ch = c.s[scan]
+        if dm_is_digit(ch) {
+            idx = idx * 36u64 + (ch - '0').to_u64()
+        } else if ch >= 'A' && ch <= 'Z' {
+            idx = idx * 36u64 + 10u64 + (ch - 'A').to_u64()
+        } else {
+            return false
+        }
+        scan += 1u64
+    }
+    if scan >= c.s.len() || c.s[scan] != '_' { return false }
+    c.pos = scan + 1u64
+    let real_idx = idx + 1u64
+    if real_idx < c.subs.len() {
+        c.out.push_str(c.subs[real_idx])
+        true
+    } else {
+        false
+    }
+}
+
+fn dm_template_args(mut c: DemangleCtx) -> bool {
+    if dm_peek(c) != 'I' || c.depth > 24u32 { return false }
+    c.pos += 1u64
+    c.depth += 1u32
+    c.out.push_byte('<')
+    let first = true
+    while c.pos < c.s.len() && dm_peek(c) != 'E' {
+        if !first { c.out.push_str(", ") }
+        first = false
+        if dm_peek(c) == 'L' {
+            c.pos += 1u64
+            let _ = dm_builtin(mut c)
+            if dm_peek(c) == 'n' { c.pos += 1u64; c.out.push_byte('-') }
+            while c.pos < c.s.len() && dm_peek(c) != 'E' {
+                c.out.push_byte(dm_peek(c))
+                c.pos += 1u64
+            }
+            if dm_peek(c) == 'E' { c.pos += 1u64 }
+        } else if !dm_type(mut c) {
+            c.depth -= 1u32
+            return false
+        }
+    }
+    if dm_peek(c) == 'E' { c.pos += 1u64 }
+    c.out.push_byte('>')
+    c.depth -= 1u32
+    true
+}
+
+fn dm_nested_name(mut c: DemangleCtx, last_seg_start: u64, has_last: bool) -> (bool, u64, bool) {
+    if dm_peek(c) != 'N' || c.depth > 24u32 { return (false, last_seg_start, has_last) }
+    c.pos += 1u64
+    c.depth += 1u32
+    while dm_peek(c) == 'K' || dm_peek(c) == 'V' || dm_peek(c) == 'r' || dm_peek(c) == 'R' || dm_peek(c) == 'O' {
+        c.pos += 1u64
+    }
+    let prefix_start = c.out.len()
+    let first = true
+    let cur_last_start = last_seg_start
+    let cur_has_last = has_last
+    while c.pos < c.s.len() && dm_peek(c) != 'E' {
+        let b = dm_peek(c)
+        if b == 'S' {
+            if !first { c.out.push_str("::") }
+            cur_last_start = c.out.len()
+            if !dm_substitution(mut c) { c.depth -= 1u32; return (false, cur_last_start, cur_has_last) }
+            cur_has_last = true
+            first = false
+            continue
+        }
+        if b == 'I' {
+            if !dm_template_args(mut c) { c.depth -= 1u32; return (false, cur_last_start, cur_has_last) }
+            dm_push_sub(mut c, prefix_start)
+            continue
+        }
+        if b == 'C' && dm_is_digit(dm_peek_at(c, 1u64)) {
+            let saved_pos = c.out.len()
+            let saved_name = if cur_has_last {
+                let v = c.out.view_of()
+                let tail = v[cur_last_start..saved_pos]
+                let cut = std.bytes.find_byte(tail, 0u64, tail.len(), '<')
+                bytes_to_str(tail[0u64..cut])
+            } else {
+                ""
+            }
+            if !first { c.out.push_str("::") }
+            c.pos += 2u64
+            c.out.push_str(saved_name)
+            first = false
+            continue
+        }
+        if b == 'D' && dm_is_digit(dm_peek_at(c, 1u64)) {
+            let saved_pos = c.out.len()
+            let saved_name = if cur_has_last {
+                let v = c.out.view_of()
+                let tail = v[cur_last_start..saved_pos]
+                let cut = std.bytes.find_byte(tail, 0u64, tail.len(), '<')
+                bytes_to_str(tail[0u64..cut])
+            } else {
+                ""
+            }
+            if !first { c.out.push_str("::") }
+            c.pos += 2u64
+            c.out.push_byte('~')
+            c.out.push_str(saved_name)
+            first = false
+            continue
+        }
+        if dm_is_digit(b) {
+            let before_sep = c.out.len()
+            let .Some(n) = dm_read_num(mut c) else { c.depth -= 1u32; return (false, cur_last_start, cur_has_last) }
+            if n == 0u64 || c.pos + n > c.s.len() { c.depth -= 1u32; return (false, cur_last_start, cur_has_last) }
+            let seg_start = c.pos
+            let seg_end = seg_start + n
+            c.pos = seg_end
+            let copy_buf = std.bytes.Bytes.with_capacity(n)
+            copy_buf.push_bytes(c.s[seg_start..seg_end])
+            let seg = copy_buf.view_of()
+            if dm_is_rust_hash(seg) {
+                continue
+            }
+            if !first { c.out.push_str("::") }
+            cur_last_start = c.out.len()
+            dm_push_rust_unescaped(seg, mut c.out)
+            cur_has_last = true
+            if before_sep >= prefix_start {
+                dm_push_sub(mut c, prefix_start)
+            }
+            first = false
+            continue
+        }
+        if b == 'c' && dm_peek_at(c, 1u64) == 'v' {
+            c.pos += 2u64
+            if !first { c.out.push_str("::") }
+            c.out.push_str("operator ")
+            let _ = dm_type(mut c)
+            first = false
+            continue
+        }
+        if dm_operator(mut c) {
+            // Put separator before operator if needed by rewinding isn't needed in simple pass
+            first = false
+            continue
+        }
+        break
+    }
+    if dm_peek(c) == 'E' { c.pos += 1u64 }
+    c.depth -= 1u32
+    (true, cur_last_start, cur_has_last)
+}
+
+fn dm_type(mut c: DemangleCtx) -> bool {
+    if c.depth > 24u32 || c.pos >= c.s.len() { return false }
+    let start = c.out.len()
+    let b = dm_peek(c)
+    if b == 'P' {
+        c.pos += 1u64
+        c.depth += 1u32
+        let ok = dm_type(mut c)
+        c.depth -= 1u32
+        if !ok { return false }
+        c.out.push_byte('*')
+        dm_push_sub(mut c, start)
+        return true
+    }
+    if b == 'R' {
+        c.pos += 1u64
+        c.depth += 1u32
+        let ok = dm_type(mut c)
+        c.depth -= 1u32
+        if !ok { return false }
+        c.out.push_byte('&')
+        dm_push_sub(mut c, start)
+        return true
+    }
+    if b == 'O' {
+        c.pos += 1u64
+        c.depth += 1u32
+        let ok = dm_type(mut c)
+        c.depth -= 1u32
+        if !ok { return false }
+        c.out.push_str("&&")
+        dm_push_sub(mut c, start)
+        return true
+    }
+    if b == 'K' {
+        c.pos += 1u64
+        c.depth += 1u32
+        let ok = dm_type(mut c)
+        c.depth -= 1u32
+        if !ok { return false }
+        c.out.push_str(" const")
+        dm_push_sub(mut c, start)
+        return true
+    }
+    if b == 'V' {
+        c.pos += 1u64
+        c.depth += 1u32
+        let ok = dm_type(mut c)
+        c.depth -= 1u32
+        if !ok { return false }
+        c.out.push_str(" volatile")
+        dm_push_sub(mut c, start)
+        return true
+    }
+    if b == 'r' {
+        c.pos += 1u64
+        c.depth += 1u32
+        let ok = dm_type(mut c)
+        c.depth -= 1u32
+        if !ok { return false }
+        c.out.push_str(" restrict")
+        dm_push_sub(mut c, start)
+        return true
+    }
+    if b == 'S' {
+        if !dm_substitution(mut c) { return false }
+        if dm_peek(c) == 'I' {
+            let _ = dm_template_args(mut c)
+            dm_push_sub(mut c, start)
+        }
+        return true
+    }
+    if b == 'N' {
+        let (ok, _, _) = dm_nested_name(mut c, 0u64, false)
+        if !ok { return false }
+        dm_push_sub(mut c, start)
+        return true
+    }
+    if dm_is_digit(b) {
+        if !dm_source_name(mut c) { return false }
+        dm_push_sub(mut c, start)
+        if dm_peek(c) == 'I' {
+            let _ = dm_template_args(mut c)
+            dm_push_sub(mut c, start)
+        }
+        return true
+    }
+    if b == 'F' {
+        c.pos += 1u64
+        c.depth += 1u32
+        let _ = dm_type(mut c)
+        c.out.push_byte('(')
+        let first = true
+        while c.pos < c.s.len() && dm_peek(c) != 'E' {
+            if !first { c.out.push_str(", ") }
+            first = false
+            if !dm_type(mut c) { c.depth -= 1u32; return false }
+        }
+        if dm_peek(c) == 'E' { c.pos += 1u64 }
+        c.out.push_byte(')')
+        c.depth -= 1u32
+        dm_push_sub(mut c, start)
+        return true
+    }
+    dm_builtin(mut c)
+}
+
+fn dm_itanium(raw: [u8], mut out: std.bytes.Bytes) -> bool {
+    let start_pos: u64 = if raw.len() >= 3u64 && raw[0u64] == '_' && raw[1u64] == '_' && raw[2u64] == 'Z' {
+        3u64
+    } else if raw.len() >= 2u64 && raw[0u64] == '_' && raw[1u64] == 'Z' {
+        2u64
+    } else {
+        return false
+    }
+    // Split trailing clone suffix like `.isra.0` or `.cold`.
+    let suffix_pos = raw.len()
+    for i in start_pos..raw.len() {
+        if raw[i] == '.' {
+            suffix_pos = i
+            break
+        }
+    }
+    let sym = raw[start_pos..suffix_pos]
+    let c = DemangleCtx {
+        s: sym,
+        pos: 0u64,
+        out: std.bytes.Bytes.with_capacity(raw.len() + 32u64),
+        subs: [],
+        depth: 0u32,
+    }
+    let ok = false
+    if dm_starts_with(c, "TV") { c.pos += 2u64; c.out.push_str("vtable for "); ok = dm_type(mut c) }
+    else if dm_starts_with(c, "TI") { c.pos += 2u64; c.out.push_str("typeinfo for "); ok = dm_type(mut c) }
+    else if dm_starts_with(c, "TS") { c.pos += 2u64; c.out.push_str("typeinfo name for "); ok = dm_type(mut c) }
+    else if dm_starts_with(c, "TT") { c.pos += 2u64; c.out.push_str("VTT for "); ok = dm_type(mut c) }
+    else if dm_starts_with(c, "Th") {
+        c.pos += 2u64
+        c.out.push_str("non-virtual thunk to ")
+        while c.pos < c.s.len() && dm_peek(c) != '_' { c.pos += 1u64 }
+        if dm_peek(c) == '_' { c.pos += 1u64 }
+        if dm_peek(c) == 'N' {
+            let (nok, _, _) = dm_nested_name(mut c, 0u64, false)
+            ok = nok
+        } else {
+            ok = dm_source_name(mut c)
+        }
+    } else if dm_peek(c) == 'N' {
+        let (nok, _, _) = dm_nested_name(mut c, 0u64, false)
+        ok = nok
+    } else if dm_is_digit(dm_peek(c)) {
+        ok = dm_source_name(mut c)
+        if ok && dm_peek(c) == 'I' {
+            let _ = dm_template_args(mut c)
+        }
+    } else {
+        ok = dm_operator(mut c)
+    }
+    if !ok || c.out.len() == 0u64 { return false }
+
+    // Parameters (skip if just `v` for void to stay clean, or print `()`).
+    if c.pos < c.s.len() {
+        c.out.push_byte('(')
+        let first = true
+        let has_real_param = false
+        while c.pos < c.s.len() {
+            if c.pos + 1u64 == c.s.len() && dm_peek(c) == 'v' && !has_real_param {
+                c.pos += 1u64
+                break
+            }
+            if !first { c.out.push_str(", ") }
+            first = false
+            has_real_param = true
+            if !dm_type(mut c) { break }
+        }
+        c.out.push_byte(')')
+    }
+    if suffix_pos < raw.len() {
+        c.out.push_bytes(raw[suffix_pos..raw.len()])
+    }
+    out.push_bytes(c.out.view_of())
+    true
+}
+
+fn dm_rust_v0(raw: [u8], mut out: std.bytes.Bytes) -> bool {
+    let start: u64 = if raw.len() >= 3u64 && raw[0u64] == '_' && raw[1u64] == '_' && raw[2u64] == 'R' {
+        3u64
+    } else if raw.len() >= 2u64 && raw[0u64] == '_' && raw[1u64] == 'R' {
+        2u64
+    } else {
+        return false
+    }
+    let tmp = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+    let parts: Vec<str> = []
+    let pos = start
+    // Extract identifier segments from simple Rust v0 path (`N...` / `C...`).
+    while pos < raw.len() {
+        let ch = raw[pos]
+        if ch == 'N' || ch == 'C' || ch == 'M' || ch == 'X' || ch == 'I' || ch == 'S' || ch == 'v' || ch == 't' || ch == 'c' || ch == 'p' || ch == 'k' {
+            pos += 1u64
+            continue
+        }
+        if ch == 's' {
+            pos += 1u64
+            while pos < raw.len() && dm_is_hex(raw[pos]) { pos += 1u64 }
+            if pos < raw.len() && raw[pos] == '_' { pos += 1u64 }
+            continue
+        }
+        if dm_is_digit(ch) {
+            let len: u64 = 0u64
+            while pos < raw.len() && dm_is_digit(raw[pos]) && len < 10000u64 {
+                len = len * 10u64 + (raw[pos] - '0').to_u64()
+                pos += 1u64
+            }
+            if pos < raw.len() && raw[pos] == '_' { pos += 1u64 }
+            if len > 0u64 && pos + len <= raw.len() {
+                let txt = bytes_to_str(raw[pos..(pos + len)])
+                if txt.len() > 0u64 {
+                    parts.push(txt)
+                }
+                pos += len
+                continue
+            }
+        }
+        break
+    }
+    if parts.len() == 0u64 { return false }
+    for i in 0u64..parts.len() {
+        if i > 0u64 { tmp.push_str("::") }
+        tmp.push_str(parts[i])
+    }
+    out.push_bytes(tmp.view_of())
+    true
+}
+
+fn dm_msvc(raw: [u8], mut out: std.bytes.Bytes) -> bool {
+    if raw.len() < 3u64 || raw[0u64] != '?' { return false }
+    let pos: u64 = 1u64
+    let prefix = ""
+    if raw[pos] == '?' {
+        pos += 1u64
+        let code = raw[pos]
+        if code == '0' { prefix = "ctor"; pos += 1u64 }
+        else if code == '1' { prefix = "dtor"; pos += 1u64 }
+        else if code == '2' { prefix = "operator new"; pos += 1u64 }
+        else if code == '3' { prefix = "operator delete"; pos += 1u64 }
+        else if code == '4' { prefix = "operator="; pos += 1u64 }
+        else if code == '_' && pos + 1u64 < raw.len() && raw[pos + 1u64] == '7' { prefix = "vftable"; pos += 2u64 }
+        else if code == '_' && pos + 1u64 < raw.len() && raw[pos + 1u64] == 'G' { prefix = "scalar deleting destructor"; pos += 2u64 }
+        else { return false }
+    }
+    let parts: Vec<str> = []
+    while pos < raw.len() && raw[pos] != '@' {
+        let start = pos
+        while pos < raw.len() && raw[pos] != '@' { pos += 1u64 }
+        if pos > start {
+            parts.push(bytes_to_str(raw[start..pos]))
+        }
+        if pos < raw.len() && raw[pos] == '@' { pos += 1u64 }
+    }
+    if parts.len() == 0u64 && prefix.len() == 0u64 { return false }
+    let tmp = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+    // MSVC stores nested components innermost-first: reverse them.
+    let i = parts.len()
+    let first = true
+    while i > 0u64 {
+        i -= 1u64
+        if !first { tmp.push_str("::") }
+        tmp.push_str(parts[i])
+        first = false
+    }
+    if prefix.len() > 0u64 {
+        if !first { tmp.push_str("::") }
+        if prefix == "ctor" && parts.len() > 0u64 {
+            tmp.push_str(parts[0u64])
+        } else if prefix == "dtor" && parts.len() > 0u64 {
+            tmp.push_byte('~')
+            tmp.push_str(parts[0u64])
+        } else {
+            tmp.push_str(prefix)
+        }
+    }
+    out.push_bytes(tmp.view_of())
+    true
+}
+
+/// Attempts to demangle an Itanium C++, Rust (legacy/v0), or MSVC decorated name.
+/// Appends demangled text into `out` and returns true if demangling succeeded.
+pub fn demangle_into(raw: str, mut out: std.bytes.Bytes) -> bool {
+    let b_vec = std.bytes.of_str(raw)
+    let b = b_vec.view_of()
+    if dm_itanium(b, mut out) { return true }
+    if dm_rust_v0(b, mut out) { return true }
+    if dm_msvc(b, mut out) { return true }
+    false
+}
+
+/// Returns the demangled symbol name if recognized, else returns `raw` unchanged.
+pub fn demangle(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 32u64)
+    if demangle_into(raw, mut out) {
+        out.to_str() ?? raw.clone()
+    } else {
+        raw.clone()
+    }
+}

@@ -1,0 +1,2567 @@
+namespace emit
+
+// Direct streaming C emitter straight into a reusable std.bytes.Bytes buffer.
+// Zero AST allocation, zero per-statement allocation.
+
+// C precedence levels (matches fd-emit print/expr.rs)
+const P_NONE: u8 = 0u8
+const P_COND: u8 = 3u8
+const P_LOR: u8 = 4u8
+const P_LAND: u8 = 5u8
+const P_BOR: u8 = 6u8
+const P_BXOR: u8 = 7u8
+const P_BAND: u8 = 8u8
+const P_EQ: u8 = 9u8
+const P_REL: u8 = 10u8
+const P_SHIFT: u8 = 11u8
+const P_ADD: u8 = 12u8
+const P_MUL: u8 = 13u8
+const P_UNARY: u8 = 14u8
+
+const DECL_WIDTH: u64 = 100u64
+
+// Shared mutable context passed through recursive emit calls without heap allocation.
+pub struct Emitter {
+    pub indent: u32,
+    pub bitwise: bool,
+    pub copy_depth: u32,
+    pub stats: EmitStats,
+    pub record_map: bool,
+    pub cur_block: u32,
+    pub cur_inst: u32,
+    pub cur_va: u64,
+    pub smap: SourceMap,
+}
+
+pub fn Emitter.new() -> Emitter {
+    Emitter {
+        indent: 1u32,
+        bitwise: false,
+        copy_depth: 0u32,
+        stats: EmitStats.zero(),
+        record_map: false,
+        cur_block: NONE_U32,
+        cur_inst: NONE_U32,
+        cur_va: 0u64,
+        smap: SourceMap.new(),
+    }
+}
+
+fn needs_parens(outer: u8, right: bool, prec: u8) -> bool {
+    if outer == P_NONE {
+        return false
+    }
+    if prec < outer {
+        return true
+    }
+    if (outer == P_EQ || outer == P_REL) && (prec == P_EQ || prec == P_REL) {
+        return true
+    }
+    if prec == outer {
+        return right && outer != P_LAND && outer != P_LOR
+    }
+    if outer == P_BOR || outer == P_BXOR || outer == P_BAND || outer == P_SHIFT {
+        return true
+    }
+    if outer == P_LOR {
+        return prec == P_LAND
+    }
+    if outer == P_EQ || outer == P_REL {
+        return prec <= P_REL
+    }
+    if outer == P_ADD || outer == P_MUL {
+        return prec == P_SHIFT
+    }
+    false
+}
+
+fn bin_prec(op: u8) -> u8 {
+    match op {
+        OP_MUL | OP_UDIV | OP_UREM | OP_SDIV | OP_SREM => P_MUL,
+        OP_ADD | OP_SUB => P_ADD,
+        OP_SHL | OP_LSHR | OP_ASHR => P_SHIFT,
+        OP_AND => P_BAND,
+        OP_XOR => P_BXOR,
+        OP_OR => P_BOR,
+        _ => P_NONE,
+    }
+}
+
+fn bin_sym(op: u8) -> str {
+    match op {
+        OP_ADD => " + ",
+        OP_SUB => " - ",
+        OP_MUL => " * ",
+        OP_UDIV | OP_SDIV => " / ",
+        OP_UREM | OP_SREM => " % ",
+        OP_AND => " & ",
+        OP_OR => " | ",
+        OP_XOR => " ^ ",
+        OP_SHL => " << ",
+        OP_LSHR | OP_ASHR => " >> ",
+        _ => " ? ",
+    }
+}
+
+fn helper_name(op: u8, bits: u16) -> str {
+    let w = bits.to_u32()
+    match op {
+        OP_ADD => "add",
+        OP_SUB => "sub",
+        OP_MUL => "mul",
+        OP_AND => "and",
+        OP_OR => "or",
+        OP_XOR => "xor",
+        OP_NOT => "not",
+        OP_NEG => "neg",
+        OP_SHL => if w == 8u32 { "shl8" } else if w == 16u32 { "shl16" } else if w == 32u32 { "shl32" } else { "shl64" },
+        OP_LSHR => if w == 8u32 { "lshr8" } else if w == 16u32 { "lshr16" } else if w == 32u32 { "lshr32" } else { "lshr64" },
+        OP_ASHR => if w == 8u32 { "ashr8" } else if w == 16u32 { "ashr16" } else if w == 32u32 { "ashr32" } else { "ashr64" },
+        OP_ROL => if w == 8u32 { "rol8" } else if w == 16u32 { "rol16" } else if w == 32u32 { "rol32" } else { "rol64" },
+        OP_ROR => if w == 8u32 { "ror8" } else if w == 16u32 { "ror16" } else if w == 32u32 { "ror32" } else { "ror64" },
+        OP_MULHIU => if w == 8u32 { "mulhi_u8" } else if w == 16u32 { "mulhi_u16" } else if w == 32u32 { "mulhi_u32" } else { "mulhi_u64" },
+        OP_MULHIS => if w == 8u32 { "mulhi_s8" } else if w == 16u32 { "mulhi_s16" } else if w == 32u32 { "mulhi_s32" } else { "mulhi_s64" },
+        OP_UMIN => if w == 8u32 { "umin8" } else if w == 16u32 { "umin16" } else if w == 32u32 { "umin32" } else { "umin64" },
+        OP_UMAX => if w == 8u32 { "umax8" } else if w == 16u32 { "umax16" } else if w == 32u32 { "umax32" } else { "umax64" },
+        OP_SMIN => if w == 8u32 { "smin8" } else if w == 16u32 { "smin16" } else if w == 32u32 { "smin32" } else { "smin64" },
+        OP_SMAX => if w == 8u32 { "smax8" } else if w == 16u32 { "smax16" } else if w == 32u32 { "smax32" } else { "smax64" },
+        OP_ADDSATU => if w == 8u32 { "addsat_u8" } else if w == 16u32 { "addsat_u16" } else if w == 32u32 { "addsat_u32" } else { "addsat_u64" },
+        OP_SUBSATU => if w == 8u32 { "subsat_u8" } else if w == 16u32 { "subsat_u16" } else if w == 32u32 { "subsat_u32" } else { "subsat_u64" },
+        OP_ADDSATS => if w == 8u32 { "addsat_s8" } else if w == 16u32 { "addsat_s16" } else if w == 32u32 { "addsat_s32" } else { "addsat_s64" },
+        OP_SUBSATS => if w == 8u32 { "subsat_s8" } else if w == 16u32 { "subsat_s16" } else if w == 32u32 { "subsat_s32" } else { "subsat_s64" },
+        OP_TRUNCSATU => if w == 8u32 { "truncsat_u8" } else if w == 16u32 { "truncsat_u16" } else if w == 32u32 { "truncsat_u32" } else { "truncsat_u64" },
+        OP_TRUNCSATS => if w == 8u32 { "truncsat_s8" } else if w == 16u32 { "truncsat_s16" } else if w == 32u32 { "truncsat_s32" } else { "truncsat_s64" },
+        OP_TRUNCSATSU => if w == 8u32 { "truncsat_su8" } else if w == 16u32 { "truncsat_su16" } else if w == 32u32 { "truncsat_su32" } else { "truncsat_su64" },
+        OP_SHUFFLE => "v_shuffle",
+        OP_CLZ => if w == 8u32 { "clz8" } else if w == 16u32 { "clz16" } else if w == 32u32 { "clz32" } else { "clz64" },
+        OP_CTZ => if w == 8u32 { "ctz8" } else if w == 16u32 { "ctz16" } else if w == 32u32 { "ctz32" } else { "ctz64" },
+        OP_POPCNT => if w == 8u32 { "popcnt8" } else if w == 16u32 { "popcnt16" } else if w == 32u32 { "popcnt32" } else { "popcnt64" },
+        OP_BSWAP => if w == 16u32 { "bswap16" } else if w == 32u32 { "bswap32" } else { "bswap64" },
+        OP_PARITY => "parity8",
+        OP_ADDCARRY => if w == 8u32 { "adc_carry_u8" } else if w == 16u32 { "adc_carry_u16" } else if w == 32u32 { "adc_carry_u32" } else { "adc_carry_u64" },
+        OP_ADDOVERFLOW => if w == 8u32 { "adc_overflow_s8" } else if w == 16u32 { "adc_overflow_s16" } else if w == 32u32 { "adc_overflow_s32" } else { "adc_overflow_s64" },
+        OP_SUBBORROW => if w == 8u32 { "sbb_borrow_u8" } else if w == 16u32 { "sbb_borrow_u16" } else if w == 32u32 { "sbb_borrow_u32" } else { "sbb_borrow_u64" },
+        OP_SUBOVERFLOW => if w == 8u32 { "sbb_overflow_s8" } else if w == 16u32 { "sbb_overflow_s16" } else if w == 32u32 { "sbb_overflow_s32" } else { "sbb_overflow_s64" },
+        OP_FSQRT => if w == 32u32 { "f32_sqrt" } else { "f64_sqrt" },
+        OP_FMULADD => if w == 32u32 { "f32_fma" } else { "f64_fma" },
+        OP_FABS => if w == 32u32 { "f32_abs" } else { "f64_abs" },
+        OP_FMIN => if w == 32u32 { "f32_min_x86" } else { "f64_min_x86" },
+        OP_FMAX => if w == 32u32 { "f32_max_x86" } else { "f64_max_x86" },
+        OP_FROUND => if w == 32u32 { "f32_round_nearest" } else { "f64_round_nearest" },
+        OP_FCONVERT => if w == 32u32 { "(float)" } else { "(double)" },
+        OP_SITOF => if w == 32u32 { "(float)(int64_t)" } else { "(double)(int64_t)" },
+        OP_UITOF => if w == 32u32 { "(float)" } else { "(double)" },
+        OP_FTOSI => if w == 32u32 { "f64_to_i32_trunc" } else { "f64_to_i64_trunc" },
+        OP_FTOUI => if w == 32u32 { "f64_to_u32_trunc" } else { "f64_to_u64_trunc" },
+        _ => "__undef64",
+    }
+}
+
+fn push_c_v256_arg(
+    mut em: Emitter,
+    mut out: std.bytes.Bytes,
+    func: EmitFunc,
+    names: NameTable,
+    mut s: EmitScratch,
+    arg_id: u32,
+    depth: u32,
+) {
+    let ab = func.insts[arg_id.to_u64()].bits
+    if ab >= 256u16 {
+        out.push_str("fd_v_u256(")
+    } else if ab >= 128u16 {
+        out.push_str("fd_v_u128(")
+    } else {
+        out.push_str("fd_v_u64((uint64_t)")
+    }
+    push_expr(mut em, mut out, func, names, mut s, arg_id, P_NONE, false, false, depth)
+    out.push_byte(41u8)
+}
+
+fn push_var_type(mut out: std.bytes.Bytes, v: VarRec) {
+    let bits = v.bits.to_u32()
+    match v.vclass {
+        1u8 => {
+            out.push_str(signed_type(bits))
+            out.push_byte(32u8)
+        },
+        2u8 => {
+            out.push_str(float_type(bits))
+            out.push_byte(32u8)
+        },
+        3u8 => out.push_str("uint64_t "),
+        _ => {
+            out.push_str(unsigned_type(bits))
+            out.push_byte(32u8)
+        },
+    }
+}
+
+@overflow(wrap)
+fn push_var_name(mut out: std.bytes.Bytes, func: EmitFunc, mut s: EmitScratch, vid: u32) {
+    let idx = vid.to_u64()
+    if idx >= s.var_num.len() {
+        out.push_str("v0")
+        return
+    }
+    let num = s.var_num[idx]
+    if num != 0u32 && num != NONE_U32 {
+        out.push_byte(118u8)
+        dec(mut out, num.to_u64())
+        return
+    }
+    let v = s.vars[idx]
+    let first_use = num == 0u32
+    if v.kind == VK_INPUT {
+        if first_use {
+            s.var_num[idx] = NONE_U32
+        }
+        let rname: view str = func.reg_name(v.reg)
+        out.push_str(rname)
+        return
+    }
+    if first_use {
+        let assigned = s.next_num
+        s.var_num[idx] = assigned
+        s.next_num = assigned + 1u32
+        s.locals.push(vid)
+    }
+    out.push_byte(118u8)
+    dec(mut out, s.var_num[idx].to_u64())
+}
+
+@overflow(wrap)
+fn push_frame_name(mut out: std.bytes.Bytes, func: EmitFunc, offset: i64) {
+    let word: i64 = (func.ptr_bits.to_i64() / 8i64)
+    let w = if word < 1i64 { 1i64 } else { word }
+    let ret: i64 = func.ret_addr_bytes.to_i64()
+    let shadow: i64 = func.shadow_space.to_i64()
+    if offset < 0i64 {
+        out.push_str("local_")
+        let mag: u64 = std.i64.cast_unsigned(0i64 - offset)
+        hex_digits(mut out, mag)
+    } else if offset < ret {
+        out.push_str("ret_addr")
+        if offset != 0i64 {
+            out.push_byte(95u8)
+            dec(mut out, offset.to_u64())
+        }
+    } else if offset < ret + shadow {
+        let rel = offset - ret
+        out.push_str("shadow_")
+        dec(mut out, (rel / w).to_u64())
+        let rem = rel % w
+        if rem != 0i64 {
+            out.push_byte(95u8)
+            dec(mut out, rem.to_u64())
+        }
+    } else {
+        let rel = offset - (ret + shadow)
+        out.push_str("stack_arg_")
+        dec(mut out, (rel / w).to_u64())
+        let rem = rel % w
+        if rem != 0i64 {
+            out.push_byte(95u8)
+            dec(mut out, rem.to_u64())
+        }
+    }
+}
+
+fn push_func_name(mut out: std.bytes.Bytes, names: NameTable, va: u64) {
+    if names.lookup(va) is .Some(e) {
+        if e.kind == ADDR_CODE || e.kind == ADDR_IMPORT {
+            let bs = names.bytes_of(e)
+            if is_identifier_bytes(bs) {
+                out.push_bytes(bs)
+                return
+            }
+        }
+    }
+    out.push_str("sub_")
+    hex_digits(mut out, va)
+}
+
+fn push_label_name(mut out: std.bytes.Bytes, func: EmitFunc, s: EmitScratch, block: u32) {
+    let bi = block.to_u64()
+    let kind = if bi < s.label_kind.len() { s.label_kind[bi] } else { 0u8 }
+    if kind == 1u8 {
+        out.push_str("break_")
+    } else if kind == 2u8 {
+        out.push_str("continue_")
+    } else {
+        out.push_str("L_")
+    }
+    let va = if bi < func.blocks.len() { func.blocks[bi].va } else { SYNTHETIC_VA }
+    if va == SYNTHETIC_VA || va == 0u64 {
+        out.push_byte(98u8)
+        dec(mut out, block.to_u64())
+    } else {
+        hex_digits(mut out, va)
+        if bi < s.label_dup.len() && s.label_dup[bi] {
+            out.push_str("_b")
+            dec(mut out, block.to_u64())
+        }
+    }
+}
+
+@overflow(wrap)
+fn maybe_push_ascii_comment(mut out: std.bytes.Bytes, val: u64, bits: u16) {
+    if bits != 64u16 && bits != 32u16 {
+        return
+    }
+    let nbytes: u64 = if bits == 64u16 { 8u64 } else { 4u64 }
+    let buf: [u8; 8] = [0u8; 8]
+    let len: u64 = 0u64
+    let seen_zero = false
+    let alpha: u64 = 0u64
+    for i in 0u64..nbytes {
+        let b = ((val >> (i * 8u64)) & 0xffu64).to_u8()
+        if b == 0u8 {
+            seen_zero = true
+        } else {
+            if seen_zero || b < 0x20u8 || b > 0x7eu8 {
+                return
+            }
+            if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) {
+                alpha = alpha + 1u64
+            }
+            buf[len] = b
+            len = len + 1u64
+        }
+    }
+    if len < 4u64 || alpha < 3u64 {
+        return
+    }
+    // Avoid closing the block comment prematurely if bytes contain "*/".
+    for i in 0u64..(len - 1u64) {
+        if buf[i] == 42u8 && buf[i + 1u64] == 47u8 {
+            return
+        }
+    }
+    out.push_str(" /* \"")
+    for i in 0u64..len {
+        let b = buf[i]
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else { out.push_byte(b) }
+    }
+    out.push_str("\" */")
+}
+
+fn push_const(mut out: std.bytes.Bytes, func: EmitFunc, names: NameTable, val: u64, bits: u16, is_signed: bool, bitwise: bool) {
+    if bits == 1u16 {
+        if val != 0u64 { out.push_str("true") } else { out.push_str("false") }
+        return
+    }
+    if bits == func.ptr_bits && val >= 0x1000u64 {
+        if names.lookup(val) is .Some(e) {
+            if e.kind == ADDR_STRING {
+                c_string(mut out, names.bytes_of(e))
+                return
+            } else if e.kind == ADDR_WIDE_STRING {
+                c_wide_string(mut out, names.bytes_of(e))
+                return
+            } else if e.kind == ADDR_CODE || e.kind == ADDR_IMPORT {
+                let bs = names.bytes_of(e)
+                if is_identifier_bytes(bs) {
+                    out.push_bytes(bs)
+                    return
+                }
+            } else if e.kind == ADDR_DATA {
+                out.push_byte(38u8)
+                let bs = names.bytes_of(e)
+                if bs.len() > 0u64 && is_identifier_bytes(bs) {
+                    out.push_bytes(bs)
+                } else {
+                    out.push_str("g_")
+                    hex_digits(mut out, val)
+                }
+                return
+            }
+        }
+    }
+    if is_signed {
+        let sv = if bits < 64u16 && bits > 0u16 {
+            let shift = 64u64 - bits.to_u64()
+            let shifted = std.u64.cast_signed(val << shift)
+            shifted >> shift.to_i64()
+        } else {
+            std.u64.cast_signed(val)
+        }
+        signed(mut out, sv)
+    } else {
+        unsigned(mut out, val, bitwise)
+        if !bitwise && val >= 0x41414141u64 {
+            maybe_push_ascii_comment(mut out, val, bits)
+        }
+    }
+}
+
+fn is_const_in_range(func: EmitFunc, inst: u32, max_bits: u16) -> bool {
+    if inst.to_u64() >= func.insts.len() {
+        return false
+    }
+    let rec = func.insts[inst.to_u64()]
+    if rec.op == OP_CONST {
+        return rec.imm < max_bits.to_u64()
+    }
+    false
+}
+
+fn is_float_producing_op(op: u8) -> bool {
+    (op >= OP_FADD && op <= OP_FROUND) || op == OP_FCONVERT || op == OP_SITOF || op == OP_UITOF
+}
+
+fn is_float_var_inst(s: EmitScratch, inst: u32) -> bool {
+    let ii = inst.to_u64()
+    if ii >= s.var_of.len() { return false }
+    let vid = s.var_of[ii]
+    vid != NONE_U32 && vid.to_u64() < s.vars.len() && s.vars[vid.to_u64()].vclass == VAR_FLOAT
+}
+
+fn push_float_operand(
+    mut em: Emitter,
+    mut out: std.bytes.Bytes,
+    func: EmitFunc,
+    names: NameTable,
+    mut s: EmitScratch,
+    arg: u32,
+    depth: u32,
+) {
+    let arec = func.insts[arg.to_u64()]
+    // Fast path: OP_TRUNC / OP_EXTRACT(0, fvar) -> print float parameter `xmm0` directly!
+    if (arec.op == OP_TRUNC || (arec.op == OP_EXTRACT && arec.aux == 0u32)) && arec.arg_len == 1u32 {
+        let inner = func.args[arec.arg_start.to_u64()]
+        if is_float_var_inst(s, inner) {
+            push_expr(mut em, mut out, func, names, mut s, inner, P_NONE, false, false, depth)
+            return
+        }
+    }
+    let already_float = is_float_var_inst(s, arg) || (s.cls[arg.to_u64()] == CLS_INLINE && is_float_producing_op(arec.op))
+    if already_float {
+        push_expr(mut em, mut out, func, names, mut s, arg, P_NONE, false, false, depth)
+    } else if arec.bits == 32u16 {
+        out.push_str("as_f32((uint32_t)")
+        push_expr(mut em, mut out, func, names, mut s, arg, P_UNARY, false, false, depth)
+        out.push_byte(41u8)
+    } else {
+        out.push_str("as_f64((uint64_t)")
+        push_expr(mut em, mut out, func, names, mut s, arg, P_UNARY, false, false, depth)
+        out.push_byte(41u8)
+    }
+}
+
+@overflow(wrap)
+fn push_expr(
+    mut em: Emitter,
+    mut out: std.bytes.Bytes,
+    func: EmitFunc,
+    names: NameTable,
+    mut s: EmitScratch,
+    inst: u32,
+    outer_prec: u8,
+    right: bool,
+    want_signed: bool,
+    depth: u32,
+) {
+    let ii = inst.to_u64()
+    if ii >= func.insts.len() {
+        out.push_str("__undef64()")
+        return
+    }
+    let rec = func.insts[ii]
+    let cls = s.cls[ii]
+    // Fast path for the 3 hottest cases: variable ref, small const, undef.
+    if cls == CLS_VAR || cls == CLS_OUT || cls == CLS_PARAM || cls == CLS_INPUT || cls == CLS_ALIAS {
+        let vid = s.var_of[ii]
+        if vid != NONE_U32 {
+            let v_start = out.len()
+            push_var_name(mut out, func, mut s, vid)
+            if em.record_map {
+                em.smap.push(v_start.to_u32(), (out.len() - v_start).to_u32(), em.cur_va, em.cur_block, inst, ENTITY_LOCAL, vid)
+            }
+            return
+        }
+    }
+    let op = rec.op
+    let bits = rec.bits
+    if op == OP_CONST {
+        let c_start = out.len()
+        push_const(mut out, func, names, rec.imm, bits, want_signed, em.bitwise)
+        if em.record_map {
+            record_const_ref_span(mut em.smap, names, rec.imm, bits, func.ptr_bits, c_start, out.len(), em.cur_va, em.cur_block, inst)
+        }
+        return
+    }
+    // Bound recursion strictly.
+    if depth > 24u32 {
+        let vid = s.var_of[ii]
+        if vid != NONE_U32 {
+            push_var_name(mut out, func, mut s, vid)
+        } else {
+            out.push_byte(48u8)
+        }
+        return
+    }
+    if op == OP_CONST_WIDE {
+        let widx = rec.aux.to_u64()
+        let lo = if widx < func.wide.len() { func.wide[widx] } else { 0u64 }
+        let hi = if widx + 1u64 < func.wide.len() { func.wide[widx + 1u64] } else { 0u64 }
+        out.push_str("u128(")
+        hex(mut out, hi)
+        out.push_str(", ")
+        hex(mut out, lo)
+        out.push_byte(41u8)
+        return
+    }
+    if op == OP_CALLDEF || op == OP_EFFECTDEF || op == OP_RESULT {
+        let vid = s.var_of[ii]
+        if vid != NONE_U32 {
+            push_var_name(mut out, func, mut s, vid)
+        } else {
+            out.push_str("__undef64()")
+        }
+        return
+    }
+    if op == OP_UNDEF {
+        em.stats.undefs = em.stats.undefs + 1u32
+        if rec.sub == UNDEF_CLOBBER {
+            out.push_str("__clobbered_")
+            let rname: view str = func.reg_name(rec.aux.to_u16())
+            out.push_str(rname)
+        } else {
+            out.push_str("__undef")
+            dec(mut out, container(bits.to_u32()).to_u64())
+            out.push_str("()")
+        }
+        return
+    }
+    // Frame address expression: (uint64_t)(uintptr_t)&local_xx (always byte-accurate, never pointer-scaled)
+    if (op == OP_ADD || op == OP_SUB) && rec.arg_len == 2u32 {
+        if frame_offset(func, inst, 3u32) is .Some(off) {
+            out.push_str("(uint64_t)(uintptr_t)")
+            if lookup_frame_obj(s, off) is .Some(obj) {
+                if obj.scalar {
+                    out.push_byte(38u8)
+                }
+                push_frame_name(mut out, func, off)
+                return
+            }
+            out.push_byte(38u8)
+            push_frame_name(mut out, func, off)
+            return
+        }
+    }
+    // Memory Load
+    if op == OP_LOAD && rec.arg_len >= 1u32 {
+        let addr = func.args[rec.arg_start.to_u64()]
+        if frame_offset(func, addr, 3u32) is .Some(off) {
+            if lookup_frame_obj(s, off) is .Some(obj) {
+                if obj.scalar && obj.size * 8u32 == bits.to_u32() {
+                    push_frame_name(mut out, func, off)
+                    return
+                }
+            }
+        }
+        out.push_str("*(")
+        out.push_str(unaligned_type(bits.to_u32(), false, want_signed))
+        out.push_str(" *)(uintptr_t)")
+        push_expr(mut em, mut out, func, names, mut s, addr, P_UNARY, false, false, depth + 1u32)
+        return
+    }
+    // Pure packed SIMD intrinsic (OP_INTRINSIC with bits != 0).
+    if op == OP_INTRINSIC && bits != 0u16 {
+        let intr = rec.aux.to_u64()
+        let sub = rec.sub.to_u64()
+        let obits = bits.to_u64()
+        if intr == 83u64 && rec.arg_len >= 1u32 {
+            let a0 = func.args[rec.arg_start.to_u64()]
+            let ab = func.insts[a0.to_u64()].bits
+            let sbits: u64 = if ab >= 256u16 { 256u64 } else { 128u64 }
+            out.push_str("fd_v_movmsk(")
+            dec(mut out, sub)
+            out.push_str("u, ")
+            dec(mut out, sbits)
+            out.push_str("u, ")
+            push_c_v256_arg(mut em, mut out, func, names, mut s, a0, depth + 1u32)
+            out.push_byte(41u8)
+            return
+        }
+        if intr == 87u64 && rec.arg_len >= 2u32 {
+            let a0 = func.args[rec.arg_start.to_u64()]
+            let a1 = func.args[rec.arg_start.to_u64() + 1u64]
+            out.push_str("fd_v_pextr(")
+            dec(mut out, sub)
+            out.push_str("u, ")
+            push_c_v256_arg(mut em, mut out, func, names, mut s, a0, depth + 1u32)
+            out.push_str(", ")
+            push_expr(mut em, mut out, func, names, mut s, a1, P_NONE, false, false, depth + 1u32)
+            out.push_byte(41u8)
+            return
+        }
+        if obits <= 128u64 {
+            out.push_str("fd_v_to_u128(")
+        }
+        if (intr == 11u64 || intr == 12u64 || intr == 85u64) && rec.arg_len >= 3u32 {
+            let a0 = func.args[rec.arg_start.to_u64()]
+            let a1 = func.args[rec.arg_start.to_u64() + 1u64]
+            let a2 = func.args[rec.arg_start.to_u64() + 2u64]
+            out.push_str("fd_v_tern(")
+            dec(mut out, intr)
+            out.push_str("u, ")
+            dec(mut out, sub)
+            out.push_str("u, ")
+            dec(mut out, obits)
+            out.push_str("u, ")
+            push_c_v256_arg(mut em, mut out, func, names, mut s, a0, depth + 1u32)
+            out.push_str(", ")
+            push_c_v256_arg(mut em, mut out, func, names, mut s, a1, depth + 1u32)
+            out.push_str(", ")
+            push_c_v256_arg(mut em, mut out, func, names, mut s, a2, depth + 1u32)
+            out.push_byte(41u8)
+        } else if (intr == 13u64 || intr == 56u64 || intr == 57u64 || intr == 71u64 || intr == 73u64 || intr == 84u64 || intr == 86u64 || intr == 88u64) && rec.arg_len >= 3u32 {
+            let a0 = func.args[rec.arg_start.to_u64()]
+            let a1 = func.args[rec.arg_start.to_u64() + 1u64]
+            let a2 = func.args[rec.arg_start.to_u64() + 2u64]
+            out.push_str("fd_v_bin_imm(")
+            dec(mut out, intr)
+            out.push_str("u, ")
+            dec(mut out, sub)
+            out.push_str("u, ")
+            dec(mut out, obits)
+            out.push_str("u, ")
+            push_c_v256_arg(mut em, mut out, func, names, mut s, a0, depth + 1u32)
+            out.push_str(", ")
+            push_c_v256_arg(mut em, mut out, func, names, mut s, a1, depth + 1u32)
+            out.push_str(", ")
+            push_expr(mut em, mut out, func, names, mut s, a2, P_NONE, false, false, depth + 1u32)
+            out.push_byte(41u8)
+        } else if (intr == 51u64 || intr == 52u64 || intr == 58u64 || intr == 59u64 || intr == 60u64 || intr == 72u64 || intr == 91u64) && rec.arg_len >= 2u32 {
+            let a0 = func.args[rec.arg_start.to_u64()]
+            let a1 = func.args[rec.arg_start.to_u64() + 1u64]
+            out.push_str("fd_v_un_imm(")
+            dec(mut out, intr)
+            out.push_str("u, ")
+            dec(mut out, sub)
+            out.push_str("u, ")
+            dec(mut out, obits)
+            out.push_str("u, ")
+            push_c_v256_arg(mut em, mut out, func, names, mut s, a0, depth + 1u32)
+            out.push_str(", ")
+            push_expr(mut em, mut out, func, names, mut s, a1, P_NONE, false, false, depth + 1u32)
+            out.push_byte(41u8)
+        } else if rec.arg_len == 1u32 {
+            let a0 = func.args[rec.arg_start.to_u64()]
+            out.push_str("fd_v_un(")
+            dec(mut out, intr)
+            out.push_str("u, ")
+            dec(mut out, sub)
+            out.push_str("u, ")
+            dec(mut out, obits)
+            out.push_str("u, ")
+            push_c_v256_arg(mut em, mut out, func, names, mut s, a0, depth + 1u32)
+            out.push_byte(41u8)
+        } else if rec.arg_len >= 2u32 {
+            let a0 = func.args[rec.arg_start.to_u64()]
+            let a1 = func.args[rec.arg_start.to_u64() + 1u64]
+            out.push_str("fd_v_bin(")
+            dec(mut out, intr)
+            out.push_str("u, ")
+            dec(mut out, sub)
+            out.push_str("u, ")
+            dec(mut out, obits)
+            out.push_str("u, ")
+            push_c_v256_arg(mut em, mut out, func, names, mut s, a0, depth + 1u32)
+            out.push_str(", ")
+            push_c_v256_arg(mut em, mut out, func, names, mut s, a1, depth + 1u32)
+            out.push_byte(41u8)
+        } else {
+            out.push_str("fd_v_zero()")
+        }
+        if obits <= 128u64 {
+            out.push_byte(41u8)
+        }
+        return
+    }
+    // Preserve lane-wise ops explicitly as v_<op>_<lane>(...) so SIMD semantics aren't flattened to scalar.
+    let lane = (rec.sub >> 5u8) & 7u8
+    let sub_k = rec.sub & 31u8
+    if lane != 0u8 {
+        let lw: u32 = if lane == 1u8 { 8u32 } else if lane == 2u8 { 16u32 } else if lane == 3u8 { 32u32 } else if lane == 4u8 { 64u32 } else { 128u32 }
+        out.push_str("v_")
+        out.push_str(helper_name(op, bits))
+        out.push_byte(95u8)
+        dec(mut out, lw.to_u64())
+        out.push_byte(40u8)
+        for ai in 0u32..rec.arg_len {
+            if ai > 0u32 { out.push_str(", ") }
+            let arg = func.args[rec.arg_start.to_u64() + ai.to_u64()]
+            push_expr(mut em, mut out, func, names, mut s, arg, P_NONE, false, false, depth + 1u32)
+        }
+        out.push_byte(41u8)
+        return
+    }
+    // Integer comparison (scalar only; lane-wise handled above)
+    if op == OP_ICMP && rec.arg_len == 2u32 {
+        let a = func.args[rec.arg_start.to_u64()]
+        let b = func.args[rec.arg_start.to_u64() + 1u64]
+        let sgn = int_cc_is_signed(sub_k)
+        let abits = func.insts[a.to_u64()].bits.to_u32()
+        let parens = needs_parens(outer_prec, right, if sub_k <= ICC_NE { P_EQ } else { P_REL })
+        let p = if sub_k <= ICC_NE { P_EQ } else { P_REL }
+        if parens { out.push_byte(40u8) }
+        let saved_bw = em.bitwise
+        em.bitwise = false
+        let need_cast = abits >= 8u32 && abits <= 128u32 && sub_k > ICC_NE
+        if need_cast {
+            out.push_byte(40u8)
+            out.push_str(if sgn { signed_type(abits) } else { unsigned_type(abits) })
+            out.push_byte(41u8)
+        }
+        push_expr(mut em, mut out, func, names, mut s, a, if need_cast { P_UNARY } else { p }, false, sgn, depth + 1u32)
+        out.push_str(int_cc_op(sub_k))
+        if need_cast {
+            out.push_byte(40u8)
+            out.push_str(if sgn { signed_type(abits) } else { unsigned_type(abits) })
+            out.push_byte(41u8)
+        }
+        push_expr(mut em, mut out, func, names, mut s, b, if need_cast { P_UNARY } else { p }, true, sgn, depth + 1u32)
+        em.bitwise = saved_bw
+        if parens { out.push_byte(41u8) }
+        return
+    }
+    // Unary ops
+    if (op == OP_NOT || op == OP_NEG || op == OP_FNEG) && rec.arg_len == 1u32 {
+        let a = func.args[rec.arg_start.to_u64()]
+        let sym = if op == OP_NOT { if bits == 1u16 { "!" } else { "~" } } else { "-" }
+        out.push_str(sym)
+        push_expr(mut em, mut out, func, names, mut s, a, P_UNARY, false, op == OP_NEG, depth + 1u32)
+        return
+    }
+    // Casts: ZExt / SExt / Trunc
+    if (op == OP_ZEXT || op == OP_SEXT || op == OP_TRUNC) && rec.arg_len == 1u32 {
+        let a = func.args[rec.arg_start.to_u64()]
+        if op == OP_TRUNC && is_float_var_inst(s, a) {
+            out.push_str(if bits == 32u16 { "as_u32(" } else { "as_u64(" })
+            push_expr(mut em, mut out, func, names, mut s, a, P_NONE, false, false, depth + 1u32)
+            out.push_byte(41u8)
+            return
+        }
+        let sgn = op == OP_SEXT
+        out.push_byte(40u8)
+        if sgn {
+            out.push_str(signed_type(bits.to_u32()))
+        } else {
+            out.push_str(unsigned_type(bits.to_u32()))
+        }
+        out.push_byte(41u8)
+        push_expr(mut em, mut out, func, names, mut s, a, P_UNARY, false, sgn, depth + 1u32)
+        return
+    }
+    // Binary ops
+    let bprec = bin_prec(op)
+    if bprec != P_NONE && rec.arg_len == 2u32 {
+        let a = func.args[rec.arg_start.to_u64()]
+        let b = func.args[rec.arg_start.to_u64() + 1u64]
+        // Out-of-range shift uses prelude helper for exact semantics.
+        if (op == OP_SHL || op == OP_LSHR || op == OP_ASHR) && !is_const_in_range(func, b, bits) {
+            out.push_str(helper_name(op, bits))
+            out.push_byte(40u8)
+            push_expr(mut em, mut out, func, names, mut s, a, P_NONE, false, false, depth + 1u32)
+            out.push_str(", ")
+            push_expr(mut em, mut out, func, names, mut s, b, P_NONE, false, false, depth + 1u32)
+            out.push_byte(41u8)
+            return
+        }
+        let sgn = op == OP_SDIV || op == OP_SREM || op == OP_ASHR
+        let parens = needs_parens(outer_prec, right, bprec)
+        if parens { out.push_byte(40u8) }
+        // Render adding a small negative two's-complement offset as subtraction (e.g. x - 0x38 instead of x + 0xffffffffffffffc8).
+        if op == OP_ADD && bits == 64u16 {
+            let brec = func.insts[b.to_u64()]
+            if brec.op == OP_CONST {
+                let sv = std.u64.cast_signed(brec.imm)
+                if sv < 0i64 && sv >= -0x100000i64 {
+                    let mag = std.i64.cast_unsigned(0i64 - sv)
+                    push_expr(mut em, mut out, func, names, mut s, a, bprec, false, false, depth + 1u32)
+                    out.push_str(" - ")
+                    hex(mut out, mag)
+                    if parens { out.push_byte(41u8) }
+                    return
+                }
+            }
+        }
+        let saved_bw = em.bitwise
+        em.bitwise = op == OP_AND || op == OP_OR || op == OP_XOR
+        // Explicitly cast operands for signed div/rem/ashr so unsigned-declared locals never silently switch to unsigned math.
+        if sgn && (op == OP_SDIV || op == OP_SREM) && bits >= 8u16 && bits <= 128u16 {
+            let st = signed_type(bits.to_u32())
+            out.push_byte(40u8)
+            out.push_str(st)
+            out.push_byte(41u8)
+            push_expr(mut em, mut out, func, names, mut s, a, P_UNARY, false, true, depth + 1u32)
+            out.push_str(bin_sym(op))
+            out.push_byte(40u8)
+            out.push_str(st)
+            out.push_byte(41u8)
+            push_expr(mut em, mut out, func, names, mut s, b, P_UNARY, true, true, depth + 1u32)
+        } else if op == OP_ASHR && bits >= 8u16 && bits <= 128u16 {
+            out.push_byte(40u8)
+            out.push_str(signed_type(bits.to_u32()))
+            out.push_byte(41u8)
+            push_expr(mut em, mut out, func, names, mut s, a, P_UNARY, false, true, depth + 1u32)
+            out.push_str(bin_sym(op))
+            push_expr(mut em, mut out, func, names, mut s, b, bprec, true, false, depth + 1u32)
+        } else {
+            push_expr(mut em, mut out, func, names, mut s, a, bprec, false, sgn, depth + 1u32)
+            out.push_str(bin_sym(op))
+            push_expr(mut em, mut out, func, names, mut s, b, bprec, true, sgn, depth + 1u32)
+        }
+        em.bitwise = saved_bw
+        if parens { out.push_byte(41u8) }
+        return
+    }
+    // Select (ternary ?: )
+    if op == OP_SELECT && rec.arg_len == 3u32 {
+        let c = func.args[rec.arg_start.to_u64()]
+        let t = func.args[rec.arg_start.to_u64() + 1u64]
+        let f = func.args[rec.arg_start.to_u64() + 2u64]
+        let parens = needs_parens(outer_prec, right, P_COND)
+        if parens { out.push_byte(40u8) }
+        push_expr(mut em, mut out, func, names, mut s, c, P_COND + 1u8, false, false, depth + 1u32)
+        out.push_str(" ? ")
+        push_expr(mut em, mut out, func, names, mut s, t, P_NONE, false, want_signed, depth + 1u32)
+        out.push_str(" : ")
+        push_expr(mut em, mut out, func, names, mut s, f, P_COND, true, want_signed, depth + 1u32)
+        if parens { out.push_byte(41u8) }
+        return
+    }
+    // Float binary ops
+    if (op == OP_FADD || op == OP_FSUB || op == OP_FMUL || op == OP_FDIV) && rec.arg_len == 2u32 {
+        let a = func.args[rec.arg_start.to_u64()]
+        let b = func.args[rec.arg_start.to_u64() + 1u64]
+        let fp = if op == OP_FMUL || op == OP_FDIV { P_MUL } else { P_ADD }
+        let sym = if op == OP_FADD { " + " } else if op == OP_FSUB { " - " } else if op == OP_FMUL { " * " } else { " / " }
+        let parens = needs_parens(outer_prec, right, fp)
+        if parens { out.push_byte(40u8) }
+        push_float_operand(mut em, mut out, func, names, mut s, a, depth + 1u32)
+        out.push_str(sym)
+        push_float_operand(mut em, mut out, func, names, mut s, b, depth + 1u32)
+        if parens { out.push_byte(41u8) }
+        return
+    }
+    // Float comparison (all 14 IEEE-754 ordered/unordered predicates!)
+    if op == OP_FCMP && rec.arg_len == 2u32 {
+        let a = func.args[rec.arg_start.to_u64()]
+        let b = func.args[rec.arg_start.to_u64() + 1u64]
+        let fcc = rec.sub & 31u8
+        let abits = func.insts[a.to_u64()].bits
+        let fn_pfx = if abits == 32u16 { "f32_" } else { "f64_" }
+        if fcc == FCC_ONE {
+            out.push_str(fn_pfx)
+            out.push_str("lessgreater(")
+            push_float_operand(mut em, mut out, func, names, mut s, a, depth + 1u32)
+            out.push_str(", ")
+            push_float_operand(mut em, mut out, func, names, mut s, b, depth + 1u32)
+            out.push_byte(41u8)
+            return
+        }
+        if fcc == FCC_UEQ {
+            out.push_byte(33u8)
+            out.push_str(fn_pfx)
+            out.push_str("lessgreater(")
+            push_float_operand(mut em, mut out, func, names, mut s, a, depth + 1u32)
+            out.push_str(", ")
+            push_float_operand(mut em, mut out, func, names, mut s, b, depth + 1u32)
+            out.push_byte(41u8)
+            return
+        }
+        if fcc == FCC_ORD || fcc == FCC_UNO {
+            if fcc == FCC_ORD { out.push_byte(33u8) }
+            out.push_str(fn_pfx)
+            out.push_str("unordered(")
+            push_float_operand(mut em, mut out, func, names, mut s, a, depth + 1u32)
+            out.push_str(", ")
+            push_float_operand(mut em, mut out, func, names, mut s, b, depth + 1u32)
+            out.push_byte(41u8)
+            return
+        }
+        let negated = fcc >= FCC_UGT && fcc <= FCC_UNE
+        let sym = match fcc {
+            0u8 | 12u8 => " == ", // OEQ / !OEQ (UNE)
+            1u8 | 11u8 => " > ",  // OGT / !OGT (ULE)
+            2u8 | 10u8 => " >= ", // OGE / !OGE (ULT)
+            3u8 | 9u8 => " < ",   // OLT / !OLT (UGE)
+            4u8 | 8u8 => " <= ",  // OLE / !OLE (UGT)
+            _ => " != ",
+        }
+        if negated {
+            out.push_str("!(")
+            push_float_operand(mut em, mut out, func, names, mut s, a, depth + 1u32)
+            out.push_str(sym)
+            push_float_operand(mut em, mut out, func, names, mut s, b, depth + 1u32)
+            out.push_byte(41u8)
+        } else {
+            let parens = needs_parens(outer_prec, right, P_REL)
+            if parens { out.push_byte(40u8) }
+            push_float_operand(mut em, mut out, func, names, mut s, a, depth + 1u32)
+            out.push_str(sym)
+            push_float_operand(mut em, mut out, func, names, mut s, b, depth + 1u32)
+            if parens { out.push_byte(41u8) }
+        }
+        return
+    }
+    // Extract / Insert / Concat
+    if op == OP_EXTRACT && rec.arg_len == 1u32 {
+        let a = func.args[rec.arg_start.to_u64()]
+        let lo = rec.aux
+        if lo == 0u32 && is_float_var_inst(s, a) {
+            out.push_str(if bits == 32u16 { "as_u32(" } else { "as_u64(" })
+            push_expr(mut em, mut out, func, names, mut s, a, P_NONE, false, false, depth + 1u32)
+            out.push_byte(41u8)
+            return
+        }
+        out.push_byte(40u8)
+        out.push_str(unsigned_type(bits.to_u32()))
+        out.push_byte(41u8)
+        if lo == 0u32 {
+            push_expr(mut em, mut out, func, names, mut s, a, P_UNARY, false, false, depth + 1u32)
+        } else {
+            out.push_byte(40u8)
+            push_expr(mut em, mut out, func, names, mut s, a, P_SHIFT, false, false, depth + 1u32)
+            out.push_str(" >> ")
+            dec(mut out, lo.to_u64())
+            out.push_byte(41u8)
+        }
+        return
+    }
+    if op == OP_INSERT && rec.arg_len == 2u32 {
+        let a = func.args[rec.arg_start.to_u64()]
+        let b = func.args[rec.arg_start.to_u64() + 1u64]
+        let brec = func.insts[b.to_u64()]
+        let bbits = brec.bits
+        let bv = s.var_of[b.to_u64()]
+        let b_is_float = (bv != NONE_U32 && bv.to_u64() < s.vars.len() && s.vars[bv.to_u64()].vclass == VAR_FLOAT)
+            || is_float_producing_op(brec.op)
+        out.push_str("insert128(")
+        if is_float_var_inst(s, a) {
+            let av = s.var_of[a.to_u64()]
+            out.push_str(if s.vars[av.to_u64()].bits == 32u16 { "as_u32(" } else { "as_u64(" })
+            push_expr(mut em, mut out, func, names, mut s, a, P_NONE, false, false, depth + 1u32)
+            out.push_byte(41u8)
+        } else {
+            push_expr(mut em, mut out, func, names, mut s, a, P_NONE, false, false, depth + 1u32)
+        }
+        out.push_str(", ")
+        if b_is_float && (bbits == 32u16 || bbits == 64u16) {
+            out.push_str(if bbits == 32u16 { "as_u32(" } else { "as_u64(" })
+            push_expr(mut em, mut out, func, names, mut s, b, P_NONE, false, false, depth + 1u32)
+            out.push_byte(41u8)
+        } else {
+            push_expr(mut em, mut out, func, names, mut s, b, P_NONE, false, false, depth + 1u32)
+        }
+        out.push_str(", ")
+        dec(mut out, rec.aux.to_u64())
+        out.push_str(", ")
+        dec(mut out, bbits.to_u64())
+        out.push_byte(41u8)
+        return
+    }
+    if op == OP_CONCAT && rec.arg_len == 2u32 {
+        let hi = func.args[rec.arg_start.to_u64()]
+        let lo = func.args[rec.arg_start.to_u64() + 1u64]
+        let lo_bits = func.insts[lo.to_u64()].bits
+        out.push_str("((")
+        out.push_str(unsigned_type(bits.to_u32()))
+        out.push_byte(41u8)
+        push_expr(mut em, mut out, func, names, mut s, hi, P_UNARY, false, false, depth + 1u32)
+        out.push_str(" << ")
+        dec(mut out, lo_bits.to_u64())
+        out.push_str(" | ")
+        push_expr(mut em, mut out, func, names, mut s, lo, P_BOR, true, false, depth + 1u32)
+        out.push_byte(41u8)
+        return
+    }
+    // Generic helper-function ops (rol, ror, mulhi, min, max, sat, shuffle, clz, ctz, popcnt, bswap, parity, carry/overflow)
+    out.push_str(helper_name(op, bits))
+    out.push_byte(40u8)
+    for ai in 0u32..rec.arg_len {
+        if ai > 0u32 { out.push_str(", ") }
+        let arg = func.args[rec.arg_start.to_u64() + ai.to_u64()]
+        push_expr(mut em, mut out, func, names, mut s, arg, P_NONE, false, false, depth + 1u32)
+    }
+    out.push_byte(41u8)
+}
+
+fn push_cond(
+    mut em: Emitter,
+    mut out: std.bytes.Bytes,
+    func: EmitFunc,
+    regions: EmitRegions,
+    names: NameTable,
+    mut s: EmitScratch,
+    cond_id: u32,
+    negate: bool,
+    outer_prec: u8,
+    right: bool,
+    depth: u32,
+) {
+    if depth > 32u32 || cond_id.to_u64() >= regions.conds.len() {
+        out.push_str("0")
+        return
+    }
+    let c = regions.conds[cond_id.to_u64()]
+    if c.kind == COND_NOT {
+        push_cond(mut em, mut out, func, regions, names, mut s, c.a, !negate, outer_prec, right, depth + 1u32)
+        return
+    }
+    if c.kind == COND_LEAF {
+        let blk = func.blocks[c.a.to_u64()]
+        if blk.term == NONE_U32 {
+            out.push_str("0")
+            return
+        }
+        let trec = func.insts[blk.term.to_u64()]
+        if trec.arg_len == 0u32 {
+            out.push_str("0")
+            return
+        }
+        let val_id = func.args[trec.arg_start.to_u64()]
+        let eff_neg = if c.negated { !negate } else { negate }
+        let vrec = func.insts[val_id.to_u64()]
+        // Fold negation into comparison operator: !(x >= 10) -> x < 10
+        if eff_neg && vrec.op == OP_ICMP && vrec.arg_len == 2u32 && s.cls[val_id.to_u64()] == CLS_INLINE {
+            let inv_cc = int_cc_inverse(vrec.sub)
+            let p = if inv_cc <= ICC_NE { P_EQ } else { P_REL }
+            let parens = needs_parens(outer_prec, right, p)
+            if parens { out.push_byte(40u8) }
+            let sgn = int_cc_is_signed(inv_cc)
+            let a = func.args[vrec.arg_start.to_u64()]
+            let b = func.args[vrec.arg_start.to_u64() + 1u64]
+            push_expr(mut em, mut out, func, names, mut s, a, p, false, sgn, 0u32)
+            out.push_str(int_cc_op(inv_cc))
+            push_expr(mut em, mut out, func, names, mut s, b, p, true, sgn, 0u32)
+            if parens { out.push_byte(41u8) }
+            return
+        }
+        if eff_neg {
+            out.push_byte(33u8)
+            push_expr(mut em, mut out, func, names, mut s, val_id, P_UNARY, false, false, 0u32)
+        } else {
+            push_expr(mut em, mut out, func, names, mut s, val_id, outer_prec, right, false, 0u32)
+        }
+        return
+    }
+    // And / Or (with De Morgan if negated)
+    let is_and = if negate { c.kind == COND_OR } else { c.kind == COND_AND }
+    let prec = if is_and { P_LAND } else { P_LOR }
+    let parens = needs_parens(outer_prec, right, prec)
+    if parens { out.push_byte(40u8) }
+    push_cond(mut em, mut out, func, regions, names, mut s, c.a, negate, prec, false, depth + 1u32)
+    out.push_str(if is_and { " && " } else { " || " })
+    push_cond(mut em, mut out, func, regions, names, mut s, c.b, negate, prec, true, depth + 1u32)
+    if parens { out.push_byte(41u8) }
+}
+
+fn push_call_arg(
+    mut em: Emitter,
+    mut out: std.bytes.Bytes,
+    func: EmitFunc,
+    names: NameTable,
+    mut s: EmitScratch,
+    opts: EmitOptions,
+    site: SiteRec,
+    rec: InstRec,
+    ai: u32,
+    mut any: bool,
+) {
+    if any { out.push_str(", ") }
+    any = true
+    let arg = func.args[rec.arg_start.to_u64() + ai.to_u64()]
+    let r_idx = ai - 1u32
+    if r_idx < site.read_len && opts.raw {
+        let reg = func.site_reads[site.read_start.to_u64() + r_idx.to_u64()]
+        write_reg_comment(mut out, "", func.reg_name(reg))
+    }
+    push_expr(mut em, mut out, func, names, mut s, arg, P_NONE, false, false, 0u32)
+}
+
+fn push_call(
+    mut em: Emitter,
+    mut out: std.bytes.Bytes,
+    func: EmitFunc,
+    names: NameTable,
+    mut s: EmitScratch,
+    opts: EmitOptions,
+    inst_id: u32,
+) {
+    let rec = func.insts[inst_id.to_u64()]
+    let site = func.sites[rec.aux.to_u64()]
+    if site.target != NONE_U64 {
+        let fn_start = out.len()
+        push_func_name(mut out, names, site.target)
+        if em.record_map {
+            em.smap.push(fn_start.to_u32(), (out.len() - fn_start).to_u32(), rec.va, em.cur_block, inst_id, ENTITY_FUNC, (site.target & 0xffff_ffffu64).to_u32())
+        }
+    } else if rec.arg_len >= 1u32 {
+        let tgt = func.args[rec.arg_start.to_u64()]
+        out.push_str("((fn_t)(uintptr_t)")
+        push_expr(mut em, mut out, func, names, mut s, tgt, P_UNARY, false, false, 0u32)
+        out.push_byte(41u8)
+    } else {
+        out.push_str("((fn_t)0)")
+    }
+    out.push_byte(40u8)
+    let any = false
+    // Emit arguments in ABI register order (e.g. rdi, rsi, rdx, rcx, r8, r9, xmm0..xmm7),
+    // NOT raw site_reads register-index order (rax, rcx, rdx, rbx, rbp, rsi, rdi, ...).
+    // On direct calls to known callees, never drop a positional ABI argument even if it
+    // happens to hold `__clobbered_<reg>` in the caller — otherwise C call arity diverges
+    // from the callee's prototype.
+    let direct_call = !opts.raw && site.target != NONE_U64
+    for r in func.int_args {
+        for ai in 1u32..rec.arg_len {
+            let r_idx = ai - 1u32
+            if r_idx < site.read_len && func.site_reads[site.read_start.to_u64() + r_idx.to_u64()] == r {
+                if direct_call || entry_shown(func, inst_id, ai, opts.raw) {
+                    push_call_arg(mut em, mut out, func, names, mut s, opts, site, rec, ai, mut any)
+                }
+                break
+            }
+        }
+    }
+    for r in func.vec_args {
+        for ai in 1u32..rec.arg_len {
+            let r_idx = ai - 1u32
+            if r_idx < site.read_len && func.site_reads[site.read_start.to_u64() + r_idx.to_u64()] == r {
+                if direct_call || entry_shown(func, inst_id, ai, opts.raw) {
+                    push_call_arg(mut em, mut out, func, names, mut s, opts, site, rec, ai, mut any)
+                }
+                break
+            }
+        }
+    }
+    // Only emit non-ABI extra reads in `--raw` mode or for unknown indirect calls;
+    // `emit_header` strictly declares `int_args` and `vec_args`, so emitting non-ABI
+    // registers (e.g. rsp/rbp/fs_base) on direct calls breaks C prototype matching.
+    if opts.raw || site.target == NONE_U64 {
+        for ai in 1u32..rec.arg_len {
+            if !entry_shown(func, inst_id, ai, opts.raw) {
+                continue
+            }
+            let r_idx = ai - 1u32
+            let in_abi = false
+            if r_idx < site.read_len {
+                let reg = func.site_reads[site.read_start.to_u64() + r_idx.to_u64()]
+                for r in func.int_args { if r == reg { in_abi = true; break } }
+                if !in_abi {
+                    for r in func.vec_args { if r == reg { in_abi = true; break } }
+                }
+            }
+            if !in_abi {
+                push_call_arg(mut em, mut out, func, names, mut s, opts, site, rec, ai, mut any)
+            }
+        }
+    }
+    out.push_byte(41u8)
+}
+
+fn push_end_line(mut out: std.bytes.Bytes, opts: EmitOptions, va: u64) {
+    if opts.addr_comments && va != SYNTHETIC_VA && va != 0u64 {
+        out.push_str(" // ")
+        hex(mut out, va)
+    }
+    out.push_byte(10u8)
+}
+
+fn expr_reads_var(func: EmitFunc, s: EmitScratch, inst: u32, target: u32, depth: u32) -> bool {
+    let ii = inst.to_u64()
+    if ii >= func.insts.len() || depth > 24u32 {
+        return false
+    }
+    let cls = s.cls[ii]
+    if cls == CLS_VAR || cls == CLS_OUT || cls == CLS_PARAM || cls == CLS_INPUT || cls == CLS_ALIAS {
+        return s.var_of[ii] == target
+    }
+    let rec = func.insts[ii]
+    if rec.op == OP_CONST || rec.op == OP_CONST_WIDE || rec.op == OP_UNDEF {
+        return false
+    }
+    if rec.op == OP_CALLDEF || rec.op == OP_EFFECTDEF || rec.op == OP_RESULT {
+        return s.var_of[ii] == target
+    }
+    let a_s = rec.arg_start.to_u64()
+    for ai in 0u32..rec.arg_len {
+        if expr_reads_var(func, s, func.args[a_s + ai.to_u64()], target, depth + 1u32) {
+            return true
+        }
+    }
+    false
+}
+
+fn emit_edge_copies(
+    mut em: Emitter,
+    mut out: std.bytes.Bytes,
+    func: EmitFunc,
+    names: NameTable,
+    mut s: EmitScratch,
+    opts: EmitOptions,
+    edge_id: u32,
+) {
+    if edge_id.to_u64() >= func.edges.len() {
+        return
+    }
+    let edge = func.edges[edge_id.to_u64()]
+    if edge.arg_len == 0u32 {
+        return
+    }
+    let tblk = func.blocks[edge.target.to_u64()]
+    s.moves.clear()
+    for pi in 0u32..edge.arg_len {
+        let param_id = tblk.first_inst + pi
+        if (s.flg[param_id.to_u64()] & FLG_NEEDED) == 0u8 {
+            continue
+        }
+        let dst = s.var_of[param_id.to_u64()]
+        let src = func.edge_args[edge.arg_start.to_u64() + pi.to_u64()]
+        if dst == NONE_U32 {
+            continue
+        }
+        // Skip self-copies (coalesced parameter/argument).
+        if src.to_u64() < s.var_of.len() && s.var_of[src.to_u64()] == dst && s.cls[src.to_u64()] != CLS_INLINE && s.cls[src.to_u64()] != CLS_LEAF {
+            continue
+        }
+        s.moves.push(MoveRec { dst, src, src_var: NONE_U32, done: false })
+    }
+    let n = s.moves.len()
+    if n == 0u64 {
+        return
+    }
+    // Sequentialize parallel copies: emit moves whose destination is not read by ANY remaining move
+    // (including inside inline expression trees like `v3 + v2`).
+    let done_count: u64 = 0u64
+    loop {
+        if done_count >= n {
+            break
+        }
+        let picked = NONE_U64
+        for i in 0u64..n {
+            if s.moves[i].done {
+                continue
+            }
+            let d = s.moves[i].dst
+            let blocked = false
+            for j in 0u64..n {
+                if !s.moves[j].done && j != i {
+                    let reads_d = if s.moves[j].src_var != NONE_U32 {
+                        s.moves[j].src_var == d
+                    } else {
+                        expr_reads_var(func, s, s.moves[j].src, d, 0u32)
+                    }
+                    if reads_d {
+                        blocked = true
+                        break
+                    }
+                }
+            }
+            if !blocked {
+                picked = i
+                break
+            }
+        }
+        if picked != NONE_U64 {
+            let m = s.moves[picked]
+            s.moves[picked].done = true
+            done_count = done_count + 1u64
+            push_indent(mut out, em.indent)
+            push_var_name(mut out, func, mut s, m.dst)
+            out.push_str(" = ")
+            let dst_is_float = m.dst.to_u64() < s.vars.len() && s.vars[m.dst.to_u64()].vclass == VAR_FLOAT
+            let dst_bits = if m.dst.to_u64() < s.vars.len() { s.vars[m.dst.to_u64()].bits } else { 64u16 }
+            let src_is_float = if m.src_var != NONE_U32 {
+                m.src_var.to_u64() < s.vars.len() && s.vars[m.src_var.to_u64()].vclass == VAR_FLOAT
+            } else {
+                is_float_var_inst(s, m.src) || is_float_producing_op(func.insts[m.src.to_u64()].op)
+            }
+            if !dst_is_float && src_is_float {
+                let sbits = if m.src_var != NONE_U32 { s.vars[m.src_var.to_u64()].bits } else { func.insts[m.src.to_u64()].bits }
+                out.push_str(if sbits == 32u16 { "as_u32(" } else { "as_u64(" })
+                if m.src_var != NONE_U32 { push_var_name(mut out, func, mut s, m.src_var) }
+                else { push_expr(mut em, mut out, func, names, mut s, m.src, P_NONE, false, false, 0u32) }
+                out.push_byte(41u8)
+            } else if dst_is_float && !src_is_float && (dst_bits == 32u16 || dst_bits == 64u16) {
+                out.push_str(if dst_bits == 32u16 { "as_f32((uint32_t)" } else { "as_f64((uint64_t)" })
+                if m.src_var != NONE_U32 { push_var_name(mut out, func, mut s, m.src_var) }
+                else { push_expr(mut em, mut out, func, names, mut s, m.src, P_UNARY, false, false, 0u32) }
+                out.push_byte(41u8)
+            } else if m.src_var != NONE_U32 {
+                push_var_name(mut out, func, mut s, m.src_var)
+            } else {
+                push_expr(mut em, mut out, func, names, mut s, m.src, P_NONE, false, false, 0u32)
+            }
+            out.push_str(";\n")
+            em.stats.copies = em.stats.copies + 1u32
+            em.stats.statements = em.stats.statements + 1u32
+        } else {
+            // Break cycle cleanly: evaluate one remaining move's full RHS into a fresh temp,
+            // replacing its source with that temp so it no longer depends on any cycle variable.
+            for i in 0u64..n {
+                if !s.moves[i].done {
+                    let m = s.moves[i]
+                    let tmp_id = s.vars.len().to_u32()
+                    let dv = s.vars[m.dst.to_u64()]
+                    s.vars.push(VarRec {
+                        bits: dv.bits,
+                        kind: VK_TEMP,
+                        vclass: dv.vclass,
+                        reg: NO_REG,
+                        def_inst: NONE_U32,
+                    })
+                    s.var_num.push(0u32)
+                    push_indent(mut out, em.indent)
+                    push_var_name(mut out, func, mut s, tmp_id)
+                    out.push_str(" = ")
+                    if m.src_var != NONE_U32 {
+                        push_var_name(mut out, func, mut s, m.src_var)
+                    } else {
+                        push_expr(mut em, mut out, func, names, mut s, m.src, P_NONE, false, false, 0u32)
+                    }
+                    out.push_str(";\n")
+                    s.moves[i].src_var = tmp_id
+                    em.stats.temps = em.stats.temps + 1u32
+                    em.stats.statements = em.stats.statements + 1u32
+                    break
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn emit_block_body(
+    mut em: Emitter,
+    mut out: std.bytes.Bytes,
+    func: EmitFunc,
+    names: NameTable,
+    mut s: EmitScratch,
+    opts: EmitOptions,
+    block: u32,
+    is_copy: bool,
+) {
+    let bi = block.to_u64()
+    if bi >= func.blocks.len() {
+        return
+    }
+    // Print label only on the original occurrence (never on copies).
+    if !is_copy && bi < s.label_used.len() && s.label_used[bi] {
+        if em.indent > 1u32 {
+            push_indent(mut out, em.indent - 1u32)
+        }
+        push_label_name(mut out, func, s, block)
+        out.push_str(":\n")
+    }
+    let blk = func.blocks[bi]
+    let start = blk.first_inst.to_u64()
+    let end = start + blk.num_insts.to_u64()
+    for ii in start..end {
+        let id = ii.to_u32()
+        let cls = s.cls[ii]
+        if cls == CLS_NONE || cls == CLS_LEAF || cls == CLS_INLINE || cls == CLS_PARAM || cls == CLS_INPUT || cls == CLS_ALIAS || cls == CLS_OUT {
+            continue
+        }
+        let rec = func.insts[ii]
+        let op = rec.op
+        if em.record_map {
+            em.cur_block = block
+            em.cur_inst = id
+            em.cur_va = rec.va
+        }
+        if cls == CLS_VAR {
+            let vid = s.var_of[ii]
+            if vid == NONE_U32 {
+                continue
+            }
+            let stmt_start = out.len()
+            push_indent(mut out, em.indent)
+            let lhs_start = out.len()
+            push_var_name(mut out, func, mut s, vid)
+            if em.record_map {
+                em.smap.push(lhs_start.to_u32(), (out.len() - lhs_start).to_u32(), rec.va, block, id, ENTITY_LOCAL, vid)
+            }
+            out.push_str(" = ")
+            let v = s.vars[vid.to_u64()]
+            // Directly print op RHS (cannot call push_expr on self because it would print var name!)
+            if v.vclass == VAR_FLOAT && !is_float_producing_op(op) && (v.bits == 32u16 || v.bits == 64u16) {
+                out.push_str(if v.bits == 32u16 { "as_f32((uint32_t)" } else { "as_f64((uint64_t)" })
+                emit_inst_rhs(mut em, mut out, func, names, mut s, id, false)
+                out.push_str(")")
+            } else {
+                emit_inst_rhs(mut em, mut out, func, names, mut s, id, v.vclass == VAR_SIGNED)
+            }
+            out.push_byte(59u8)
+            push_end_line(mut out, opts, rec.va)
+            if em.record_map {
+                let ek = if op == OP_UNKNOWN { ENTITY_UNMODELED } else { ENTITY_INSN }
+                record_trimmed_span(mut em.smap, out, stmt_start, out.len(), rec.va, block, id, ek, id)
+            }
+            em.stats.statements = em.stats.statements + 1u32
+            if is_copy { em.stats.copied_statements = em.stats.copied_statements + 1u32 }
+        } else if cls == CLS_STMT {
+            let stmt_start = out.len()
+            push_indent(mut out, em.indent)
+            if op == OP_STORE && rec.arg_len >= 2u32 {
+                let addr = func.args[rec.arg_start.to_u64()]
+                let val = func.args[rec.arg_start.to_u64() + 1u64]
+                let vbits = func.insts[val.to_u64()].bits
+                let wrote_scalar = false
+                if frame_offset(func, addr, 3u32) is .Some(off) {
+                    if lookup_frame_obj(s, off) is .Some(obj) {
+                        if obj.scalar && obj.size * 8u32 == vbits.to_u32() {
+                            push_frame_name(mut out, func, off)
+                            wrote_scalar = true
+                        }
+                    }
+                }
+                if !wrote_scalar {
+                    out.push_str("*(")
+                    out.push_str(unaligned_type(vbits.to_u32(), false, false))
+                    out.push_str(" *)(uintptr_t)")
+                    push_expr(mut em, mut out, func, names, mut s, addr, P_UNARY, false, false, 0u32)
+                }
+                out.push_str(" = ")
+                push_expr(mut em, mut out, func, names, mut s, val, P_NONE, false, false, 0u32)
+                out.push_byte(59u8)
+            } else if op == OP_CALL {
+                let site = func.sites[rec.aux.to_u64()]
+                // Scan consecutive CallDefs and pick the ABI primary result register (e.g. rax or xmm0).
+                let prim_int: u16 = if func.int_results.len() > 0u64 { func.int_results[0u64] } else { NO_REG }
+                let prim_vec: u16 = if func.vec_results.len() > 0u64 { func.vec_results[0u64] } else { NO_REG }
+                let prim_var: u32 = NONE_U32
+                let vec_var: u32 = NONE_U32
+                let last_def: u64 = ii + 1u64
+                loop (di: u64 = ii + 1u64) {
+                    if di >= end || func.insts[di].op != OP_CALLDEF {
+                        last_def = di
+                        break
+                    }
+                    let dv = s.var_of[di]
+                    if dv != NONE_U32 && s.cls[di] == CLS_OUT {
+                        let dreg = func.insts[di].aux.to_u16()
+                        if dreg == prim_int {
+                            prim_var = dv
+                        } else if dreg == prim_vec && vec_var == NONE_U32 {
+                            vec_var = dv
+                        }
+                    }
+                    continue(di + 1u64)
+                }
+                let chosen = if prim_var != NONE_U32 { prim_var } else { vec_var }
+                if chosen != NONE_U32 {
+                    push_var_name(mut out, func, mut s, chosen)
+                    out.push_str(" = ")
+                }
+                push_call(mut em, mut out, func, names, mut s, opts, id)
+                out.push_byte(59u8)
+                if site.noreturn {
+                    out.push_str(" /* does not return */")
+                }
+                // Explicitly define any secondary live CallDefs so no local is ever left uninitialized.
+                for di in (ii + 1u64)..last_def {
+                    let dv = s.var_of[di]
+                    if dv != NONE_U32 && s.cls[di] == CLS_OUT && dv != chosen {
+                        out.push_byte(10u8)
+                        push_indent(mut out, em.indent)
+                        push_var_name(mut out, func, mut s, dv)
+                        out.push_str(" = __clobbered_")
+                        out.push_str(func.reg_name(func.insts[di].aux.to_u16()))
+                        out.push_byte(59u8)
+                        em.stats.statements = em.stats.statements + 1u32
+                    }
+                }
+                if is_copy { em.stats.copied_calls = em.stats.copied_calls + 1u32 }
+            } else if op == OP_UNKNOWN && (func.sites[rec.aux.to_u64()].reason == UNK_SYSCALL || func.sites[rec.aux.to_u64()].reason == UNK_SYSCALL_INT80 || func.sites[rec.aux.to_u64()].reason == UNK_SYSCALL_INT2E) {
+                let site = func.sites[rec.aux.to_u64()]
+                let rax_var: u32 = NONE_U32
+                let last_def: u64 = ii + 1u64
+                loop (di: u64 = ii + 1u64) {
+                    if di >= end || func.insts[di].op != OP_EFFECTDEF {
+                        last_def = di
+                        break
+                    }
+                    let dv = s.var_of[di]
+                    if dv != NONE_U32 && s.cls[di] == CLS_OUT {
+                        if func.insts[di].aux.to_u16() == 0u16 {
+                            rax_var = dv
+                        }
+                    }
+                    continue(di + 1u64)
+                }
+                let reg_order: [u16; 7] = if site.reason == UNK_SYSCALL_INT80 {
+                    [0u16, 3u16, 1u16, 2u16, 6u16, 7u16, 5u16]
+                } else if site.reason == UNK_SYSCALL_INT2E {
+                    [0u16, 10u16, 2u16, 8u16, 9u16, 0xffffu16, 0xffffu16]
+                } else {
+                    [0u16, 7u16, 6u16, 2u16, 10u16, 8u16, 9u16]
+                }
+                if rax_var != NONE_U32 {
+                    push_var_name(mut out, func, mut s, rax_var)
+                    out.push_str(" = ")
+                }
+                out.push_str("fd_syscall(")
+                for ri in 0u64..7u64 {
+                    if ri > 0u64 { out.push_str(", ") }
+                    let want = reg_order[ri]
+                    let found_arg = NONE_U32
+                    if want != 0xffffu16 {
+                        for ai in 0u32..rec.arg_len {
+                            if ai < site.read_len && func.site_reads[site.read_start.to_u64() + ai.to_u64()] == want {
+                                found_arg = func.args[rec.arg_start.to_u64() + ai.to_u64()]
+                                break
+                            }
+                        }
+                    }
+                    if found_arg != NONE_U32 {
+                        push_expr(mut em, mut out, func, names, mut s, found_arg, P_NONE, false, false, 0u32)
+                    } else {
+                        out.push_byte(48u8)
+                    }
+                }
+                out.push_str("); /* syscall */")
+                for di in (ii + 1u64)..last_def {
+                    let dv = s.var_of[di]
+                    if dv != NONE_U32 && s.cls[di] == CLS_OUT && dv != rax_var {
+                        out.push_byte(10u8)
+                        push_indent(mut out, em.indent)
+                        push_var_name(mut out, func, mut s, dv)
+                        out.push_str(" = __clobbered_")
+                        out.push_str(func.reg_name(func.insts[di].aux.to_u16()))
+                        out.push_byte(59u8)
+                        em.stats.statements = em.stats.statements + 1u32
+                    }
+                }
+            } else if op == OP_UNKNOWN {
+                let site = func.sites[rec.aux.to_u64()]
+                out.push_str("__unknown(\"unlifted")
+                if site.mem != MEM_NONE {
+                    out.push_str(" mem=")
+                    out.push_str(mem_effect_name(site.mem))
+                }
+                out.push_byte(34u8)
+                for ai in 0u32..rec.arg_len {
+                    if !entry_shown(func, id, ai, opts.raw) {
+                        continue
+                    }
+                    out.push_str(", ")
+                    let arg = func.args[rec.arg_start.to_u64() + ai.to_u64()]
+                    push_expr(mut em, mut out, func, names, mut s, arg, P_NONE, false, false, 0u32)
+                }
+                out.push_str(");")
+                em.stats.unknowns = em.stats.unknowns + 1u32
+            } else if op == OP_TRAPIF && rec.arg_len >= 1u32 {
+                out.push_str("if (")
+                let c = func.args[rec.arg_start.to_u64()]
+                push_expr(mut em, mut out, func, names, mut s, c, P_NONE, false, false, 0u32)
+                out.push_str(") __trap(\"")
+                out.push_str(trap_name(rec.sub))
+                out.push_str("\");")
+            }
+            push_end_line(mut out, opts, rec.va)
+            if em.record_map {
+                let ek = if op == OP_UNKNOWN { ENTITY_UNMODELED } else { ENTITY_INSN }
+                record_trimmed_span(mut em.smap, out, stmt_start, out.len(), rec.va, block, id, ek, id)
+            }
+            em.stats.statements = em.stats.statements + 1u32
+            if is_copy { em.stats.copied_statements = em.stats.copied_statements + 1u32 }
+        }
+    }
+}
+
+fn emit_inst_rhs(
+    mut em: Emitter,
+    mut out: std.bytes.Bytes,
+    func: EmitFunc,
+    names: NameTable,
+    mut s: EmitScratch,
+    inst: u32,
+    want_signed: bool,
+) {
+    let rec = func.insts[inst.to_u64()]
+    // Temporarily pretend CLS_INLINE so push_expr prints the expression tree instead of var name.
+    let saved = s.cls[inst.to_u64()]
+    s.cls[inst.to_u64()] = CLS_INLINE
+    push_expr(mut em, mut out, func, names, mut s, inst, P_NONE, false, want_signed, 0u32)
+    s.cls[inst.to_u64()] = saved
+}
+
+fn emit_transfer(
+    mut em: Emitter,
+    mut out: std.bytes.Bytes,
+    func: EmitFunc,
+    regions: EmitRegions,
+    names: NameTable,
+    mut s: EmitScratch,
+    opts: EmitOptions,
+    edge_id: u32,
+    inner_break: u32,
+    inner_cont: u32,
+) {
+    if edge_id.to_u64() >= regions.transfers.len() {
+        return
+    }
+    emit_edge_copies(mut em, mut out, func, names, mut s, opts, edge_id)
+    let tr = regions.transfers[edge_id.to_u64()]
+    if tr.kind == TR_NEXT || tr.kind == TR_UNSET || tr.kind == TR_OPERAND {
+        return
+    }
+    push_indent(mut out, em.indent)
+    if tr.kind == TR_BREAK && tr.node == inner_break {
+        out.push_str("break;\n")
+    } else if tr.kind == TR_CONTINUE && tr.node == inner_cont {
+        out.push_str("continue;\n")
+    } else {
+        let target = func.edges[edge_id.to_u64()].target
+        out.push_str("goto ")
+        push_label_name(mut out, func, s, target)
+        out.push_str(";\n")
+        em.stats.gotos = em.stats.gotos + 1u32
+    }
+    em.stats.statements = em.stats.statements + 1u32
+}
+
+fn emit_terminator(
+    mut em: Emitter,
+    mut out: std.bytes.Bytes,
+    func: EmitFunc,
+    regions: EmitRegions,
+    names: NameTable,
+    mut s: EmitScratch,
+    opts: EmitOptions,
+    block: u32,
+    inner_break: u32,
+    inner_cont: u32,
+) {
+    let blk = func.blocks[block.to_u64()]
+    if blk.term == NONE_U32 {
+        return
+    }
+    let trec = func.insts[blk.term.to_u64()]
+    let op = trec.op
+    let term_start = out.len()
+    if em.record_map {
+        em.cur_block = block
+        em.cur_inst = blk.term
+        em.cur_va = trec.va
+    }
+    if op == OP_JUMP && blk.num_edges >= 1u32 {
+        emit_transfer(mut em, mut out, func, regions, names, mut s, opts, blk.first_edge, inner_break, inner_cont)
+        if em.record_map {
+            record_trimmed_span(mut em.smap, out, term_start, out.len(), trec.va, block, blk.term, ENTITY_BRANCH, block)
+        }
+    } else if op == OP_RETURN {
+        push_indent(mut out, em.indent)
+        if s.ret_kind == 0u8 {
+            out.push_str("return;")
+        } else if s.ret_kind == 1u8 {
+            let site = func.sites[trec.aux.to_u64()]
+            let found = NONE_U32
+            for ai in 0u32..trec.arg_len {
+                if ai < site.read_len && func.site_reads[site.read_start.to_u64() + ai.to_u64()] == s.ret_reg {
+                    found = func.args[trec.arg_start.to_u64() + ai.to_u64()]
+                    break
+                }
+            }
+            if found != NONE_U32 {
+                out.push_str("return ")
+                if s.ret_float_bits == 64u16 {
+                    out.push_str("as_f64((uint64_t)")
+                    push_expr(mut em, mut out, func, names, mut s, found, P_UNARY, false, false, 0u32)
+                    out.push_str(");")
+                } else if s.ret_float_bits == 32u16 {
+                    out.push_str("as_f32((uint32_t)")
+                    push_expr(mut em, mut out, func, names, mut s, found, P_UNARY, false, false, 0u32)
+                    out.push_str(");")
+                } else {
+                    push_expr(mut em, mut out, func, names, mut s, found, P_NONE, false, false, 0u32)
+                    out.push_byte(59u8)
+                }
+            } else {
+                out.push_str("return __clobbered_")
+                out.push_str(func.reg_name(s.ret_reg))
+                out.push_byte(59u8)
+            }
+        } else {
+            out.push_str("return __regs(")
+            let site = func.sites[trec.aux.to_u64()]
+            let any = false
+            for ai in 0u32..trec.arg_len {
+                if !entry_shown(func, blk.term, ai, opts.raw) {
+                    continue
+                }
+                if any { out.push_str(", ") }
+                any = true
+                if ai < site.read_len {
+                    let r = func.site_reads[site.read_start.to_u64() + ai.to_u64()]
+                    write_reg_comment(mut out, "", func.reg_name(r))
+                }
+                let arg = func.args[trec.arg_start.to_u64() + ai.to_u64()]
+                push_expr(mut em, mut out, func, names, mut s, arg, P_NONE, false, false, 0u32)
+            }
+            out.push_str(");")
+        }
+        push_end_line(mut out, opts, trec.va)
+        if em.record_map {
+            record_trimmed_span(mut em.smap, out, term_start, out.len(), trec.va, block, blk.term, ENTITY_BRANCH, block)
+        }
+        em.stats.statements = em.stats.statements + 1u32
+    } else if op == OP_TAILCALL {
+        push_indent(mut out, em.indent)
+        let tc_site = func.sites[trec.aux.to_u64()]
+        if s.ret_kind == 0u8 {
+            push_call(mut em, mut out, func, names, mut s, opts, blk.term)
+            out.push_str("; return;")
+        } else if tc_site.noreturn {
+            push_call(mut em, mut out, func, names, mut s, opts, blk.term)
+            out.push_str("; return 0;")
+        } else if s.ret_kind == 2u8 {
+            out.push_str("return __tailcall(")
+            push_call(mut em, mut out, func, names, mut s, opts, blk.term)
+            out.push_str(");")
+        } else {
+            out.push_str("return ")
+            push_call(mut em, mut out, func, names, mut s, opts, blk.term)
+            out.push_byte(59u8)
+        }
+        push_end_line(mut out, opts, trec.va)
+        if em.record_map {
+            record_trimmed_span(mut em.smap, out, term_start, out.len(), trec.va, block, blk.term, ENTITY_BRANCH, block)
+        }
+        em.stats.statements = em.stats.statements + 1u32
+    } else if op == OP_IJUMP {
+        push_indent(mut out, em.indent)
+        out.push_str("__indirect_jump(")
+        if trec.arg_len >= 1u32 {
+            let tgt = func.args[trec.arg_start.to_u64()]
+            push_expr(mut em, mut out, func, names, mut s, tgt, P_NONE, false, false, 0u32)
+        } else {
+            out.push_byte(48u8)
+        }
+        out.push_str(");")
+        push_end_line(mut out, opts, trec.va)
+        if em.record_map {
+            record_trimmed_span(mut em.smap, out, term_start, out.len(), trec.va, block, blk.term, ENTITY_UNMODELED, block)
+        }
+        em.stats.indirect_jumps = em.stats.indirect_jumps + 1u32
+        em.stats.statements = em.stats.statements + 1u32
+    } else if op == OP_TRAP {
+        push_indent(mut out, em.indent)
+        out.push_str("__trap(\"")
+        out.push_str(trap_name(trec.sub))
+        out.push_str("\");")
+        push_end_line(mut out, opts, trec.va)
+        em.stats.statements = em.stats.statements + 1u32
+    } else if op == OP_UNREACHABLE {
+        push_indent(mut out, em.indent)
+        out.push_str("__unreachable();")
+        push_end_line(mut out, opts, trec.va)
+        em.stats.statements = em.stats.statements + 1u32
+    }
+}
+
+fn edge_has_needed_copies(func: EmitFunc, s: EmitScratch, edge_id: u32) -> bool {
+    if edge_id == NONE_U32 || edge_id.to_u64() >= func.edges.len() {
+        return false
+    }
+    let edge = func.edges[edge_id.to_u64()]
+    if edge.arg_len == 0u32 {
+        return false
+    }
+    let tblk = func.blocks[edge.target.to_u64()]
+    for pi in 0u32..edge.arg_len {
+        let param_id = tblk.first_inst + pi
+        if (s.flg[param_id.to_u64()] & FLG_NEEDED) == 0u8 {
+            continue
+        }
+        let dst = s.var_of[param_id.to_u64()]
+        let src = func.edge_args[edge.arg_start.to_u64() + pi.to_u64()]
+        if dst == NONE_U32 {
+            continue
+        }
+        if src.to_u64() < s.var_of.len() && s.var_of[src.to_u64()] == dst && s.cls[src.to_u64()] != CLS_INLINE && s.cls[src.to_u64()] != CLS_LEAF {
+            continue
+        }
+        return true
+    }
+    false
+}
+
+fn find_cond_arm_edge(func: EmitFunc, regions: EmitRegions, cond_id: u32, want_then: bool, depth: u32) -> u32 {
+    if depth > 32u32 || cond_id.to_u64() >= regions.conds.len() {
+        return NONE_U32
+    }
+    let c = regions.conds[cond_id.to_u64()]
+    if c.kind == COND_NOT {
+        return find_cond_arm_edge(func, regions, c.a, !want_then, depth + 1u32)
+    }
+    if c.kind == COND_LEAF {
+        let blk = func.blocks[c.a.to_u64()]
+        if blk.num_edges < 2u32 {
+            return NONE_U32
+        }
+        let taken = if c.negated { !want_then } else { want_then }
+        return if taken { blk.first_edge } else { blk.first_edge + 1u32 }
+    }
+    let r = find_cond_arm_edge(func, regions, c.b, want_then, depth + 1u32)
+    if r != NONE_U32 { r } else { find_cond_arm_edge(func, regions, c.a, want_then, depth + 1u32) }
+}
+
+fn block_has_emitted_stmts_or_label(func: EmitFunc, s: EmitScratch, block: u32, is_copy: bool) -> bool {
+    let bi = block.to_u64()
+    if bi >= func.blocks.len() {
+        return false
+    }
+    if !is_copy && bi < s.label_used.len() && s.label_used[bi] {
+        return true
+    }
+    let blk = func.blocks[bi]
+    let start = blk.first_inst.to_u64()
+    let end = start + blk.num_insts.to_u64()
+    for ii in start..end {
+        let c = s.cls[ii]
+        if c == CLS_VAR || c == CLS_STMT {
+            return true
+        }
+    }
+    false
+}
+
+fn is_single_jump_body(regions: EmitRegions, body: u32, func: EmitFunc) -> bool {
+    if body == NONE_U32 {
+        return false
+    }
+    false
+}
+
+@overflow(wrap)
+fn emit_nodes(
+    mut em: Emitter,
+    mut out: std.bytes.Bytes,
+    func: EmitFunc,
+    regions: EmitRegions,
+    names: NameTable,
+    mut s: EmitScratch,
+    opts: EmitOptions,
+    first: u32,
+    inner_break: u32,
+    inner_cont: u32,
+    is_else_if: bool,
+) {
+    loop (cur: u32 = first, first_iter: bool = true) {
+        if cur == NONE_U32 || cur.to_u64() >= regions.nodes.len() {
+            break
+        }
+        let node = regions.nodes[cur.to_u64()]
+        if node.kind == NODE_BLOCK {
+            emit_block_body(mut em, mut out, func, names, mut s, opts, node.block, node.is_copy)
+            emit_terminator(mut em, mut out, func, regions, names, mut s, opts, node.block, inner_break, inner_cont)
+        } else if node.kind == NODE_IF {
+            emit_block_body(mut em, mut out, func, names, mut s, opts, node.block, node.is_copy)
+            let then_body = node.a
+            let else_body = node.b
+            let then_edge = find_cond_arm_edge(func, regions, node.cond, true, 0u32)
+            let else_edge = find_cond_arm_edge(func, regions, node.cond, false, 0u32)
+            let then_empty = then_body == NONE_U32 && (then_edge == NONE_U32 || (regions.transfers[then_edge.to_u64()].kind == TR_NEXT && !edge_has_needed_copies(func, s, then_edge)))
+            let else_empty = else_body == NONE_U32 && (else_edge == NONE_U32 || (regions.transfers[else_edge.to_u64()].kind == TR_NEXT && !edge_has_needed_copies(func, s, else_edge)))
+            let neg = false
+            let t_body = then_body
+            let e_body = else_body
+            let t_edge = then_edge
+            let e_edge = else_edge
+            // Swap arms if then is empty so we emit `if (!c) { ... }` instead of empty then.
+            if then_empty && !else_empty {
+                neg = true
+                t_body = else_body
+                e_body = then_body
+                t_edge = else_edge
+                e_edge = then_edge
+            }
+            if !first_iter || !is_else_if {
+                push_indent(mut out, em.indent)
+            }
+            // Fast path: single-line `if (c) goto L;` / `if (c) break;` / `if (c) continue;` (only when neither edge has copies!).
+            if t_body == NONE_U32 && e_body == NONE_U32 && t_edge != NONE_U32
+                && (e_edge == NONE_U32 || (regions.transfers[e_edge.to_u64()].kind == TR_NEXT && !edge_has_needed_copies(func, s, e_edge)))
+                && !edge_has_needed_copies(func, s, t_edge) {
+                let tr = regions.transfers[t_edge.to_u64()]
+                if tr.kind == TR_BREAK || tr.kind == TR_CONTINUE || tr.kind == TR_GOTO {
+                    out.push_str("if (")
+                    push_cond(mut em, mut out, func, regions, names, mut s, node.cond, neg, P_NONE, false, 0u32)
+                    out.push_str(") ")
+                    if tr.kind == TR_BREAK && tr.node == inner_break {
+                        out.push_str("break;\n")
+                    } else if tr.kind == TR_CONTINUE && tr.node == inner_cont {
+                        out.push_str("continue;\n")
+                    } else {
+                        out.push_str("goto ")
+                        push_label_name(mut out, func, s, func.edges[t_edge.to_u64()].target)
+                        out.push_str(";\n")
+                        em.stats.gotos = em.stats.gotos + 1u32
+                    }
+                    em.stats.statements = em.stats.statements + 1u32
+                    continue(node.next, false)
+                }
+            }
+            out.push_str("if (")
+            push_cond(mut em, mut out, func, regions, names, mut s, node.cond, neg, P_NONE, false, 0u32)
+            out.push_str(") {\n")
+            em.indent = em.indent + 1u32
+            if t_body != NONE_U32 {
+                if t_edge != NONE_U32 {
+                    emit_edge_copies(mut em, mut out, func, names, mut s, opts, t_edge)
+                }
+                emit_nodes(mut em, mut out, func, regions, names, mut s, opts, t_body, inner_break, inner_cont, false)
+            } else if t_edge != NONE_U32 {
+                emit_transfer(mut em, mut out, func, regions, names, mut s, opts, t_edge, inner_break, inner_cont)
+            }
+            em.indent = em.indent - 1u32
+            push_indent(mut out, em.indent)
+            out.push_byte(125u8)
+            let has_else = e_body != NONE_U32 || (e_edge != NONE_U32 && (regions.transfers[e_edge.to_u64()].kind != TR_NEXT || edge_has_needed_copies(func, s, e_edge)))
+            if has_else {
+                // `else if` chain only when else body is a single pure If node with no copies, no label, and no emitted statements.
+                let can_else_if = e_body != NONE_U32
+                    && regions.nodes[e_body.to_u64()].kind == NODE_IF
+                    && regions.nodes[e_body.to_u64()].next == NONE_U32
+                    && !edge_has_needed_copies(func, s, e_edge)
+                    && !block_has_emitted_stmts_or_label(func, s, regions.nodes[e_body.to_u64()].block, regions.nodes[e_body.to_u64()].is_copy)
+                if can_else_if {
+                    out.push_str(" else ")
+                    emit_nodes(mut em, mut out, func, regions, names, mut s, opts, e_body, inner_break, inner_cont, true)
+                } else {
+                    out.push_str(" else {\n")
+                    em.indent = em.indent + 1u32
+                    if e_body != NONE_U32 {
+                        if e_edge != NONE_U32 {
+                            emit_edge_copies(mut em, mut out, func, names, mut s, opts, e_edge)
+                        }
+                        emit_nodes(mut em, mut out, func, regions, names, mut s, opts, e_body, inner_break, inner_cont, false)
+                    } else if e_edge != NONE_U32 {
+                        emit_transfer(mut em, mut out, func, regions, names, mut s, opts, e_edge, inner_break, inner_cont)
+                    }
+                    em.indent = em.indent - 1u32
+                    push_indent(mut out, em.indent)
+                    out.push_str("}\n")
+                }
+            } else {
+                out.push_byte(10u8)
+            }
+        } else if node.kind == NODE_SWITCH {
+            emit_block_body(mut em, mut out, func, names, mut s, opts, node.block, node.is_copy)
+            let blk = func.blocks[node.block.to_u64()]
+            let trec = func.insts[blk.term.to_u64()]
+            let sel = func.args[trec.arg_start.to_u64()]
+            let def_edge = if blk.num_edges > 0u32 { blk.first_edge + blk.num_edges - 1u32 } else { NONE_U32 }
+            push_indent(mut out, em.indent)
+            out.push_str("switch (")
+            push_expr(mut em, mut out, func, names, mut s, sel, P_NONE, false, false, 0u32)
+            out.push_str(") {\n")
+            let c_start = node.a.to_u64()
+            let c_end = c_start + node.b.to_u64()
+            for ci in c_start..c_end {
+                let cs = regions.cases[ci]
+                let ce_start = cs.first_edge.to_u64()
+                let ce_end = ce_start + cs.num_edges.to_u64()
+                // Drop empty `default: break;`.
+                let has_default = false
+                for cei in ce_start..ce_end {
+                    if regions.case_edges[cei] == def_edge {
+                        has_default = true
+                    }
+                }
+                if cs.body == NONE_U32 && has_default && cs.num_edges == 1u32 {
+                    if def_edge != NONE_U32 && regions.transfers[def_edge.to_u64()].kind == TR_NEXT {
+                        continue
+                    }
+                }
+                push_indent(mut out, em.indent)
+                let any_label = false
+                for cei in ce_start..ce_end {
+                    let e = regions.case_edges[cei]
+                    if any_label { out.push_byte(32u8) }
+                    any_label = true
+                    if e == def_edge {
+                        out.push_str("default:")
+                    } else {
+                        out.push_str("case ")
+                        unsigned(mut out, func.edges[e.to_u64()].case_value, false)
+                        out.push_byte(58u8)
+                    }
+                }
+                out.push_byte(10u8)
+                em.indent = em.indent + 1u32
+                if cs.body != NONE_U32 {
+                    if cs.num_edges == 1u32 {
+                        emit_edge_copies(mut em, mut out, func, names, mut s, opts, regions.case_edges[ce_start])
+                    }
+                    emit_nodes(mut em, mut out, func, regions, names, mut s, opts, cs.body, cur, inner_cont, false)
+                    if !cs.falls_through {
+                        push_indent(mut out, em.indent)
+                        out.push_str("break;\n")
+                    }
+                } else if cs.num_edges > 0u32 {
+                    let rep = regions.case_edges[ce_start]
+                    let tr = regions.transfers[rep.to_u64()]
+                    if tr.kind == TR_NEXT || (tr.kind == TR_BREAK && tr.node == cur) {
+                        emit_edge_copies(mut em, mut out, func, names, mut s, opts, rep)
+                        push_indent(mut out, em.indent)
+                        out.push_str("break;\n")
+                    } else {
+                        emit_transfer(mut em, mut out, func, regions, names, mut s, opts, rep, cur, inner_cont)
+                    }
+                }
+                em.indent = em.indent - 1u32
+            }
+            push_indent(mut out, em.indent)
+            out.push_str("}\n")
+        } else if node.kind == NODE_LOOP {
+            let lidx = node.block.to_u64()
+            let linfo = regions.loops[lidx]
+            let body = node.a
+            if linfo.form == LOOP_WHILE && body != NONE_U32 {
+                let head_node = regions.nodes[body.to_u64()]
+                if head_node.kind == NODE_IF && head_node.a == NONE_U32 && head_node.b == NONE_U32 {
+                    let te = find_cond_arm_edge(func, regions, head_node.cond, true, 0u32)
+                    let ee = find_cond_arm_edge(func, regions, head_node.cond, false, 0u32)
+                    // Only print while(c) when header arm edges carry no parallel copies (STRUCTURE.md §2).
+                    if !edge_has_needed_copies(func, s, te) && !edge_has_needed_copies(func, s, ee) {
+                        let neg = te != NONE_U32 && regions.transfers[te.to_u64()].kind == TR_BREAK
+                        push_indent(mut out, em.indent)
+                        out.push_str("while (")
+                        push_cond(mut em, mut out, func, regions, names, mut s, head_node.cond, neg, P_NONE, false, 0u32)
+                        out.push_str(") {\n")
+                        em.indent = em.indent + 1u32
+                        emit_nodes(mut em, mut out, func, regions, names, mut s, opts, head_node.next, cur, cur, false)
+                        em.indent = em.indent - 1u32
+                        push_indent(mut out, em.indent)
+                        out.push_str("}\n")
+                        continue(node.next, false)
+                    }
+                }
+            }
+            if linfo.form == LOOP_DO_WHILE && body != NONE_U32 {
+                // Find the last node (the latch If).
+                let prev = NONE_U32
+                let last = body
+                loop {
+                    let nxt = regions.nodes[last.to_u64()].next
+                    if nxt == NONE_U32 { break }
+                    prev = last
+                    last = nxt
+                }
+                let latch = regions.nodes[last.to_u64()]
+                if latch.kind == NODE_IF && latch.a == NONE_U32 && latch.b == NONE_U32 {
+                    let te = find_cond_arm_edge(func, regions, latch.cond, true, 0u32)
+                    let ee = find_cond_arm_edge(func, regions, latch.cond, false, 0u32)
+                    // Only print do-while when latch arm edges carry no parallel copies; else emit for (;;) with exact copies.
+                    if !edge_has_needed_copies(func, s, te) && !edge_has_needed_copies(func, s, ee) {
+                        let neg = te != NONE_U32 && regions.transfers[te.to_u64()].kind == TR_BREAK
+                        push_indent(mut out, em.indent)
+                        out.push_str("do {\n")
+                        em.indent = em.indent + 1u32
+                        if prev != NONE_U32 {
+                            loop (pcur: u32 = body) {
+                                if pcur == last || pcur == NONE_U32 { break }
+                                let saved_next = regions.nodes[pcur.to_u64()].next
+                                emit_single_node(mut em, mut out, func, regions, names, mut s, opts, pcur, cur, cur)
+                                continue(saved_next)
+                            }
+                        }
+                        emit_block_body(mut em, mut out, func, names, mut s, opts, latch.block, latch.is_copy)
+                        em.indent = em.indent - 1u32
+                        push_indent(mut out, em.indent)
+                        out.push_str("} while (")
+                        push_cond(mut em, mut out, func, regions, names, mut s, latch.cond, neg, P_NONE, false, 0u32)
+                        out.push_str(");\n")
+                        continue(node.next, false)
+                    }
+                }
+            }
+            // Endless loop fallback: for (;;) { body }
+            push_indent(mut out, em.indent)
+            out.push_str("for (;;) {\n")
+            em.indent = em.indent + 1u32
+            emit_nodes(mut em, mut out, func, regions, names, mut s, opts, body, cur, cur, false)
+            em.indent = em.indent - 1u32
+            push_indent(mut out, em.indent)
+            out.push_str("}\n")
+        }
+        continue(node.next, false)
+    }
+}
+
+fn emit_single_node(
+    mut em: Emitter,
+    mut out: std.bytes.Bytes,
+    func: EmitFunc,
+    regions: EmitRegions,
+    names: NameTable,
+    mut s: EmitScratch,
+    opts: EmitOptions,
+    node_id: u32,
+    inner_break: u32,
+    inner_cont: u32,
+) {
+    let node = regions.nodes[node_id.to_u64()]
+    if node.kind == NODE_BLOCK {
+        emit_block_body(mut em, mut out, func, names, mut s, opts, node.block, node.is_copy)
+        emit_terminator(mut em, mut out, func, regions, names, mut s, opts, node.block, inner_break, inner_cont)
+    } else if node.kind == NODE_IF {
+        // Reuse emit_nodes via a synthetic check: emit block + if directly.
+        emit_block_body(mut em, mut out, func, names, mut s, opts, node.block, node.is_copy)
+        let then_body = node.a
+        let else_body = node.b
+        let then_edge = find_cond_arm_edge(func, regions, node.cond, true, 0u32)
+        let else_edge = find_cond_arm_edge(func, regions, node.cond, false, 0u32)
+        push_indent(mut out, em.indent)
+        out.push_str("if (")
+        push_cond(mut em, mut out, func, regions, names, mut s, node.cond, false, P_NONE, false, 0u32)
+        out.push_str(") {\n")
+        em.indent = em.indent + 1u32
+        if then_body != NONE_U32 {
+            if then_edge != NONE_U32 {
+                emit_edge_copies(mut em, mut out, func, names, mut s, opts, then_edge)
+            }
+            emit_nodes(mut em, mut out, func, regions, names, mut s, opts, then_body, inner_break, inner_cont, false)
+        } else if then_edge != NONE_U32 {
+            emit_transfer(mut em, mut out, func, regions, names, mut s, opts, then_edge, inner_break, inner_cont)
+        }
+        em.indent = em.indent - 1u32
+        push_indent(mut out, em.indent)
+        out.push_byte(125u8)
+        let has_else = else_body != NONE_U32 || (else_edge != NONE_U32 && (regions.transfers[else_edge.to_u64()].kind != TR_NEXT || edge_has_needed_copies(func, s, else_edge)))
+        if has_else {
+            out.push_str(" else {\n")
+            em.indent = em.indent + 1u32
+            if else_body != NONE_U32 {
+                if else_edge != NONE_U32 {
+                    emit_edge_copies(mut em, mut out, func, names, mut s, opts, else_edge)
+                }
+                emit_nodes(mut em, mut out, func, regions, names, mut s, opts, else_body, inner_break, inner_cont, false)
+            } else if else_edge != NONE_U32 {
+                emit_transfer(mut em, mut out, func, regions, names, mut s, opts, else_edge, inner_break, inner_cont)
+            }
+            em.indent = em.indent - 1u32
+            push_indent(mut out, em.indent)
+            out.push_str("}\n")
+        } else {
+            out.push_byte(10u8)
+        }
+    } else if node.kind == NODE_SWITCH {
+        emit_block_body(mut em, mut out, func, names, mut s, opts, node.block, node.is_copy)
+        let blk = func.blocks[node.block.to_u64()]
+        let trec = func.insts[blk.term.to_u64()]
+        let sel = func.args[trec.arg_start.to_u64()]
+        let def_edge = if blk.num_edges > 0u32 { blk.first_edge + blk.num_edges - 1u32 } else { NONE_U32 }
+        push_indent(mut out, em.indent)
+        out.push_str("switch (")
+        push_expr(mut em, mut out, func, names, mut s, sel, P_NONE, false, false, 0u32)
+        out.push_str(") {\n")
+        let c_start = node.a.to_u64()
+        let c_end = c_start + node.b.to_u64()
+        for ci in c_start..c_end {
+            let cs = regions.cases[ci]
+            let ce_start = cs.first_edge.to_u64()
+            let ce_end = ce_start + cs.num_edges.to_u64()
+            push_indent(mut out, em.indent)
+            let any_label = false
+            for cei in ce_start..ce_end {
+                let e = regions.case_edges[cei]
+                if any_label { out.push_byte(32u8) }
+                any_label = true
+                if e == def_edge {
+                    out.push_str("default:")
+                } else {
+                    out.push_str("case ")
+                    unsigned(mut out, func.edges[e.to_u64()].case_value, false)
+                    out.push_byte(58u8)
+                }
+            }
+            out.push_byte(10u8)
+            em.indent = em.indent + 1u32
+            if cs.body != NONE_U32 {
+                emit_nodes(mut em, mut out, func, regions, names, mut s, opts, cs.body, node_id, inner_cont, false)
+                if !cs.falls_through {
+                    push_indent(mut out, em.indent)
+                    out.push_str("break;\n")
+                }
+            } else if cs.num_edges > 0u32 {
+                let rep = regions.case_edges[ce_start]
+                let tr = regions.transfers[rep.to_u64()]
+                if tr.kind == TR_NEXT || (tr.kind == TR_BREAK && tr.node == node_id) {
+                    emit_edge_copies(mut em, mut out, func, names, mut s, opts, rep)
+                    push_indent(mut out, em.indent)
+                    out.push_str("break;\n")
+                } else {
+                    emit_transfer(mut em, mut out, func, regions, names, mut s, opts, rep, node_id, inner_cont)
+                }
+            }
+            em.indent = em.indent - 1u32
+        }
+        push_indent(mut out, em.indent)
+        out.push_str("}\n")
+    } else if node.kind == NODE_LOOP {
+        push_indent(mut out, em.indent)
+        out.push_str("for (;;) {\n")
+        em.indent = em.indent + 1u32
+        emit_nodes(mut em, mut out, func, regions, names, mut s, opts, node.a, node_id, node_id, false)
+        em.indent = em.indent - 1u32
+        push_indent(mut out, em.indent)
+        out.push_str("}\n")
+    }
+}
+
+fn emit_header(
+    mut out: std.bytes.Bytes,
+    func: EmitFunc,
+    names: NameTable,
+    mut s: EmitScratch,
+    opts: EmitOptions,
+) {
+    if opts.export_header {
+        out.push_str("/* ")
+        push_func_name(mut out, names, func.va)
+        out.push_str(" @ ")
+        hex(mut out, func.va)
+        out.push_str("\n * ")
+        dec(mut out, func.size)
+        out.push_str(" bytes, ")
+        dec(mut out, func.blocks.len())
+        out.push_str(" blocks, ")
+        dec(mut out, func.insts.len())
+        out.push_str(" instructions\n */\n")
+    }
+    out.push_str("// ")
+    hex(mut out, func.va)
+    out.push_byte(32u8)
+    push_func_name(mut out, names, func.va)
+    if func.size > 0u64 {
+        out.push_str(" (")
+        dec(mut out, func.size)
+        out.push_str(" bytes)")
+    }
+    out.push_byte(10u8)
+    // Signature return type
+    if s.ret_kind == 0u8 {
+        out.push_str("void ")
+    } else if s.ret_kind == 2u8 {
+        out.push_str("__regs_t ")
+    } else if s.ret_float_bits == 64u16 {
+        out.push_str("double ")
+    } else if s.ret_float_bits == 32u16 {
+        out.push_str("float ")
+    } else {
+        let bits = func.reg_width(s.ret_reg).to_u32()
+        out.push_str(unsigned_type(bits))
+        out.push_byte(32u8)
+    }
+    push_func_name(mut out, names, func.va)
+    out.push_byte(40u8)
+    // Parameters: ABI arg registers that were referenced in the body.
+    let any_param = false
+    for r in func.int_args {
+        for vid in s.inputs {
+            let v = s.vars[vid.to_u64()]
+            if v.reg == r && s.var_num[vid.to_u64()] != 0u32 {
+                if any_param { out.push_str(", ") }
+                any_param = true
+                push_var_type(mut out, v)
+                out.push_str(func.reg_name(r))
+                break
+            }
+        }
+    }
+    for r in func.vec_args {
+        for vid in s.inputs {
+            let v = s.vars[vid.to_u64()]
+            if v.reg == r && s.var_num[vid.to_u64()] != 0u32 {
+                if any_param { out.push_str(", ") }
+                any_param = true
+                push_var_type(mut out, v)
+                out.push_str(func.reg_name(r))
+                break
+            }
+        }
+    }
+    if !any_param {
+        out.push_str("void")
+    }
+    out.push_str(")\n{\n")
+
+    // Declarations: entry registers not in signature
+    let declared = false
+    for vid in s.inputs {
+        let v = s.vars[vid.to_u64()]
+        if s.var_num[vid.to_u64()] == 0u32 {
+            continue
+        }
+        let is_arg = false
+        for r in func.int_args { if r == v.reg { is_arg = true } }
+        for r in func.vec_args { if r == v.reg { is_arg = true } }
+        if !is_arg {
+            push_indent(mut out, 1u32)
+            push_var_type(mut out, v)
+            out.push_str(func.reg_name(v.reg))
+            out.push_str(" = 0; // = ")
+            out.push_str(func.reg_name(v.reg))
+            out.push_str(" at entry\n")
+            declared = true
+        }
+    }
+
+    // Grouped local declarations in O(n_locals) using fixed type buckets (order of first appearance).
+    let n_locals = s.locals.len()
+    if n_locals > 0u64 {
+        // Group key: (vclass << 4) | (container_idx << 1) | is_bool  (range 0..63)
+        let first_idx: [u64; 64] = [NONE_U64; 64]
+        let group_head: [u64; 64] = [NONE_U64; 64]
+        let group_count: u64 = 0u64
+        let g_order: [u64; 64] = [0u64; 64]
+        let tail_idx: [u64; 64] = [NONE_U64; 64]
+        let cur_ng = s.next_in_group.len()
+        let keep_ng = if cur_ng < n_locals { cur_ng } else { n_locals }
+        if keep_ng > 0u64 {
+            let ng_sl = s.next_in_group.slice_mut(0u64, keep_ng)
+            for k in 0u64..keep_ng { ng_sl[k] = NONE_U64 }
+        }
+        if cur_ng > n_locals {
+            s.next_in_group.truncate(n_locals)
+        } else {
+            for _ in cur_ng..n_locals { s.next_in_group.push(NONE_U64) }
+        }
+        for i in 0u64..n_locals {
+            let vid = s.locals[i]
+            let vi = vid.to_u64()
+            if s.var_num[vi] == 0u32 {
+                continue
+            }
+            let v = s.vars[vi]
+            let cb = container(v.bits.to_u32())
+            let cidx: u64 = if cb <= 8u32 { 0u64 } else if cb <= 16u32 { 1u64 } else if cb <= 32u32 { 2u64 } else if cb <= 64u32 { 3u64 } else if cb <= 128u32 { 4u64 } else if cb <= 256u32 { 5u64 } else { 6u64 }
+            let gk: u64 = ((v.vclass.to_u64() & 3u64) << 4u64) | (cidx << 1u64) | (if v.bits == 1u16 { 1u64 } else { 0u64 })
+            if group_head[gk] == NONE_U64 {
+                group_head[gk] = i
+                tail_idx[gk] = i
+                first_idx[gk] = i
+                g_order[group_count] = gk
+                group_count = group_count + 1u64
+            } else {
+                let prev = tail_idx[gk]
+                s.next_in_group[prev] = i
+                tail_idx[gk] = i
+            }
+        }
+        for gi in 0u64..group_count {
+            let gk = g_order[gi]
+            let fv = s.vars[s.locals[first_idx[gk]].to_u64()]
+            push_indent(mut out, 1u32)
+            let line_len: u64 = 4u64
+            push_var_type(mut out, fv)
+            let is_ptr = false
+            let any = false
+            loop (pos: u64 = group_head[gk]) {
+                if pos == NONE_U64 { break }
+                let vi = s.locals[pos].to_u64()
+                if any {
+                    out.push_byte(44u8)
+                    if line_len > DECL_WIDTH {
+                        out.push_str("\n        ")
+                        line_len = 8u64
+                    } else {
+                        out.push_byte(32u8)
+                        line_len = line_len + 2u64
+                    }
+                    if is_ptr {
+                        out.push_byte(42u8)
+                    }
+                }
+                any = true
+                out.push_byte(118u8)
+                dec(mut out, s.var_num[vi].to_u64())
+                line_len = line_len + 4u64
+                s.var_num[vi] = 0u32
+                continue(s.next_in_group[pos])
+            }
+            out.push_str(";\n")
+            declared = true
+        }
+    }
+
+    // Frame objects
+    for obj in s.frame_objs {
+        push_indent(mut out, 1u32)
+        if obj.scalar {
+            out.push_str(unsigned_type(obj.size * 8u32))
+            out.push_byte(32u8)
+            push_frame_name(mut out, func, obj.offset)
+        } else {
+            out.push_str("uint8_t ")
+            push_frame_name(mut out, func, obj.offset)
+            out.push_byte(91u8)
+            dec(mut out, obj.size.to_u64())
+            out.push_byte(93u8)
+        }
+        out.push_byte(59u8)
+        if obj.offset >= 0i64 {
+            out.push_str(" // in the caller's frame: entry sp + ")
+            dec(mut out, obj.offset.to_u64())
+        }
+        out.push_byte(10u8)
+        declared = true
+    }
+    if declared {
+        out.push_byte(10u8)
+    }
+}
+
+fn first_block_of_node(regions: EmitRegions, node_id: u32) -> u32 {
+    loop (cur: u32 = node_id, steps: u32 = 0u32) {
+        if cur == NONE_U32 || cur.to_u64() >= regions.nodes.len() || steps > 64u32 {
+            break NONE_U32
+        }
+        let n = regions.nodes[cur.to_u64()]
+        if n.kind == NODE_LOOP {
+            continue(n.a, steps + 1u32)
+        }
+        break n.block
+    }
+}
+
+// Redirect TR_CONTINUE edges whose target block is NOT the first block of the enclosing loop
+// body (e.g. a latch block emitted at the bottom of `for (;;)`) to an explicit `goto L_latch;`
+// so `continue;` never skips loop increments and creates an infinite loop.
+fn redirect_non_header_continues(func: EmitFunc, mut regions: EmitRegions, mut s: EmitScratch) {
+    let nt = regions.transfers.len()
+    let ne = func.edges.len()
+    let lim = if nt < ne { nt } else { ne }
+    for ei in 0u64..lim {
+        let tr = regions.transfers[ei]
+        if tr.kind == TR_CONTINUE && tr.node != NONE_U32 && tr.node.to_u64() < regions.nodes.len() {
+            let lnode = regions.nodes[tr.node.to_u64()]
+            if lnode.kind == NODE_LOOP {
+                let top_blk = first_block_of_node(regions, lnode.a)
+                let target = func.edges[ei].target
+                if top_blk != NONE_U32 && target != top_blk {
+                    regions.transfers[ei].kind = TR_GOTO
+                    if target.to_u64() < s.label_used.len() {
+                        s.label_used[target.to_u64()] = true
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Public entry point: lowers and prints one function directly into `out`, returning EmitStats.
+// `s` is cleared and reused across calls (zero steady-state allocation).
+pub fn emit(
+    func: EmitFunc,
+    mut regions: EmitRegions,
+    names: NameTable,
+    opts: EmitOptions,
+    mut out: std.bytes.Bytes,
+    mut s: EmitScratch,
+) -> EmitStats {
+    let before = out.len()
+    let em = Emitter.new()
+    lower(func, regions, opts, mut s, mut em.stats)
+    redirect_non_header_continues(func, mut regions, mut s)
+    // Collect label entries and precompute duplicate-address flags once (O(L log L)).
+    for bi in 0u64..s.label_used.len() {
+        if s.label_used[bi] && bi < func.blocks.len() {
+            s.labels.push(LabelEntry { va: func.blocks[bi].va, block: bi.to_u32() })
+        }
+    }
+    let nl = s.labels.len()
+    if nl > 1u64 {
+        s.labels.sort_by_key { le => le.va }
+        for i in 1u64..nl {
+            let prev = s.labels[i - 1u64]
+            let cur = s.labels[i]
+            if prev.va == cur.va && prev.va != 0u64 && prev.va != SYNTHETIC_VA {
+                s.label_dup[prev.block.to_u64()] = true
+                s.label_dup[cur.block.to_u64()] = true
+            }
+        }
+    }
+    // Emit body into scratch.body first so local numbering/declarations are finalized.
+    let body_buf = std.mem.replace(mut s.body, std.bytes.Bytes.new())
+    body_buf.clear()
+    emit_nodes(mut em, mut body_buf, func, regions, names, mut s, opts, regions.root, NONE_U32, NONE_U32, false)
+    if regions.unreachable_root != NONE_U32 {
+        body_buf.push_str("\n    // not reached from the entry:\n")
+        emit_nodes(mut em, mut body_buf, func, regions, names, mut s, opts, regions.unreachable_root, NONE_U32, NONE_U32, false)
+    }
+    // Emit header + declarations directly into `out`, then append `body_buf`.
+    emit_header(mut out, func, names, mut s, opts)
+    out.push_bytes(body_buf.view_of())
+    out.push_str("}\n")
+    s.body = move body_buf
+    em.stats.bytes = (out.len() - before).to_u32()
+    em.stats
+}
+
+// Emits one function identically to `emit(...)` while populating `smap` with
+// bidirectional byte-offset <-> VA / block / IR / entity spans relative to `out` at entry.
+pub fn emit_with_map(
+    func: EmitFunc,
+    mut regions: EmitRegions,
+    names: NameTable,
+    opts: EmitOptions,
+    mut out: std.bytes.Bytes,
+    mut s: EmitScratch,
+    mut smap: SourceMap,
+) -> EmitStats {
+    let before = out.len()
+    let em = Emitter.new()
+    em.record_map = true
+    em.smap = std.mem.replace(mut smap, SourceMap.new())
+    em.smap.clear()
+    lower(func, regions, opts, mut s, mut em.stats)
+    redirect_non_header_continues(func, mut regions, mut s)
+    for bi in 0u64..s.label_used.len() {
+        if s.label_used[bi] && bi < func.blocks.len() {
+            s.labels.push(LabelEntry { va: func.blocks[bi].va, block: bi.to_u32() })
+        }
+    }
+    let nl = s.labels.len()
+    if nl > 1u64 {
+        s.labels.sort_by_key { le => le.va }
+        for i in 1u64..nl {
+            let prev = s.labels[i - 1u64]
+            let cur = s.labels[i]
+            if prev.va == cur.va && prev.va != 0u64 && prev.va != SYNTHETIC_VA {
+                s.label_dup[prev.block.to_u64()] = true
+                s.label_dup[cur.block.to_u64()] = true
+            }
+        }
+    }
+    let body_buf = std.mem.replace(mut s.body, std.bytes.Bytes.new())
+    body_buf.clear()
+    emit_nodes(mut em, mut body_buf, func, regions, names, mut s, opts, regions.root, NONE_U32, NONE_U32, false)
+    if regions.unreachable_root != NONE_U32 {
+        body_buf.push_str("\n    // not reached from the entry:\n")
+        emit_nodes(mut em, mut body_buf, func, regions, names, mut s, opts, regions.unreachable_root, NONE_U32, NONE_U32, false)
+    }
+    let body_spans = em.smap.spans.len()
+    emit_header(mut out, func, names, mut s, opts)
+    let hdr_len = (out.len() - before).to_u32()
+    em.smap.shift_range(0u64, body_spans, hdr_len)
+    if hdr_len > 0u32 {
+        em.smap.push(0u32, hdr_len, func.va, 0u32, NONE_U32, ENTITY_FUNC, (func.va & 0xffff_ffffu64).to_u32())
+    }
+    out.push_bytes(body_buf.view_of())
+    out.push_str("}\n")
+    s.body = move body_buf
+    smap = std.mem.replace(mut em.smap, SourceMap.new())
+    em.stats.bytes = (out.len() - before).to_u32()
+    em.stats
+}

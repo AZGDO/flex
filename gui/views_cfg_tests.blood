@@ -1,0 +1,457 @@
+namespace gui
+
+priv fn build_synthetic_500_cfg() -> workbench.CfgLayout {
+    let n: u64 = 500u64
+    let vas: Vec<u64> = Vec.with_capacity<u64>(n)
+    let sizes: Vec<workbench.CfgBlockSize> = Vec.with_capacity<workbench.CfgBlockSize>(n)
+    let edges: Vec<workbench.CfgInputEdge> = Vec.with_capacity<workbench.CfgInputEdge>(720u64)
+    for i in 0u64..n {
+        vas.push(0x401000u64 + i * 0x20u64)
+        sizes.push(workbench.CfgBlockSize { w: 180.0, h: 52.0 })
+    }
+    for s in 0u64..20u64 {
+        edges.push(workbench.CfgInputEdge {
+            from: 0u32,
+            to: (1u64 + s).to_u32(),
+            kind: workbench.CFG_EDGE_SWITCH,
+            case_index: s.to_u32(),
+        })
+    }
+    for i in 1u64..498u64 {
+        let next = if i + 16u64 < 498u64 { i + 16u64 } else { 498u64 }
+        edges.push(workbench.CfgInputEdge {
+            from: i.to_u32(),
+            to: next.to_u32(),
+            kind: workbench.CFG_EDGE_TAKEN,
+        })
+        if (i % 2u64) == 0u64 {
+            let alt = if i + 17u64 < 498u64 { i + 17u64 } else { 498u64 }
+            edges.push(workbench.CfgInputEdge {
+                from: i.to_u32(),
+                to: alt.to_u32(),
+                kind: workbench.CFG_EDGE_NOT_TAKEN,
+            })
+        }
+    }
+    edges.push(workbench.CfgInputEdge { from: 498u32, to: 499u32, kind: workbench.CFG_EDGE_UNCOND })
+    edges.push(workbench.CfgInputEdge { from: 499u32, to: 0u32, kind: workbench.CFG_EDGE_UNCOND })
+    assert edges.len() >= 700u64
+    workbench.layout_generic_cfg(0u32, vas.view_of(), sizes.view_of(), edges.view_of(), 9u64)
+}
+
+test "cfg_view: 0 dropped strokes/tris across 500-block / 700+ edge CFG" {
+    let layout = build_synthetic_500_cfg()
+    let cam = CfgCamera.identity()
+    cam.fit_bounds(layout.bounds_w, layout.bounds_h, 1440.0, 900.0)
+    let vis_idx: Vec<u64> = Vec.new<u64>()
+    let chunks: Vec<CfgEdgeChunk> = Vec.new<CfgEdgeChunk>()
+    let stats = plan_cfg_edge_chunks(layout, cam, 1440.0, 900.0, mut vis_idx, mut chunks)
+    assert stats.visible_edges == layout.edges.len()
+    assert stats.visible_edges >= 700u64
+    assert stats.total_chunks > 1u64
+    assert stats.dropped_strokes == 0u64
+    assert stats.dropped_tris == 0u64
+    for i in 0u64..chunks.len() {
+        assert chunks[i].est_strokes <= CFG_CHUNK_MAX_STROKES
+        assert chunks[i].est_tris <= CFG_CHUNK_MAX_TRIS
+    }
+    // Also verify zoomed-in viewport culls edges cleanly.
+    let zcam = CfgCamera { pan_x: 0.0, pan_y: 0.0, zoom: 1.5, target_pan_x: 0.0, target_pan_y: 0.0, target_zoom: 1.5 }
+    let zstats = plan_cfg_edge_chunks(layout, zcam, 400.0, 300.0, mut vis_idx, mut chunks)
+    assert zstats.dropped_strokes == 0u64
+    assert zstats.dropped_tris == 0u64
+    assert !zstats.lod_wireframe
+    assert stats.lod_wireframe
+}
+
+test "cfg_view: readable block text renders below CFG_LOD_WIREFRAME_ZOOM with bounded font buckets" {
+    // Across the entire zoom range, quantize_cfg_font_pt emits <= 8 distinct sizes so CoreText
+    // never thrashes the glyph atlas or trips Metal's 4ms/32-glyph raster budget during pinch zoom.
+    let seen: Vec<f32> = Vec.new<f32>()
+    for step in 0u64..100u64 {
+        let z = CFG_MIN_ZOOM + (CFG_MAX_ZOOM - CFG_MIN_ZOOM) * (step.to_f32() / 99.0)
+        let pt = quantize_cfg_font_pt(11.0 * z)
+        let found = false
+        for k in 0u64..seen.len() {
+            if seen[k] == pt { found = true; break }
+        }
+        if !found { seen.push(pt) }
+    }
+    assert seen.len() <= 8u64
+    assert quantize_cfg_font_pt(11.0 * 1.0) == 11.0
+    assert quantize_cfg_font_pt(11.0 * 0.35) == 6.0
+    assert quantize_cfg_font_pt(11.0 * 0.55) == 6.0
+
+    let layout = build_synthetic_500_cfg()
+    let b0 = layout.blocks[0u64]
+    let texts: Vec<CfgNodeText> = Vec.with_capacity<CfgNodeText>(1u64)
+    let lines: Vec<str> = Vec.new<str>()
+    lines.push("push rbp")
+    lines.push("mov rbp, rsp")
+    texts.push(CfgNodeText { header: "loc_401000", lines: move lines })
+    let cam = CfgCamera {
+        pan_x: b0.x - 40.0,
+        pan_y: b0.y - 40.0,
+        zoom: 0.35,
+        target_pan_x: b0.x - 40.0,
+        target_pan_y: b0.y - 40.0,
+        target_zoom: 0.35,
+    }
+    let scene = ui.Scene.open<u32>(128u64, 1280.0, 720.0)
+    let sh = ui.FakeShell {}
+    let pal = CfgPalette.dark()
+    let _ = scene.step_with(0u32, mut sh, ui.OutlineText {}) { _s, mut v =>
+        let _ = draw_cfg_canvas(layout, texts.view_of(), cam, 0u32, 1280.0, 720.0, pal, mut v)
+    }
+}
+
+test "cfg_view: cursor-anchored zoom, smooth camera settle, minimap caching" {
+    let cam = CfgCamera.identity()
+    let wx_before = cam.pan_x + 250.0 / cam.zoom
+    let wy_before = cam.pan_y + 150.0 / cam.zoom
+    cam.zoom_at(250.0, 150.0, 2.0)
+    let wx_after = cam.pan_x + 250.0 / cam.zoom
+    let wy_after = cam.pan_y + 150.0 / cam.zoom
+    assert (wx_after - wx_before).abs() < 0.01
+    assert (wy_after - wy_before).abs() < 0.01
+
+    let blk = workbench.CfgBlockBox { id: 0u32, va: 0x1000u64, x: 400.0, y: 300.0, w: 180.0, h: 60.0, layer: 0u32, order: 0u32 }
+    cam.focus_block(blk, 800.0, 600.0, false)
+    assert cam.is_animating()
+    for _ in 0u32..40u32 { cam.step(0.016, false) }
+    assert !cam.is_animating()
+
+    let layout = build_synthetic_500_cfg()
+    let mm = CfgMinimapTex.new()
+    assert mm.rebuild_if_dirty(layout, 0u32, true)
+    // Second call with unchanged rev/sel/dark must not rebuild.
+    assert !mm.rebuild_if_dirty(layout, 0u32, true)
+    assert mm.rebuild_if_dirty(layout, 1u32, true)
+}
+
+test "terminal: vt feed, resize, scrollback, snapshot" {
+    let tp = TermPane.new(10u64, 40u64)
+    tp.feed_str("hello \x1b[1;32mflex\x1b[0m\r\n")
+    assert tp.snap.rows.len() == 10u64
+    assert tp.term.row_text(0u64) == "hello flex"
+    tp.resize(16u64, 60u64)
+    assert tp.rows == 16u64 && tp.cols == 60u64
+    assert tp.snap.size.rows == 16u64
+    tp.scroll_lines(2i64)
+    let encoded = tp.encode_key(ui.KeyIn.Enter, ui.Mods {})
+    assert encoded.len() > 0u64
+}
+
+struct CfgSnapState {
+    layout: workbench.CfgLayout,
+    texts: Vec<CfgNodeText>,
+    cam: CfgCamera,
+}
+
+fn draw_cfg_snap(st: CfgSnapState, mut v: ui.View<u32>) {
+    let _ = draw_cfg_canvas(st.layout, st.texts.view_of(), st.cam, 0u32, 800.0, 500.0, CfgPalette.dark(), mut v)
+}
+
+test "headless: macOS Metal PNG capture renders CFG graph" {
+    let vas: Vec<u64> = [0x1000u64, 0x1020u64, 0x1040u64, 0x1060u64]
+    let sizes: Vec<workbench.CfgBlockSize> = [
+        workbench.CfgBlockSize { w: 180.0, h: 64.0 },
+        workbench.CfgBlockSize { w: 180.0, h: 64.0 },
+        workbench.CfgBlockSize { w: 180.0, h: 64.0 },
+        workbench.CfgBlockSize { w: 180.0, h: 64.0 },
+    ]
+    let edges: Vec<workbench.CfgInputEdge> = [
+        workbench.CfgInputEdge { from: 0u32, to: 1u32, kind: workbench.CFG_EDGE_TAKEN },
+        workbench.CfgInputEdge { from: 0u32, to: 2u32, kind: workbench.CFG_EDGE_NOT_TAKEN },
+        workbench.CfgInputEdge { from: 1u32, to: 3u32, kind: workbench.CFG_EDGE_UNCOND },
+        workbench.CfgInputEdge { from: 2u32, to: 3u32, kind: workbench.CFG_EDGE_FALLTHROUGH },
+        workbench.CfgInputEdge { from: 3u32, to: 0u32, kind: workbench.CFG_EDGE_UNCOND },
+    ]
+    let layout = workbench.layout_generic_cfg(0u32, vas.view_of(), sizes.view_of(), edges.view_of(), 1u64)
+    let texts: Vec<CfgNodeText> = [
+        CfgNodeText { header: "0x1000 entry", lines: ["cmp rdi, 0", "je  0x1020"] },
+        CfgNodeText { header: "0x1020 taken", lines: ["mov eax, 1", "jmp 0x1060"] },
+        CfgNodeText { header: "0x1040 fall", lines: ["xor eax, eax"] },
+        CfgNodeText { header: "0x1060 loop", lines: ["ret"], has_problem: true },
+    ]
+    let cam = CfgCamera.identity()
+    cam.fit_bounds(layout.bounds_w, layout.bounds_h, 800.0, 500.0)
+    let st = CfgSnapState { layout, texts, cam }
+    let out_path = "/Users/azgd0/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/bdd6d57f-0094-4fa6-8df6-799a53bc897f/scratch/wave1_cfg_metal.png"
+    provide { ui.WindowHost } {
+        if !ui.host_capabilities().is_empty() {
+            let ok = capture_metal_png(800.0, 500.0, true, out_path, st, 1u32, draw_cfg_snap)
+            assert ok
+        }
+    }
+}
+
+test "code_rich: 11-role syntax highlighting via RichDoc and zero-rebuild cache hit" {
+    let wb = workbench.Workbench.new()
+    wb.seed_demo_state()
+    let dr = CodeRichCache.new()
+    assert dr.rebuild_disasm_if_dirty(wb)
+    assert dr.doc.styles.len() == SYN_ROLE_COUNT
+    assert dr.doc.items.len() > 0u64
+    let seen_mnem = false
+    let seen_reg = false
+    let seen_imm = false
+    let seen_xref = false
+    let seen_unmod = false
+    for i in 0u64..dr.tok_roles.len() {
+        if dr.tok_roles[i] == SYN_MNEM { seen_mnem = true }
+        if dr.tok_roles[i] == SYN_REG { seen_reg = true }
+        if dr.tok_roles[i] == SYN_IMM { seen_imm = true }
+        if dr.tok_roles[i] == SYN_XREF { seen_xref = true }
+        if dr.tok_roles[i] == SYN_UNMOD { seen_unmod = true }
+    }
+    assert seen_mnem && seen_reg && seen_imm && seen_xref && seen_unmod
+    // Warm steady-state call must be a no-op cache hit.
+    assert !dr.rebuild_disasm_if_dirty(wb)
+
+    let cr = CodeRichCache.new()
+    assert cr.rebuild_code_if_dirty(wb)
+    let seen_kw = false
+    let seen_ty = false
+    let seen_str = false
+    let seen_sym = false
+    for i in 0u64..cr.tok_roles.len() {
+        if cr.tok_roles[i] == SYN_MNEM { seen_kw = true }
+        if cr.tok_roles[i] == SYN_TYPE { seen_ty = true }
+        if cr.tok_roles[i] == SYN_STR { seen_str = true }
+        if cr.tok_roles[i] == SYN_SYM { seen_sym = true }
+    }
+    assert seen_kw && seen_ty && seen_str && seen_sym
+    assert !cr.rebuild_code_if_dirty(wb)
+
+    // Switch to Fear Blood tab and confirm comment + unmodeled roles work.
+    wb.active_code_tab = 1u8
+    wb.code_rev += 1u64
+    assert cr.rebuild_code_if_dirty(wb)
+    let seen_cmt = false
+    for i in 0u64..cr.tok_roles.len() {
+        if cr.tok_roles[i] == SYN_CMT { seen_cmt = true }
+    }
+    assert seen_cmt
+}
+
+test "cfg_view: cfg_block_metrics parity across zoom levels" {
+    let m_lo = cfg_block_metrics(0.20)
+    assert !m_lo.show_detail
+    assert m_lo.shared_pt == 8.0
+    assert m_lo.pad_x == 4.0
+    assert m_lo.hdr_pad_x == 4.0
+
+    let m_edge = cfg_block_metrics(0.24)
+    assert m_edge.show_detail
+    assert m_edge.shared_pt == quantize_cfg_font_pt(11.0 * 0.24)
+    assert m_edge.hdr_h >= m_edge.shared_pt + 4.0
+    assert m_edge.line_h >= m_edge.shared_pt * 1.25
+    assert m_edge.pad_x == 4.0
+    assert m_edge.hdr_pad_x == 4.0
+
+    let m_1 = cfg_block_metrics(1.0)
+    assert m_1.show_detail
+    assert m_1.shared_pt == 11.0
+    assert m_1.hdr_h == 20.0
+    assert m_1.line_h == 18.0
+    assert m_1.pad_x == 8.0
+    assert m_1.hdr_pad_x == 6.0
+
+    let m_2 = cfg_block_metrics(2.0)
+    assert m_2.show_detail
+    assert m_2.shared_pt == 18.0
+    assert m_2.hdr_h == 40.0
+    assert m_2.line_h == 36.0
+    assert m_2.pad_x == 16.0
+    assert m_2.hdr_pad_x == 12.0
+
+    // Clamping parity for out-of-range zoom values.
+    let m_clamped_lo = cfg_block_metrics(0.01)
+    let m_min = cfg_block_metrics(CFG_MIN_ZOOM)
+    assert m_clamped_lo.show_detail == m_min.show_detail
+    assert m_clamped_lo.hdr_h == m_min.hdr_h
+    assert m_clamped_lo.line_h == m_min.line_h
+    assert m_clamped_lo.pad_x == m_min.pad_x
+
+    let m_clamped_hi = cfg_block_metrics(9.0)
+    let m_max = cfg_block_metrics(CFG_MAX_ZOOM)
+    assert m_clamped_hi.hdr_h == m_max.hdr_h
+    assert m_clamped_hi.line_h == m_max.line_h
+}
+
+test "cfg_view: hit_test_cfg_target header, lines, fallback, margin, LOD, and overlap" {
+    // Layout with 2 blocks; block 0 is at (100, 100) 200x120, block 1 overlaps bottom-right at (220, 130) 160x90.
+    let blocks: Vec<workbench.CfgBlockBox> = [
+        workbench.CfgBlockBox { id: 10u32, va: 0x401000u64, x: 100.0, y: 100.0, w: 200.0, h: 120.0, layer: 0u32, order: 0u32 },
+        workbench.CfgBlockBox { id: 20u32, va: 0x402000u64, x: 220.0, y: 130.0, w: 160.0, h: 90.0, layer: 0u32, order: 1u32 },
+    ]
+    let layout = workbench.CfgLayout {
+        rev: 1u64,
+        blocks: move blocks,
+        edges: [],
+        bounds_w: 500.0,
+        bounds_h: 400.0,
+    }
+    let texts: Vec<CfgNodeText> = [
+        CfgNodeText {
+            header: "0x401000 entry",
+            lines: ["push rbp", "je 0x402000", "nop"],
+            line_vas: [0x401000u64, 0x401001u64], // line 2 intentionally omitted to test fallback to b.va
+            line_targets: [0u64, 0x402000u64],    // line 2 intentionally omitted to test fallback to 0u64
+        },
+        CfgNodeText {
+            header: "0x402000 top",
+            lines: ["mov eax, 1"],
+            line_vas: [0x402000u64],
+            line_targets: [0u64],
+        },
+    ]
+    let cam = CfgCamera.identity()
+    let m = cfg_block_metrics(cam.zoom) // hdr_h=20, line_h=18
+
+    // Empty background space -> None.
+    assert hit_test_cfg_target(layout, texts.view_of(), cam, 10.0, 10.0) == .None
+    assert hit_test_cfg_target(layout, texts.view_of(), cam, 450.0, 300.0) == .None
+
+    // Block 0 header (ly_pt < hdr_h + 2 = 22).
+    assert hit_test_cfg_target(layout, texts.view_of(), cam, 150.0, 105.0) == .BlockHeader { block_id: 10u32 }
+    assert hit_test_cfg_target(layout, texts.view_of(), cam, 150.0, 121.0) == .BlockHeader { block_id: 10u32 }
+
+    // Block 0 line 0 (ly_pt = 22..40).
+    assert hit_test_cfg_target(layout, texts.view_of(), cam, 150.0, 100.0 + m.hdr_h + 2.0 + 4.0)
+        == .BlockLine { block_id: 10u32, line_idx: 0u32, va: 0x401000u64, target: 0u64 }
+
+    // Block 0 line 1 (with branch target).
+    assert hit_test_cfg_target(layout, texts.view_of(), cam, 150.0, 100.0 + m.hdr_h + 2.0 + m.line_h + 4.0)
+        == .BlockLine { block_id: 10u32, line_idx: 1u32, va: 0x401001u64, target: 0x402000u64 }
+
+    // Block 0 line 2 (fallback va = b.va, target = 0).
+    assert hit_test_cfg_target(layout, texts.view_of(), cam, 150.0, 100.0 + m.hdr_h + 2.0 + m.line_h * 2.0 + 4.0)
+        == .BlockLine { block_id: 10u32, line_idx: 2u32, va: 0x401000u64, target: 0u64 }
+
+    // Block 0 empty bottom margin below line 2 -> BlockHeader.
+    assert hit_test_cfg_target(layout, texts.view_of(), cam, 150.0, 210.0) == .BlockHeader { block_id: 10u32 }
+
+    // Overlapping region (240, 160) lies inside both block 0 and block 1; topmost block 1 (id 20) must win!
+    assert hit_test_cfg_target(layout, texts.view_of(), cam, 240.0, 138.0) == .BlockHeader { block_id: 20u32 }
+    assert hit_test_cfg_target(layout, texts.view_of(), cam, 240.0, 130.0 + m.hdr_h + 2.0 + 4.0)
+        == .BlockLine { block_id: 20u32, line_idx: 0u32, va: 0x402000u64, target: 0u64 }
+
+    // Pan + zoom transform check (zoom=1.5, pan_x=50, pan_y=50).
+    let zcam = CfgCamera { pan_x: 50.0, pan_y: 50.0, zoom: 1.5, target_pan_x: 50.0, target_pan_y: 50.0, target_zoom: 1.5 }
+    let zm = cfg_block_metrics(zcam.zoom)
+    let sx0 = (100.0 - zcam.pan_x) * zcam.zoom + 20.0
+    let sy1 = (100.0 - zcam.pan_y) * zcam.zoom + zm.hdr_h + 2.0 + zm.line_h + 5.0
+    assert hit_test_cfg_target(layout, texts.view_of(), zcam, sx0, sy1)
+        == .BlockLine { block_id: 10u32, line_idx: 1u32, va: 0x401001u64, target: 0x402000u64 }
+
+    // Zoomed-out LOD (< 0.24): even inside line region, must return BlockHeader.
+    let lo_cam = CfgCamera { pan_x: 0.0, pan_y: 0.0, zoom: 0.20, target_pan_x: 0.0, target_pan_y: 0.0, target_zoom: 0.20 }
+    let lo_sx = 150.0 * lo_cam.zoom
+    let lo_sy = 160.0 * lo_cam.zoom
+    assert hit_test_cfg_target(layout, texts.view_of(), lo_cam, lo_sx, lo_sy) == .BlockHeader { block_id: 10u32 }
+}
+
+test "cfg_view: draw_cfg_canvas_interactive line states, palette tokens, and 500-block zero-drop" {
+    // Palette derivation check for both dark and light modes.
+    let sp_d = SteelPalette.dark()
+    let cp_d = CfgPalette.from_steel(sp_d)
+    assert cp_d.accent_wash == sp_d.accent_wash
+    assert cp_d.warn_wash == sp_d.warn_wash
+    assert cp_d.status_warn == sp_d.status_warn
+    assert cp_d.err_wash == sp_d.err_wash
+    assert cp_d.syn_xref == sp_d.syn_xref
+    assert cp_d.syn_addr == sp_d.syn_addr
+    assert cp_d.hover_wash == sp_d.surface_overlay
+
+    let sp_l = SteelPalette.light()
+    let cp_l = CfgPalette.from_steel(sp_l)
+    assert cp_l.accent_wash == sp_l.accent_wash
+    assert cp_l.warn_wash == sp_l.warn_wash
+    assert cp_l.status_warn == sp_l.status_warn
+    assert cp_l.err_wash == sp_l.err_wash
+    assert cp_l.syn_xref == sp_l.syn_xref
+    assert cp_l.syn_addr == sp_l.syn_addr
+    assert cp_l.hover_wash == sp_l.surface_overlay
+
+    // Interactive draw exercising selected line, selected+patched, selected+branch, patched, problem, hover, and branch lines.
+    let vas: Vec<u64> = [0x1000u64, 0x1020u64]
+    let sizes: Vec<workbench.CfgBlockSize> = [
+        workbench.CfgBlockSize { w: 220.0, h: 160.0 },
+        workbench.CfgBlockSize { w: 220.0, h: 120.0 },
+    ]
+    let edges: Vec<workbench.CfgInputEdge> = [
+        workbench.CfgInputEdge { from: 0u32, to: 1u32, kind: workbench.CFG_EDGE_TAKEN },
+    ]
+    let layout = workbench.layout_generic_cfg(0u32, vas.view_of(), sizes.view_of(), edges.view_of(), 7u64)
+    let texts: Vec<CfgNodeText> = [
+        CfgNodeText {
+            header: "0x1000 entry",
+            lines: ["je 0x1020", "nop", "bad_op", "mov eax, 1", "jmp 0x1020", "ret"],
+            has_problem: true,
+            line_vas: [0x1000u64, 0x1002u64, 0x1003u64, 0x1005u64, 0x100au64, 0x100fu64],
+            line_targets: [0x1020u64, 0u64, 0u64, 0u64, 0x1020u64, 0u64],
+            line_patched: [false, true, false, false, false, false],
+            line_problems: [false, false, true, false, false, false],
+        },
+        CfgNodeText {
+            header: "0x1020 target",
+            lines: ["mov ebx, 2", "ret"],
+            line_vas: [0x1020u64, 0x1025u64],
+            line_targets: [0u64, 0u64],
+            line_patched: [true, false],
+            line_problems: [false, false],
+        },
+    ]
+    let cam = CfgCamera.identity()
+    cam.fit_bounds(layout.bounds_w, layout.bounds_h, 800.0, 500.0)
+    let scene = ui.Scene.open<u32>(128u64, 800.0, 500.0)
+    reserve_cfg_scene(mut scene, 4u64, 16u64)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(0u32, mut sh, ui.OutlineText {}) { _s, mut v =>
+        // Selected block 0, line 0 (selected + branch target), hover block 0 line 3.
+        let st = draw_cfg_canvas_interactive(
+            layout, texts.view_of(), cam,
+            0u32, 0u32, 0x1000u64,
+            0u32, 3u32,
+            800.0, 500.0, cp_d, mut v,
+        )
+        assert st.dropped_strokes == 0u64
+        assert st.dropped_tris == 0u64
+    }
+    // Also test selected_va matching a patched line on block 1 + zoomed-out patch dot.
+    let lo_cam = CfgCamera { pan_x: -20.0, pan_y: -20.0, zoom: 0.20, target_pan_x: -20.0, target_pan_y: -20.0, target_zoom: 0.20 }
+    let _ = scene.step_with(0u32, mut sh, ui.OutlineText {}) { _s, mut v =>
+        let st = draw_cfg_canvas_interactive(
+            layout, texts.view_of(), lo_cam,
+            1u32, 0u32, 0x1020u64,
+            core.NONE, core.NONE,
+            800.0, 500.0, cp_l, mut v,
+        )
+        assert st.dropped_strokes == 0u64
+        assert st.dropped_tris == 0u64
+        assert st.lod_wireframe
+    }
+
+    // 500-block zero-dropped-edges invariant through draw_cfg_canvas_interactive.
+    let big = build_synthetic_500_cfg()
+    let big_cam = CfgCamera.identity()
+    big_cam.fit_bounds(big.bounds_w, big.bounds_h, 1440.0, 900.0)
+    let big_texts: Vec<CfgNodeText> = Vec.new<CfgNodeText>()
+    let big_scene = ui.Scene.open<u32>(128u64, 1440.0, 900.0)
+    reserve_cfg_scene(mut big_scene, big.blocks.len(), 0u64)
+    let _ = big_scene.step_with(0u32, mut sh, ui.OutlineText {}) { _s, mut v =>
+        let st = draw_cfg_canvas_interactive(
+            big, big_texts.view_of(), big_cam,
+            0u32, core.NONE, 0u64,
+            core.NONE, core.NONE,
+            1440.0, 900.0, cp_d, mut v,
+        )
+        assert st.visible_edges == big.edges.len()
+        assert st.visible_edges >= 700u64
+        assert st.total_chunks > 1u64
+        assert st.dropped_strokes == 0u64
+        assert st.dropped_tris == 0u64
+    }
+}

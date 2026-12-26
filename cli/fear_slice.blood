@@ -1,0 +1,531 @@
+namespace cli
+
+// Selective dependency-closure slicing for Fear Mode (`--roots`, `--roots-file`,
+// `--export-closure`). Resolves root tokens against PE/ELF/Mach-O exports (exact or
+// ASCII case-insensitive name, or `#<ordinal>`), function symbol names, raw hex VAs
+// (`0x...`, `sub_<hex>`, `f_sub_<hex>`), and optional `<alias>=<va|sub|name>` pairs,
+// then computes the transitive direct-call closure over `prog.callees`.
+
+pub struct SlicePlan {
+    pub active: bool,
+    pub total_funcs: u64,
+    pub kept_funcs: u64,
+    pub root_count: u64,
+    pub keep_mask: Vec<bool>,
+    pub unresolved_roots: Vec<str>,
+    pub explicit_root_ids: Vec<u32>,
+    pub explicit_root_names: Vec<str>,
+}
+
+pub fn SlicePlan.keep_all(nf: u64) -> SlicePlan {
+    SlicePlan {
+        active: false,
+        total_funcs: nf,
+        kept_funcs: nf,
+        root_count: 0u64,
+        keep_mask: Vec.new<bool>(),
+        unresolved_roots: Vec.new<str>(),
+        explicit_root_ids: Vec.new<u32>(),
+        explicit_root_names: Vec.new<str>(),
+    }
+}
+
+pub fn SlicePlan.is_kept(s: SlicePlan, id: u64) -> bool {
+    if !s.active { return true }
+    if id >= s.keep_mask.len() { return false }
+    s.keep_mask[id]
+}
+
+// ASCII lowercase byte folding (matches PROJECTNORTH `ascii_cmp_ci`).
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+// ASCII case-insensitive lexicographical comparison (-1, 0, 1).
+pub fn ascii_cmp_ci_bytes(a: [u8], b: [u8]) -> i32 {
+    let al = a.len()
+    let bl = b.len()
+    let lim = if al < bl { al } else { bl }
+    for i in 0u64..lim {
+        let ca = ascii_lower_byte(a[i])
+        let cb = ascii_lower_byte(b[i])
+        if ca < cb { return -1i32 }
+        if ca > cb { return 1i32 }
+    }
+    if al < bl { -1i32 } else if al > bl { 1i32 } else { 0i32 }
+}
+
+pub fn ascii_eq_ci_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) { return false }
+    }
+    true
+}
+
+fn is_ws_or_comma(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 44u8
+}
+
+// Parses comma/whitespace separated root tokens with `#` line comments stripped.
+pub fn parse_root_tokens_into(data: [u8], mut out: Vec<str>) {
+    let n = data.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = data[i]
+        if b == 35u8 { // '#' comment unless immediately followed by digits (ordinal '#123')
+            let next_is_digit = (i + 1u64 < n) && (data[i + 1u64] >= 48u8 && data[i + 1u64] <= 57u8)
+            if !next_is_digit {
+                while i < n && data[i] != 10u8 { i = i + 1u64 }
+                continue
+            }
+        }
+        if is_ws_or_comma(b) {
+            i = i + 1u64
+            continue
+        }
+        let start = i
+        while i < n && !is_ws_or_comma(data[i]) {
+            if data[i] == 35u8 && i > start {
+                break
+            }
+            i = i + 1u64
+        }
+        if i > start {
+            let tok = std.text.from_utf8_slice(data[start..i]) ?? ""
+            if tok.len() > 0u64 {
+                out.push(move tok)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn parse_hex_digits_from(b: [u8], start: u64) -> Option<u64> {
+    if start >= b.len() { return .None }
+    let acc: u64 = 0u64
+    let digits: u64 = 0u64
+    for i in start..b.len() {
+        let c = b[i]
+        if c == 95u8 { continue }
+        let d: u64 = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() }
+            else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u64() }
+            else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u64() }
+            else { return .None }
+        acc = (acc << 4u64) | d
+        digits = digits + 1u64
+    }
+    if digits == 0u64 { .None } else { .Some(acc) }
+}
+
+@overflow(wrap)
+pub fn parse_hex_va_token(b: [u8]) -> Option<u64> {
+    if b.len() >= 3u64 && b[0] == 48u8 && (b[1] == 120u8 || b[1] == 88u8) {
+        return parse_hex_digits_from(b, 2u64)
+    }
+    if b.len() >= 5u64
+        && ascii_lower_byte(b[0]) == 115u8
+        && ascii_lower_byte(b[1]) == 117u8
+        && ascii_lower_byte(b[2]) == 98u8
+        && b[3] == 95u8
+    {
+        if b.len() >= 7u64 && b[4] == 48u8 && (b[5] == 120u8 || b[5] == 88u8) {
+            return parse_hex_digits_from(b, 6u64)
+        }
+        return parse_hex_digits_from(b, 4u64)
+    }
+    if b.len() >= 7u64
+        && ascii_lower_byte(b[0]) == 102u8
+        && b[1] == 95u8
+        && ascii_lower_byte(b[2]) == 115u8
+        && ascii_lower_byte(b[3]) == 117u8
+        && ascii_lower_byte(b[4]) == 98u8
+        && b[5] == 95u8
+    {
+        if b.len() >= 9u64 && b[6] == 48u8 && (b[7] == 120u8 || b[7] == 88u8) {
+            return parse_hex_digits_from(b, 8u64)
+        }
+        return parse_hex_digits_from(b, 6u64)
+    }
+    .None
+}
+
+@overflow(wrap)
+fn parse_ordinal_token(b: [u8]) -> Option<u64> {
+    if b.len() < 2u64 || b[0] != 35u8 { return .None } // '#'
+    let acc: u64 = 0u64
+    for i in 1u64..b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+    }
+    .Some(acc)
+}
+
+@overflow(wrap)
+fn fx_hash_lower(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    for b in bytes {
+        h = (h ^ ascii_lower_byte(b).to_u64()).wrapping_mul(0x0100_0000_01b3u64)
+    }
+    h
+}
+
+// Open-addressing hash table mapping byte slices (optionally ASCII lowercased) -> u32 id.
+struct StrKeyIndex {
+    slots: Vec<u32>, // stored key_idx + 1, or 0 for empty
+    vals: Vec<u32>,
+    mask: u64,
+}
+
+fn StrKeyIndex.new(expected: u64) -> StrKeyIndex {
+    let cap = next_pow2_cap((expected * 4u64) / 3u64 + 8u64)
+    let slots = Vec.with_capacity<u32>(cap)
+    let vals = Vec.with_capacity<u32>(cap)
+    for _i in 0u64..cap {
+        slots.push(0u32)
+        vals.push(0u32)
+    }
+    StrKeyIndex { slots, vals, mask: cap - 1u64 }
+}
+
+fn build_export_name_index(exps: [image.Export]) -> (StrKeyIndex, core.U64Map) {
+    let idx = StrKeyIndex.new(exps.len())
+    let by_ord = core.U64Map.with_capacity(exps.len() + 8u64)
+    for i in 0u64..exps.len() {
+        let e = exps[i]
+        if e.forwarder is .Some(_) { continue }
+        if e.va is .None { continue }
+        if e.ordinal is .Some(ord) {
+            let _ = by_ord.insert(ord.to_u64(), i.to_u32())
+        }
+        let nb: [u8] = e.name
+        if nb.len() == 0u64 { continue }
+        let h = fx_hash_lower(nb)
+        let mask = idx.mask
+        loop (p: u64 = h & mask) {
+            let cur = idx.slots[p]
+            if cur == 0u32 {
+                idx.slots[p] = (i + 1u64).to_u32()
+                idx.vals[p] = i.to_u32()
+                break ()
+            }
+            let prev_nb: [u8] = exps[(cur - 1u32).to_u64()].name
+            if ascii_eq_ci_bytes(prev_nb, nb) {
+                break ()
+            }
+            continue((p + 1u64) & mask)
+        }
+    }
+    (idx, by_ord)
+}
+
+fn lookup_export_name_ci(idx: StrKeyIndex, exps: [image.Export], key: [u8]) -> u32 {
+    if key.len() == 0u64 { return core.NONE }
+    let h = fx_hash_lower(key)
+    let mask = idx.mask
+    loop (p: u64 = h & mask) {
+        let cur = idx.slots[p]
+        if cur == 0u32 { break core.NONE }
+        let ei = (cur - 1u32).to_u64()
+        let enb: [u8] = exps[ei].name
+        if ascii_eq_ci_bytes(enb, key) {
+            break idx.vals[p]
+        }
+        continue((p + 1u64) & mask)
+    }
+}
+
+fn build_func_name_indices(prog: discover.Program) -> (StrKeyIndex, StrKeyIndex) {
+    let nf = prog.num_functions()
+    let exact = StrKeyIndex.new(nf)
+    let ci = StrKeyIndex.new(nf)
+    for id in 0u64..nf {
+        let nb = prog.func_name_bytes(id)
+        if nb.len() == 0u64 { continue }
+        let eh = core.fx_hash_bytes(nb)
+        let em = exact.mask
+        loop (p: u64 = eh & em) {
+            let cur = exact.slots[p]
+            if cur == 0u32 {
+                exact.slots[p] = (id + 1u64).to_u32()
+                exact.vals[p] = id.to_u32()
+                break ()
+            }
+            if bytes_equal(prog.func_name_bytes((cur - 1u32).to_u64()), nb) {
+                break ()
+            }
+            continue((p + 1u64) & em)
+        }
+        let ch = fx_hash_lower(nb)
+        let cm = ci.mask
+        loop (p: u64 = ch & cm) {
+            let cur = ci.slots[p]
+            if cur == 0u32 {
+                ci.slots[p] = (id + 1u64).to_u32()
+                ci.vals[p] = id.to_u32()
+                break ()
+            }
+            if ascii_eq_ci_bytes(prog.func_name_bytes((cur - 1u32).to_u64()), nb) {
+                break ()
+            }
+            continue((p + 1u64) & cm)
+        }
+    }
+    (exact, ci)
+}
+
+fn lookup_func_name_exact(idx: StrKeyIndex, prog: discover.Program, key: [u8]) -> u32 {
+    if key.len() == 0u64 { return core.NONE }
+    let h = core.fx_hash_bytes(key)
+    let mask = idx.mask
+    loop (p: u64 = h & mask) {
+        let cur = idx.slots[p]
+        if cur == 0u32 { break core.NONE }
+        let fid = (cur - 1u32).to_u64()
+        if bytes_equal(prog.func_name_bytes(fid), key) {
+            break idx.vals[p]
+        }
+        continue((p + 1u64) & mask)
+    }
+}
+
+fn lookup_func_name_ci(idx: StrKeyIndex, prog: discover.Program, key: [u8]) -> u32 {
+    if key.len() == 0u64 { return core.NONE }
+    let h = fx_hash_lower(key)
+    let mask = idx.mask
+    loop (p: u64 = h & mask) {
+        let cur = idx.slots[p]
+        if cur == 0u32 { break core.NONE }
+        let fid = (cur - 1u32).to_u64()
+        if ascii_eq_ci_bytes(prog.func_name_bytes(fid), key) {
+            break idx.vals[p]
+        }
+        continue((p + 1u64) & mask)
+    }
+}
+
+pub fn SlicePlan.build_from_tokens(
+    img: image.Image,
+    prog: discover.Program,
+    tokens: [str],
+    export_closure: bool,
+) -> SlicePlan {
+    let nf = prog.num_functions()
+    let keep_mask = Vec.with_capacity<bool>(nf)
+    for _i in 0u64..nf { keep_mask.push(false) }
+    let queue = Vec.new<u32>()
+    let unresolved = Vec.new<str>()
+    let explicit_root_ids = Vec.new<u32>()
+    let explicit_root_names = Vec.new<str>()
+    let root_count: u64 = 0u64
+
+    let exps = img.exports()
+    let exps_v = exps.view_of()
+    let (exp_idx, exp_by_ord) = build_export_name_index(exps_v)
+    let (fn_exact, fn_ci) = build_func_name_indices(prog)
+
+    // Seed from PE/ELF/Mach-O code exports when `--export-closure` is set.
+    if export_closure {
+        for e in exps_v {
+            if e.forwarder is .Some(_) { continue }
+            if e.va is .Some(eva) {
+                if (e.kind is .Function) || img.is_executable(eva) {
+                    if prog.function_at(eva) is .Some(fid) {
+                        let fu = fid.to_u64()
+                        if fu < nf {
+                            if !keep_mask[fu] {
+                                keep_mask[fu] = true
+                                queue.push(fid)
+                                root_count = root_count + 1u64
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Resolve explicit root tokens (`0x...`, `sub_<hex>`, `f_sub_<hex>`, `<alias>=<target>`,
+    // `#ordinal`, export name, func symbol name).
+    for tok in tokens {
+        let tb: [u8] = tok
+        if tb.len() == 0u64 { continue }
+        let eq_pos: u64 = core.NONE.to_u64()
+        for k in 0u64..tb.len() {
+            if tb[k] == 61u8 { // '='
+                eq_pos = k
+                break
+            }
+        }
+        let has_alias = eq_pos != core.NONE.to_u64() && eq_pos > 0u64 && eq_pos + 1u64 < tb.len()
+        let lookup_b: [u8] = if has_alias { tb[(eq_pos + 1u64)..tb.len()] } else { tb }
+        let alias_str: str = if has_alias {
+            std.text.from_utf8_slice(tb[0u64..eq_pos]) ?? ""
+        } else {
+            ""
+        }
+        let resolved: u32 = core.NONE
+
+        // 1. Hex VA (`0x...`, `sub_<hex>`, `f_sub_<hex>`)
+        if parse_hex_va_token(lookup_b) is .Some(va) {
+            if prog.function_at(va) is .Some(fid) {
+                resolved = fid
+            }
+        }
+
+        // 2. Export ordinal (`#<digits>`)
+        if resolved == core.NONE {
+            if parse_ordinal_token(lookup_b) is .Some(ord) {
+                let ei = exp_by_ord.get_or_none(ord)
+                if ei != core.NONE {
+                    if exps_v[ei.to_u64()].va is .Some(eva) {
+                        if prog.function_at(eva) is .Some(fid) {
+                            resolved = fid
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Export name (case-insensitive; exact matches naturally win first in table)
+        if resolved == core.NONE {
+            let ei = lookup_export_name_ci(exp_idx, exps_v, lookup_b)
+            if ei != core.NONE {
+                if exps_v[ei.to_u64()].va is .Some(eva) {
+                    if prog.function_at(eva) is .Some(fid) {
+                        resolved = fid
+                    }
+                }
+            }
+        }
+
+        // 4. Function symbol name (exact, then case-insensitive fallback)
+        if resolved == core.NONE {
+            resolved = lookup_func_name_exact(fn_exact, prog, lookup_b)
+        }
+        if resolved == core.NONE {
+            resolved = lookup_func_name_ci(fn_ci, prog, lookup_b)
+        }
+
+        if resolved != core.NONE && resolved.to_u64() < nf {
+            let fu = resolved.to_u64()
+            if !keep_mask[fu] {
+                keep_mask[fu] = true
+                queue.push(resolved)
+                root_count = root_count + 1u64
+            }
+            explicit_root_ids.push(resolved)
+            explicit_root_names.push(move alias_str)
+        } else {
+            unresolved.push(tok.clone())
+        }
+    }
+
+    // BFS transitive closure over direct call edges (`prog.callees`).
+    let has_callees = prog.callee_start.len() > nf
+    if has_callees {
+        let head: u64 = 0u64
+        while head < queue.len() {
+            let fid = queue[head].to_u64()
+            head = head + 1u64
+            let cs = prog.callee_start[fid].to_u64()
+            let ce = prog.callee_start[fid + 1u64].to_u64()
+            for k in cs..ce {
+                let cid = prog.callees[k].function_id().to_u64()
+                if cid < nf && !keep_mask[cid] {
+                    keep_mask[cid] = true
+                    queue.push(cid.to_u32())
+                }
+            }
+        }
+    }
+
+    SlicePlan {
+        active: true,
+        total_funcs: nf,
+        kept_funcs: queue.len(),
+        root_count,
+        keep_mask,
+        unresolved_roots: unresolved,
+        explicit_root_ids,
+        explicit_root_names,
+    }
+}
+
+pub fn SlicePlan.build(
+    img: image.Image,
+    prog: discover.Program,
+    roots_csv: view str,
+    roots_file: view str,
+    export_closure: bool,
+) -> SlicePlan needs { std.sys.Fs } fails { std.sys.IoError } {
+    let nf = prog.num_functions()
+    let has_csv = roots_csv.len() > 0u64
+    let has_file = roots_file.len() > 0u64
+    if !has_csv && !has_file && !export_closure {
+        return SlicePlan.keep_all(nf)
+    }
+    let tokens = Vec.new<str>()
+    if has_csv {
+        let cb: [u8] = roots_csv
+        parse_root_tokens_into(cb, mut tokens)
+    }
+    if has_file {
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(roots_file.to_owned()))?
+        parse_root_tokens_into(map.view_of(), mut tokens)
+        try { map.close()? } catch { std.os.Errno { code: _ } => {} }
+    }
+    SlicePlan.build_from_tokens(img, prog, tokens.view_of(), export_closure)
+}
+
+// Emits `fear_slice_report.tsv` summarizing root resolution and reachable functions.
+pub fn emit_fear_slice_report_tsv(
+    prog: discover.Program,
+    plan: ClusterPlan,
+    bnames: BloodNameMap,
+    slice: SlicePlan,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_str("# root_count=")
+    out.push_u64(slice.root_count)
+    out.push_str("\n# reachable_funcs=")
+    out.push_u64(slice.kept_funcs)
+    out.push_str("\n# total_funcs=")
+    out.push_u64(slice.total_funcs)
+    out.push_str("\n# unresolved_roots=")
+    out.push_u64(slice.unresolved_roots.len())
+    out.push_byte('\n')
+    if slice.unresolved_roots.len() > 0u64 {
+        out.push_str("# unresolved: ")
+        for i in 0u64..slice.unresolved_roots.len() {
+            if i > 0u64 { out.push_byte(',') }
+            out.push_str(slice.unresolved_roots[i])
+        }
+        out.push_byte('\n')
+    }
+    out.push_str("wave\tva\tname\tblood_name\n")
+    let nf = prog.num_functions()
+    if nf == 0u64 { return }
+    let rva_of = Vec.with_capacity<u32>(nf)
+    for fi in 0u64..nf {
+        rva_of.push(prog.funcs[fi].entry)
+    }
+    let ordered = sort_funcs_wave_va(nf, plan.wave_of.view_of(), rva_of.view_of())
+    let name_buf = std.bytes.Bytes.with_capacity(128u64)
+    for fid in ordered {
+        let id = fid.to_u64()
+        if !slice.is_kept(id) { continue }
+        let va = prog.image_base + prog.funcs[id].entry.to_u64()
+        name_buf.clear()
+        push_func_name(prog, id, mut name_buf)
+        out.push_u64(plan.wave_of[id].to_u64())
+        out.push_byte('\t')
+        core.push_hex_0x(mut out, va)
+        out.push_byte('\t')
+        push_tsv_safe(mut out, name_buf.view_of())
+        out.push_byte('\t')
+        bnames.push_name(id, mut out)
+        out.push_byte('\n')
+    }
+}

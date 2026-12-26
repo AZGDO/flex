@@ -101,3 +101,399 @@ test "itanium rtti name parser and formatter" {
     format_itanium_type_name(b"N5blink7ElementE", mut out)
     assert out.view_of() == b"blink::Element"
 }
+
+test "parse kernel freestanding slice and export flags" {
+    let argv = Vec.new<str>()
+    argv.push("export")
+    argv.push("ntoskrnl.exe")
+    argv.push("--out=out_k")
+    argv.push("--kernel")
+    argv.push("--export-prefix=ntk_")
+    argv.push("--roots=RtlInitUnicodeString,0x140001000")
+    argv.push("--roots-file")
+    argv.push("roots.txt")
+    argv.push("--export-closure")
+    let a = parse_args(argv.view_of())?
+    assert a.fear
+    assert a.fear_kernel
+    assert a.fear_freestanding
+    assert a.exports_table
+    assert a.export_prefix == "ntk_"
+    assert a.roots_csv == "RtlInitUnicodeString,0x140001000"
+    assert a.roots_file == "roots.txt"
+    assert a.export_closure
+    assert a.has_slice()
+
+    let argv2 = Vec.new<str>()
+    argv2.push("export")
+    argv2.push("a.exe")
+    argv2.push("--out=out_h")
+    argv2.push("--freestanding")
+    argv2.push("--exports-table")
+    let a2 = parse_args(argv2.view_of())?
+    assert a2.fear_freestanding
+    assert a2.exports_table
+    assert !a2.fear_kernel
+    assert a2.export_prefix == "flex_nt_"
+    assert !a2.has_slice()
+}
+
+test "root tokenizer and ascii_cmp_ci ordering" {
+    let src = b"# header comment\nRtlEqualUnicodeString, #123\n  0xfffff80000001000  # trailing\nFooBar\tBaz\n"
+    let toks = Vec.new<str>()
+    parse_root_tokens_into(src, mut toks)
+    assert toks.len() == 5u64
+    assert toks[0] == "RtlEqualUnicodeString"
+    assert toks[1] == "#123"
+    assert toks[2] == "0xfffff80000001000"
+    assert toks[3] == "FooBar"
+    assert toks[4] == "Baz"
+
+    assert ascii_cmp_ci_bytes(b"Alpha", b"beta") < 0i32
+    assert ascii_cmp_ci_bytes(b"KeSetEvent", b"kesetevent") == 0i32
+    assert ascii_cmp_ci_bytes(b"Rtl", b"RtlInit") < 0i32
+    assert ascii_cmp_ci_bytes(b"ZwClose", b"ExFreePool") > 0i32
+}
+
+test "dispatch bst emits balanced tree" {
+    let hi = [0x100u64, 0x200u64, 0x300u64, 0x400u64]
+    let out = std.bytes.Bytes.new()
+    emit_dispatch_bst(hi, 0u64, 3u64, 1u64, "fear_dispatch_b", "target", mut out)
+    let txt = out.to_str() ?? ""
+    assert txt.contains("if target <= 0x200u64 {")
+    assert txt.contains("if target <= 0x100u64 {")
+    assert txt.contains("if target <= 0x300u64 {")
+    assert txt.contains("fear_dispatch_b0(mut mem, target")
+    assert txt.contains("fear_dispatch_b3(mut mem, target")
+}
+
+test "parse_hex_va_token accepts 0x, sub_, f_sub_, and root alias tokens" {
+    assert match parse_hex_va_token(b"0xfffff80000b593e0") { .Some(v) => v == 0xfffff80000b593e0u64, .None => false }
+    assert match parse_hex_va_token(b"0X1400_1234") { .Some(v) => v == 0x14001234u64, .None => false }
+    assert match parse_hex_va_token(b"sub_fffff80000b593e0") { .Some(v) => v == 0xfffff80000b593e0u64, .None => false }
+    assert match parse_hex_va_token(b"SUB_0x140001000") { .Some(v) => v == 0x140001000u64, .None => false }
+    assert match parse_hex_va_token(b"f_sub_fffff80000c56668") { .Some(v) => v == 0xfffff80000c56668u64, .None => false }
+    assert match parse_hex_va_token(b"f_sub_0xabcd") { .Some(v) => v == 0xabcdu64, .None => false }
+    assert parse_hex_va_token(b"KiSystemStartup") is .None
+    assert parse_hex_va_token(b"sub_") is .None
+    assert parse_hex_va_token(b"sub_zzzz") is .None
+    assert parse_hex_va_token(b"0x") is .None
+
+    let src = b"KiSystemStartup=0xfffff80000b593e0, sub_fffff80000c56668\nMmInitSystem=sub_fffff80000a00000\n"
+    let toks = Vec.new<str>()
+    parse_root_tokens_into(src, mut toks)
+    assert toks.len() == 3u64
+    assert toks[0] == "KiSystemStartup=0xfffff80000b593e0"
+    assert toks[1] == "sub_fffff80000c56668"
+    assert toks[2] == "MmInitSystem=sub_fffff80000a00000"
+}
+
+fn push_pe_sec_hdr(mut out: std.bytes.Bytes, name: [u8], vsize: u32, rva: u32, raw_sz: u32, raw_ptr: u32, chars: u32) {
+    for i in 0u64..8u64 {
+        out.push_byte(if i < name.len() { name[i] } else { 0u8 })
+    }
+    out.push_u32_le(vsize)
+    out.push_u32_le(rva)
+    out.push_u32_le(raw_sz)
+    out.push_u32_le(raw_ptr)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(chars)
+}
+
+fn make_union_slice_test_pe() -> Vec<u8> {
+    // Minimal PE32+ x86-64 image at base 0x140000000:
+    //   .text  (RVA 0x1000, foff 0x400):
+    //     +0x00 (0x140001000): ExportAlpha (PE named export, ord 7) -> `ret`
+    //     +0x20 (0x140001020): unnamed PE export (ord 12)           -> `ret`
+    //     +0x80 (0x140001080): custom boot root (non-exported)      -> `call +0x7b (0x140001100); ret`
+    //     +0xc0 (0x1400010c0): custom VA root (non-exported)        -> `ret`
+    //     +0x100 (0x140001100): internal callee of 0x140001080      -> `ret`
+    //     +0x140 (0x140001140): unreachable dead function           -> `ret`
+    //   .rdata (RVA 0x2000, foff 0x600): Export Directory (ord base 7, 6 EAT slots: [0]=0x1000, [5]=0x1020) + UNWIND_INFO
+    //   .pdata (RVA 0x3000, foff 0x800): 6 RUNTIME_FUNCTION entries so discover finds all 6 functions
+    let out = std.bytes.Bytes.with_capacity(0x1000u64)
+    out.push_bytes(b"MZ")
+    while out.len() < 0x3cu64 { out.push_byte(0u8) }
+    out.push_u32_le(0x80u32) // e_lfanew
+    while out.len() < 0x80u64 { out.push_byte(0u8) }
+    out.push_bytes(b"PE\0\0")
+    // COFF header (20B)
+    out.push_u16_le(0x8664u16) // AMD64
+    out.push_u16_le(3u16)      // 3 sections
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u16_le(0xf0u16)   // OptionalHeader64 size
+    out.push_u16_le(0x22u16)
+    // OptionalHeader64 (240B)
+    out.push_u16_le(0x20bu16)        // PE32+
+    out.push_u16_le(0u16)
+    out.push_u32_le(0x200u32)        // SizeOfCode
+    out.push_u32_le(0x400u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0x1000u32)       // AddressOfEntryPoint
+    out.push_u32_le(0x1000u32)       // BaseOfCode
+    out.push_u64_le(0x140000000u64)  // ImageBase
+    out.push_u32_le(0x1000u32)       // SectionAlignment
+    out.push_u32_le(0x200u32)        // FileAlignment
+    for _ in 0u64..16u64 { out.push_byte(0u8) }
+    out.push_u32_le(0x4000u32)       // SizeOfImage
+    out.push_u32_le(0x400u32)        // SizeOfHeaders
+    out.push_u32_le(0u32)
+    out.push_u16_le(1u16)            // Native subsystem
+    out.push_u16_le(0u16)
+    for _ in 0u64..36u64 { out.push_byte(0u8) }
+    out.push_u32_le(16u32)           // NumberOfRvaAndSizes
+    // 16 DataDirectories (128B)
+    out.push_u32_le(0x2000u32); out.push_u32_le(0x100u32) // 0: Export
+    out.push_u32_le(0u32); out.push_u32_le(0u32)          // 1: Import
+    out.push_u32_le(0u32); out.push_u32_le(0u32)          // 2: Resource
+    out.push_u32_le(0x3000u32); out.push_u32_le(72u32)    // 3: Exception (.pdata, 6*12=72B)
+    for _ in 4u64..16u64 { out.push_u32_le(0u32); out.push_u32_le(0u32) }
+    // Section table
+    push_pe_sec_hdr(mut out, b".text", 0x200u32, 0x1000u32, 0x200u32, 0x400u32, 0x60000020u32)
+    push_pe_sec_hdr(mut out, b".rdata", 0x200u32, 0x2000u32, 0x200u32, 0x600u32, 0x40000040u32)
+    push_pe_sec_hdr(mut out, b".pdata", 0x200u32, 0x3000u32, 0x200u32, 0x800u32, 0x40000040u32)
+    while out.len() < 0x400u64 { out.push_byte(0u8) }
+    // .text @ 0x400 (RVA 0x1000)
+    let text = Vec.with_capacity<u8>(0x200u64)
+    for _ in 0u64..0x200u64 { text.push(0x90u8) }
+    text[0x00u64] = 0xc3u8 // 0x140001000: ExportAlpha
+    text[0x20u64] = 0xc3u8 // 0x140001020: ord 12
+    // 0x140001080: call 0x140001100 (rel32 = 0x1100 - 0x1085 = 0x7b); ret
+    text[0x80u64] = 0xe8u8; text[0x81u64] = 0x7bu8; text[0x82u64] = 0x00u8; text[0x83u64] = 0x00u8; text[0x84u64] = 0x00u8
+    text[0x85u64] = 0xc3u8
+    text[0xc0u64] = 0xc3u8 // 0x1400010c0: custom VA root
+    text[0x100u64] = 0xc3u8 // 0x140001100: callee of 0x140001080
+    text[0x140u64] = 0xc3u8 // 0x140001140: unreachable dead function
+    out.push_bytes(text.view_of())
+    // .rdata @ 0x600 (RVA 0x2000): Export dir + EAT + ENPT + EOT + name + UNWIND_INFO
+    out.push_u32_le(0u32); out.push_u32_le(0u32); out.push_u32_le(0u32)
+    out.push_u32_le(0x2080u32) // Name RVA ("test.exe")
+    out.push_u32_le(7u32)      // OrdinalBase = 7
+    out.push_u32_le(6u32)      // NumberOfFunctions = 6 (ordinals 7..12)
+    out.push_u32_le(1u32)      // NumberOfNames = 1
+    out.push_u32_le(0x2030u32) // AddressOfFunctions
+    out.push_u32_le(0x2050u32) // AddressOfNames
+    out.push_u32_le(0x2060u32) // AddressOfNameOrdinals
+    while out.len() < 0x630u64 { out.push_byte(0u8) }
+    // EAT @ 0x2030 (6 u32s): idx 0 -> 0x1000 (ord 7), idx 5 -> 0x1020 (ord 12)
+    out.push_u32_le(0x1000u32); out.push_u32_le(0u32); out.push_u32_le(0u32)
+    out.push_u32_le(0u32); out.push_u32_le(0u32); out.push_u32_le(0x1020u32)
+    while out.len() < 0x650u64 { out.push_byte(0u8) }
+    out.push_u32_le(0x2090u32) // ENPT[0] -> "ExportAlpha"
+    while out.len() < 0x660u64 { out.push_byte(0u8) }
+    out.push_u16_le(0u16)      // EOT[0] -> EAT index 0
+    while out.len() < 0x680u64 { out.push_byte(0u8) }
+    out.push_bytes(b"test.exe\0")
+    while out.len() < 0x690u64 { out.push_byte(0u8) }
+    out.push_bytes(b"ExportAlpha\0")
+    while out.len() < 0x6e0u64 { out.push_byte(0u8) }
+    // UNWIND_INFO @ 0x20e0
+    out.push_byte(1u8); out.push_byte(0u8); out.push_byte(0u8); out.push_byte(0u8)
+    while out.len() < 0x800u64 { out.push_byte(0u8) }
+    // .pdata @ 0x800 (RVA 0x3000): 6 RUNTIME_FUNCTION entries
+    out.push_u32_le(0x1000u32); out.push_u32_le(0x1008u32); out.push_u32_le(0x20e0u32)
+    out.push_u32_le(0x1020u32); out.push_u32_le(0x1028u32); out.push_u32_le(0x20e0u32)
+    out.push_u32_le(0x1080u32); out.push_u32_le(0x1090u32); out.push_u32_le(0x20e0u32)
+    out.push_u32_le(0x10c0u32); out.push_u32_le(0x10c8u32); out.push_u32_le(0x20e0u32)
+    out.push_u32_le(0x1100u32); out.push_u32_le(0x1108u32); out.push_u32_le(0x20e0u32)
+    out.push_u32_le(0x1140u32); out.push_u32_le(0x1148u32); out.push_u32_le(0x20e0u32)
+    while out.len() < 0xa00u64 { out.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "export-closure unions with explicit VA and alias roots cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let raw = make_union_slice_test_pe()
+    let img = image.Image.parse(move raw)?
+    defer img.close_quiet()
+    let .Some(prog) = discover.discover(img, discover.Options.default()) else {
+        assert false
+        return
+    }
+    let toks = ["KiSystemStartup=0x140001080", "sub_1400010c0", "ExportAlpha"]
+    let slice = SlicePlan.build_from_tokens(img, prog, toks, true)
+    assert slice.active
+    assert slice.unresolved_roots.len() == 0u64
+    // Union must keep BOTH PE code exports (0x1000, 0x1020), BOTH custom VA roots (0x1080, 0x10c0),
+    // AND the transitive callee of 0x1080 (0x1100), while dropping unreachable 0x1140!
+    let f_exp = prog.function_at(0x140001000u64) ?? core.NONE
+    let f_ord = prog.function_at(0x140001020u64) ?? core.NONE
+    let f_boot = prog.function_at(0x140001080u64) ?? core.NONE
+    let f_va = prog.function_at(0x1400010c0u64) ?? core.NONE
+    let f_callee = prog.function_at(0x140001100u64) ?? core.NONE
+    let f_dead = prog.function_at(0x140001140u64) ?? core.NONE
+    assert f_exp != core.NONE && f_ord != core.NONE && f_boot != core.NONE
+    assert f_va != core.NONE && f_callee != core.NONE && f_dead != core.NONE
+    assert slice.is_kept(f_exp.to_u64())
+    assert slice.is_kept(f_ord.to_u64())
+    assert slice.is_kept(f_boot.to_u64())
+    assert slice.is_kept(f_va.to_u64())
+    assert slice.is_kept(f_callee.to_u64())
+    assert !slice.is_kept(f_dead.to_u64())
+    assert slice.kept_funcs == 5u64
+    assert slice.root_count == 4u64
+
+    let bnames = BloodNameMap.build(prog)
+    let eb = std.bytes.Bytes.new()
+    let eh = std.bytes.Bytes.new()
+    let et = std.bytes.Bytes.new()
+    emit_fear_exports_artifacts(img, prog, bnames, slice, "flex_nt_", true, mut eb, mut eh, mut et)
+    let eb_s = eb.to_str() ?? ""
+    let eh_s = eh.to_str() ?? ""
+    assert eb_s.contains("@export(\"flex_nt_ExportAlpha\")")
+    assert eb_s.contains("@export(\"flex_nt_ord_12\")")
+    assert eb_s.contains("@export(\"flex_nt_KiSystemStartup\")")
+    assert eb_s.contains("@export(\"flex_nt_sub_1400010c0\")")
+    // Named table has ExportAlpha + KiSystemStartup + sub_1400010c0 (strictly CI-sorted, count 3);
+    // ordinal table has strictly the 2 real PE exports (7u and 12u), never the custom VA roots.
+    assert eh_s.contains("#define FEAR_EXPORTS_COUNT 3u")
+    assert eh_s.contains("#define FEAR_ORDINALS_COUNT 2u")
+    assert eh_s.contains("{ \"ExportAlpha\", 7u, (uint64_t)(uintptr_t)&flex_nt_ExportAlpha }")
+    assert eh_s.contains("{ \"KiSystemStartup\", 0u, (uint64_t)(uintptr_t)&flex_nt_KiSystemStartup }")
+    assert eh_s.contains("{ \"sub_1400010c0\", 0u, (uint64_t)(uintptr_t)&flex_nt_sub_1400010c0 }")
+    assert eh_s.contains("{ 7u, (uint64_t)(uintptr_t)&flex_nt_ExportAlpha }")
+    assert eh_s.contains("{ 12u, (uint64_t)(uintptr_t)&flex_nt_ord_12 }")
+    }
+}
+
+test "native-x64 CLI flag, KASLR dispatch, stack-local exports, and classifier manifest" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let args = parse_args(["export", "ntoskrnl.exe", "--native-x64", "--export-closure", "--out", "/tmp/out"])?
+    assert args.fear_native_x64
+    assert args.fear_kernel
+    assert args.fear
+    assert args.fear_freestanding
+    assert args.exports_table
+
+    let raw = make_union_slice_test_pe()
+    let img = image.Image.parse(move raw)?
+    defer img.close_quiet()
+    let .Some(prog) = discover.discover(img, discover.Options.default()) else {
+        assert false
+        return
+    }
+    let toks = ["KiSystemStartup=0x140001080", "ExportAlpha"]
+    let slice = SlicePlan.build_from_tokens(img, prog, toks, true)
+    let bnames = BloodNameMap.build(prog)
+
+    // Verify native-x64 KASLR RVA dispatch.
+    let dbuf = std.bytes.Bytes.new()
+    let empty_metas = Vec.new<FearFuncMeta>()
+    let empty_bridge = Vec.new<u8>()
+    emit_fear_dispatch_full(img, prog, bnames, slice, true, true, empty_metas.view_of(), empty_bridge.view_of(), mut dbuf)
+    let ds = dbuf.to_str() ?? ""
+    assert ds.contains("let __base = Hal.flex_image_base()")
+    assert ds.contains("let __rva = target - __base")
+    assert ds.contains("0x1080u64 =>")
+    assert !ds.contains("0x140001080u64 =>")
+
+    // Verify native-x64 stack-local export wrappers (ZERO flex_kstack_enter).
+    let eb = std.bytes.Bytes.new()
+    let eh = std.bytes.Bytes.new()
+    let et = std.bytes.Bytes.new()
+    emit_fear_exports_artifacts_ex(img, prog, bnames, slice, "flex_nt_", true, true, mut eb, mut eh, mut et)
+    let ebs = eb.to_str() ?? ""
+    assert ebs.contains("Hal.native_frame_top(mut kframe)")
+    assert ebs.contains("Hal.raw_store_u64(sp + 40u64, a4)")
+    assert ebs.contains("[u64; 1024]")
+    assert !ebs.contains("flex_kstack_enter")
+
+    // Verify native classifier, `calls_chkstk`, `bridge_to_native`, `dispatch_rax_stub`, & `flex_nb_<rva>`:
+    //   0x1000 (`ret`, 1B) -> size<5 (safe=0, not bridged)
+    //   0x1020 (raw_priv non-Phase-0) -> raw_priv (safe=0, bridged to native x86-64!)
+    //   0x1080 (`call 0x1100; ret`, 6B) -> safe=1 (`flex_nb_1080`), unless 0x1100 is __chkstk
+    //   0x1140 (not in slice) -> not_in_slice (safe=0)
+    let metas = Vec.with_capacity<FearFuncMeta>(prog.num_functions())
+    for _ in 0u64..prog.num_functions() { metas.push(FearFuncMeta.zero()) }
+    let f_ord = prog.function_at(0x140001020u64) ?? core.NONE
+    if f_ord != core.NONE {
+        metas[f_ord.to_u64()].native_flags = NF_PRIV_CTX_ASM
+    }
+    let f_boot = prog.function_at(0x140001080u64) ?? core.NONE
+    let nplan = build_native_plan(img, prog, bnames, slice, metas.view_of(), "flex_nt_")
+    let ms = std.text.from_utf8_slice(nplan.manifest.view_of()) ?? ""
+    let ws = std.text.from_utf8_slice(nplan.wrappers.view_of()) ?? ""
+    assert ms.contains("rva\tsize\tname\texport_sym\tnative_sym\tsafe\treason\tpreserve_rax\n")
+    assert ms.contains("0x1000\t1\tExportAlpha\tflex_nt_ExportAlpha\t-\t0\tsize<5")
+    assert ms.contains("0x1020\t1\tsub_140001020\tflex_nt_ord_12\t-\t0\tsize<5,raw_priv")
+    assert ms.contains("0x1080\t6\tKiSystemStartup\tflex_nt_KiSystemStartup\tflex_nb_1080\t1\tok\t0\n")
+    assert ms.contains("0x1140\t1\tsub_140001140\t-\t-\t0\tnot_in_slice,size<5")
+    assert f_ord != core.NONE && nplan.bridge_to_native[f_ord.to_u64()] == 1u8
+    assert f_boot != core.NONE && nplan.is_safe[f_boot.to_u64()] == 1u8 && nplan.bridge_to_native[f_boot.to_u64()] == 0u8
+    assert ws.contains("@export(\"flex_nb_1080\")")
+    assert ws.contains("pub fn flex_nb_1080(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64) -> u64 needs { Hal }")
+    assert ws.contains("Hal.raw_store_u64(sp + 64u64, a7)")
+    assert ws.contains("pub fn fear_native_root_all() -> u64 needs { Hal }")
+
+    // Verify `calls_chkstk` -> safe=0 AND `bridge_to_native == 1` when 0x1100 is marked NF_IS_CHKSTK!
+    let f_cal = prog.function_at(0x140001100u64) ?? core.NONE
+    if f_cal != core.NONE {
+        metas[f_cal.to_u64()].native_flags = NF_IS_CHKSTK | NF_CUSTOM_ABI
+    }
+    let nplan2 = build_native_plan(img, prog, bnames, slice, metas.view_of(), "flex_nt_")
+    let ms2 = std.text.from_utf8_slice(nplan2.manifest.view_of()) ?? ""
+    assert ms2.contains("0x1080\t6\tKiSystemStartup\tflex_nt_KiSystemStartup\t-\t0\tcalls_chkstk\t0\n")
+    assert f_boot != core.NONE && nplan2.bridge_to_native[f_boot.to_u64()] == 1u8
+    assert f_cal != core.NONE && nplan2.bridge_to_native[f_cal.to_u64()] == 0u8
+
+    // Verify `retpoline_rax` callee + `cfg_helper` caller -> `dispatch_rax_stub == 1` (never bridged or halted)!
+    if f_cal != core.NONE && f_boot != core.NONE {
+        metas[f_cal.to_u64()].native_flags = NF_IS_RETPOLINE_RAX | NF_CUSTOM_ABI
+        metas[f_boot.to_u64()].native_flags = NF_IS_CFG_HELPER | NF_CUSTOM_ABI
+    }
+    let nplan3 = build_native_plan(img, prog, bnames, slice, metas.view_of(), "flex_nt_")
+    let ms3 = std.text.from_utf8_slice(nplan3.manifest.view_of()) ?? ""
+    assert ms3.contains("0x1080\t6\tKiSystemStartup\tflex_nt_KiSystemStartup\t-\t0\tcfg_helper,cfg_dispatch,custom_abi_livein\t0\n")
+    assert ms3.contains("0x1100\t1\tsub_140001100\t-\t-\t0\tsize<5,retpoline_rax,custom_abi_livein\t0\n")
+    assert f_boot != core.NONE && nplan3.dispatch_rax_stub[f_boot.to_u64()] == 1u8 && nplan3.bridge_to_native[f_boot.to_u64()] == 0u8
+    assert f_cal != core.NONE && nplan3.dispatch_rax_stub[f_cal.to_u64()] == 1u8 && nplan3.bridge_to_native[f_cal.to_u64()] == 0u8
+
+    // Verify tight per-entry `native_kframe_words` sizing & `large_var_bank` exclusion/bridge!
+    assert native_kframe_words(0u32, false, false, false) == 32u32
+    assert native_kframe_words(128u32, false, false, false) == 48u32
+    assert native_kframe_words(64u32, true, false, false) == 128u32
+    assert native_kframe_words(0u32, false, false, true) == 1024u32
+    assert f_boot != core.NONE && nplan.wrapper_frame_words[f_boot.to_u64()] == 1024u32
+    if f_cal != core.NONE {
+        metas[f_cal.to_u64()].native_flags = NF_LARGE_VAR_BANK
+    }
+    if f_boot != core.NONE {
+        metas[f_boot.to_u64()].native_flags = 0u32
+    }
+    let nplan4 = build_native_plan(img, prog, bnames, slice, metas.view_of(), "flex_nt_")
+    let ms4 = std.text.from_utf8_slice(nplan4.manifest.view_of()) ?? ""
+    assert ms4.contains("large_var_bank")
+    assert f_cal != core.NONE && nplan4.is_safe[f_cal.to_u64()] == 0u8
+
+    // Verify `calls_custom_abi`: caller of a non-CRT `NF_CUSTOM_ABI` callee is `safe=0` & bridged!
+    if f_cal != core.NONE {
+        metas[f_cal.to_u64()].native_flags = NF_CUSTOM_ABI
+    }
+    let nplan5 = build_native_plan(img, prog, bnames, slice, metas.view_of(), "flex_nt_")
+    let ms5 = std.text.from_utf8_slice(nplan5.manifest.view_of()) ?? ""
+    assert ms5.contains("calls_custom_abi")
+    assert f_boot != core.NONE && nplan5.is_safe[f_boot.to_u64()] == 0u8 && nplan5.bridge_to_native[f_boot.to_u64()] == 1u8
+    assert f_cal != core.NONE && nplan5.bridge_to_native[f_cal.to_u64()] == 0u8
+
+    // Verify `stack_args>8`, `reads_retaddr`, `kframe_overflow`, & `preserve_rax` column!
+    if f_cal != core.NONE {
+        metas[f_cal.to_u64()].native_flags = NF_STACK_ARGS_GT8 | NF_READS_RETADDR | NF_PRESERVE_RAX
+        metas[f_cal.to_u64()].stack_bytes = 4096u32
+    }
+    if f_boot != core.NONE {
+        metas[f_boot.to_u64()].native_flags = 0u32
+    }
+    let nplan6 = build_native_plan(img, prog, bnames, slice, metas.view_of(), "flex_nt_")
+    let ms6 = std.text.from_utf8_slice(nplan6.manifest.view_of()) ?? ""
+    assert ms6.contains("stack_args>8")
+    assert ms6.contains("reads_retaddr")
+    assert ms6.contains("kframe_overflow")
+    assert ms6.contains("kframe_overflow\t1\n")
+    assert f_cal != core.NONE && nplan6.is_safe[f_cal.to_u64()] == 0u8 && nplan6.bridge_to_native[f_cal.to_u64()] == 1u8
+    }
+}

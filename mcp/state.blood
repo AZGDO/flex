@@ -5,6 +5,7 @@ namespace mcp
 
 pub linear struct McpSessionSlot {
     pub id: str,
+    pub orig_image_base: u64,
     pub sess: session.Session,
     pub fmap: db.FlexMapDb,
     pub flirt_db: sig.FlirtDb,
@@ -19,8 +20,10 @@ pub linear struct McpSessionSlot {
 }
 
 pub fn McpSessionSlot.new(id: str, move sess: session.Session, move fmap: db.FlexMapDb) -> McpSessionSlot {
+    let orig_base = sess.image_base
     McpSessionSlot {
         id: id.clone(),
+        orig_image_base: orig_base,
         sess: move sess,
         fmap: move fmap,
         flirt_db: sig.FlirtDb.new(),
@@ -49,6 +52,212 @@ pub fn McpSessionSlot.close(move sl: McpSessionSlot) needs { std.sys.Process, st
         .None => {}
     }
     sess.close()
+}
+
+// Rebase delta relative to the underlying immutable image base (native/multiarch).
+@overflow(wrap)
+pub fn McpSessionSlot.rebase_delta(sl: McpSessionSlot) -> u64 {
+    sl.sess.image_base - sl.orig_image_base
+}
+
+// Translates a session VA (rebased) into the backing image VA expected by `Session.read_bytes`.
+// `MODE_RAW` rebases its own `RawImage` inside `Session.rebase_image`, so no translation is needed.
+@overflow(wrap)
+pub fn McpSessionSlot.raw_img_va(sl: McpSessionSlot, va: u64) -> u64 {
+    if sl.sess.mode == session.MODE_RAW {
+        va
+    } else {
+        va - (sl.sess.image_base - sl.orig_image_base)
+    }
+}
+
+// Reads bytes at a session VA, transparently translating rebased VAs back to the backing
+// image base for native/multiarch sessions while honoring patches stored at rebased VAs.
+@overflow(wrap)
+pub fn McpSessionSlot.read_bytes_rebased(sl: McpSessionSlot, va: u64, len: u64, mut out: Vec<u8>) {
+    if sl.sess.mode == session.MODE_RAW || sl.sess.image_base == sl.orig_image_base {
+        sl.sess.read_bytes(va, len, mut out)
+        return
+    }
+    let raw_va = sl.raw_img_va(va)
+    sl.sess.read_bytes(raw_va, len, mut out)
+    if sl.sess.patches.len() > 0u64 {
+        for i in 0u64..out.len() {
+            // Undo any accidental hit on a shifted patch sitting at `raw_va + i`.
+            if sl.sess.patches.patches.get_view(raw_va + i) is .Some(raw_pb) {
+                out[i] = raw_pb.orig
+            }
+            // Overlay any patch recorded at the active rebased VA `va + i`.
+            if sl.sess.patches.patches.get_view(va + i) is .Some(pb) {
+                out[i] = pb.patched
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn wrap_add_u64(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+@overflow(wrap)
+fn wrap_sub_u64(a: u64, b: u64) -> u64 {
+    a - b
+}
+
+// Shifts VA-keyed session & FlexMapDb structures that `Session.rebase_image` leaves untouched:
+// xrefs (`recs`, `by_to`, `by_from`, call graphs), problems, user annotations, patches, and `fmap`.
+pub fn rebase_slot_after_session(mut sl: McpSessionSlot, old_base: u64, new_base: u64) -> u64 {
+    let delta = wrap_sub_u64(new_base, old_base)
+    if delta == 0u64 {
+        return 0u64
+    }
+
+    // 1. Re-key XrefIndex records and rebuild indices only if wrap order changed or indices missing.
+    let grew = new_base >= old_base
+    let any_wrapped = false
+    let any_unwrapped = false
+    let xr_count = sl.sess.xrefs.recs.len()
+    for i in 0u64..xr_count {
+        let old_from = sl.sess.xrefs.recs[i].from_va
+        let old_to = sl.sess.xrefs.recs[i].to_va
+        let new_from = wrap_add_u64(old_from, delta)
+        let new_to = wrap_add_u64(old_to, delta)
+        let wf = (grew && new_from < old_from) || (!grew && new_from > old_from)
+        let wt = (grew && new_to < old_to) || (!grew && new_to > old_to)
+        if wf { any_wrapped = true } else { any_unwrapped = true }
+        if wt { any_wrapped = true } else { any_unwrapped = true }
+        sl.sess.xrefs.recs[i].from_va = new_from
+        sl.sess.xrefs.recs[i].to_va = new_to
+    }
+    let need_finalize = (any_wrapped && any_unwrapped)
+        || sl.sess.xrefs.by_to.len() != xr_count
+        || sl.sess.xrefs.by_from.len() != xr_count
+        || (sl.sess.funcs.len() > 0u64 && sl.sess.xrefs.call_graph is .None)
+    if need_finalize {
+        sl.sess.xrefs.finalize(sl.sess.funcs.len(), sl.sess.va_to_func)
+    }
+
+    // 2. Shift problems
+    for i in 0u64..sl.sess.problems.len() {
+        sl.sess.problems[i].va = wrap_add_u64(sl.sess.problems[i].va, delta)
+    }
+
+    // 3. Shift user names, comments, items, op_reprs, and patch overlay keys
+    let new_names = Map.new<u64, str>()
+    sl.sess.user_names.for_each({ va, nm =>
+        new_names.insert(wrap_add_u64(va, delta), nm.clone())
+    })
+    sl.sess.user_names = move new_names
+
+    let new_cmts = Map.new<u64, str>()
+    sl.sess.comments.for_each({ va, txt =>
+        new_cmts.insert(wrap_add_u64(va, delta), txt.clone())
+    })
+    sl.sess.comments = move new_cmts
+
+    let new_rep_cmts = Map.new<u64, str>()
+    sl.sess.repeatable_cmts.for_each({ va, txt =>
+        new_rep_cmts.insert(wrap_add_u64(va, delta), txt.clone())
+    })
+    sl.sess.repeatable_cmts = move new_rep_cmts
+
+    let new_dec_cmts = Map.new<u64, str>()
+    sl.sess.decompiler_cmts.for_each({ va, txt =>
+        new_dec_cmts.insert(wrap_add_u64(va, delta), txt.clone())
+    })
+    sl.sess.decompiler_cmts = move new_dec_cmts
+
+    let new_items = Map.new<u64, db.ItemRow>()
+    sl.sess.items.for_each({ va, it =>
+        new_items.insert(wrap_add_u64(va, delta), db.ItemRow {
+            va: wrap_add_u64(it.va, delta),
+            len: it.len,
+            kind: it.kind,
+            flags: it.flags,
+            op_repr: it.op_repr,
+        })
+    })
+    sl.sess.items = move new_items
+
+    let new_op_reprs = Map.new<u64, u8>()
+    let old_top = old_base & 0xff00_0000_0000_0000u64
+    sl.sess.op_reprs.for_each({ k, v =>
+        // `op_reprs` keys encode `va ^ (op_idx << 56)`. Shift safely for entries whose top byte
+        // matches `old_base`'s top byte; preserve ambiguous multi-operand keys verbatim.
+        if (k & 0xff00_0000_0000_0000u64) == old_top {
+            new_op_reprs.insert(wrap_add_u64(k, delta), v)
+        } else {
+            new_op_reprs.insert(k, v)
+        }
+    })
+    sl.sess.op_reprs = move new_op_reprs
+
+    let new_patches = Map.new<u64, db.PatchByte>()
+    sl.sess.patches.patches.for_each({ va, pb =>
+        new_patches.insert(wrap_add_u64(va, delta), db.PatchByte {
+            va: wrap_add_u64(pb.va, delta),
+            orig: pb.orig,
+            patched: pb.patched,
+            note: pb.note.clone(),
+        })
+    })
+    sl.sess.patches.patches = move new_patches
+
+    // 4. Shift FlexMapDb metadata & VA-keyed tables/indices
+    sl.fmap.image_base = sl.sess.image_base
+    sl.fmap.entry_va = sl.sess.entry_va
+
+    sl.fmap.func_idx = core.U64Map.with_capacity(sl.fmap.funcs.len() + 16u64)
+    sl.fmap.func_by_name = Map.new<str, u64>()
+    for i in 0u64..sl.fmap.funcs.len() {
+        let eva = wrap_add_u64(sl.fmap.funcs[i].entry_va, delta)
+        sl.fmap.funcs[i].entry_va = eva
+        sl.fmap.funcs[i].end_va = wrap_add_u64(sl.fmap.funcs[i].end_va, delta)
+        let _ = sl.fmap.func_idx.insert(eva, i.to_u32())
+        if sl.fmap.funcs[i].mapped_name.len() > 0u64 {
+            sl.fmap.func_by_name.insert(sl.fmap.funcs[i].mapped_name.clone(), eva)
+        } else if sl.fmap.funcs[i].orig_name.len() > 0u64 {
+            sl.fmap.func_by_name.insert(sl.fmap.funcs[i].orig_name.clone(), eva)
+        }
+    }
+
+    sl.fmap.sym_idx = core.U64Map.with_capacity(sl.fmap.syms.len() + 16u64)
+    for i in 0u64..sl.fmap.syms.len() {
+        let sva = wrap_add_u64(sl.fmap.syms[i].va, delta)
+        sl.fmap.syms[i].va = sva
+        let _ = sl.fmap.sym_idx.insert(sva, i.to_u32())
+    }
+
+    for i in 0u64..sl.fmap.vars.len() {
+        sl.fmap.vars[i].func_va = wrap_add_u64(sl.fmap.vars[i].func_va, delta)
+    }
+    let new_vbf = Map.new<u64, Vec<u32>>()
+    sl.fmap.vars_by_func.for_each({ fva, lst =>
+        let cp: Vec<u32> = Vec.with_capacity(lst.len())
+        for x in lst { cp.push(x) }
+        new_vbf.insert(wrap_add_u64(fva, delta), move cp)
+    })
+    sl.fmap.vars_by_func = move new_vbf
+
+    for i in 0u64..sl.fmap.comments.len() {
+        sl.fmap.comments[i].va = wrap_add_u64(sl.fmap.comments[i].va, delta)
+    }
+    for i in 0u64..sl.fmap.patches.len() {
+        sl.fmap.patches[i].va = wrap_add_u64(sl.fmap.patches[i].va, delta)
+    }
+    for i in 0u64..sl.fmap.user_xrefs.len() {
+        sl.fmap.user_xrefs[i].from_va = wrap_add_u64(sl.fmap.user_xrefs[i].from_va, delta)
+        sl.fmap.user_xrefs[i].to_va = wrap_add_u64(sl.fmap.user_xrefs[i].to_va, delta)
+    }
+    for i in 0u64..sl.fmap.bookmarks.len() {
+        sl.fmap.bookmarks[i].va = wrap_add_u64(sl.fmap.bookmarks[i].va, delta)
+    }
+
+    sl.sess.progress.xrefs_count = sl.sess.xrefs.len().to_u32()
+    sl.sess.func_cache.clear()
+    sl.sess.data_rev += 1u64
+    xr_count
 }
 
 // Synchronizes Session functions/metadata into FlexMapDb (preserving any existing remaps!)

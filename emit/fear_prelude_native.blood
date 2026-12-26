@@ -1,0 +1,163 @@
+namespace emit
+
+// Emits the Wave 3 `--native-x64` freestanding Ring-0 MS-x64 prelude derived directly
+// from the canonical kernel prelude (`emit/kernel_prelude/fear_prelude_kernel.blood`).
+// Differences from software-window `--kernel` mode:
+//   - Direct 1-instruction hardware CR3 loads/stores (`Hal.raw_load_u*` -> `flex_native_load_u*`,
+//     `Hal.raw_store_u*` -> `flex_native_store_u*`) — ZERO software window table.
+//   - KASLR-safe `fear_img_va(rva)` (`Hal.flex_image_base() + rva`) backed by `g_flex_image_base`.
+//   - Thread/SMP/IRQ-safe stack-local frame helper `Hal.native_frame_top(mut frame: [u64]) -> u64`
+//     (zero shared `g_flex_kstack_mask` pool).
+//   - Bidirectional native MS-x64 fallback in `fear_indirect_call` (`Hal.native_call_x64(...)`).
+//   - Stack-local IRQ/SMP-safe `Hal.native_cmpxchg16b_out(..., mut out: [u64])` in `fear_atomic_cmpxchg16b`.
+
+fn bytes_match_at(hay: [u8], pos: u64, needle: [u8]) -> bool {
+    if pos + needle.len() > hay.len() { return false }
+    for i in 0u64..needle.len() {
+        if hay[pos + i] != needle[i] { return false }
+    }
+    true
+}
+
+fn replace_bytes_all(src: [u8], from: [u8], to: [u8], mut dst: std.bytes.Bytes) {
+    let n = src.len()
+    let fl = from.len()
+    if fl == 0u64 {
+        dst.push_bytes(src)
+        return
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if i + fl <= n && bytes_match_at(src, i, from) {
+            dst.push_bytes(to)
+            i = i + fl
+        } else {
+            dst.push_byte(src[i])
+            i = i + 1u64
+        }
+    }
+}
+
+fn replace_bytes_once(src: [u8], from: [u8], to: [u8], mut dst: std.bytes.Bytes) {
+    let n = src.len()
+    let fl = from.len()
+    let done = false
+    let i: u64 = 0u64
+    while i < n {
+        if !done && fl > 0u64 && i + fl <= n && bytes_match_at(src, i, from) {
+            dst.push_bytes(to)
+            i = i + fl
+            done = true
+        } else {
+            dst.push_byte(src[i])
+            i = i + 1u64
+        }
+    }
+}
+
+pub fn write_fear_prelude_native(mut out: std.bytes.Bytes) {
+    let raw = std.bytes.Bytes.with_capacity(110000u64)
+    write_fear_prelude_kernel(mut raw)
+
+    // 1. Replace `Hal` load/store declarations with direct hardware CR3 `flex_native_*` + KASLR/frame/call/cmpxchg16b_out.
+    let s1 = std.bytes.Bytes.with_capacity(raw.len() + 2048u64)
+    let old_ldst: [u8] = b"    fn flex_load_u8(addr: u64) -> u8 = \"hal_flex_load_u8\";\n    fn flex_load_u16(addr: u64) -> u16 = \"hal_flex_load_u16\";\n    fn flex_load_u32(addr: u64) -> u32 = \"hal_flex_load_u32\";\n    fn flex_load_u64(addr: u64) -> u64 = \"hal_flex_load_u64\";\n    fn flex_store_u8(addr: u64, val: u8) = \"hal_flex_store_u8\";\n    fn flex_store_u16(addr: u64, val: u16) = \"hal_flex_store_u16\";\n    fn flex_store_u32(addr: u64, val: u32) = \"hal_flex_store_u32\";\n    fn flex_store_u64(addr: u64, val: u64) = \"hal_flex_store_u64\";\n"
+    let new_ldst: [u8] = b"    fn flex_image_base() -> u64 = \"flex_native_image_base\";\n    fn raw_load_u8(addr: u64) -> u8 = \"flex_native_load_u8\";\n    fn raw_load_u16(addr: u64) -> u16 = \"flex_native_load_u16\";\n    fn raw_load_u32(addr: u64) -> u32 = \"flex_native_load_u32\";\n    fn raw_load_u64(addr: u64) -> u64 = \"flex_native_load_u64\";\n    fn raw_store_u8(addr: u64, val: u8) = \"flex_native_store_u8\";\n    fn raw_store_u16(addr: u64, val: u16) = \"flex_native_store_u16\";\n    fn raw_store_u32(addr: u64, val: u32) = \"flex_native_store_u32\";\n    fn raw_store_u64(addr: u64, val: u64) = \"flex_native_store_u64\";\n    fn native_frame_top(mut frame: [u64]) -> u64 = \"flex_native_frame_top\";\n    fn native_call_x64(target_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64) -> u64 = \"flex_native_call_x64\";\n"
+    replace_bytes_once(raw.view_of(), old_ldst, new_ldst, mut s1)
+
+    // 2. Drop shared-pool `flex_kstack_enter/leave` from `extern service Hal`.
+    let s2 = std.bytes.Bytes.with_capacity(s1.len())
+    let old_kstack: [u8] = b"    fn flex_kstack_enter() -> u64 = \"hal_flex_kstack_enter\";\n    fn flex_kstack_leave(sp: u64) = \"hal_flex_kstack_leave\";\n"
+    replace_bytes_once(s1.view_of(), old_kstack, b"", mut s2)
+
+    // 3. Upgrade `flex_cmpxchg16b` decls to SMP/IRQ-safe stack-local `native_cmpxchg16b_out`.
+    let s3 = std.bytes.Bytes.with_capacity(s2.len() + 256u64)
+    let old_cx16_decl: [u8] = b"    fn flex_cmpxchg16b(addr: u64, exp_lo: u64, exp_hi: u64, des_lo: u64, des_hi: u64) -> u64 = \"hal_flex_cmpxchg16b\";\n    fn flex_cmpxchg16b_old_lo() -> u64 = \"hal_flex_cmpxchg16b_old_lo\";\n    fn flex_cmpxchg16b_old_hi() -> u64 = \"hal_flex_cmpxchg16b_old_hi\";\n"
+    let new_cx16_decl: [u8] = b"    fn native_cmpxchg16b_out(addr: u64, exp_lo: u64, exp_hi: u64, des_lo: u64, des_hi: u64, mut out: [u64]) -> u64 = \"flex_native_cmpxchg16b_out\";\n"
+    replace_bytes_once(s2.view_of(), old_cx16_decl, new_cx16_decl, mut s3)
+
+    // 4. Add KASLR `fear_img_va(rva)` right after `extern service Hal { ... }`.
+    let s4 = std.bytes.Bytes.with_capacity(s3.len() + 256u64)
+    let hal_end: [u8] = b"}\n\n// Compact Copy-only architectural register shadow for kernel execution.\n"
+    let hal_end_with_img_va: [u8] = b"}\n\n// KASLR-relocatable image VA helper (`g_flex_image_base` patched via 1 DIR64 reloc).\n@overflow(wrap)\npub fn fear_img_va(rva: u64) -> u64 needs { Hal } {\n    Hal.flex_image_base() + rva\n}\n\n// Compact Copy-only architectural register shadow for kernel execution.\n"
+    replace_bytes_once(s3.view_of(), hal_end, hal_end_with_img_va, mut s4)
+
+    // 5. Upgrade `fear_indirect_call` to bidirectional native MS-x64 dispatch via `Hal.native_call_x64`.
+    let s5 = std.bytes.Bytes.with_capacity(s4.len() + 512u64)
+    let old_icall: [u8] = b"pub fn fear_indirect_call(mut mem: Mem, target: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {\n    let _ = a0; let _ = a1; let _ = a2; let _ = a3; let _ = a4; let _ = a5\n    mem.last_unknown = target\n    0u64\n}\n"
+    let new_icall: [u8] = b"@overflow(wrap)\npub fn fear_indirect_call(mut mem: Mem, target: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { Hal } {\n    let _ = a4; let _ = a5\n    if target == 0u64 {\n        mem.last_unknown = target\n        return 0u64\n    }\n    let s4 = Hal.raw_load_u64(mem.sp + 40u64)\n    let s5 = Hal.raw_load_u64(mem.sp + 48u64)\n    let s6 = Hal.raw_load_u64(mem.sp + 56u64)\n    let s7 = Hal.raw_load_u64(mem.sp + 64u64)\n    Hal.native_call_x64(target, a0, a1, a2, a3, s4, s5, s6, s7)\n}\n"
+    replace_bytes_once(s4.view_of(), old_icall, new_icall, mut s5)
+
+    // 6. Upgrade `fear_atomic_cmpxchg16b` to stack-local SMP/IRQ-safe `Hal.native_cmpxchg16b_out`.
+    let s6 = std.bytes.Bytes.with_capacity(s5.len() + 256u64)
+    let old_cx16_body: [u8] = b"pub fn fear_atomic_cmpxchg16b(mut mem: Mem, addr: u64, exp_lo: u64, exp_hi: u64, des_lo: u64, des_hi: u64) -> u64 needs { Hal } {\n    let zf = Hal.flex_cmpxchg16b(addr, exp_lo, exp_hi, des_lo, des_hi)\n    mem.rax = Hal.flex_cmpxchg16b_old_lo()\n    mem.rdx = Hal.flex_cmpxchg16b_old_hi()\n    zf\n}\n"
+    let new_cx16_body: [u8] = b"pub fn fear_atomic_cmpxchg16b(mut mem: Mem, addr: u64, exp_lo: u64, exp_hi: u64, des_lo: u64, des_hi: u64) -> u64 needs { Hal } {\n    let out: [u64; 2] = [0u64; 2]\n    let zf = Hal.native_cmpxchg16b_out(addr, exp_lo, exp_hi, des_lo, des_hi, mut out)\n    mem.rax = out[0u64]\n    mem.rdx = out[1u64]\n    zf\n}\n"
+    replace_bytes_once(s5.view_of(), old_cx16_body, new_cx16_body, mut s6)
+
+    // 7. Shrink `Mem` from ~656 B to ~280 B by dropping emulation-only shadow fields
+    //    (`dr_regs`, `fpu_st`, `seg_regs`, `cr*`, `gdtr/idtr`, `xcr0`, `tsc`, etc.)
+    //    and routing system helpers straight through `Hal.*`.
+    let s7 = std.bytes.Bytes.with_capacity(s6.len())
+    let old_mem_struct: [u8] = b"@derive(Copy)\npub struct Mem {\n    pub base: u64,\n    pub sp: u64,\n    pub heap_ptr: u64,\n    pub last_unknown: u64,\n    pub last_syscall: u64,\n    pub halted: bool,\n    pub exit_code: u64,\n    pub os_kind: u64,\n    pub fs_base: u64,\n    pub gs_base: u64,\n    pub xmm0: u64,\n    pub xmm1: u64,\n    pub xmm2: u64,\n    pub xmm3: u64,\n    pub xmm4: u64,\n    pub xmm5: u64,\n    pub xmm6: u64,\n    pub xmm7: u64,\n    pub xmm_hi: [u64; 16],\n    pub if_flag: u64,\n    pub ac_flag: u64,\n    pub mxcsr: u64,\n    pub tsc: u64,\n    pub cr0: u64,\n    pub cr2: u64,\n    pub cr3: u64,\n    pub cr4: u64,\n    pub cr8: u64,\n    pub xcr0: u64,\n    pub gdtr_base: u64,\n    pub gdtr_limit: u64,\n    pub idtr_base: u64,\n    pub idtr_limit: u64,\n    pub dr_regs: [u64; 8],\n    pub ssp: u64,\n    pub fpu_st: [u64; 8],\n    pub fpu_top: u64,\n    pub fpu_cw: u64,\n    pub fpu_sw: u64,\n    pub seg_regs: [u64; 8],\n    pub last_error: u64,\n    pub rng_state: u64,\n    pub rax: u64,\n    pub rdx: u64,\n    pub r10: u64,\n    pub r11: u64,\n}\n\npub fn Mem.kernel_init(sp: u64, gs_base: u64, fs_base: u64) -> Mem {\n    Mem {\n        base: 0u64,\n        sp,\n        heap_ptr: 0u64,\n        last_unknown: 0u64,\n        last_syscall: 0u64,\n        halted: false,\n        exit_code: 0u64,\n        os_kind: OS_WINDOWS_NT,\n        fs_base,\n        gs_base,\n        xmm0: 0u64,\n        xmm1: 0u64,\n        xmm2: 0u64,\n        xmm3: 0u64,\n        xmm4: 0u64,\n        xmm5: 0u64,\n        xmm6: 0u64,\n        xmm7: 0u64,\n        xmm_hi: [0u64; 16],\n        if_flag: 0u64,\n        ac_flag: 0u64,\n        mxcsr: 0x1f80u64,\n        tsc: 0u64,\n        cr0: 0u64,\n        cr2: 0u64,\n        cr3: 0u64,\n        cr4: 0u64,\n        cr8: 0u64,\n        xcr0: 0x7u64,\n        gdtr_base: 0u64,\n        gdtr_limit: 0u64,\n        idtr_base: 0u64,\n        idtr_limit: 0u64,\n        dr_regs: [0u64; 8],\n        ssp: 0u64,\n        fpu_st: [0u64; 8],\n        fpu_top: 0u64,\n        fpu_cw: 0x037fu64,\n        fpu_sw: 0u64,\n        seg_regs: [0u64; 8],\n        last_error: 0u64,\n        rng_state: 0x9e37_79b9_7f4a_7c15u64,\n        rax: 0u64,\n        rdx: 0u64,\n        r10: 0u64,\n        r11: 0u64,\n    }\n}"
+    let new_mem_struct: [u8] = b"@derive(Copy)\npub struct Mem {\n    pub base: u64,\n    pub sp: u64,\n    pub last_unknown: u64,\n    pub halted: bool,\n    pub fs_base: u64,\n    pub gs_base: u64,\n    pub xmm0: u64,\n    pub xmm1: u64,\n    pub xmm2: u64,\n    pub xmm3: u64,\n    pub xmm4: u64,\n    pub xmm5: u64,\n    pub xmm6: u64,\n    pub xmm7: u64,\n    pub xmm_hi: [u64; 16],\n    pub mxcsr: u64,\n    pub rax: u64,\n    pub rdx: u64,\n    pub r10: u64,\n    pub r11: u64,\n}\n\npub fn Mem.kernel_init(sp: u64, gs_base: u64, fs_base: u64) -> Mem {\n    Mem {\n        base: 0u64,\n        sp,\n        last_unknown: 0u64,\n        halted: false,\n        fs_base,\n        gs_base,\n        xmm0: 0u64,\n        xmm1: 0u64,\n        xmm2: 0u64,\n        xmm3: 0u64,\n        xmm4: 0u64,\n        xmm5: 0u64,\n        xmm6: 0u64,\n        xmm7: 0u64,\n        xmm_hi: [0u64; 16],\n        mxcsr: 0x1f80u64,\n        rax: 0u64,\n        rdx: 0u64,\n        r10: 0u64,\n        r11: 0u64,\n    }\n}"
+    replace_bytes_once(s6.view_of(), old_mem_struct, new_mem_struct, mut s7)
+
+    let s8 = std.bytes.Bytes.with_capacity(s7.len())
+    replace_bytes_once(s7.view_of(), b"pub fn Mem.set_os(mut mem: Mem, os_kind: u64) { mem.os_kind = os_kind }", b"pub fn Mem.set_os(mut mem: Mem, os_kind: u64) { let _ = mem; let _ = os_kind }", mut s8)
+    let s9 = std.bytes.Bytes.with_capacity(s8.len())
+    replace_bytes_once(s8.view_of(), b"    mem.last_syscall = nr\n", b"    let _ = mem; let _ = nr\n", mut s9)
+    let s10 = std.bytes.Bytes.with_capacity(s9.len())
+    replace_bytes_once(s9.view_of(), b"pub fn fear_syscall(mut mem: Mem, nr: u64) -> u64 { mem.last_syscall = nr; 0u64 }", b"pub fn fear_syscall(mut mem: Mem, nr: u64) -> u64 { let _ = mem; let _ = nr; 0u64 }", mut s10)
+    let s11 = std.bytes.Bytes.with_capacity(s10.len())
+    replace_bytes_once(s10.view_of(), b"pub fn fear_win32_get_last_error(mem: Mem) -> u64 { mem.last_error }\npub fn fear_win32_set_last_error(mut mem: Mem, err: u64) -> u64 { mem.last_error = err; err }", b"pub fn fear_win32_get_last_error(mem: Mem) -> u64 { let _ = mem; 0u64 }\npub fn fear_win32_set_last_error(mut mem: Mem, err: u64) -> u64 { let _ = mem; err }", mut s11)
+    let s12 = std.bytes.Bytes.with_capacity(s11.len())
+    replace_bytes_once(s11.view_of(), b"mem.halted = true; mem.exit_code = code; Hal.flex_trap(code);", b"mem.halted = true; Hal.flex_trap(code);", mut s12)
+    let s13 = std.bytes.Bytes.with_capacity(s12.len())
+    replace_bytes_once(s12.view_of(), b"pub fn fear_sys_rdtsc(mut mem: Mem) -> u64 needs { Hal } {\n    let t = Hal.rdtsc()\n    mem.tsc = t\n    t\n}", b"pub fn fear_sys_rdtsc(mut mem: Mem) -> u64 needs { Hal } { let _ = mem; Hal.rdtsc() }", mut s13)
+    let s14 = std.bytes.Bytes.with_capacity(s13.len())
+    replace_bytes_once(s13.view_of(), b"pub fn fear_sys_cli(mut mem: Mem) needs { Hal } { mem.if_flag = 0u64; Hal.cli() }\npub fn fear_sys_sti(mut mem: Mem) needs { Hal } { mem.if_flag = 1u64; Hal.sti() }\npub fn fear_sys_pause(mut mem: Mem) needs { Hal } { let _ = mem; Hal.pause() }\npub fn fear_sys_invlpg(mut mem: Mem, addr: u64) needs { Hal } { let _ = mem; Hal.flex_invlpg(addr) }\npub fn fear_sys_clac(mut mem: Mem) { mem.ac_flag = 0u64 }\npub fn fear_sys_stac(mut mem: Mem) { mem.ac_flag = 1u64 }", b"pub fn fear_sys_cli(mut mem: Mem) needs { Hal } { let _ = mem; Hal.cli() }\npub fn fear_sys_sti(mut mem: Mem) needs { Hal } { let _ = mem; Hal.sti() }\npub fn fear_sys_pause(mut mem: Mem) needs { Hal } { let _ = mem; Hal.pause() }\npub fn fear_sys_invlpg(mut mem: Mem, addr: u64) needs { Hal } { let _ = mem; Hal.flex_invlpg(addr) }\npub fn fear_sys_clac(mut mem: Mem) { let _ = mem }\npub fn fear_sys_stac(mut mem: Mem) { let _ = mem }", mut s14)
+    let s15 = std.bytes.Bytes.with_capacity(s14.len())
+    let old_xsave: [u8] = b"    Hal.flex_store_u16(addr, (mem.fpu_cw & 0xffffu64).to_u16())\n    Hal.flex_store_u16(addr + 2u64, (mem.fpu_sw & 0xffffu64).to_u16())\n    Hal.flex_store_u32(addr + 24u64, mem.mxcsr.to_u32())\n    Hal.flex_store_u32(addr + 28u64, 0x0000_ffffu32)\n    for i in 0u64..8u64 {\n        Hal.flex_store_u64(addr + 32u64 + i * 16u64, mem.fpu_st[i])\n    }\n"
+    let new_xsave: [u8] = b"    Hal.flex_store_u16(addr, 0x037fu16)\n    Hal.flex_store_u16(addr + 2u64, 0u16)\n    Hal.flex_store_u32(addr + 24u64, mem.mxcsr.to_u32())\n    Hal.flex_store_u32(addr + 28u64, 0x0000_ffffu32)\n"
+    replace_bytes_once(s14.view_of(), old_xsave, new_xsave, mut s15)
+    let s16 = std.bytes.Bytes.with_capacity(s15.len())
+    replace_bytes_once(s15.view_of(), b"    Hal.flex_store_u64(addr + 512u64, mem.xcr0 & 0x3u64)\n", b"    Hal.flex_store_u64(addr + 512u64, 0x3u64)\n", mut s16)
+    let s17 = std.bytes.Bytes.with_capacity(s16.len())
+    let old_xrstor: [u8] = b"    mem.fpu_cw = Hal.flex_load_u16(addr).to_u64()\n    mem.fpu_sw = Hal.flex_load_u16(addr + 2u64).to_u64()\n    mem.mxcsr = Hal.flex_load_u32(addr + 24u64).to_u64()\n    for i in 0u64..8u64 {\n        mem.fpu_st[i] = Hal.flex_load_u64(addr + 32u64 + i * 16u64)\n    }\n"
+    replace_bytes_once(s16.view_of(), old_xrstor, b"    mem.mxcsr = Hal.flex_load_u32(addr + 24u64).to_u64()\n", mut s17)
+    let s18 = std.bytes.Bytes.with_capacity(s17.len())
+    let old_tail_sys: [u8] = b"pub fn fear_sys_cet(mut mem: Mem, op: u64, val: u64) -> u64 {\n    if op == 1u64 { mem.ssp = mem.ssp + val * 8u64 }\n    else if op == 3u64 { mem.ssp = val }\n    mem.ssp\n}\n\npub fn fear_sys_rdrand(mut mem: Mem) -> u64 needs { Hal } {\n    let r = Hal.flex_rdrand()\n    mem.rng_state = r\n    r\n}\n\npub fn fear_sys_dt(mut mem: Mem, op: u64, addr: u64) needs { Hal } {\n    if op == 0u64 { // sgdt\n        Hal.flex_store_u16(addr, mem.gdtr_limit.to_u16())\n        Hal.flex_store_u64(addr + 2u64, mem.gdtr_base)\n    } else if op == 1u64 { // lgdt\n        mem.gdtr_limit = Hal.flex_load_u16(addr).to_u64()\n        mem.gdtr_base = Hal.flex_load_u64(addr + 2u64)\n        Hal.flex_lgdt(addr)\n    } else if op == 2u64 { // sidt\n        Hal.flex_store_u16(addr, mem.idtr_limit.to_u16())\n        Hal.flex_store_u64(addr + 2u64, mem.idtr_base)\n    } else if op == 3u64 { // lidt\n        mem.idtr_limit = Hal.flex_load_u16(addr).to_u64()\n        mem.idtr_base = Hal.flex_load_u64(addr + 2u64)\n        Hal.flex_lidt(addr)\n    } else if op == 4u64 { // invlpg\n        Hal.flex_invlpg(addr)\n    }\n}\n\npub fn fear_sys_rdcr(mem: Mem, idx: u64) -> u64 needs { Hal } {\n    if idx == 0u64 { Hal.read_cr0() }\n    else if idx == 2u64 { Hal.read_cr2() }\n    else if idx == 3u64 { Hal.read_cr3() }\n    else if idx == 4u64 { Hal.read_cr4() }\n    else if idx == 8u64 { Hal.read_cr8() }\n    else if idx >= 16u64 && idx <= 23u64 { mem.dr_regs[idx - 16u64] }\n    else { 0u64 }\n}\n\npub fn fear_sys_wrcr(mut mem: Mem, idx: u64, val: u64) needs { Hal } {\n    if idx == 0u64 { mem.cr0 = val; Hal.write_cr0(val) }\n    else if idx == 2u64 { mem.cr2 = val }\n    else if idx == 3u64 { mem.cr3 = val; Hal.write_cr3(val) }\n    else if idx == 4u64 { mem.cr4 = val; Hal.write_cr4(val) }\n    else if idx == 8u64 { mem.cr8 = val & 0xfu64; Hal.write_cr8(val & 0xfu64) }\n    else if idx >= 16u64 && idx <= 23u64 { mem.dr_regs[idx - 16u64] = val }\n}\n\npub fn fear_sys_xsetbv(mut mem: Mem, idx: u64, val: u64) {\n    if idx == 0u64 { mem.xcr0 = val }\n}\n\npub fn fear_sys_seg_rd(mem: Mem, idx: u64) -> u64 needs { Hal } {\n    if idx == 1u64 { Hal.read_cs().to_u64() }\n    else if idx == 2u64 { Hal.read_ss().to_u64() }\n    else if idx == 3u64 { Hal.read_ds().to_u64() }\n    else if idx < 8u64 { mem.seg_regs[idx] }\n    else { 0u64 }\n}\n\npub fn fear_sys_seg_wr(mut mem: Mem, idx: u64, val: u64) needs { Hal } {\n    if idx < 8u64 {\n        let sel = val & 0xffffu64\n        mem.seg_regs[idx] = sel\n        if idx == 7u64 { Hal.asm_ltr(sel.to_u16()) }\n    }\n}"
+    let new_tail_sys: [u8] = b"pub fn fear_sys_cet(mut mem: Mem, op: u64, val: u64) -> u64 {\n    let _ = mem; let _ = op; val\n}\n\npub fn fear_sys_rdrand(mut mem: Mem) -> u64 needs { Hal } { let _ = mem; Hal.flex_rdrand() }\n\npub fn fear_sys_dt(mut mem: Mem, op: u64, addr: u64) needs { Hal } {\n    let _ = mem\n    if op == 1u64 { Hal.flex_lgdt(addr) }\n    else if op == 3u64 { Hal.flex_lidt(addr) }\n    else if op == 4u64 { Hal.flex_invlpg(addr) }\n}\n\npub fn fear_sys_rdcr(mem: Mem, idx: u64) -> u64 needs { Hal } {\n    let _ = mem\n    if idx == 0u64 { Hal.read_cr0() }\n    else if idx == 2u64 { Hal.read_cr2() }\n    else if idx == 3u64 { Hal.read_cr3() }\n    else if idx == 4u64 { Hal.read_cr4() }\n    else if idx == 8u64 { Hal.read_cr8() }\n    else { 0u64 }\n}\n\npub fn fear_sys_wrcr(mut mem: Mem, idx: u64, val: u64) needs { Hal } {\n    let _ = mem\n    if idx == 0u64 { Hal.write_cr0(val) }\n    else if idx == 3u64 { Hal.write_cr3(val) }\n    else if idx == 4u64 { Hal.write_cr4(val) }\n    else if idx == 8u64 { Hal.write_cr8(val & 0xfu64) }\n}\n\npub fn fear_sys_xsetbv(mut mem: Mem, idx: u64, val: u64) {\n    let _ = mem; let _ = idx; let _ = val\n}\n\npub fn fear_sys_seg_rd(mem: Mem, idx: u64) -> u64 needs { Hal } {\n    let _ = mem\n    if idx == 1u64 { Hal.read_cs().to_u64() }\n    else if idx == 2u64 { Hal.read_ss().to_u64() }\n    else if idx == 3u64 { Hal.read_ds().to_u64() }\n    else { 0u64 }\n}\n\npub fn fear_sys_seg_wr(mut mem: Mem, idx: u64, val: u64) needs { Hal } {\n    let _ = mem\n    if idx == 7u64 { Hal.asm_ltr((val & 0xffffu64).to_u16()) }\n}"
+    replace_bytes_once(s17.view_of(), old_tail_sys, new_tail_sys, mut s18)
+
+    // Replace x87 stack-state helpers referencing removed `fpu_*` fields (only fnstcw/fninit occur).
+    let s19 = std.bytes.Bytes.with_capacity(s18.len())
+    let x87_start: [u8] = b"@overflow(wrap)\nfn fear_k_x87_get(mem: Mem, i: u64) -> u64 {"
+    let x87_end: [u8] = b"// ---------------------------------------------------------------------------\n// Hardware SMP atomic RMW & fence wrappers through `Hal`."
+    let s18v = s18.view_of()
+    let cut_a: u64 = s18v.len()
+    let cut_b: u64 = s18v.len()
+    let pi: u64 = 0u64
+    while pi < s18v.len() {
+        if cut_a == s18v.len() && pi + x87_start.len() <= s18v.len() && bytes_match_at(s18v, pi, x87_start) {
+            cut_a = pi
+        }
+        if cut_a < s18v.len() && pi > cut_a && pi + x87_end.len() <= s18v.len() && bytes_match_at(s18v, pi, x87_end) {
+            cut_b = pi
+            break
+        }
+        pi = pi + 1u64
+    }
+    if cut_a < cut_b && cut_b < s18v.len() {
+        s19.push_bytes(s18v[0u64..cut_a])
+        s19.push_str("pub fn fear_x87_op(mut mem: Mem, op: u64, arg0: u64, arg1: u64) -> u64 needs { Hal } {\n    let _ = mem; let _ = arg0; let _ = arg1\n    if op == 3u64 { 0x037fu64 } else { 0u64 }\n}\n\n")
+        s19.push_bytes(s18v[cut_b..s18v.len()])
+    } else {
+        s19.push_bytes(s18v)
+    }
+
+    // 8. Rebind every remaining `Hal.flex_load_u*` and `Hal.flex_store_u*` call to direct CR3 `Hal.raw_load_u*` / `Hal.raw_store_u*`.
+    let s20 = std.bytes.Bytes.with_capacity(s19.len())
+    replace_bytes_all(s19.view_of(), b"Hal.flex_load_u", b"Hal.raw_load_u", mut s20)
+    replace_bytes_all(s20.view_of(), b"Hal.flex_store_u", b"Hal.raw_store_u", mut out)
+}

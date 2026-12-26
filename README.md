@@ -206,6 +206,24 @@ All parsers and lifters are implemented in pure Blood with zero external tooling
 
 ---
 
+## Freestanding Kernel & Native Ring-0 Mode (`--kernel`, `--native-x64`)
+
+In addition to user-mode Fear Mode, `flex` emits **zero-`std` freestanding Blood kernels** and **KASLR-safe native MS-x64 Ring-0 drop-in PE32+ payloads** designed for Windows kernel recompilation ([`PROJECTNORTH`](https://github.com/AZGDO/PROJECTNORTH)):
+
+- **`--kernel`** (`cli/fear_slice.blood`, `cli/fear_cluster.blood`, `emit/kernel_prelude/`): BFS dependency slicing with `--export-closure` + `--roots` / `--roots-file` (supporting hex VAs, `sub_<hex>`, and `<alias>=<va>` union mode), zero post-patches, balanced dispatch, CI-sorted `g_fear_exports_table[]` + strictly ascending real PE ordinal `g_fear_ordinals_table[]`, and freestanding pure-integer IEEE-754 conversions (incl. `2^-150` RNE subnormal rounding) + FXSAVE/XSAVE + SMP atomics/fences.
+- **`--native-x64`** (`cli/fear_native.blood`, `emit/fear_prelude_native.blood`, `emit/fear.blood`):
+  - **Direct hardware `CR3` loads/stores** via `flex_native_load/store_u*` (zero software window table), **KASLR `fear_img_va(rva)`** via `flex_native_image_base()`, **stack-local re-entrant frames** (`flex_native_frame_top(mut kframe)` with tight per-entry sizing and scalarized `vN`/`w1_N` locals — reducing peak stacks from `73.4 KB` to `<1 KB` and `Mem` from `656 B` to `280 B`), **bidirectional `Hal.native_call_x64`** bridging `.sys` callbacks and unreplaced functions, and **SMP-safe `Hal.native_cmpxchg16b_out`**.
+  - **Automatic `safe` vs `raw_asm` classifier** emitting 8-column `fear_native_manifest.tsv` (`rva`, `size`, `name`, `export_sym`, `native_sym`, `safe`, `reason`, `preserve_rax`) guarding banned sections (`KVASCODE`/`KSCP`/`MINIEX`/`fothk`), `size<5`, `.reloc`/DVRT first-5 & `dvrt_va_in_body` (`3,208` sites), `seh_handler` (`.xdata` `EHANDLER`/`UHANDLER`/`CHAININFO`), `pdata_interior`, `reads_retaddr`, `stack_args>8`, `raw_priv`/`invpcid`/`vmfunc`/`pushfq`/`popfq`, `calls_custom_abi`, `large_var_bank`, `kframe_overflow`, and strict `/LTCG` `preserve_rax` leaves.
+  - **Auto Win11 24H2 DVRT Symbol 7 function overrides & `INIT` rodata** (`image/pe.blood`, `image/image.blood`), overlapping-slot stack DSE interval sweep (`opt/stack.blood`), and overlapping wide `OP_STORE(OP_LOAD)` qword staging (`emit/fear.blood`).
+
+**Verified on real Windows 11 26100.9457 `ntoskrnl.exe` (`35,112` functions):**
+- `95/95` jump tables proven (`0` unproven), `0` `fear_unknown_mem`, `9,649` SMP atomics & fences (`3,422` `rmw`, `2,358` `cmpxchg`, `1,650` `bt`, `1,356` `xadd`, `632` `xchg`, `216` `mfence/sfence/lfence`, `15` `cmpxchg16b`), `28,584` outgoing call-SP sites preserved.
+- `--native-x64` export closure (`18,695` funcs, `13,297` `safe=1`): `blood check .` clean, **1,259 live Blood-recompiled functions** (incl. `RtlCopyMemory` + `KeZeroPages` with native `.bpdata`/`.bthnk` SEH unwinding) booted unmodified **Windows 11 26H2 straight to Desktop on AMD Ryzen 7 KVM**.
+- Full `35,112`-function host-mode `ntoskrnl.exe` boot reached `HalInitSystem(0)` (22/22 callbacks), `MiInitNucleus (0x0)`, `c5bea0(0) = 0x1`, live `ExAllocatePool2`, `Ob`/`Se`/`Ps`/`Pp`/`CmInitSystem0` (`halted=0`).
+- **Cross-platform test parity (uncached `BLOOD_NO_VERDICT_CACHE=1`):** macOS arm64 **`238/238`** + `emit/kernel_prelude` **`ok: check`, `3/3`**; native Linux x86-64 (`--release`) **`238/238`** (incl. portable synthetic ELF64/PE32+/Mach-O/ObjC/DWARF `image` suite) + **`ok: check`, `3/3`**.
+
+---
+
 ## CLI Reference
 
 | Command | Description |

@@ -22,6 +22,7 @@ pub struct FearFnStats {
     pub string_refs: u32,
     pub lines: u32,
     pub bytes: u32,
+    pub chunked_bank_len: u32,
 }
 
 pub fn FearFnStats.zero() -> FearFnStats {
@@ -33,6 +34,7 @@ pub fn FearFnStats.zero() -> FearFnStats {
         string_refs: 0u32,
         lines: 0u32,
         bytes: 0u32,
+        chunked_bank_len: 0u32,
     }
 }
 
@@ -45,6 +47,10 @@ pub struct FearOptions {
     pub raw: bool,
     pub no_coalesce: bool,
     pub use_dispatch: bool,
+    pub kernel_mode: bool,
+    pub native_x64: bool,
+    pub image_base: u64,
+    pub image_end: u64,
 }
 
 pub fn FearOptions.default() -> FearOptions {
@@ -55,6 +61,10 @@ pub fn FearOptions.default() -> FearOptions {
         raw: false,
         no_coalesce: false,
         use_dispatch: false,
+        kernel_mode: false,
+        native_x64: false,
+        image_base: 0u64,
+        image_end: 0u64,
     }
 }
 
@@ -73,12 +83,23 @@ struct FearCtx {
     used_drop: bool,
     used_sp_save: bool,
     used_wide_addr: bool,
+    used_wide_src: bool,
+    used_wide_copy: u8,
     used_wide_128: bool,
     used_wide_256: bool,
+    has_real_wide_128: bool,
+    has_real_wide_256: bool,
+    w1_mark: Vec<u8>,
+    w2_mark: Vec<u8>,
+    w3_mark: Vec<u8>,
     used_vec_ret: bool,
     use_var_vec: bool,
     chunked_sm: bool,
     in_chunk: bool,
+    kernel_mode: bool,
+    native_x64: bool,
+    image_base: u64,
+    image_end: u64,
     r_regs: Vec<u16>,
     str_vas: Vec<u64>,
     line_notes: std.bytes.Bytes,
@@ -102,12 +123,23 @@ fn FearCtx.new(opts: FearOptions) -> FearCtx {
         used_drop: false,
         used_sp_save: false,
         used_wide_addr: false,
+        used_wide_src: false,
+        used_wide_copy: 0u8,
         used_wide_128: false,
         used_wide_256: false,
+        has_real_wide_128: false,
+        has_real_wide_256: false,
+        w1_mark: Vec.new<u8>(),
+        w2_mark: Vec.new<u8>(),
+        w3_mark: Vec.new<u8>(),
         used_vec_ret: false,
         use_var_vec: false,
         chunked_sm: false,
         in_chunk: false,
+        kernel_mode: opts.kernel_mode,
+        native_x64: opts.native_x64,
+        image_base: opts.image_base,
+        image_end: opts.image_end,
         r_regs: Vec.new<u16>(),
         str_vas: Vec.new<u64>(),
         line_notes: std.bytes.Bytes.new(),
@@ -153,6 +185,18 @@ fn push_u64_lit(mut out: std.bytes.Bytes, value: u64) {
         hex(mut out, value)
     }
     out.push_str("u64")
+}
+
+// Emits a KASLR-relocatable `fear_img_va(rva)` expression in `--native-x64` mode
+// whenever `value` lies inside `[ctx.image_base, ctx.image_end)`, or a plain `u64` literal otherwise.
+fn push_u64_reloc_lit(ctx: FearCtx, mut out: std.bytes.Bytes, value: u64) {
+    if ctx.native_x64 && ctx.image_end > ctx.image_base && value >= ctx.image_base && value < ctx.image_end {
+        out.push_str("fear_img_va(")
+        push_u64_lit(mut out, value - ctx.image_base)
+        out.push_byte(41u8)
+        return
+    }
+    push_u64_lit(mut out, value)
 }
 
 // Writes bytes as a Blood double-quoted string literal (escaping quotes, backslashes, controls).
@@ -257,6 +301,48 @@ fn push_local_slot(mut out: std.bytes.Bytes, num: u32, use_var_vec: bool) {
     } else {
         out.push_byte(118u8)
         dec(mut out, num.to_u64())
+    }
+}
+
+fn mark_wide_vn_vec(mut mark: Vec<u8>, vn: u64) {
+    while mark.len() <= vn {
+        mark.push(0u8)
+    }
+    mark[vn] = 1u8
+}
+
+fn push_wide_slot(mut out: std.bytes.Bytes, mut ctx: FearCtx, lane: u8, vn: u64) {
+    if ctx.native_x64 && !ctx.use_var_vec {
+        if lane == 1u8 {
+            mark_wide_vn_vec(mut ctx.w1_mark, vn)
+        } else if lane == 2u8 {
+            mark_wide_vn_vec(mut ctx.w2_mark, vn)
+        } else {
+            mark_wide_vn_vec(mut ctx.w3_mark, vn)
+        }
+        out.push_byte(119u8) // 'w'
+        out.push_byte(48u8 + lane)
+        out.push_byte(95u8) // '_'
+        dec(mut out, vn)
+    } else {
+        out.push_str("__w")
+        out.push_byte(48u8 + lane)
+        out.push_byte(91u8) // '['
+        dec(mut out, vn)
+        out.push_str("u64]")
+    }
+}
+
+fn emit_scalar_wide_decls(mut out: std.bytes.Bytes, lane: u8, mark: [u8]) {
+    for vn in 0u64..mark.len() {
+        if mark[vn] != 0u8 {
+            push_indent(mut out, 1u32)
+            out.push_str("let w")
+            out.push_byte(48u8 + lane)
+            out.push_byte(95u8)
+            dec(mut out, vn)
+            out.push_str(": u64 = 0u64\n")
+        }
     }
 }
 
@@ -382,6 +468,9 @@ fn fear_vec_intr_name(intr: u64) -> str {
         153u64 => "seg_rd", 154u64 => "seg_wr", 155u64 => "sysret", 156u64 => "str",
         157u64 => "ltr", 158u64 => "encls", 160u64 => "x87", 161u64 => "x87",
         162u64 => "vmaskmov_ld", 163u64 => "vmaskmov_st",
+        164u64 => "atomic_cmpxchg", 165u64 => "atomic_xadd", 166u64 => "atomic_xchg",
+        167u64 => "atomic_rmw", 168u64 => "atomic_bt", 169u64 => "atomic_mfence",
+        170u64 => "atomic_cmpxchg16b",
         _ => "vec",
     }
 }
@@ -473,7 +562,11 @@ fn push_fear_const(mut ctx: FearCtx, mut out: std.bytes.Bytes, func: EmitFunc, n
         out.push_str(if val != 0u64 { "1u64" } else { "0u64" })
         return
     }
-    push_u64_lit(mut out, val)
+    if bits == func.ptr_bits {
+        push_u64_reloc_lit(ctx, mut out, val)
+    } else {
+        push_u64_lit(mut out, val)
+    }
     if bits == func.ptr_bits && val >= 0x1000u64 {
         if names.lookup(val) is .Some(e) {
             let bs = names.bytes_of(e)
@@ -857,9 +950,21 @@ fn push_fear_expr(
         let brec = func.insts[b.to_u64()]
         if bits == 128u16 && arec.op == OP_CONCAT && arec.arg_len == 2u32
             && ((brec.op == OP_SEXT || brec.op == OP_ZEXT) && brec.arg_len == 1u32) {
+            let hi = func.args[arec.arg_start.to_u64()]
             let lo = func.args[arec.arg_start.to_u64() + 1u64]
             let dv = func.args[brec.arg_start.to_u64()]
-            out.push_str(fname)
+            let fn128 = if op == OP_UDIV {
+                "fear_div128_u("
+            } else if op == OP_UREM {
+                "fear_rem128_u("
+            } else if op == OP_SDIV {
+                "fear_div128_s("
+            } else {
+                "fear_rem128_s("
+            }
+            out.push_str(fn128)
+            push_arg_expr(mut ctx, mut out, func, names, mut s, hi, depth)
+            out.push_str(", ")
             push_arg_expr(mut ctx, mut out, func, names, mut s, lo, depth)
             out.push_str(", ")
             push_arg_expr(mut ctx, mut out, func, names, mut s, dv, depth)
@@ -884,14 +989,32 @@ fn push_fear_expr(
         }
         return
     }
-    if (op == OP_MULHIU || op == OP_MULHIS || op == OP_UMIN || op == OP_UMAX || op == OP_SMIN || op == OP_SMAX) && rec.arg_len == 2u32 {
+    if (op == OP_MULHIU || op == OP_MULHIS) && rec.arg_len == 2u32 {
         let a = func.args[rec.arg_start.to_u64()]
         let b = func.args[rec.arg_start.to_u64() + 1u64]
-        let fname = if op == OP_MULHIU {
-            "fear_mulhi_u("
-        } else if op == OP_MULHIS {
-            "fear_mulhi_s("
-        } else if op == OP_UMIN {
+        let w = norm_bits(bits)
+        if w < 64u16 {
+            out.push_str(if op == OP_MULHIU { "fear_mulhi_u_w(" } else { "fear_mulhi_s_w(" })
+            push_arg_expr(mut ctx, mut out, func, names, mut s, a, depth)
+            out.push_str(", ")
+            push_arg_expr(mut ctx, mut out, func, names, mut s, b, depth)
+            out.push_str(", ")
+            dec(mut out, w.to_u64())
+            out.push_str("u64)")
+        } else {
+            out.push_str(if op == OP_MULHIU { "fear_mulhi_u(" } else { "fear_mulhi_s(" })
+            push_arg_expr(mut ctx, mut out, func, names, mut s, a, depth)
+            out.push_str(", ")
+            push_arg_expr(mut ctx, mut out, func, names, mut s, b, depth)
+            out.push_byte(41u8)
+        }
+        return
+    }
+    if (op == OP_UMIN || op == OP_UMAX || op == OP_SMIN || op == OP_SMAX) && rec.arg_len == 2u32 {
+        let a = func.args[rec.arg_start.to_u64()]
+        let b = func.args[rec.arg_start.to_u64() + 1u64]
+        let sgn = op == OP_SMIN || op == OP_SMAX
+        let fname = if op == OP_UMIN {
             "fear_umin("
         } else if op == OP_UMAX {
             "fear_umax("
@@ -900,11 +1023,22 @@ fn push_fear_expr(
         } else {
             "fear_smax("
         }
-        out.push_str(fname)
-        push_arg_expr(mut ctx, mut out, func, names, mut s, a, depth)
-        out.push_str(", ")
-        push_arg_expr(mut ctx, mut out, func, names, mut s, b, depth)
-        out.push_byte(41u8)
+        if is_narrow_int(bits) {
+            out.push_str("fear_trunc(")
+            out.push_str(fname)
+            push_masked_expr(mut ctx, mut out, func, names, mut s, a, bits, sgn, depth)
+            out.push_str(", ")
+            push_masked_expr(mut ctx, mut out, func, names, mut s, b, bits, sgn, depth)
+            out.push_str("), ")
+            dec(mut out, bits.to_u64())
+            out.push_str("u64)")
+        } else {
+            out.push_str(fname)
+            push_arg_expr(mut ctx, mut out, func, names, mut s, a, depth)
+            out.push_str(", ")
+            push_arg_expr(mut ctx, mut out, func, names, mut s, b, depth)
+            out.push_byte(41u8)
+        }
         return
     }
     if (op == OP_CLZ || op == OP_CTZ || op == OP_BSWAP) && rec.arg_len == 1u32 {
@@ -1186,7 +1320,8 @@ fn emit_fear_inst_rhs(
     s.cls[inst.to_u64()] = saved
 }
 
-// Emits `mem.xmm<idx> = <expr>` assignments for any vector/float arguments passed at a call site.
+// Emits `mem.xmm<idx> = <expr>` (and `fear_set_xmm_hi` for 128-bit vector args)
+// for any vector/float arguments passed at a call site.
 fn emit_fear_call_xmm_args(
     mut ctx: FearCtx,
     mut out: std.bytes.Bytes,
@@ -1220,6 +1355,18 @@ fn emit_fear_call_xmm_args(
                 out.push_str(" = ")
                 push_fear_expr(mut ctx, mut out, func, names, mut s, arg, 0u32)
                 out.push_byte(10u8)
+                if arg.to_u64() < func.insts.len() && func.insts[arg.to_u64()].bits >= 128u16 {
+                    let arec = func.insts[arg.to_u64()]
+                    let is_zero_hi = arec.op == OP_ZEXT || arec.op == OP_UNDEF || arec.op == OP_CONST
+                    if !is_zero_hi {
+                        push_indent(mut out, ctx.indent)
+                        out.push_str("fear_set_xmm_hi(mut mem, ")
+                        dec(mut out, vi)
+                        out.push_str("u64, ")
+                        push_fear_wide_word_expr(mut ctx, mut out, func, names, mut s, arg, 1u64, 0u32)
+                        out.push_str(")\n")
+                    }
+                }
                 break
             }
         }
@@ -1334,7 +1481,7 @@ fn push_fear_call(
             out.push_str("fear_indirect_call(mut mem, ")
         }
         if site.target != NONE_U64 {
-            push_u64_lit(mut out, site.target)
+            push_u64_reloc_lit(ctx, mut out, site.target)
         } else if rec.arg_len >= 1u32 {
             let tgt = func.args[rec.arg_start.to_u64()]
             if tgt.to_u64() < s.flg.len() && (s.flg[tgt.to_u64()] & FLG_NEEDED) != 0u8 {
@@ -1471,14 +1618,11 @@ fn push_fear_wide_word_expr(
     if (cls == CLS_VAR || cls == CLS_PARAM || cls == CLS_OUT) && vid != NONE_U32 && vid.to_u64() < s.vars.len() && s.vars[vid.to_u64()].bits >= 128u16 {
         let vn = s.var_num[vid.to_u64()]
         let vbits = s.vars[vid.to_u64()].bits
-        if vn != 0u32 && vn != NONE_U32 && (word == 1u64 || vbits >= 256u16) {
+        let lane_real = if word >= 2u64 { ctx.has_real_wide_256 } else { ctx.has_real_wide_128 }
+        if lane_real && vn != 0u32 && vn != NONE_U32 && (word == 1u64 || vbits >= 256u16) {
             ctx.used_wide_128 = true
             if word >= 2u64 { ctx.used_wide_256 = true }
-            out.push_str("__w")
-            dec(mut out, word)
-            out.push_byte(91u8)
-            dec(mut out, vn.to_u64())
-            out.push_str("u64]")
+            push_wide_slot(mut out, mut ctx, word.to_u8(), vn.to_u64())
             return
         }
         out.push_str("0u64")
@@ -1539,21 +1683,21 @@ fn push_fear_v256_arg(
     let vid = s.var_of[ai]
     let is_wide_var_cls = cls == CLS_VAR || cls == CLS_PARAM || cls == CLS_OUT
     if is_wide_var_cls && vid != NONE_U32 && vid.to_u64() < s.vars.len() && s.vars[vid.to_u64()].bits >= 128u16 {
-        ctx.used_wide_128 = true
-        if want_256 || s.vars[vid.to_u64()].bits >= 256u16 { ctx.used_wide_256 = true }
+        let use_w1 = ctx.has_real_wide_128
+        let use_w23 = ctx.has_real_wide_256 && want_256 && s.vars[vid.to_u64()].bits >= 256u16
+        if use_w1 { ctx.used_wide_128 = true }
+        if use_w23 { ctx.used_wide_256 = true }
         out.push_str("V256 { w0: ")
         push_fear_var_name(mut out, func, mut s, vid, ctx)
         let vn = s.var_num[vid.to_u64()]
-        if vn != 0u32 && vn != NONE_U32 {
-            out.push_str(", w1: __w1[")
-            dec(mut out, vn.to_u64())
-            out.push_str("u64]")
-            if want_256 && s.vars[vid.to_u64()].bits >= 256u16 {
-                out.push_str(", w2: __w2[")
-                dec(mut out, vn.to_u64())
-                out.push_str("u64], w3: __w3[")
-                dec(mut out, vn.to_u64())
-                out.push_str("u64]")
+        if use_w1 && vn != 0u32 && vn != NONE_U32 {
+            out.push_str(", w1: ")
+            push_wide_slot(mut out, mut ctx, 1u8, vn.to_u64())
+            if use_w23 {
+                out.push_str(", w2: ")
+                push_wide_slot(mut out, mut ctx, 2u8, vn.to_u64())
+                out.push_str(", w3: ")
+                push_wide_slot(mut out, mut ctx, 3u8, vn.to_u64())
             } else {
                 out.push_str(", w2: 0u64, w3: 0u64")
             }
@@ -1621,6 +1765,9 @@ fn emit_fear_copy_wide_lanes(
     src_inst: u32,
     src_var: u32,
 ) {
+    if !ctx.has_real_wide_128 {
+        return
+    }
     let dv = s.vars[dst_vid.to_u64()]
     if dv.bits < 128u16 {
         return
@@ -1642,40 +1789,34 @@ fn emit_fear_copy_wide_lanes(
         NONE_U32
     }
     let src_has_w1 = src_vn != 0u32 && src_vn != NONE_U32
-    let src_has_256 = src_has_w1 && s.vars[src_vid.to_u64()].bits >= 256u16
+    let src_has_256 = src_has_w1 && ctx.has_real_wide_256 && s.vars[src_vid.to_u64()].bits >= 256u16
     ctx.used_wide_128 = true
-    if dv.bits >= 256u16 { ctx.used_wide_256 = true }
+    if ctx.has_real_wide_256 && dv.bits >= 256u16 { ctx.used_wide_256 = true }
     push_indent(mut out, ctx.indent)
-    out.push_str("__w1[")
-    dec(mut out, dst_vn.to_u64())
-    out.push_str("u64] = ")
+    push_wide_slot(mut out, mut ctx, 1u8, dst_vn.to_u64())
+    out.push_str(" = ")
     if src_has_w1 {
-        out.push_str("__w1[")
-        dec(mut out, src_vn.to_u64())
-        out.push_str("u64]\n")
+        push_wide_slot(mut out, mut ctx, 1u8, src_vn.to_u64())
+        out.push_byte(10u8)
     } else {
         out.push_str("0u64\n")
     }
-    if dv.bits >= 256u16 {
+    if ctx.has_real_wide_256 && dv.bits >= 256u16 {
         push_indent(mut out, ctx.indent)
-        out.push_str("__w2[")
-        dec(mut out, dst_vn.to_u64())
-        out.push_str("u64] = ")
+        push_wide_slot(mut out, mut ctx, 2u8, dst_vn.to_u64())
+        out.push_str(" = ")
         if src_has_256 {
-            out.push_str("__w2[")
-            dec(mut out, src_vn.to_u64())
-            out.push_str("u64]\n")
+            push_wide_slot(mut out, mut ctx, 2u8, src_vn.to_u64())
+            out.push_byte(10u8)
         } else {
             out.push_str("0u64\n")
         }
         push_indent(mut out, ctx.indent)
-        out.push_str("__w3[")
-        dec(mut out, dst_vn.to_u64())
-        out.push_str("u64] = ")
+        push_wide_slot(mut out, mut ctx, 3u8, dst_vn.to_u64())
+        out.push_str(" = ")
         if src_has_256 {
-            out.push_str("__w3[")
-            dec(mut out, src_vn.to_u64())
-            out.push_str("u64]\n")
+            push_wide_slot(mut out, mut ctx, 3u8, src_vn.to_u64())
+            out.push_byte(10u8)
         } else {
             out.push_str("0u64\n")
         }
@@ -1983,9 +2124,10 @@ fn emit_fear_block_body(
                     push_fear_line_end(mut out, mut ctx, rec.va)
                 } else if intr == 125u64 && rec.arg_len >= 1u32 {
                     let a0 = func.args[rec.arg_start.to_u64()]
+                    ctx.used_mem = true
                     push_indent(mut out, ctx.indent)
                     push_fear_var_name(mut out, func, mut s, vid, ctx)
-                    out.push_str(" = fear_sys_xgetbv(")
+                    out.push_str(" = fear_sys_xgetbv(mem, ")
                     push_fear_expr(mut ctx, mut out, func, names, mut s, a0, 0u32)
                     out.push_byte(41u8)
                     push_fear_line_end(mut out, mut ctx, rec.va)
@@ -1994,7 +2136,7 @@ fn emit_fear_block_body(
                     ctx.used_mem = true
                     push_indent(mut out, ctx.indent)
                     push_fear_var_name(mut out, func, mut s, vid, ctx)
-                    out.push_str(" = fear_sys_port_in(mem, ")
+                    out.push_str(" = fear_sys_port_in(mut mem, ")
                     push_fear_expr(mut ctx, mut out, func, names, mut s, a0, 0u32)
                     out.push_str(", ")
                     dec(mut out, if sub == 0u64 { 1u64 } else { sub })
@@ -2066,11 +2208,133 @@ fn emit_fear_block_body(
                     push_fear_expr(mut ctx, mut out, func, names, mut s, a0, 0u32)
                     out.push_byte(41u8)
                     push_fear_line_end(mut out, mut ctx, rec.va)
+                } else if intr == 164u64 && rec.arg_len >= 3u32 {
+                    let a0 = func.args[rec.arg_start.to_u64()]
+                    let a1 = func.args[rec.arg_start.to_u64() + 1u64]
+                    let a2 = func.args[rec.arg_start.to_u64() + 2u64]
+                    ctx.used_mem = true
+                    push_indent(mut out, ctx.indent)
+                    push_fear_var_name(mut out, func, mut s, vid, ctx)
+                    out.push_str(" = fear_atomic_cmpxchg(mut mem, ")
+                    dec(mut out, sub)
+                    out.push_str("u64, ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a0, 0u32)
+                    out.push_str(", ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a1, 0u32)
+                    out.push_str(", ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a2, 0u32)
+                    out.push_byte(41u8)
+                    push_fear_line_end(mut out, mut ctx, rec.va)
+                } else if intr == 165u64 && rec.arg_len >= 2u32 {
+                    let a0 = func.args[rec.arg_start.to_u64()]
+                    let a1 = func.args[rec.arg_start.to_u64() + 1u64]
+                    ctx.used_mem = true
+                    push_indent(mut out, ctx.indent)
+                    push_fear_var_name(mut out, func, mut s, vid, ctx)
+                    out.push_str(" = fear_atomic_xadd(mut mem, ")
+                    dec(mut out, sub)
+                    out.push_str("u64, ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a0, 0u32)
+                    out.push_str(", ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a1, 0u32)
+                    out.push_byte(41u8)
+                    push_fear_line_end(mut out, mut ctx, rec.va)
+                } else if intr == 166u64 && rec.arg_len >= 2u32 {
+                    let a0 = func.args[rec.arg_start.to_u64()]
+                    let a1 = func.args[rec.arg_start.to_u64() + 1u64]
+                    ctx.used_mem = true
+                    push_indent(mut out, ctx.indent)
+                    push_fear_var_name(mut out, func, mut s, vid, ctx)
+                    out.push_str(" = fear_atomic_xchg(mut mem, ")
+                    dec(mut out, sub)
+                    out.push_str("u64, ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a0, 0u32)
+                    out.push_str(", ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a1, 0u32)
+                    out.push_byte(41u8)
+                    push_fear_line_end(mut out, mut ctx, rec.va)
+                } else if intr == 167u64 && rec.arg_len >= 2u32 {
+                    let a0 = func.args[rec.arg_start.to_u64()]
+                    let a1 = func.args[rec.arg_start.to_u64() + 1u64]
+                    let op_id = sub >> 4u64
+                    let bw = sub & 0xfu64
+                    ctx.used_mem = true
+                    push_indent(mut out, ctx.indent)
+                    push_fear_var_name(mut out, func, mut s, vid, ctx)
+                    out.push_str(" = fear_atomic_rmw(mut mem, ")
+                    dec(mut out, op_id)
+                    out.push_str("u64, ")
+                    dec(mut out, bw)
+                    out.push_str("u64, ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a0, 0u32)
+                    out.push_str(", ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a1, 0u32)
+                    out.push_byte(41u8)
+                    push_fear_line_end(mut out, mut ctx, rec.va)
+                } else if intr == 168u64 && rec.arg_len >= 2u32 {
+                    let a0 = func.args[rec.arg_start.to_u64()]
+                    let a1 = func.args[rec.arg_start.to_u64() + 1u64]
+                    let op_id = sub >> 4u64
+                    let bw = sub & 0xfu64
+                    ctx.used_mem = true
+                    push_indent(mut out, ctx.indent)
+                    push_fear_var_name(mut out, func, mut s, vid, ctx)
+                    out.push_str(" = fear_atomic_bt(mut mem, ")
+                    dec(mut out, op_id)
+                    out.push_str("u64, ")
+                    dec(mut out, bw)
+                    out.push_str("u64, ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a0, 0u32)
+                    out.push_str(", ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a1, 0u32)
+                    out.push_byte(41u8)
+                    push_fear_line_end(mut out, mut ctx, rec.va)
+                } else if intr == 170u64 && sub == 0u64 && rec.arg_len >= 5u32 {
+                    let a0 = func.args[rec.arg_start.to_u64()]
+                    let a1 = func.args[rec.arg_start.to_u64() + 1u64]
+                    let a2 = func.args[rec.arg_start.to_u64() + 2u64]
+                    let a3 = func.args[rec.arg_start.to_u64() + 3u64]
+                    let a4 = func.args[rec.arg_start.to_u64() + 4u64]
+                    ctx.used_mem = true
+                    push_indent(mut out, ctx.indent)
+                    push_fear_var_name(mut out, func, mut s, vid, ctx)
+                    out.push_str(" = fear_atomic_cmpxchg16b(mut mem, ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a0, 0u32)
+                    out.push_str(", ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a1, 0u32)
+                    out.push_str(", ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a2, 0u32)
+                    out.push_str(", ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a3, 0u32)
+                    out.push_str(", ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a4, 0u32)
+                    out.push_byte(41u8)
+                    push_fear_line_end(mut out, mut ctx, rec.va)
+                } else if intr == 170u64 && sub == 1u64 {
+                    ctx.used_mem = true
+                    push_indent(mut out, ctx.indent)
+                    push_fear_var_name(mut out, func, mut s, vid, ctx)
+                    out.push_str(" = mem.rax")
+                    push_fear_line_end(mut out, mut ctx, rec.va)
+                } else if intr == 170u64 && sub == 2u64 {
+                    ctx.used_mem = true
+                    push_indent(mut out, ctx.indent)
+                    push_fear_var_name(mut out, func, mut s, vid, ctx)
+                    out.push_str(" = mem.rdx")
+                    push_fear_line_end(mut out, mut ctx, rec.va)
                 } else {
                     let is_256 = obits >= 256u64
-                    ctx.used_vec_ret = true
-                    ctx.used_wide_128 = true
-                    if is_256 { ctx.used_wide_256 = true }
+                    let is_zero_fallback = !(intr == 162u64 && rec.arg_len >= 2u32)
+                        && !((intr == 11u64 || intr == 12u64 || intr == 85u64 || intr == 103u64 || intr == 119u64) && rec.arg_len >= 3u32)
+                        && !((intr == 13u64 || intr == 56u64 || intr == 57u64 || intr == 71u64 || intr == 73u64 || intr == 84u64 || intr == 86u64 || intr == 88u64 || intr == 92u64 || intr == 93u64 || intr == 99u64) && rec.arg_len >= 3u32)
+                        && !((intr == 51u64 || intr == 52u64 || intr == 58u64 || intr == 59u64 || intr == 60u64 || intr == 72u64 || intr == 91u64 || intr == 117u64 || (intr == 98u64 && rec.arg_len >= 2u32 && func.insts[func.args[rec.arg_start.to_u64() + 1u64].to_u64()].bits <= 16u16)) && rec.arg_len >= 2u32)
+                        && rec.arg_len != 1u32
+                        && rec.arg_len < 2u32
+                    if !is_zero_fallback {
+                        ctx.used_vec_ret = true
+                        ctx.used_wide_128 = true
+                        if is_256 { ctx.used_wide_256 = true }
+                    }
                     push_indent(mut out, ctx.indent)
                     if intr == 162u64 && rec.arg_len >= 2u32 {
                         let a0 = func.args[rec.arg_start.to_u64()]
@@ -2169,20 +2433,36 @@ fn emit_fear_block_body(
                     push_indent(mut out, ctx.indent)
                     push_fear_var_name(mut out, func, mut s, vid, ctx)
                     let vn = s.var_num[vid.to_u64()].to_u64()
-                    out.push_str(" = __vr.w0\n")
-                    push_indent(mut out, ctx.indent)
-                    out.push_str("__w1[")
-                    dec(mut out, vn)
-                    out.push_str("u64] = __vr.w1\n")
-                    if is_256 {
+                    if is_zero_fallback {
+                        out.push_str(" = 0u64\n")
+                        if ctx.has_real_wide_128 && vn != 0u64 && vn != NONE_U32.to_u64() {
+                            ctx.used_wide_128 = true
+                            push_indent(mut out, ctx.indent)
+                            push_wide_slot(mut out, mut ctx, 1u8, vn)
+                            out.push_str(" = 0u64\n")
+                            if is_256 && ctx.has_real_wide_256 {
+                                ctx.used_wide_256 = true
+                                push_indent(mut out, ctx.indent)
+                                push_wide_slot(mut out, mut ctx, 2u8, vn)
+                                out.push_str(" = 0u64\n")
+                                push_indent(mut out, ctx.indent)
+                                push_wide_slot(mut out, mut ctx, 3u8, vn)
+                                out.push_str(" = 0u64\n")
+                            }
+                        }
+                    } else {
+                        out.push_str(" = __vr.w0\n")
                         push_indent(mut out, ctx.indent)
-                        out.push_str("__w2[")
-                        dec(mut out, vn)
-                        out.push_str("u64] = __vr.w2\n")
-                        push_indent(mut out, ctx.indent)
-                        out.push_str("__w3[")
-                        dec(mut out, vn)
-                        out.push_str("u64] = __vr.w3\n")
+                        push_wide_slot(mut out, mut ctx, 1u8, vn)
+                        out.push_str(" = __vr.w1\n")
+                        if is_256 {
+                            push_indent(mut out, ctx.indent)
+                            push_wide_slot(mut out, mut ctx, 2u8, vn)
+                            out.push_str(" = __vr.w2\n")
+                            push_indent(mut out, ctx.indent)
+                            push_wide_slot(mut out, mut ctx, 3u8, vn)
+                            out.push_str(" = __vr.w3\n")
+                        }
                     }
                 }
             } else if op == OP_LOAD && rec.arg_len >= 1u32 && (rec.bits == 128u16 || rec.bits == 256u16) {
@@ -2201,18 +2481,15 @@ fn emit_fear_block_body(
                 out.push_str(" = fear_load_u64(mem, __wa)")
                 push_fear_line_end(mut out, mut ctx, rec.va)
                 push_indent(mut out, ctx.indent)
-                out.push_str("__w1[")
-                dec(mut out, vn)
-                out.push_str("u64] = fear_load_u64(mem, fear_add(__wa, 8u64))\n")
+                push_wide_slot(mut out, mut ctx, 1u8, vn)
+                out.push_str(" = fear_load_u64(mem, fear_add(__wa, 8u64))\n")
                 if rec.bits == 256u16 {
                     push_indent(mut out, ctx.indent)
-                    out.push_str("__w2[")
-                    dec(mut out, vn)
-                    out.push_str("u64] = fear_load_u64(mem, fear_add(__wa, 16u64))\n")
+                    push_wide_slot(mut out, mut ctx, 2u8, vn)
+                    out.push_str(" = fear_load_u64(mem, fear_add(__wa, 16u64))\n")
                     push_indent(mut out, ctx.indent)
-                    out.push_str("__w3[")
-                    dec(mut out, vn)
-                    out.push_str("u64] = fear_load_u64(mem, fear_add(__wa, 24u64))\n")
+                    push_wide_slot(mut out, mut ctx, 3u8, vn)
+                    out.push_str(" = fear_load_u64(mem, fear_add(__wa, 24u64))\n")
                 }
             } else {
                 let stmt_start = out.len()
@@ -2235,22 +2512,19 @@ fn emit_fear_block_body(
                         ctx.used_wide_128 = true
                         if rec.bits >= 256u16 { ctx.used_wide_256 = true }
                         push_indent(mut out, ctx.indent)
-                        out.push_str("__w1[")
-                        dec(mut out, dst_vn.to_u64())
-                        out.push_str("u64] = ")
+                        push_wide_slot(mut out, mut ctx, 1u8, dst_vn.to_u64())
+                        out.push_str(" = ")
                         push_fear_wide_word_expr(mut ctx, mut out, func, names, mut s, id, 1u64, 0u32)
                         out.push_byte(10u8)
                         if rec.bits >= 256u16 {
                             push_indent(mut out, ctx.indent)
-                            out.push_str("__w2[")
-                            dec(mut out, dst_vn.to_u64())
-                            out.push_str("u64] = ")
+                            push_wide_slot(mut out, mut ctx, 2u8, dst_vn.to_u64())
+                            out.push_str(" = ")
                             push_fear_wide_word_expr(mut ctx, mut out, func, names, mut s, id, 2u64, 0u32)
                             out.push_byte(10u8)
                             push_indent(mut out, ctx.indent)
-                            out.push_str("__w3[")
-                            dec(mut out, dst_vn.to_u64())
-                            out.push_str("u64] = ")
+                            push_wide_slot(mut out, mut ctx, 3u8, dst_vn.to_u64())
+                            out.push_str(" = ")
                             push_fear_wide_word_expr(mut ctx, mut out, func, names, mut s, id, 3u64, 0u32)
                             out.push_byte(10u8)
                         }
@@ -2330,8 +2604,10 @@ fn emit_fear_block_body(
                         }
                     } else if is_var_load {
                         ctx.used_wide_addr = true
-                        ctx.used_wide_128 = true
-                        if vbits == 256u16 { ctx.used_wide_256 = true }
+                        let use_w1 = ctx.has_real_wide_128
+                        let use_w23 = ctx.has_real_wide_256 && vbits == 256u16
+                        if use_w1 { ctx.used_wide_128 = true }
+                        if use_w23 { ctx.used_wide_256 = true }
                         push_indent(mut out, ctx.indent)
                         out.push_str("__wa = ")
                         push_fear_expr(mut ctx, mut out, func, names, mut s, addr, 0u32)
@@ -2340,28 +2616,28 @@ fn emit_fear_block_body(
                         out.push_str("fear_store_u64(mut mem, __wa, ")
                         push_fear_expr(mut ctx, mut out, func, names, mut s, val, 0u32)
                         let vn = s.var_num[val_vid.to_u64()]
-                        let has_vn = vn != 0u32 && vn != NONE_U32
-                        let has_256 = has_vn && s.vars[val_vid.to_u64()].bits >= 256u16
+                        let has_vn = use_w1 && vn != 0u32 && vn != NONE_U32
+                        let has_256 = use_w23 && has_vn && s.vars[val_vid.to_u64()].bits >= 256u16
                         out.push_byte(41u8)
                         push_fear_line_end(mut out, mut ctx, rec.va)
                         push_indent(mut out, ctx.indent)
                         if has_vn {
-                            out.push_str("fear_store_u64(mut mem, fear_add(__wa, 8u64), __w1[")
-                            dec(mut out, vn.to_u64())
-                            out.push_str("u64])\n")
+                            out.push_str("fear_store_u64(mut mem, fear_add(__wa, 8u64), ")
+                            push_wide_slot(mut out, mut ctx, 1u8, vn.to_u64())
+                            out.push_str(")\n")
                     } else {
                             out.push_str("fear_store_u64(mut mem, fear_add(__wa, 8u64), 0u64)\n")
                         }
                         if vbits == 256u16 {
                             if has_256 {
                                 push_indent(mut out, ctx.indent)
-                                out.push_str("fear_store_u64(mut mem, fear_add(__wa, 16u64), __w2[")
-                                dec(mut out, vn.to_u64())
-                                out.push_str("u64])\n")
+                                out.push_str("fear_store_u64(mut mem, fear_add(__wa, 16u64), ")
+                                push_wide_slot(mut out, mut ctx, 2u8, vn.to_u64())
+                                out.push_str(")\n")
                                 push_indent(mut out, ctx.indent)
-                                out.push_str("fear_store_u64(mut mem, fear_add(__wa, 24u64), __w3[")
-                                dec(mut out, vn.to_u64())
-                                out.push_str("u64])\n")
+                                out.push_str("fear_store_u64(mut mem, fear_add(__wa, 24u64), ")
+                                push_wide_slot(mut out, mut ctx, 3u8, vn.to_u64())
+                                out.push_str(")\n")
                     } else {
                                 push_indent(mut out, ctx.indent)
                                 out.push_str("fear_store_u64(mut mem, fear_add(__wa, 16u64), 0u64)\n")
@@ -2370,55 +2646,78 @@ fn emit_fear_block_body(
                             }
                         }
                     } else if is_inline_load {
+                        // Stage all source qwords into temps before any store so overlapping copies (1 <= dst - src < width) cannot clobber unread source lanes.
                         let saddr = func.args[vrec.arg_start.to_u64()]
                         ctx.used_wide_addr = true
+                        ctx.used_wide_src = true
+                        let need_w: u8 = if vbits == 256u16 { 2u8 } else { 1u8 }
+                        if ctx.used_wide_copy < need_w { ctx.used_wide_copy = need_w }
                         push_indent(mut out, ctx.indent)
                         out.push_str("__wa = ")
                         push_fear_expr(mut ctx, mut out, func, names, mut s, addr, 0u32)
                         out.push_byte(10u8)
                         push_indent(mut out, ctx.indent)
-                        out.push_str("fear_store_u64(mut mem, __wa, fear_load_u64(mem, ")
+                        out.push_str("__ws = ")
                         push_fear_expr(mut ctx, mut out, func, names, mut s, saddr, 0u32)
-                        out.push_str("))")
-                        push_fear_line_end(mut out, mut ctx, rec.va)
+                        out.push_byte(10u8)
                         push_indent(mut out, ctx.indent)
-                        out.push_str("fear_store_u64(mut mem, fear_add(__wa, 8u64), fear_load_u64(mem, fear_add(")
-                        push_fear_expr(mut ctx, mut out, func, names, mut s, saddr, 0u32)
-                        out.push_str(", 8u64)))\n")
+                        out.push_str("__wt0 = fear_load_u64(mem, __ws)\n")
+                        push_indent(mut out, ctx.indent)
+                        out.push_str("__wt1 = fear_load_u64(mem, fear_add(__ws, 8u64))\n")
                         if vbits == 256u16 {
                             push_indent(mut out, ctx.indent)
-                            out.push_str("fear_store_u64(mut mem, fear_add(__wa, 16u64), fear_load_u64(mem, fear_add(")
-                            push_fear_expr(mut ctx, mut out, func, names, mut s, saddr, 0u32)
-                            out.push_str(", 16u64)))\n")
+                            out.push_str("__wt2 = fear_load_u64(mem, fear_add(__ws, 16u64))\n")
                             push_indent(mut out, ctx.indent)
-                            out.push_str("fear_store_u64(mut mem, fear_add(__wa, 24u64), fear_load_u64(mem, fear_add(")
-                            push_fear_expr(mut ctx, mut out, func, names, mut s, saddr, 0u32)
-                            out.push_str(", 24u64)))\n")
+                            out.push_str("__wt3 = fear_load_u64(mem, fear_add(__ws, 24u64))\n")
+                        }
+                        push_indent(mut out, ctx.indent)
+                        out.push_str("fear_store_u64(mut mem, __wa, __wt0)")
+                        push_fear_line_end(mut out, mut ctx, rec.va)
+                        push_indent(mut out, ctx.indent)
+                        out.push_str("fear_store_u64(mut mem, fear_add(__wa, 8u64), __wt1)\n")
+                        if vbits == 256u16 {
+                            push_indent(mut out, ctx.indent)
+                            out.push_str("fear_store_u64(mut mem, fear_add(__wa, 16u64), __wt2)\n")
+                            push_indent(mut out, ctx.indent)
+                            out.push_str("fear_store_u64(mut mem, fear_add(__wa, 24u64), __wt3)\n")
                         }
                     } else if can_resolve_wide_word(func, s, val, 0u32) {
+                        // Stage all resolved words before any store because OP_INSERT/OP_SELECT trees can contain OP_LOAD leaves aliasing __wa.
                         ctx.used_wide_addr = true
+                        let need_w: u8 = if vbits == 256u16 { 2u8 } else { 1u8 }
+                        if ctx.used_wide_copy < need_w { ctx.used_wide_copy = need_w }
                         push_indent(mut out, ctx.indent)
                         out.push_str("__wa = ")
                         push_fear_expr(mut ctx, mut out, func, names, mut s, addr, 0u32)
                         out.push_byte(10u8)
                         push_indent(mut out, ctx.indent)
-                        out.push_str("fear_store_u64(mut mem, __wa, ")
+                        out.push_str("__wt0 = ")
                         push_fear_expr(mut ctx, mut out, func, names, mut s, val, 0u32)
-                        out.push_byte(41u8)
-                        push_fear_line_end(mut out, mut ctx, rec.va)
+                        out.push_byte(10u8)
                         push_indent(mut out, ctx.indent)
-                        out.push_str("fear_store_u64(mut mem, fear_add(__wa, 8u64), ")
+                        out.push_str("__wt1 = ")
                         push_fear_wide_word_expr(mut ctx, mut out, func, names, mut s, val, 1u64, 0u32)
-                        out.push_str(")\n")
+                        out.push_byte(10u8)
                         if vbits == 256u16 {
                             push_indent(mut out, ctx.indent)
-                            out.push_str("fear_store_u64(mut mem, fear_add(__wa, 16u64), ")
+                            out.push_str("__wt2 = ")
                             push_fear_wide_word_expr(mut ctx, mut out, func, names, mut s, val, 2u64, 0u32)
-                            out.push_str(")\n")
+                            out.push_byte(10u8)
                             push_indent(mut out, ctx.indent)
-                            out.push_str("fear_store_u64(mut mem, fear_add(__wa, 24u64), ")
+                            out.push_str("__wt3 = ")
                             push_fear_wide_word_expr(mut ctx, mut out, func, names, mut s, val, 3u64, 0u32)
-                            out.push_str(")\n")
+                            out.push_byte(10u8)
+                        }
+                        push_indent(mut out, ctx.indent)
+                        out.push_str("fear_store_u64(mut mem, __wa, __wt0)")
+                        push_fear_line_end(mut out, mut ctx, rec.va)
+                        push_indent(mut out, ctx.indent)
+                        out.push_str("fear_store_u64(mut mem, fear_add(__wa, 8u64), __wt1)\n")
+                        if vbits == 256u16 {
+                            push_indent(mut out, ctx.indent)
+                            out.push_str("fear_store_u64(mut mem, fear_add(__wa, 16u64), __wt2)\n")
+                            push_indent(mut out, ctx.indent)
+                            out.push_str("fear_store_u64(mut mem, fear_add(__wa, 24u64), __wt3)\n")
                         }
                     } else {
                         push_indent(mut out, ctx.indent)
@@ -2531,9 +2830,16 @@ fn emit_fear_block_body(
                     if has_ret_va {
                         push_indent(mut out, ctx.indent)
                         out.push_str("fear_store_u64(mut mem, mem.sp, ")
-                        hex(mut out, rec.va.wrapping_add(site.reason.to_u64()))
-                        out.push_str("u64)\n")
+                        push_u64_reloc_lit(ctx, mut out, rec.va.wrapping_add(site.reason.to_u64()))
+                        out.push_str(")\n")
                     }
+                }
+                if !ctx.kernel_mode && site.target != NONE_U64 {
+                    ctx.used_mem = true
+                    push_indent(mut out, ctx.indent)
+                    out.push_str("mem.trace_push(")
+                    hex(mut out, site.target)
+                    out.push_str("u64)\n")
                 }
                 push_indent(mut out, ctx.indent)
                 if chosen != NONE_U32 {
@@ -2555,6 +2861,7 @@ fn emit_fear_block_body(
                 }
                 // Explicitly define any secondary live CallDefs so locals never stay stale.
                 // Secondary integer return register (rdx on Win64/SysV) comes back via `mem.rdx`.
+                // Primary vector return register (xmm0) comes back via `mem.xmm0` + `fear_xmm_hi`.
                 for di in (ii + 1u64)..last_def {
                     let dv = s.var_of[di]
                     if dv != NONE_U32 && s.cls[di] == CLS_OUT && dv != chosen {
@@ -2566,6 +2873,22 @@ fn emit_fear_block_body(
                             out.push_str(" = mem.rdx")
                             add_line_note_sep(mut ctx)
                             ctx.line_notes.push_str(func.reg_name(dreg))
+                            push_fear_line_end(mut out, mut ctx, rec.va)
+                        } else if dreg == prim_vec && prim_vec != NO_REG {
+                            ctx.used_mem = true
+                            out.push_str(" = mem.xmm0")
+                            add_line_note_sep(mut ctx)
+                            ctx.line_notes.push_str(func.reg_name(dreg))
+                            push_fear_line_end(mut out, mut ctx, rec.va)
+                            if ctx.has_real_wide_128 && func.insts[di].bits >= 128u16 {
+                                let dvn = s.var_num[dv.to_u64()]
+                                if dvn != 0u32 && dvn != NONE_U32 {
+                                    ctx.used_wide_128 = true
+                                    push_indent(mut out, ctx.indent)
+                                    push_wide_slot(mut out, mut ctx, 1u8, dvn.to_u64())
+                                    out.push_str(" = fear_xmm_hi(mem, 0u64)\n")
+                                }
+                            }
                         } else {
                             out.push_str(" = fear_undef(")
                             dec(mut out, di)
@@ -2573,8 +2896,20 @@ fn emit_fear_block_body(
                             add_line_note_sep(mut ctx)
                             ctx.line_notes.push_str("clobbered ")
                             ctx.line_notes.push_str(func.reg_name(dreg))
+                            push_fear_line_end(mut out, mut ctx, rec.va)
                         }
-                        push_fear_line_end(mut out, mut ctx, rec.va)
+                    } else if dv != NONE_U32 && s.cls[di] == CLS_OUT && dv == chosen && dv == prim_vec_var {
+                        let dreg = func.insts[di].aux.to_u16()
+                        if dreg == prim_vec && prim_vec != NO_REG && ctx.has_real_wide_128 && func.insts[di].bits >= 128u16 {
+                            let dvn = s.var_num[dv.to_u64()]
+                            if dvn != 0u32 && dvn != NONE_U32 {
+                                ctx.used_mem = true
+                                ctx.used_wide_128 = true
+                                push_indent(mut out, ctx.indent)
+                                push_wide_slot(mut out, mut ctx, 1u8, dvn.to_u64())
+                                out.push_str(" = fear_xmm_hi(mem, 0u64)\n")
+                            }
+                        }
                     }
                 }
             } else if op == OP_UNKNOWN && (func.sites[rec.aux.to_u64()].reason == UNK_SYSCALL || func.sites[rec.aux.to_u64()].reason == UNK_SYSCALL_INT80 || func.sites[rec.aux.to_u64()].reason == UNK_SYSCALL_INT2E) {
@@ -2644,14 +2979,22 @@ fn emit_fear_block_body(
                 for di in (ii + 1u64)..last_def {
                     let dv = s.var_of[di]
                     if dv != NONE_U32 && s.cls[di] == CLS_OUT && dv != rax_var {
+                        let dreg = func.insts[di].aux.to_u16()
                         push_indent(mut out, ctx.indent)
                         push_fear_var_name(mut out, func, mut s, dv, ctx)
-                        out.push_str(" = fear_undef(")
-                        dec(mut out, di)
-                        out.push_str("u64)")
-                        add_line_note_sep(mut ctx)
-                        ctx.line_notes.push_str("clobbered ")
-                        ctx.line_notes.push_str(func.reg_name(func.insts[di].aux.to_u16()))
+                        if site.reason == UNK_SYSCALL && dreg == 1u16 && rec.va != 0u64 {
+                            out.push_str(" = ")
+                            push_u64_reloc_lit(ctx, mut out, rec.va.wrapping_add(2u64))
+                            add_line_note_sep(mut ctx)
+                            ctx.line_notes.push_str("syscall next RIP -> rcx")
+                        } else {
+                            out.push_str(" = fear_undef(")
+                            dec(mut out, di)
+                            out.push_str("u64)")
+                            add_line_note_sep(mut ctx)
+                            ctx.line_notes.push_str("clobbered ")
+                            ctx.line_notes.push_str(func.reg_name(dreg))
+                        }
                         push_fear_line_end(mut out, mut ctx, rec.va)
                     }
                 }
@@ -2771,6 +3114,95 @@ fn emit_fear_block_body(
                     out.push_str("u64, ")
                     push_fear_expr(mut ctx, mut out, func, names, mut s, a0, 0u32)
                     out.push_byte(41u8)
+                } else if intr == 126u64 && rec.arg_len >= 1u32 {
+                    let a0 = func.args[rec.arg_start.to_u64()]
+                    out.push_str("let _ = fear_sys_port_in(mut mem, ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a0, 0u32)
+                    out.push_str(", ")
+                    dec(mut out, if sub == 0u64 { 1u64 } else { sub })
+                    out.push_str("u64)")
+                } else if intr == 146u64 {
+                    out.push_str("let _ = fear_sys_rdrand(mut mem)")
+                } else if intr == 164u64 && rec.arg_len >= 3u32 {
+                    let a0 = func.args[rec.arg_start.to_u64()]
+                    let a1 = func.args[rec.arg_start.to_u64() + 1u64]
+                    let a2 = func.args[rec.arg_start.to_u64() + 2u32.to_u64()]
+                    out.push_str("let _ = fear_atomic_cmpxchg(mut mem, ")
+                    dec(mut out, sub)
+                    out.push_str("u64, ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a0, 0u32)
+                    out.push_str(", ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a1, 0u32)
+                    out.push_str(", ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a2, 0u32)
+                    out.push_byte(41u8)
+                } else if intr == 165u64 && rec.arg_len >= 2u32 {
+                    let a0 = func.args[rec.arg_start.to_u64()]
+                    let a1 = func.args[rec.arg_start.to_u64() + 1u64]
+                    out.push_str("let _ = fear_atomic_xadd(mut mem, ")
+                    dec(mut out, sub)
+                    out.push_str("u64, ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a0, 0u32)
+                    out.push_str(", ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a1, 0u32)
+                    out.push_byte(41u8)
+                } else if intr == 166u64 && rec.arg_len >= 2u32 {
+                    let a0 = func.args[rec.arg_start.to_u64()]
+                    let a1 = func.args[rec.arg_start.to_u64() + 1u64]
+                    out.push_str("let _ = fear_atomic_xchg(mut mem, ")
+                    dec(mut out, sub)
+                    out.push_str("u64, ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a0, 0u32)
+                    out.push_str(", ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a1, 0u32)
+                    out.push_byte(41u8)
+                } else if intr == 167u64 && rec.arg_len >= 2u32 {
+                    let a0 = func.args[rec.arg_start.to_u64()]
+                    let a1 = func.args[rec.arg_start.to_u64() + 1u64]
+                    let op_id = sub >> 4u64
+                    let bw = sub & 0xfu64
+                    out.push_str("let _ = fear_atomic_rmw(mut mem, ")
+                    dec(mut out, op_id)
+                    out.push_str("u64, ")
+                    dec(mut out, bw)
+                    out.push_str("u64, ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a0, 0u32)
+                    out.push_str(", ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a1, 0u32)
+                    out.push_byte(41u8)
+                } else if intr == 168u64 && rec.arg_len >= 2u32 {
+                    let a0 = func.args[rec.arg_start.to_u64()]
+                    let a1 = func.args[rec.arg_start.to_u64() + 1u64]
+                    let op_id = sub >> 4u64
+                    let bw = sub & 0xfu64
+                    out.push_str("let _ = fear_atomic_bt(mut mem, ")
+                    dec(mut out, op_id)
+                    out.push_str("u64, ")
+                    dec(mut out, bw)
+                    out.push_str("u64, ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a0, 0u32)
+                    out.push_str(", ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a1, 0u32)
+                    out.push_byte(41u8)
+                } else if intr == 169u64 {
+                    out.push_str("fear_atomic_mfence(mut mem)")
+                } else if intr == 170u64 && sub == 0u64 && rec.arg_len >= 5u32 {
+                    let a0 = func.args[rec.arg_start.to_u64()]
+                    let a1 = func.args[rec.arg_start.to_u64() + 1u64]
+                    let a2 = func.args[rec.arg_start.to_u64() + 2u64]
+                    let a3 = func.args[rec.arg_start.to_u64() + 3u64]
+                    let a4 = func.args[rec.arg_start.to_u64() + 4u64]
+                    out.push_str("let _ = fear_atomic_cmpxchg16b(mut mem, ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a0, 0u32)
+                    out.push_str(", ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a1, 0u32)
+                    out.push_str(", ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a2, 0u32)
+                    out.push_str(", ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a3, 0u32)
+                    out.push_str(", ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, a4, 0u32)
+                    out.push_byte(41u8)
                 } else if intr == 142u64 {
                     let a0_s = if rec.arg_len >= 1u32 { func.args[rec.arg_start.to_u64()] } else { NONE_U32 }
                     out.push_str("let _ = fear_sys_cet(mut mem, ")
@@ -2820,15 +3252,24 @@ fn emit_fear_block_body(
             } else if op == OP_TRAPIF && rec.arg_len >= 1u32 {
                 let c = func.args[rec.arg_start.to_u64()]
                 ctx.stats.traps = ctx.stats.traps + 1u32
+                ctx.used_mem = true
                 push_indent(mut out, ctx.indent)
                 out.push_str("if ")
                 push_fear_expr(mut ctx, mut out, func, names, mut s, c, 0u32)
                 if ctx.in_chunk {
-                    out.push_str(" != 0u64 { __st[2u64] = fear_trap_kind(\"")
+                    out.push_str(" != 0u64 { fear_record_halt(mut mem, ")
+                    push_u64_reloc_lit(ctx, mut out, rec.va)
+                    out.push_str(", \"")
+                    out.push_str(trap_name(rec.sub))
+                    out.push_str("\"); mem.halted = true; __st[2u64] = fear_trap_kind(\"")
                     out.push_str(trap_name(rec.sub))
                     out.push_str("\"); __st[1u64] = 1u64; return }")
                 } else {
-                    out.push_str(" != 0u64 { return fear_trap_kind(\"")
+                    out.push_str(" != 0u64 { fear_record_halt(mut mem, ")
+                    push_u64_reloc_lit(ctx, mut out, rec.va)
+                    out.push_str(", \"")
+                    out.push_str(trap_name(rec.sub))
+                    out.push_str("\"); mem.halted = true; return fear_trap_kind(\"")
                     out.push_str(trap_name(rec.sub))
                     out.push_str("\") }")
                 }
@@ -2884,6 +3325,36 @@ fn emit_fear_nonbranch_term(
                 break
             }
         }
+        // Propagate primary vector return value (xmm0) via `mem.xmm0` (and `fear_set_xmm_hi`
+        // for 128-bit returns) so callers reading xmm0 receive the real returned value.
+        if func.vec_results.len() > 0u64 && trec.aux.to_u64() < func.sites.len() {
+            let prim_vec = func.vec_results[0u64]
+            let rsite = func.sites[trec.aux.to_u64()]
+            for ai in 0u32..trec.arg_len {
+                if ai >= rsite.read_len { continue }
+                let reg = func.site_reads[rsite.read_start.to_u64() + ai.to_u64()]
+                if reg != prim_vec { continue }
+                let val_id = func.args[trec.arg_start.to_u64() + ai.to_u64()]
+                if val_id.to_u64() >= func.insts.len() { continue }
+                if val_id.to_u64() >= s.flg.len() || (s.flg[val_id.to_u64()] & FLG_NEEDED) == 0u8 { continue }
+                let vrec = func.insts[val_id.to_u64()]
+                let is_unchanged = vrec.op == OP_ENTRY_REG && vrec.aux.to_u16() == prim_vec
+                if !is_unchanged && vrec.op != OP_UNDEF {
+                    ctx.used_mem = true
+                    push_indent(mut out, ctx.indent)
+                    out.push_str("mem.xmm0 = ")
+                    push_fear_expr(mut ctx, mut out, func, names, mut s, val_id, 0u32)
+                    out.push_byte(10u8)
+                    if vrec.bits >= 128u16 {
+                        push_indent(mut out, ctx.indent)
+                        out.push_str("fear_set_xmm_hi(mut mem, 0u64, ")
+                        push_fear_wide_word_expr(mut ctx, mut out, func, names, mut s, val_id, 1u64, 0u32)
+                        out.push_str(")\n")
+                    }
+                }
+                break
+            }
+        }
         push_indent(mut out, ctx.indent)
         if ctx.in_chunk {
             out.push_str("__st[2u64] = ")
@@ -2900,6 +3371,16 @@ fn emit_fear_nonbranch_term(
     } else if op == OP_TAILCALL {
         emit_fear_call_xmm_args(mut ctx, mut out, func, names, mut s, blk.term)
         emit_fear_call_extra_args(mut ctx, mut out, func, names, mut s, blk.term)
+        if !ctx.kernel_mode && trec.aux.to_u64() < func.sites.len() {
+            let tsite = func.sites[trec.aux.to_u64()]
+            if tsite.target != NONE_U64 {
+                ctx.used_mem = true
+                push_indent(mut out, ctx.indent)
+                out.push_str("mem.trace_push(")
+                hex(mut out, tsite.target)
+                out.push_str("u64)\n")
+            }
+        }
         let call_sp = find_call_sp_arg(func, s, blk.term)
         if call_sp != NONE_U32 {
             ctx.used_mem = true
@@ -2908,9 +3389,9 @@ fn emit_fear_nonbranch_term(
             push_indent(mut out, ctx.indent)
             out.push_str("__sp = mem.sp\n")
             push_indent(mut out, ctx.indent)
-            out.push_str("mem.sp = fear_sub(")
+            out.push_str("mem.sp = ")
             push_fear_expr(mut ctx, mut out, func, names, mut s, call_sp, 0u32)
-            out.push_str(", 8u64)\n")
+            out.push_byte(10u8)
             push_indent(mut out, ctx.indent)
             out.push_str("__drop = ")
             push_fear_call(mut ctx, mut out, func, names, mut s, blk.term)
@@ -3007,6 +3488,15 @@ fn emit_fear_nonbranch_term(
         }
     } else if op == OP_TRAP {
         ctx.stats.traps = ctx.stats.traps + 1u32
+        ctx.used_mem = true
+        push_indent(mut out, ctx.indent)
+        out.push_str("fear_record_halt(mut mem, ")
+        push_u64_reloc_lit(ctx, mut out, trec.va)
+        out.push_str(", \"")
+        out.push_str(trap_name(trec.sub))
+        out.push_str("\")\n")
+        push_indent(mut out, ctx.indent)
+        out.push_str("mem.halted = true\n")
         push_indent(mut out, ctx.indent)
         if ctx.in_chunk {
             out.push_str("__st[2u64] = fear_trap_kind(\"")
@@ -3020,6 +3510,13 @@ fn emit_fear_nonbranch_term(
         push_fear_line_end(mut out, mut ctx, trec.va)
     } else if op == OP_UNREACHABLE {
         ctx.stats.traps = ctx.stats.traps + 1u32
+        ctx.used_mem = true
+        push_indent(mut out, ctx.indent)
+        out.push_str("fear_record_halt(mut mem, ")
+        push_u64_reloc_lit(ctx, mut out, trec.va)
+        out.push_str(", \"unreachable\")\n")
+        push_indent(mut out, ctx.indent)
+        out.push_str("mem.halted = true\n")
         push_indent(mut out, ctx.indent)
         if ctx.in_chunk {
             out.push_str("__st[2u64] = fear_trap_kind(\"unreachable\"); __st[1u64] = 1u64; return")
@@ -3656,6 +4153,8 @@ fn emit_fear_state_machine(
         ctx.used_mem = false
         ctx.used_sp_save = false
         ctx.used_wide_addr = false
+        ctx.used_wide_src = false
+        ctx.used_wide_copy = 0u8
         ctx.used_vec_ret = false
         ctx.used_drop = false
         ctx.needs_sel = false
@@ -3666,11 +4165,20 @@ fn emit_fear_state_machine(
 
         chunks_out.push_str("fn ")
         push_chunk_fn_name(mut chunks_out, blood_name, raw_name, func.va, presanitized, n_chunks)
-        chunks_out.push_str("(mut mem: Mem, mut __st: Vec<u64>, mut __v: Vec<u64>, mut __w1: Vec<u64>, mut __w2: Vec<u64>, mut __w3: Vec<u64>, __r: Vec<u64>) {\n")
+        chunks_out.push_str("(mut mem: Mem, mut __st: [u64], mut __v: [u64], mut __w1: [u64], mut __w2: [u64], mut __w3: [u64], __r: [u64])")
+        if ctx.kernel_mode { chunks_out.push_str(" needs { Hal }") }
+        chunks_out.push_str(" {\n")
         if !ctx.used_mem { chunks_out.push_str("    let _ = mem\n") }
         chunks_out.push_str("    let _ = __v\n    let _ = __w1\n    let _ = __w2\n    let _ = __w3\n    let _ = __r\n")
         if ctx.used_sp_save { chunks_out.push_str("    let __sp: u64 = 0u64\n") }
         if ctx.used_wide_addr { chunks_out.push_str("    let __wa: u64 = 0u64\n") }
+        if ctx.used_wide_src { chunks_out.push_str("    let __ws: u64 = 0u64\n") }
+        if ctx.used_wide_copy >= 1u8 {
+            chunks_out.push_str("    let __wt0: u64 = 0u64\n    let __wt1: u64 = 0u64\n")
+        }
+        if ctx.used_wide_copy >= 2u8 {
+            chunks_out.push_str("    let __wt2: u64 = 0u64\n    let __wt3: u64 = 0u64\n")
+        }
         if ctx.used_vec_ret { chunks_out.push_str("    let __vr: V256 = V256.zero()\n") }
         if ctx.used_drop { chunks_out.push_str("    let __drop: u64 = 0u64\n") }
         if ctx.needs_sel { chunks_out.push_str("    let __sel: u64 = 0u64\n") }
@@ -3691,6 +4199,8 @@ fn emit_fear_state_machine(
     ctx.used_mem = true
     ctx.used_sp_save = false
     ctx.used_wide_addr = false
+    ctx.used_wide_src = false
+    ctx.used_wide_copy = 0u8
     ctx.used_vec_ret = false
     ctx.used_drop = false
     ctx.needs_sel = false
@@ -3720,6 +4230,96 @@ fn emit_fear_state_machine(
 // ---------------------------------------------------------------------------
 // Function header & declaration emitter.
 // ---------------------------------------------------------------------------
+
+// Emits either a stack-allocated `[u64; N]` array or a heap `Vec<u64>` register bank.
+fn push_fear_zero_bank(mut out: std.bytes.Bytes, name: str, vlen: u64, use_stack: bool) {
+    let n = if vlen > 0u64 { vlen } else { 1u64 }
+    if use_stack {
+        push_indent(mut out, 1u32)
+        out.push_str("let ")
+        out.push_str(name)
+        out.push_str(": [u64; ")
+        dec(mut out, n)
+        out.push_str("] = [0u64; ")
+        dec(mut out, n)
+        out.push_str("]\n")
+    } else {
+        push_indent(mut out, 1u32)
+        out.push_str("let ")
+        out.push_str(name)
+        out.push_str(" = Vec.with_capacity<u64>(")
+        dec(mut out, n)
+        out.push_str("u64)\n")
+        push_indent(mut out, 1u32)
+        out.push_str("for _i in 0u64..")
+        dec(mut out, n)
+        out.push_str("u64 { ")
+        out.push_str(name)
+        out.push_str(".push(0u64) }\n")
+    }
+}
+
+// Pre-scans needed instructions to determine whether genuine 128-bit or 256-bit
+// upper lanes are ever produced, preventing useless `__w1`/`__w2`/`__w3` allocations
+// when scalar/undef values are merely copied or clobbered into xmm-sized phis.
+fn detect_real_wide_lanes(func: EmitFunc, s: EmitScratch, mut ctx: FearCtx) {
+    let w128 = false
+    let w256 = false
+    let n = func.insts.len()
+    for i in 0u64..n {
+        if i >= s.flg.len() || (s.flg[i] & FLG_NEEDED) == 0u8 {
+            continue
+        }
+        let rec = func.insts[i]
+        let op = rec.op
+        if op == OP_LOAD && rec.bits >= 128u16 {
+            w128 = true
+            if rec.bits >= 256u16 { w256 = true }
+        } else if op == OP_CONST_WIDE {
+            let widx = rec.aux.to_u64()
+            if widx + 1u64 < func.wide.len() && func.wide[widx + 1u64] != 0u64 {
+                w128 = true
+            }
+            if rec.bits >= 256u16 && ((widx + 2u64 < func.wide.len() && func.wide[widx + 2u64] != 0u64) || (widx + 3u64 < func.wide.len() && func.wide[widx + 3u64] != 0u64)) {
+                w128 = true
+                w256 = true
+            }
+        } else if op == OP_INTRINSIC && rec.bits >= 128u16 {
+            let intr = rec.aux.to_u64()
+            let is_scalar = intr == 83u64 || intr == 87u64 || intr == 108u64 || intr == 109u64
+                || intr == 110u64 || intr == 111u64 || intr == 112u64 || intr == 113u64 || intr == 114u64
+                || intr == 120u64 || intr == 121u64 || intr == 122u64 || intr == 124u64 || intr == 125u64
+                || intr == 126u64 || intr == 134u64 || intr == 137u64 || intr == 138u64 || intr == 142u64
+                || intr == 143u64 || intr == 146u64 || intr == 150u64 || intr == 153u64 || intr == 161u64
+                || (intr >= 164u64 && intr <= 170u64)
+            let is_zero_fallback = !(intr == 162u64 && rec.arg_len >= 2u32)
+                && !((intr == 11u64 || intr == 12u64 || intr == 85u64 || intr == 103u64 || intr == 119u64) && rec.arg_len >= 3u32)
+                && !((intr == 13u64 || intr == 56u64 || intr == 57u64 || intr == 71u64 || intr == 73u64 || intr == 84u64 || intr == 86u64 || intr == 88u64 || intr == 92u64 || intr == 93u64 || intr == 99u64) && rec.arg_len >= 3u32)
+                && !((intr == 51u64 || intr == 52u64 || intr == 58u64 || intr == 59u64 || intr == 60u64 || intr == 72u64 || intr == 91u64 || intr == 117u64 || (intr == 98u64 && rec.arg_len >= 2u32 && func.insts[func.args[rec.arg_start.to_u64() + 1u64].to_u64()].bits <= 16u16)) && rec.arg_len >= 2u32)
+                && rec.arg_len != 1u32
+                && rec.arg_len < 2u32
+            if !is_scalar && !is_zero_fallback {
+                w128 = true
+                if rec.bits >= 256u16 { w256 = true }
+            }
+        } else if op == OP_CALLDEF && rec.bits >= 128u16 {
+            let prim_vec: u16 = if func.vec_results.len() > 0u64 { func.vec_results[0u64] } else { NO_REG }
+            if prim_vec != NO_REG && rec.aux.to_u16() == prim_vec && i < s.var_of.len() && s.var_of[i] != NONE_U32 && s.cls[i] == CLS_OUT {
+                w128 = true
+            }
+        } else if op == OP_ENTRY_REG && rec.bits >= 128u16 {
+            let xidx = fear_xmm_reg_index(func.reg_name(rec.aux.to_u16()))
+            if xidx < 16u64 {
+                w128 = true
+            }
+        }
+        if w128 && w256 {
+            break
+        }
+    }
+    ctx.has_real_wide_128 = w128
+    ctx.has_real_wide_256 = w256
+}
 
 fn emit_fear_header(
     mut out: std.bytes.Bytes,
@@ -3784,7 +4384,11 @@ fn emit_fear_header(
         out.push_str("f_sub_")
         hex_digits(mut out, func.va)
     }
-    out.push_str("(mut mem: Mem, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {\n")
+    if ctx.kernel_mode {
+        out.push_str("(mut mem: Mem, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { Hal } {\n")
+    } else {
+        out.push_str("(mut mem: Mem, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {\n")
+    }
 
     // Track which uniform args a0..a5 are actually consumed by entry registers.
     let arg_used: [bool; 6] = [false; 6]
@@ -3872,19 +4476,12 @@ fn emit_fear_header(
     }
 
     // Local SSA/coalesced/cycle-break declarations.
-    // Use a single Vec<u64> for large functions so lexical `let` nesting stays well below
-    // Blood's maximum resolve depth even on huge functions (1,000+ locals).
+    // Use stack-allocated `[u64; N]` whenever N <= 256 or `kernel_mode` is enabled,
+    // and only fall back to `Vec<u64>` for very large non-kernel functions.
+    let bank_len = if s.next_num > 0u32 { s.next_num.to_u64() } else { 1u64 }
+    let use_stack = ctx.kernel_mode || bank_len <= 256u64
     if ctx.use_var_vec {
-        let cap = s.next_num.to_u64()
-        let vlen = if cap > 0u64 { cap } else { 1u64 }
-        push_indent(mut out, 1u32)
-        out.push_str("let __v = Vec.with_capacity<u64>(")
-        dec(mut out, vlen)
-        out.push_str("u64)\n")
-        push_indent(mut out, 1u32)
-        out.push_str("for _i in 0u64..")
-        dec(mut out, vlen)
-        out.push_str("u64 { __v.push(0u64) }\n")
+        push_fear_zero_bank(mut out, "__v", bank_len, use_stack)
     } else {
         for vid in s.locals {
             let vi = vid.to_u64()
@@ -3900,46 +4497,38 @@ fn emit_fear_header(
     }
 
     if ctx.chunked_sm {
-        let cap = s.next_num.to_u64()
-        let vlen = if cap > 0u64 { cap } else { 1u64 }
         if ctx.used_wide_128 {
-            out.push_str("    let __w1 = Vec.with_capacity<u64>(")
-            dec(mut out, vlen)
-            out.push_str("u64)\n    for _i in 0u64..")
-            dec(mut out, vlen)
-            out.push_str("u64 { __w1.push(0u64) }\n")
+            push_fear_zero_bank(mut out, "__w1", bank_len, use_stack)
         } else {
-            out.push_str("    let __w1 = Vec.new<u64>()\n")
+            out.push_str("    let __w1: [u64; 1] = [0u64; 1]\n")
         }
         if ctx.used_wide_256 {
-            out.push_str("    let __w2 = Vec.with_capacity<u64>(")
-            dec(mut out, vlen)
-            out.push_str("u64)\n    for _i in 0u64..")
-            dec(mut out, vlen)
-            out.push_str("u64 { __w2.push(0u64) }\n    let __w3 = Vec.with_capacity<u64>(")
-            dec(mut out, vlen)
-            out.push_str("u64)\n    for _i in 0u64..")
-            dec(mut out, vlen)
-            out.push_str("u64 { __w3.push(0u64) }\n")
+            push_fear_zero_bank(mut out, "__w2", bank_len, use_stack)
+            push_fear_zero_bank(mut out, "__w3", bank_len, use_stack)
         } else {
-            out.push_str("    let __w2 = Vec.new<u64>()\n    let __w3 = Vec.new<u64>()\n")
+            out.push_str("    let __w2: [u64; 1] = [0u64; 1]\n    let __w3: [u64; 1] = [0u64; 1]\n")
         }
-        out.push_str("    let __r = Vec.with_capacity<u64>(")
-        dec(mut out, s.inputs.len())
-        out.push_str("u64)\n")
-        for vid in s.inputs {
-            let vi = vid.to_u64()
-            if s.var_num[vi] == 0u32 {
-                out.push_str("    __r.push(0u64)\n")
-            } else {
-                out.push_str("    __r.push(")
-                push_reg_ident(mut out, func, s.vars[vi].reg)
-                out.push_str(")\n")
+        if s.inputs.len() == 0u64 {
+            out.push_str("    let __r: [u64; 1] = [0u64; 1]\n")
+        } else {
+            out.push_str("    let __r: [u64; ")
+            dec(mut out, s.inputs.len())
+            out.push_str("] = [")
+            for ri in 0u64..s.inputs.len() {
+                if ri > 0u64 { out.push_str(", ") }
+                let vid = s.inputs[ri]
+                let vi = vid.to_u64()
+                if s.var_num[vi] == 0u32 {
+                    out.push_str("0u64")
+                } else {
+                    push_reg_ident(mut out, func, s.vars[vi].reg)
+                }
             }
+            out.push_str("]\n")
         }
-        out.push_str("    let __st = Vec.with_capacity<u64>(3u64)\n    __st.push(")
+        out.push_str("    let __st: [u64; 3] = [")
         dec(mut out, func.entry.to_u64())
-        out.push_str("u64)\n    __st.push(0u64)\n    __st.push(0u64)\n")
+        out.push_str("u64, 0u64, 0u64]\n")
         return
     }
 
@@ -3953,38 +4542,41 @@ fn emit_fear_header(
         out.push_str("let __wa: u64 = 0u64\n")
     }
 
+    if ctx.used_wide_src {
+        push_indent(mut out, 1u32)
+        out.push_str("let __ws: u64 = 0u64\n")
+    }
+
+    if ctx.used_wide_copy >= 1u8 {
+        push_indent(mut out, 1u32)
+        out.push_str("let __wt0: u64 = 0u64\n")
+        push_indent(mut out, 1u32)
+        out.push_str("let __wt1: u64 = 0u64\n")
+    }
+
+    if ctx.used_wide_copy >= 2u8 {
+        push_indent(mut out, 1u32)
+        out.push_str("let __wt2: u64 = 0u64\n")
+        push_indent(mut out, 1u32)
+        out.push_str("let __wt3: u64 = 0u64\n")
+    }
+
     if ctx.used_wide_128 {
-        let cap = s.next_num.to_u64()
-        let vlen = if cap > 0u64 { cap } else { 1u64 }
-        push_indent(mut out, 1u32)
-        out.push_str("let __w1 = Vec.with_capacity<u64>(")
-        dec(mut out, vlen)
-        out.push_str("u64)\n")
-        push_indent(mut out, 1u32)
-        out.push_str("for _i in 0u64..")
-        dec(mut out, vlen)
-        out.push_str("u64 { __w1.push(0u64) }\n")
+        if ctx.native_x64 && !ctx.use_var_vec {
+            emit_scalar_wide_decls(mut out, 1u8, ctx.w1_mark.view_of())
+        } else {
+            push_fear_zero_bank(mut out, "__w1", bank_len, use_stack)
+        }
     }
 
     if ctx.used_wide_256 {
-        let cap = s.next_num.to_u64()
-        let vlen = if cap > 0u64 { cap } else { 1u64 }
-        push_indent(mut out, 1u32)
-        out.push_str("let __w2 = Vec.with_capacity<u64>(")
-        dec(mut out, vlen)
-        out.push_str("u64)\n")
-        push_indent(mut out, 1u32)
-        out.push_str("for _i in 0u64..")
-        dec(mut out, vlen)
-        out.push_str("u64 { __w2.push(0u64) }\n")
-        push_indent(mut out, 1u32)
-        out.push_str("let __w3 = Vec.with_capacity<u64>(")
-        dec(mut out, vlen)
-        out.push_str("u64)\n")
-        push_indent(mut out, 1u32)
-        out.push_str("for _i in 0u64..")
-        dec(mut out, vlen)
-        out.push_str("u64 { __w3.push(0u64) }\n")
+        if ctx.native_x64 && !ctx.use_var_vec {
+            emit_scalar_wide_decls(mut out, 2u8, ctx.w2_mark.view_of())
+            emit_scalar_wide_decls(mut out, 3u8, ctx.w3_mark.view_of())
+        } else {
+            push_fear_zero_bank(mut out, "__w2", bank_len, use_stack)
+            push_fear_zero_bank(mut out, "__w3", bank_len, use_stack)
+        }
     }
 
     if ctx.used_vec_ret {
@@ -4207,14 +4799,16 @@ pub fn emit_fear_into(
         raw: opts.raw,
         no_coalesce: opts.no_coalesce,
         export_header: false,
+        show_call_sp: true,
     }
     let lstats = EmitStats.zero()
     lower(func, regions, lopts, mut s, mut lstats)
     redirect_non_header_continues(func, mut regions, mut s)
 
     let ctx = FearCtx.new(opts)
-    // Switch to single `Vec<u64>` register bank before emitting body when variable count is large.
-    ctx.use_var_vec = s.vars.len() > 40u64
+    // Switch to single register bank before emitting body when variable count is large.
+    ctx.use_var_vec = if opts.native_x64 { s.vars.len() > 260u64 } else { s.vars.len() > 40u64 }
+    detect_real_wide_lanes(func, s, mut ctx)
     let body_buf = std.mem.replace(mut s.body, std.bytes.Bytes.new())
     body_buf.clear()
 
@@ -4241,6 +4835,9 @@ pub fn emit_fear_into(
         str_refs_out.push(sva)
     }
     ctx.stats.string_refs = ctx.str_vas.len().to_u32()
+    if ctx.chunked_sm || ctx.use_var_vec {
+        ctx.stats.chunked_bank_len = if s.next_num > 0u32 { s.next_num } else { 1u32 }
+    }
     let written = out.view_of()[before..out.len()]
     ctx.stats.lines = count_newlines(written)
     ctx.stats.bytes = (out.len() - before).to_u32()
@@ -4323,6 +4920,7 @@ pub fn emit_fear_with_map(
         raw: opts.raw,
         no_coalesce: opts.no_coalesce,
         export_header: false,
+        show_call_sp: true,
     }
     let lstats = EmitStats.zero()
     lower(func, regions, lopts, mut s, mut lstats)
@@ -4332,7 +4930,7 @@ pub fn emit_fear_with_map(
     ctx.record_map = true
     ctx.smap = std.mem.replace(mut smap, SourceMap.new())
     ctx.smap.clear()
-    ctx.use_var_vec = s.vars.len() > 40u64
+    ctx.use_var_vec = if opts.native_x64 { s.vars.len() > 260u64 } else { s.vars.len() > 40u64 }
     let body_buf = std.mem.replace(mut s.body, std.bytes.Bytes.new())
     body_buf.clear()
 

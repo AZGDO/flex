@@ -750,6 +750,19 @@ fn exit_into(blk: Block, to: u32) -> u8 {
     }
 }
 
+fn Explorer.single_pred(e: Explorer, cur: u64) -> Option<u64> {
+    let c = e.pred_count[cur]
+    if c == 0u32 { return .None }
+    let p = e.pred_one[cur]
+    if c == 1u32 { return .Some(p.to_u64()) }
+    let ps = e.pred_start[cur].to_u64()
+    let pe = e.pred_start[cur + 1u64].to_u64()
+    for i in ps..pe {
+        if e.pred_list[i] != p { return .None }
+    }
+    .Some(p.to_u64())
+}
+
 fn Explorer.build_chain(e: Explorer, va: u32) -> Vec<ChainBlock> {
     let nb = e.blocks.len()
     let after = loop (lo: u64 = 0u64, hi: u64 = nb) {
@@ -766,8 +779,8 @@ fn Explorer.build_chain(e: Explorer, va: u32) -> Vec<ChainBlock> {
     let bytes = blk.end() - blk.start
     while rev.len() < EXP_MAX_CHAIN_BLOCKS {
         let to = e.blocks[cur].start
-        if to == e.entry || e.pred_count[cur] != 1u32 { break }
-        let p = e.pred_one[cur].to_u64()
+        if to == e.entry { break }
+        let .Some(p) = e.single_pred(cur) else { break }
         let pblk = e.blocks[p]
         bytes = bytes + (pblk.end() - pblk.start)
         if bytes > EXP_MAX_CHAIN_BYTES { break }
@@ -795,10 +808,7 @@ fn effect_key(start: u32, end: u32, reg: u8) -> u64 {
     core.fx_hash_u32(h, reg.to_u32())
 }
 
-fn Explorer.reg_states(mut e: Explorer, img_bytes: [u8], ctx: Ctx, reg: u8) -> u64 {
-    for ci in 0u64..e.fact_cache.len() {
-        if e.fact_cache[ci].reg == reg { return ci }
-    }
+fn Explorer.compute_reg_effects(mut e: Explorer, img_bytes: [u8], ctx: Ctx, reg: u8) -> Vec<RegEffect> {
     let nb = e.blocks.len()
     let effects = Vec.with_capacity<RegEffect>(nb)
     for bi in 0u64..nb {
@@ -822,63 +832,227 @@ fn Explorer.reg_states(mut e: Explorer, img_bytes: [u8], ctx: Ctx, reg: u8) -> u
             effects.push(eff)
         }
     }
-    let has_val = Vec.with_capacity<bool>(nb)
-    let vals = Vec.with_capacity<RegFact>(nb)
-    for _i in 0u64..nb {
-        has_val.push(false)
-        vals.push(.Unknown)
+    effects
+}
+
+fn Explorer.propagate_reg_out(e: Explorer, idx: u64, nb: u64, ri: u64, out_f: RegFact, mut has_val: Vec<bool>, mut vals: Vec<RegFact>, mut work: Vec<u64>) {
+    let blk = e.blocks[idx]
+    let k = blk.kind()
+    let has_next = idx + 1u64 < nb && e.blocks[idx + 1u64].start == blk.end()
+    let tag = ri << 32u64
+    if k == KIND_FALLTHROUGH || k == KIND_COND_TAIL {
+        if has_next { push_reg_fact_succ_tagged(mut has_val, mut vals, mut work, idx + 1u64, tag, out_f) }
+    } else if k == KIND_JUMP || k == KIND_COND_FALL_OUT {
+        if e.block_at(blk.payload) is .Some(t) { push_reg_fact_succ_tagged(mut has_val, mut vals, mut work, t, tag, out_f) }
+    } else if k == KIND_COND_JUMP {
+        if e.block_at(blk.payload) is .Some(t) { push_reg_fact_succ_tagged(mut has_val, mut vals, mut work, t, tag, out_f) }
+        if has_next { push_reg_fact_succ_tagged(mut has_val, mut vals, mut work, idx + 1u64, tag, out_f) }
+    } else if k == KIND_SWITCH {
+        let ti = blk.payload.to_u64()
+        if ti < e.tables.len() {
+            let tr = e.tables[ti]
+            let ts = tr.targets_start.to_u64()
+            for j in ts..(ts + tr.targets_len.to_u64()) {
+                if e.block_at(e.table_targets[j]) is .Some(t) { push_reg_fact_succ_tagged(mut has_val, mut vals, mut work, t, tag, out_f) }
+            }
+        }
+    }
+}
+
+fn Explorer.reg_states(mut e: Explorer, img_bytes: [u8], ctx: Ctx, reg: u8) -> u64 {
+    for ci in 0u64..e.fact_cache.len() {
+        if e.fact_cache[ci].reg == reg { return ci }
+    }
+    let nb = e.blocks.len()
+    let effects0 = e.compute_reg_effects(img_bytes, ctx, reg)
+    let has_copy = false
+    for ef in effects0 {
+        if ef is .Copy { src: _ } { has_copy = true; break }
+    }
+    if !has_copy {
+        let has_val = Vec.with_capacity<bool>(nb)
+        let vals = Vec.with_capacity<RegFact>(nb)
+        for _i in 0u64..nb {
+            has_val.push(false)
+            vals.push(.Unknown)
+        }
+        let work = Vec.new<u64>()
+        if e.block_at(e.entry) is .Some(ent) {
+            has_val[ent] = true
+            vals[ent] = .Unknown
+            work.push(ent)
+        }
+        while work.len() > 0u64 {
+            let top = work.len() - 1u64
+            let idx = work[top]
+            work.truncate(top)
+            if !has_val[idx] { continue }
+            let out_f: RegFact = match effects0[idx] {
+                .Keep => vals[idx]
+                .Set { fact } => fact
+                .Copy { src: _ } => .Unknown
+            }
+            e.propagate_reg_out(idx, nb, 0u64, out_f, mut has_val, mut vals, mut work)
+        }
+        let ci = e.fact_cache.len()
+        e.fact_cache.push(FactCacheEntry { reg, has_val: move has_val, vals: move vals })
+        return ci
+    }
+
+    // Joint fixpoint over the reachable copy-component (at most 16 GPRs).
+    let regs = Vec.new<u8>()
+    let slot_of: [u8; 16] = [0xffu8; 16]
+    let all_eff = Vec.new<Vec<RegEffect>>()
+    regs.push(reg)
+    slot_of[reg.to_u64()] = 0u8
+    all_eff.push(move effects0)
+    let scan: u64 = 0u64
+    while scan < regs.len() {
+        let need_mask: u16 = 0u16
+        for ei in 0u64..all_eff[scan].len() {
+            if all_eff[scan][ei] is .Copy { src } {
+                let si = src.to_u64()
+                if si < 16u64 && slot_of[si] == 0xffu8 {
+                    need_mask = need_mask | (1u16 << src.to_u16())
+                }
+            }
+        }
+        if need_mask != 0u16 {
+            for rnum in 0u8..16u8 {
+                if ((need_mask >> rnum.to_u16()) & 1u16) != 0u16 && slot_of[rnum.to_u64()] == 0xffu8 {
+                    let ns = regs.len().to_u8()
+                    slot_of[rnum.to_u64()] = ns
+                    regs.push(rnum)
+                    all_eff.push(e.compute_reg_effects(img_bytes, ctx, rnum))
+                }
+            }
+        }
+        scan = scan + 1u64
+    }
+    let nr = regs.len()
+    let has_all = Vec.with_capacity<Vec<bool>>(nr)
+    let vals_all = Vec.with_capacity<Vec<RegFact>>(nr)
+    for _r in 0u64..nr {
+        let hv = Vec.with_capacity<bool>(nb)
+        let vv = Vec.with_capacity<RegFact>(nb)
+        for _i in 0u64..nb {
+            hv.push(false)
+            vv.push(.Unknown)
+        }
+        has_all.push(move hv)
+        vals_all.push(move vv)
     }
     let work = Vec.new<u64>()
     if e.block_at(e.entry) is .Some(ent) {
-        has_val[ent] = true
-        vals[ent] = .Unknown
-        work.push(ent)
+        for r in 0u64..nr {
+            has_all[r][ent] = true
+            vals_all[r][ent] = .Unknown
+            work.push((r << 32u64) | ent)
+        }
     }
     while work.len() > 0u64 {
         let top = work.len() - 1u64
-        let idx = work[top]
+        let item = work[top]
         work.truncate(top)
-        if !has_val[idx] { continue }
-        let out_f = match effects[idx] {
-            .Keep => vals[idx]
-            .Set { fact } => fact
+        let ri = item >> 32u64
+        let idx = item & 0xffff_ffffu64
+        if !has_all[ri][idx] { continue }
+        let ef = all_eff[ri][idx]
+        let ready = true
+        let out_f = RegFact.Unknown
+        match ef {
+            .Keep => { out_f = vals_all[ri][idx] }
+            .Set { fact } => { out_f = fact }
+            .Copy { src } => {
+                let ss = slot_of[src.to_u64()]
+                if ss != 0xffu8 && has_all[ss.to_u64()][idx] {
+                    out_f = vals_all[ss.to_u64()][idx]
+                } else {
+                    ready = false
+                }
+            }
         }
+        if !ready { continue }
         let blk = e.blocks[idx]
         let k = blk.kind()
         let has_next = idx + 1u64 < nb && e.blocks[idx + 1u64].start == blk.end()
         if k == KIND_FALLTHROUGH || k == KIND_COND_TAIL {
-            if has_next { push_reg_fact_succ(mut has_val, mut vals, mut work, idx + 1u64, out_f) }
+            if has_next { push_joint_succ(idx + 1u64, ri, regs[ri], out_f, nr, all_eff.view_of(), mut has_all, mut vals_all, mut work) }
         } else if k == KIND_JUMP || k == KIND_COND_FALL_OUT {
-            if e.block_at(blk.payload) is .Some(t) { push_reg_fact_succ(mut has_val, mut vals, mut work, t, out_f) }
+            if e.block_at(blk.payload) is .Some(t) { push_joint_succ(t, ri, regs[ri], out_f, nr, all_eff.view_of(), mut has_all, mut vals_all, mut work) }
         } else if k == KIND_COND_JUMP {
-            if e.block_at(blk.payload) is .Some(t) { push_reg_fact_succ(mut has_val, mut vals, mut work, t, out_f) }
-            if has_next { push_reg_fact_succ(mut has_val, mut vals, mut work, idx + 1u64, out_f) }
+            if e.block_at(blk.payload) is .Some(t) { push_joint_succ(t, ri, regs[ri], out_f, nr, all_eff.view_of(), mut has_all, mut vals_all, mut work) }
+            if has_next { push_joint_succ(idx + 1u64, ri, regs[ri], out_f, nr, all_eff.view_of(), mut has_all, mut vals_all, mut work) }
         } else if k == KIND_SWITCH {
             let ti = blk.payload.to_u64()
             if ti < e.tables.len() {
                 let tr = e.tables[ti]
                 let ts = tr.targets_start.to_u64()
                 for j in ts..(ts + tr.targets_len.to_u64()) {
-                    if e.block_at(e.table_targets[j]) is .Some(t) { push_reg_fact_succ(mut has_val, mut vals, mut work, t, out_f) }
+                    if e.block_at(e.table_targets[j]) is .Some(t) { push_joint_succ(t, ri, regs[ri], out_f, nr, all_eff.view_of(), mut has_all, mut vals_all, mut work) }
                 }
             }
         }
     }
-    let ci = e.fact_cache.len()
-    e.fact_cache.push(FactCacheEntry { reg, has_val: move has_val, vals: move vals })
-    ci
+    let ci0 = e.fact_cache.len()
+    let r = nr
+    while r > 0u64 {
+        r = r - 1u64
+        let hv = has_all.pop() ?? Vec.new<bool>()
+        let vv = vals_all.pop() ?? Vec.new<RegFact>()
+        e.fact_cache.push(FactCacheEntry { reg: regs[r], has_val: move hv, vals: move vv })
+        if r == 0u64 { ci0 = e.fact_cache.len() - 1u64 }
+    }
+    ci0
 }
 
-fn push_reg_fact_succ(mut has_val: Vec<bool>, mut vals: Vec<RegFact>, mut work: Vec<u64>, succ: u64, out_f: RegFact) {
+fn push_reg_fact_succ_tagged(mut has_val: Vec<bool>, mut vals: Vec<RegFact>, mut work: Vec<u64>, succ: u64, tag: u64, out_f: RegFact) {
     if !has_val[succ] {
         has_val[succ] = true
         vals[succ] = out_f
-        work.push(succ)
+        work.push(tag | succ)
     } else {
         let merged = meet_reg_fact(vals[succ], out_f)
         if merged != vals[succ] {
             vals[succ] = merged
-            work.push(succ)
+            work.push(tag | succ)
+        }
+    }
+}
+
+fn push_joint_succ(
+    succ: u64,
+    ri: u64,
+    rnum: u8,
+    out_f: RegFact,
+    nr: u64,
+    all_eff: [Vec<RegEffect>],
+    mut has_all: Vec<Vec<bool>>,
+    mut vals_all: Vec<Vec<RegFact>>,
+    mut work: Vec<u64>,
+) {
+    let changed = false
+    if !has_all[ri][succ] {
+        has_all[ri][succ] = true
+        vals_all[ri][succ] = out_f
+        changed = true
+    } else {
+        let merged = meet_reg_fact(vals_all[ri][succ], out_f)
+        if merged != vals_all[ri][succ] {
+            vals_all[ri][succ] = merged
+            changed = true
+        }
+    }
+    if changed {
+        work.push((ri << 32u64) | succ)
+        for o in 0u64..nr {
+            if o != ri {
+                if all_eff[o][succ] is .Copy { src } {
+                    if src == rnum && has_all[o][succ] {
+                        work.push((o << 32u64) | succ)
+                    }
+                }
+            }
         }
     }
 }
@@ -1034,7 +1208,7 @@ fn Explorer.prove_by_predecessors(
     let top_start = chain[0u64].start
     let .Some(top) = e.block_at(top_start) else { return .None }
     let count = e.pred_count[top].to_u64()
-    if top_start == e.entry || count < 2u64 || count > EXP_MAX_SPLIT_PREDS {
+    if top_start == e.entry || count < 2u64 || count > 4096u64 {
         return .None
     }
     let ps = e.pred_start[top].to_u64()
@@ -1044,6 +1218,9 @@ fn Explorer.prove_by_predecessors(
         preds.push(e.pred_list[i])
     }
     sort_dedup_u32(mut preds)
+    if preds.len() < 2u64 || preds.len() > EXP_MAX_SPLIT_PREDS {
+        return .None
+    }
 
     let has_best = false
     let best = TableProof {

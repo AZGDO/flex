@@ -990,6 +990,201 @@ fn find_blood_executable() -> str needs { std.sys.Env, std.sys.Fs } {
     "blood"
 }
 
+fn find_flex_executable() -> str needs { std.sys.Env, std.sys.Fs } {
+    if (try std.sys.Fs.exists("./flex")) is .Ok(true) {
+        return "./flex"
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let cand = "${home}/.local/bin/flex"
+        if (try std.sys.Fs.exists(cand)) is .Ok(true) {
+            return cand
+        }
+    }
+    "flex"
+}
+
+fn sanitize_blood_ident_local(raw: str, va: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 24u64)
+    out.push_str("f_")
+    if raw.len() == 0u64 {
+        out.push_str("sub_")
+        core.push_hex_u64(mut out, va)
+        return out.to_str() ?? "f_sub"
+    }
+    let bs = std.bytes.of_str(raw)
+    let max_body: u64 = 96u64
+    let truncated = bs.len() > max_body
+    let take = if truncated { max_body } else { bs.len() }
+    for i in 0u64..take {
+        let b = bs[i]
+        if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+    if truncated {
+        out.push_byte(95u8)
+        core.push_hex_u64(mut out, va)
+    }
+    out.to_str() ?? "f_sub"
+}
+
+fn build_fear_name_table_local(s: session.Session, presanitize: bool) -> emit.NameTable {
+    let nt = emit.NameTable.new()
+    for f in s.funcs {
+        let raw_nm = if s.user_names.get_view(f.entry_va) is .Some(un) {
+            un.to_owned()
+        } else if f.name.len() > 0u64 {
+            f.name.clone()
+        } else {
+            s.display_name_at(f.entry_va)
+        }
+        let nm = if presanitize { sanitize_blood_ident_local(raw_nm, f.entry_va) } else { raw_nm }
+        nt.add_str(f.entry_va, emit.ADDR_CODE, nm)
+    }
+    for imp in s.imports {
+        if imp.va != 0u64 && imp.name.len() > 0u64 {
+            let raw_nm = if s.user_names.get_view(imp.va) is .Some(un) { un.to_owned() } else { imp.name.clone() }
+            let nm = if presanitize { sanitize_blood_ident_local(raw_nm, imp.va) } else { raw_nm }
+            nt.add_str(imp.va, emit.ADDR_IMPORT, nm)
+        }
+    }
+    s.user_names.for_each({ va, nm =>
+        if s.va_to_func.get_or_none(va) == core.NONE && nm.len() > 0u64 {
+            nt.add_str(va, emit.ADDR_DATA, nm.clone())
+        }
+    })
+    for st in s.strings {
+        nt.add_str(st.va, if st.is_wide { emit.ADDR_WIDE_STRING } else { emit.ADDR_STRING }, st.text)
+    }
+    nt.finalize()
+    nt
+}
+
+fn collect_fear_closure(s: session.Session, seeds: [u32]) -> Vec<u32> {
+    let visited = Set.new<u32>()
+    let queue: Vec<u32> = []
+    for sid in seeds {
+        if sid.to_u64() < s.funcs.len() && !visited.contains(sid) {
+            let _ = visited.insert(sid)
+            queue.push(sid)
+        }
+    }
+    let head: u64 = 0u64
+    let callees: Vec<u32> = []
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1u64
+        callees.clear()
+        s.xrefs.callees_of(cur, mut callees)
+        for cid in callees {
+            if cid.to_u64() < s.funcs.len() && !visited.contains(cid) {
+                let _ = visited.insert(cid)
+                queue.push(cid)
+            }
+        }
+    }
+    queue
+}
+
+fn write_fear_exports_table(
+    s: session.Session,
+    emitted_fids: [u32],
+    emitted_names: [str],
+    out_dir: str,
+    kernel_mode: bool,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let emitted_by_fid = Map.new<u32, str>()
+    for i in 0u64..emitted_fids.len() {
+        emitted_by_fid.insert(emitted_fids[i], emitted_names[i].clone())
+    }
+
+    let ent_vas: Vec<u64> = []
+    let ent_syms: Vec<str> = []
+    let ent_raw: Vec<str> = []
+    let ent_const: Vec<str> = []
+    let seen_const = Set.new<str>()
+
+    // Prefer PE/ELF/Mach-O exports when present; fall back to emitted functions.
+    for exp in s.exports {
+        if exp.va == 0u64 { continue }
+        let fid = s.find_func_containing(exp.va)
+        if fid == core.NONE { continue }
+        if emitted_by_fid.get_view(fid) is .Some(fnm) {
+            let cname_base = sanitize_blood_ident_local(exp.name, exp.va)
+            let cname = if seen_const.contains(cname_base) {
+                "${cname_base}_${ent_vas.len()}"
+            } else {
+                cname_base
+            }
+            let _ = seen_const.insert(cname.clone())
+            ent_vas.push(exp.va)
+            ent_syms.push(fnm.to_owned())
+            ent_raw.push(exp.name.clone())
+            ent_const.push(cname)
+        }
+    }
+    if ent_vas.len() == 0u64 {
+        for i in 0u64..emitted_fids.len() {
+            let fid = emitted_fids[i]
+            let f = s.funcs[fid.to_u64()]
+            let cname_base = emitted_names[i].clone()
+            let cname = if seen_const.contains(cname_base) {
+                "${cname_base}_${ent_vas.len()}"
+            } else {
+                cname_base
+            }
+            let _ = seen_const.insert(cname.clone())
+            ent_vas.push(f.entry_va)
+            ent_syms.push(emitted_names[i].clone())
+            ent_raw.push(s.display_name_at(f.entry_va))
+            ent_const.push(cname)
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(ent_vas.len() * 128u64 + 512u64)
+    out.push_str("namespace fear_out\n\n")
+    out.push_str("// Generated export dispatch table (zero std.*, zero heap allocation).\n")
+    out.push_str("pub const EXPORT_COUNT: u64 = ${ent_vas.len()}u64\n\n")
+    for i in 0u64..ent_vas.len() {
+        out.push_str("pub const EXP_VA_${ent_const[i]}: u64 = ")
+        core.push_hex_0x(mut out, ent_vas[i])
+        out.push_str("u64 // ${ent_raw[i]}\n")
+    }
+    out.push_str("\npub fn fear_export_va_at(idx: u64) -> u64 {\n")
+    out.push_str("    match idx {\n")
+    for i in 0u64..ent_vas.len() {
+        out.push_str("        ${i}u64 => ")
+        core.push_hex_0x(mut out, ent_vas[i])
+        out.push_str("u64\n")
+    }
+    out.push_str("        _ => 0u64\n")
+    out.push_str("    }\n")
+    out.push_str("}\n\n")
+    if kernel_mode {
+        out.push_str("pub fn fear_export_dispatch(va: u64, mut mem: Mem) -> bool needs { Hal } {\n")
+    } else {
+        out.push_str("pub fn fear_export_dispatch(va: u64, mut mem: Mem) -> bool {\n")
+    }
+    out.push_str("    match va {\n")
+    let seen_va = Set.new<u64>()
+    for i in 0u64..ent_vas.len() {
+        if seen_va.contains(ent_vas[i]) { continue }
+        let _ = seen_va.insert(ent_vas[i])
+        out.push_str("        ")
+        core.push_hex_0x(mut out, ent_vas[i])
+        out.push_str("u64 => { let _ = ${ent_syms[i]}(mut mem); true }\n")
+    }
+    out.push_str("        _ => false\n")
+    out.push_str("    }\n")
+    out.push_str("}\n")
+
+    let p = "${out_dir}/exports_table.blood"
+    std.sys.Fs.write(p, std.bytes.Bytes.into_vec(move out)) catch { _ => return .Err("failed to write exports_table.blood") }
+    .Ok(ent_vas.len())
+}
+
 pub fn tool_fear_workspace(mut st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let idx = st.resolve_idx_from_args(args)?
     let action = opt_str(args, "action", "list_modules")
@@ -997,11 +1192,269 @@ pub fn tool_fear_workspace(mut st: McpServerState, args: std.json.Value, mut w: 
 
     if action == "export" {
         if out_dir.len() == 0u64 { return .Err("missing 'out_dir' for Fear export") }
-        let nmods = st.slots[idx].sess.export_fear_workspace(out_dir.clone()) catch { e => return .Err(e.message) }
+        let kernel_mode = opt_bool(args, "kernel_mode", false)
+        let freestanding = opt_bool(args, "freestanding", false) || kernel_mode
+        let exports_table = opt_bool(args, "exports_table", false)
+        let export_closure = opt_bool(args, "export_closure", false)
+        let use_cli = opt_bool(args, "use_cli", false)
+        let has_base_va = args.get_view("base_va") is .Some(_)
+        let eff_base = if has_base_va {
+            opt_u64(args, "base_va", st.slots[idx].sess.image_base)
+        } else {
+            st.slots[idx].sess.image_base
+        }
+
+        let raw_roots: Vec<str> = []
+        let root_fids: Vec<u32> = []
+        let unresolved_roots: Vec<str> = []
+        if args.get_view("roots") is .Some(rv) {
+            for ri in 0u64..rv.len() {
+                if rv.at_view(ri) is .Some(item_v) {
+                    let owned_v = std.json.Value.parse(item_v.encode()) catch { _ => continue }
+                    let rtxt = if owned_v.as_str() is .Some(rs) { rs.clone() } else { item_v.encode() }
+                    raw_roots.push(rtxt.clone())
+                    if resolve_slot_va(st.slots[idx], owned_v) is .Some(rva) {
+                        let fid = st.slots[idx].sess.find_func_containing(rva)
+                        if fid != core.NONE {
+                            root_fids.push(fid)
+                        } else {
+                            unresolved_roots.push(rtxt)
+                        }
+                    } else {
+                        unresolved_roots.push(rtxt)
+                    }
+                }
+            }
+        }
+
+        // Optional CLI path: forward all flags to `./flex export ... --fear ...`
+        if use_cli {
+            let flex_bin = find_flex_executable()
+            let cmd = std.sys.command(flex_bin)
+            cmd.args.push("export")
+            cmd.args.push(st.slots[idx].sess.path.clone())
+            cmd.args.push("--fear")
+            cmd.args.push("--out")
+            cmd.args.push(out_dir.clone())
+            if kernel_mode { cmd.args.push("--kernel") }
+            if freestanding { cmd.args.push("--freestanding") }
+            if exports_table { cmd.args.push("--exports-table") }
+            if export_closure { cmd.args.push("--export-closure") }
+            if raw_roots.len() > 0u64 {
+                let rbuf = std.bytes.Bytes.with_capacity(128u64)
+                for ri in 0u64..raw_roots.len() {
+                    if ri > 0u64 { rbuf.push_byte(',') }
+                    rbuf.push_str(raw_roots[ri])
+                }
+                cmd.args.push("--roots")
+                cmd.args.push(rbuf.to_str() ?? "")
+            }
+            if has_base_va || st.slots[idx].sess.image_base != st.slots[idx].orig_image_base {
+                cmd.args.push("--base")
+                cmd.args.push(format_hex_va(eff_base))
+            }
+            let bo = std.sys.run_bytes(cmd, 262144u64) catch { _ => return .Err("failed to spawn flex export") }
+            let out_s = std.text.from_utf8_slice(bo.stdout.view_of()) ?? ""
+            let err_s = std.text.from_utf8_slice(bo.stderr.view_of()) ?? ""
+            let combined = "${out_s}\n${err_s}".trim()
+            let ok = bo.status is .Code { code: 0u8 }
+            if ok {
+                st.slots[idx].sess.fear.workspace_dir = out_dir.clone()
+            } else {
+                return .Err("flex export failed: ${combined}")
+            }
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("mode", "cli")
+            w.field_str("workspace_dir", out_dir)
+            w.field_str("base_va", format_hex_va(eff_base))
+            w.field_bool("kernel_mode", kernel_mode)
+            w.field_bool("freestanding", freestanding)
+            w.field_bool("exports_table", exports_table)
+            w.field_bool("export_closure", export_closure)
+            w.field_u64("roots_requested", raw_roots.len())
+            w.field_str("output", combined)
+            w.end_object()
+            return .Ok(())
+        }
+
+        // Standard default path when no specialized export flags are requested.
+        if !kernel_mode && !freestanding && !exports_table && !export_closure && raw_roots.len() == 0u64 {
+            let nmods = st.slots[idx].sess.export_fear_workspace(out_dir.clone()) catch { e => return .Err(e.message) }
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("mode", "in_process")
+            w.field_str("workspace_dir", out_dir)
+            w.field_u64("modules", nmods)
+            w.field_str("base_va", format_hex_va(eff_base))
+            w.end_object()
+            return .Ok(())
+        }
+
+        // Specialized pure-Blood Fear export (kernel_mode / freestanding / closure / roots / exports_table).
+        if raw_roots.len() > 0u64 && root_fids.len() == 0u64 {
+            return .Err("none of the requested 'roots' resolved to a function")
+        }
+
+        let selected_fids: Vec<u32> = []
+        if export_closure || root_fids.len() > 0u64 {
+            let seeds: Vec<u32> = []
+            for fid in root_fids { seeds.push(fid) }
+            if seeds.len() == 0u64 {
+                for exp in st.slots[idx].sess.exports {
+                    if exp.va != 0u64 {
+                        let efid = st.slots[idx].sess.find_func_containing(exp.va)
+                        if efid != core.NONE { seeds.push(efid) }
+                    }
+                }
+                let entry_fid = st.slots[idx].sess.find_func_containing(st.slots[idx].sess.entry_va)
+                if entry_fid != core.NONE { seeds.push(entry_fid) }
+            }
+            selected_fids = collect_fear_closure(st.slots[idx].sess, seeds.view_of())
+        } else {
+            let lim = if st.slots[idx].sess.funcs.len() < 4096u64 { st.slots[idx].sess.funcs.len() } else { 4096u64 }
+            for fi in 0u64..lim {
+                selected_fids.push(fi.to_u32())
+            }
+        }
+
+        std.sys.Fs.make_dir_all(out_dir) catch { _ => return .Err("failed to create Fear workspace dir: ${out_dir}") }
+
+        let pkg_src = if freestanding {
+            "Package {\n    name: \"fear_out\"\n    version: \"0.1.0\"\n    entry: \"fear_out.main\"\n}\n"
+        } else {
+            "Package {\n    name: \"fear_out\"\n    version: \"0.1.0\"\n    entry: \"fear_out.main\"\n}\n"
+        }
+        std.sys.Fs.write("${out_dir}/package.blood", std.bytes.of_str(pkg_src)) catch { _ => return .Err("failed to write package.blood") }
+
+        let pbuf = std.bytes.Bytes.with_capacity(131072u64)
+        if freestanding {
+            emit.write_fear_prelude_kernel(mut pbuf)
+        } else {
+            emit.write_fear_prelude(mut pbuf)
+        }
+        std.sys.Fs.write("${out_dir}/fear_prelude.blood", std.bytes.Bytes.into_vec(move pbuf)) catch { _ => return .Err("failed to write fear_prelude.blood") }
+
+        let main_src = "namespace fear_out\npub fn main() {}\n"
+        std.sys.Fs.write("${out_dir}/main.blood", std.bytes.of_str(main_src)) catch { _ => return .Err("failed to write main.blood") }
+
+        let num_mods = if st.slots[idx].sess.fear.plan.mod_count > 0u32 {
+            st.slots[idx].sess.fear.plan.mod_count.to_u64()
+        } else {
+            1u64
+        }
+        if export_closure || root_fids.len() > 0u64 {
+            num_mods = 1u64
+        }
+        let mod_bufs: Vec<std.bytes.Bytes> = []
+        let mod_used: Vec<bool> = []
+        for _ in 0u64..num_mods {
+            let b = std.bytes.Bytes.with_capacity(512u64)
+            b.push_str("namespace fear_out\n\n")
+            mod_bufs.push(move b)
+            mod_used.push(false)
+        }
+
+        let use_native_kernel = kernel_mode
+            && st.slots[idx].sess.mode == session.MODE_NATIVE64
+            && st.slots[idx].sess.arch == session.ARCH_X86_64
+            && st.slots[idx].sess.prog is .Some(_)
+        let nt = build_fear_name_table_local(st.slots[idx].sess, use_native_kernel)
+        let abi_id = if st.slots[idx].sess.format_name == "PE32+" { ir.ABI_WIN64 } else { ir.ABI_SYSV }
+
+        let emitted_fids: Vec<u32> = []
+        let emitted_names: Vec<str> = []
+        for fid in selected_fids {
+            let fi = fid.to_u64()
+            if fi >= st.slots[idx].sess.funcs.len() { continue }
+            let f = st.slots[idx].sess.funcs[fi]
+            let disp_name = st.slots[idx].sess.display_name_at(f.entry_va)
+            let bname = sanitize_blood_ident_local(disp_name, f.entry_va)
+            let emitted_src = ""
+            if use_native_kernel {
+                let fg = st.slots[idx].sess.func_graph(fid)
+                let callees = lift.CalleeMap.new()
+                let lfunc = ir.Function.new()
+                let lscratch = lift.LiftScratch.new()
+                let _ = lift.lift_graph(fg, abi_id, callees, mut lfunc, mut lscratch)
+                let oscratch = opt.OptScratch.new()
+                let _ = opt.optimize(mut lfunc, mut oscratch)
+                let fopts = emit.FearOptions.default()
+                fopts.kernel_mode = true
+                fopts.names_presanitized = true
+                fopts.use_dispatch = false
+                let f_out = std.bytes.Bytes.with_capacity(2048u64)
+                let ws2 = emit.PipelineScratch.new()
+                let refs: Vec<u64> = []
+                let _ = emit.structure_and_emit_fear(
+                    lfunc, f.size.to_u64(), nt,
+                    std.bytes.of_str(bname).view_of(),
+                    std.bytes.of_str(disp_name).view_of(),
+                    f.insns, fopts, mut f_out, mut ws2, mut refs,
+                )
+                emitted_src = f_out.to_str() ?? ""
+            } else if st.slots[idx].sess.decompile_func(fid) is .Some(fv) {
+                emitted_src = fv.fear_text.clone()
+            }
+            if emitted_src.len() > 0u64 {
+                let mid: u64 = if num_mods > 1u64 && fi < st.slots[idx].sess.fear.plan.mod_of.len() {
+                    st.slots[idx].sess.fear.plan.mod_of[fi].to_u64()
+                } else {
+                    0u64
+                }
+                let tm = if mid < mod_bufs.len() { mid } else { 0u64 }
+                mod_bufs[tm].push_str(emitted_src)
+                mod_bufs[tm].push_str("\n\n")
+                mod_used[tm] = true
+                emitted_fids.push(fid)
+                emitted_names.push(bname)
+            }
+        }
+
+        st.slots[idx].sess.fear.workspace_dir = out_dir.clone()
+        st.slots[idx].sess.fear.modules.clear()
+        let out_mod_idx: u32 = 0u32
+        for mi in 0u64..mod_bufs.len() {
+            if !mod_used[mi] && mi > 0u64 { continue }
+            let src = mod_bufs[mi].to_str() ?? ""
+            st.slots[idx].sess.fear.add_or_update_module(out_mod_idx, src)
+            out_mod_idx += 1u32
+        }
+        st.slots[idx].sess.fear.flush_dirty_modules() catch { _ => return .Err("failed to flush Fear module files") }
+
+        let export_entries: u64 = 0u64
+        if exports_table {
+            export_entries = write_fear_exports_table(
+                st.slots[idx].sess,
+                emitted_fids.view_of(),
+                emitted_names.view_of(),
+                out_dir,
+                kernel_mode,
+            )?
+        }
+
         w.begin_object()
         w.field_bool("ok", true)
+        w.field_str("mode", "in_process")
         w.field_str("workspace_dir", out_dir)
-        w.field_u64("modules", nmods)
+        w.field_u64("modules", st.slots[idx].sess.fear.modules.len())
+        w.field_u64("exported_funcs", emitted_fids.len())
+        w.field_str("base_va", format_hex_va(eff_base))
+        w.field_bool("kernel_mode", kernel_mode)
+        w.field_bool("freestanding", freestanding)
+        w.field_bool("exports_table", exports_table)
+        w.field_bool("export_closure", export_closure)
+        if exports_table {
+            w.field_str("exports_table_file", "${out_dir}/exports_table.blood")
+            w.field_u64("export_entries", export_entries)
+        }
+        w.field_u64("roots_resolved", root_fids.len())
+        if unresolved_roots.len() > 0u64 {
+            w.key("unresolved_roots")
+            w.begin_array()
+            for ur in unresolved_roots { w.str(ur) }
+            w.end_array()
+        }
         w.end_object()
         return .Ok(())
     }

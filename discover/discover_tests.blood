@@ -221,3 +221,102 @@ test "normalize ranges" {
     assert(range_containing(rs.view_of(), 25u32) is .None)
     assert(range_containing(rs.view_of(), 45u32) is .Some(_))
 }
+
+test "meet reg facts with sext" {
+    assert(meet_reg_fact(.Sext { bits: 32u8 }, .Sext { bits: 32u8 }) == .Sext { bits: 32u8 })
+    assert(meet_reg_fact(.Sext { bits: 8u8 }, .Sext { bits: 32u8 }) == .Sext { bits: 32u8 })
+    assert(meet_reg_fact(.Sext { bits: 32u8 }, .Zext { bits: 8u8 }) == .Sext { bits: 32u8 })
+    assert(meet_reg_fact(.Zext { bits: 16u8 }, .Sext { bits: 32u8 }) == .Sext { bits: 32u8 })
+    assert(meet_reg_fact(.Sext { bits: 32u8 }, .Zext { bits: 32u8 }) == .Unknown)
+    assert(meet_reg_fact(.Sext { bits: 32u8 }, .Const { value: 5u64 }) == .Sext { bits: 32u8 })
+    assert(meet_reg_fact(.Sext { bits: 32u8 }, .Const { value: 0xffff_ffff_ffff_ffffu64 }) == .Sext { bits: 32u8 })
+    assert(meet_reg_fact(.Sext { bits: 32u8 }, .Const { value: 0x1_0000_0000u64 }) == .Unknown)
+    assert(meet_reg_fact(.Sext { bits: 32u8 }, .Unknown) == .Unknown)
+}
+
+test "written_fact and block_effect sext and copy" {
+    // movsxd rdi, edx (48 63 fa)
+    let movsxd_b: [u8; 3] = [0x48u8, 0x63u8, 0xfau8]
+    let insn = x86.decode(movsxd_b, 0u64, 0x1000u64)
+    assert(written_fact(insn, 7u8) == .Sext { bits: 32u8 })
+    assert(block_effect(movsxd_b, 0x1000u64, 7u8, true) == .Set { fact: .Sext { bits: 32u8 } })
+
+    // movsx r14, byte [rbx] (4c 0f be 33)
+    let movsx_b: [u8; 4] = [0x4cu8, 0x0fu8, 0xbeu8, 0x33u8]
+    let insn2 = x86.decode(movsx_b, 0u64, 0x1000u64)
+    assert(written_fact(insn2, 14u8) == .Sext { bits: 8u8 })
+
+    // mov rdi, r14 (49 8b fe)
+    let copy_b: [u8; 3] = [0x49u8, 0x8bu8, 0xfeu8]
+    assert(block_effect(copy_b, 0x1000u64, 7u8, true) == .Copy { src: 14u8 })
+
+    // mov r14d, eax; mov rdi, r14 (45 8b f0? no: 41 8b f0? no: 44 8b f0? 41 89 c6; 49 8b fe)
+    // Since r14 was clobbered before the copy, block_effect must NOT report Copy{14}.
+    let clob_copy: [u8; 6] = [0x41u8, 0x89u8, 0xc6u8, 0x49u8, 0x8bu8, 0xfeu8]
+    assert(block_effect(clob_copy, 0x1000u64, 7u8, true) == .Set { fact: .Unknown })
+}
+
+test "machine guard bounds sext and copied regs" {
+    // 1) rdi = Sext(32); cmp edi, 0x73 (83 ff 73); ja -> bounds rdi <= 0x73
+    let facts1: [RegFact; 16] = [RegFact.Unknown; 16]
+    facts1[7] = .Sext { bits: 32u8 }
+    let m1 = Machine.new(facts1, true)
+    let rdi1 = m1.read_reg(7u8)
+    let cmp_edi: [u8; 3] = [0x83u8, 0xffu8, 0x73u8]
+    m1.step(x86.decode(cmp_edi, 0u64, 0x1000u64))
+    m1.guard(core.CC_A, false)
+    let b1 = m1.bound(rdi1)
+    assert(b1 is .Some(pair) && pair.0 == 0x73u64 && pair.1)
+
+    // 2) rdi = Zext(32); mov r13, rdi (4c 8b ef); cmp r13d, 0x15 (41 83 fd 15); ja -> bounds rdi <= 0x15
+    let facts2: [RegFact; 16] = [RegFact.Unknown; 16]
+    facts2[7] = .Zext { bits: 32u8 }
+    let m2 = Machine.new(facts2, true)
+    let rdi2 = m2.read_reg(7u8)
+    let mov_r13_rdi: [u8; 3] = [0x4cu8, 0x8bu8, 0xefu8]
+    let cmp_r13d: [u8; 4] = [0x41u8, 0x83u8, 0xfdu8, 0x15u8]
+    m2.step(x86.decode(mov_r13_rdi, 0u64, 0x1000u64))
+    m2.step(x86.decode(cmp_r13d, 0u64, 0x1003u64))
+    m2.guard(core.CC_A, false)
+    let b2 = m2.bound(rdi2)
+    assert(b2 is .Some(pair) && pair.0 == 0x15u64 && pair.1)
+}
+
+test "explorer single_pred deduplicates duplicate switch edges" {
+    let ctx = Ctx {
+        space: CodeSpace.from_ranges(0u64, Vec.new<ExecRange>(), 0u64),
+        entries: Bits.new(0u32, 0u32),
+        strong: Bits.new(0u32, 0u32),
+        frozen: Bits.new(0u32, 0u32),
+        noreturn: Bits.new(0u32, 0u32),
+        entry_depth: core.U64Map.new(),
+        prologue_depth_idx: core.U64Map.new(),
+        prologue_depths: Vec.new<(u32, i32)>(),
+        parts: Bits.new(0u32, 0u32),
+        part_owner: core.U64Map.new(),
+        imports: ImportIndex.empty(),
+        data: Vec.new<(u32, u32)>(),
+        guard_slot_0: .None,
+        guard_slot_1: .None,
+        win64: true,
+        absolute: false,
+        unproven_tables: false,
+    }
+    let e = Explorer.new(ctx)
+    // Block 0 -> block 1 three times (duplicate switch target)
+    e.pred_count.push(0u32)
+    e.pred_count.push(3u32)
+    e.pred_one.push(0u32)
+    e.pred_one.push(0u32)
+    e.pred_start.push(0u32)
+    e.pred_start.push(0u32)
+    e.pred_start.push(3u32)
+    e.pred_list.push(0u32)
+    e.pred_list.push(0u32)
+    e.pred_list.push(0u32)
+    assert(e.single_pred(0u64) is .None)
+    assert(e.single_pred(1u64) is .Some(0u64))
+    // Make one predecessor distinct -> None
+    e.pred_list[1] = 2u32
+    assert(e.single_pred(1u64) is .None)
+}

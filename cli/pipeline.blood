@@ -1192,12 +1192,18 @@ pub fn emit_info(img: image.Image, prog: discover.Program, mut out: std.bytes.By
 // intentionally omitted so emitted calls never reference undefined symbols (they lower to
 // `fear_indirect_call` instead).
 pub fn build_fear_name_table(img: image.Image, prog: discover.Program, bnames: BloodNameMap) -> emit.NameTable {
+    let keep_all = SlicePlan.keep_all(prog.num_functions())
+    build_fear_name_table_sliced(img, prog, bnames, keep_all)
+}
+
+pub fn build_fear_name_table_sliced(img: image.Image, prog: discover.Program, bnames: BloodNameMap, slice: SlicePlan) -> emit.NameTable {
     let nt = emit.NameTable.new()
     let base = prog.image_base
     let nf = prog.num_functions()
     let seen = core.U64Map.with_capacity(nf * 2u64 + 256u64)
 
     for id in 0u64..nf {
+        if !slice.is_kept(id) { continue }
         let va = base + prog.funcs[id].entry.to_u64()
         let _ = seen.insert(va, 1u32)
         nt.add_bytes(va, emit.ADDR_CODE, bnames.name_bytes(id))
@@ -1310,7 +1316,63 @@ pub fn decompile_func_fear_raw(
             .Some(e) => names.bytes_of(e),
             .None => raw_nv,
         }
+        if opts.native_x64 {
+            // In `--native-x64`, jump natively into the unpatched 6-byte PE import thunk
+            // (`jmp qword ptr [__imp_*]`) via `Hal.native_call_x64` so real winload-resolved
+            // DLL/driver imports (BOOTVID, PSHED, KDCOM, CI, HAL, ...) execute natively!
+            out.push_str("// ")
+            out.push_bytes(imp_nv)
+            out.push_str(" @ ")
+            core.push_hex_0x(mut out, va)
+            out.push_str(" (native-x64 import thunk -> live IAT)\npub fn ")
+            out.push_bytes(blood_nv)
+            out.push_str("(mut mem: Mem, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { Hal } {\n    fear_indirect_call(mut mem, ")
+            if va >= opts.image_base && va < opts.image_end {
+                out.push_str("fear_img_va(")
+                core.push_hex_0x(mut out, va - opts.image_base)
+                out.push_str("u64)")
+            } else {
+                core.push_hex_0x(mut out, va)
+                out.push_str("u64")
+            }
+            out.push_str(", a0, a1, a2, a3, a4, a5)\n}\n\n")
+            let meta = FearFuncMeta {
+                unknowns: 0u32,
+                indirects: 1u32,
+                string_refs: 0u32,
+                traps: 0u32,
+                calls: 1u32,
+                lines: 4u32,
+                native_flags: NF_IS_THUNK,
+                stack_bytes: 0u32,
+            }
+            return FearFuncResult { summary: ir.Summary.unknown(abi_id), meta }
+        }
+        let before_stub = out.len()
         let st = emit.emit_fear_import_stub(blood_nv, imp_nv, va, sz, f.insns, mut out)
+        if opts.kernel_mode {
+            // Ensure freestanding import stubs carry `needs { Hal }` for Hal-backed shims.
+            let stub_bytes = out.view_of()[before_stub..out.len()].to_vec()
+            let needle: [u8] = b") -> u64 {\n"
+            let patched = std.bytes.Bytes.with_capacity(stub_bytes.len() + 16u64)
+            let sv = stub_bytes.view_of()
+            let did = false
+            let i: u64 = 0u64
+            while i < sv.len() {
+                if !did && i + needle.len() <= sv.len() && starts_with_at(sv, i, needle) {
+                    patched.push_str(") -> u64 needs { Hal } {\n")
+                    i = i + needle.len()
+                    did = true
+                } else {
+                    patched.push_byte(sv[i])
+                    i = i + 1u64
+                }
+            }
+            if did {
+                out.truncate(before_stub)
+                out.push_bytes(patched.view_of())
+            }
+        }
         out.push_byte(10u8)
         let meta = FearFuncMeta {
             unknowns: st.unknowns,
@@ -1319,6 +1381,8 @@ pub fn decompile_func_fear_raw(
             traps: st.traps,
             calls: st.calls,
             lines: st.lines,
+            native_flags: NF_IS_THUNK,
+            stack_bytes: 0u32,
         }
         return FearFuncResult { summary: ir.Summary.unknown(abi_id), meta }
     }
@@ -1337,6 +1401,7 @@ pub fn decompile_func_fear_raw(
         }
     }
     w.callees.clear()
+    let has_unknown_callee = false
     let cs = prog.callee_start[id].to_u64()
     let ce = prog.callee_start[id + 1u64].to_u64()
     for k in cs..ce {
@@ -1344,12 +1409,31 @@ pub fn decompile_func_fear_raw(
         if cid < summaries.len() && summaries[cid].known {
             let cva = prog.image_base + prog.funcs[cid].entry.to_u64()
             w.callees.insert(cva, summaries[cid])
+        } else if cid < prog.num_functions() && cid != id {
+            has_unknown_callee = true
         }
     }
 
     let _ls = lift.lift_graph(w.graph, abi_id, w.callees, mut w.func, mut w.lift_s)
     let summary = opt.optimize(mut w.func, mut w.opt_s)
+    let nflags0: u32 = if opts.native_x64 {
+        let nf0 = classify_native_ir_flags(w.graph, w.func, abi_id, sz)
+        let nf1 = if abi_id == ir.ABI_WIN64 && is_win64_chkstk(maps, data, va) { nf0 | NF_IS_CHKSTK | NF_CUSTOM_ABI } else { nf0 }
+        if abi_id == ir.ABI_WIN64 && is_msvc_security_check_cookie(maps, data, va) { nf1 | NF_IS_SEC_COOKIE | NF_CUSTOM_ABI } else { nf1 }
+    } else {
+        0u32
+    }
+    let stack_b: u32 = 0u32
+    let nflags: u32 = nflags0
+    if opts.native_x64 {
+        let (sb, dsp) = classify_native_stack_bytes(w.graph)
+        stack_b = sb
+        if dsp { nflags = nflags | NF_DYN_SP }
+    }
     let st = emit.structure_and_emit_fear(w.func, sz, names, blood_nv, raw_nv, f.insns, opts, mut out, mut w.emit_s, mut str_refs_out)
+    if opts.native_x64 && st.chunked_bank_len > 128u32 {
+        nflags = nflags | NF_LARGE_VAR_BANK
+    }
     out.push_byte(10u8)
     let meta = FearFuncMeta {
         unknowns: st.unknowns,
@@ -1358,8 +1442,26 @@ pub fn decompile_func_fear_raw(
         traps: st.traps,
         calls: st.calls,
         lines: st.lines,
+        native_flags: nflags,
+        stack_bytes: stack_b,
     }
-    FearFuncResult { summary, meta }
+    // In `--native-x64`, never propagate a pruned IPA `reads` summary out of a non-standard-ABI,
+    // privileged, opaque, bridged, or unknown-callee function (fixes `KiSwapContext` `0x6b6460`
+    // dropping `a0`/`rcx` `OldThread` when calling `SwapContext` `0x6b6540` — `#142`).
+    // Keep CFG/retpoline/cookie helpers so callers still preserve `rax` (`_guard_dispatch_icall`).
+    let keep_summary = (nflags & (NF_IS_CFG_DISPATCH | NF_IS_RETPOLINE_RAX | NF_IS_CFG_HELPER | NF_IS_SEC_COOKIE)) != 0u32
+        || is_crt_or_cfg_name(raw_nv)
+    let force_unknown = (nflags & (NF_PRIV_CTX_ASM | NF_CUSTOM_ABI | NF_XMM_ABI | NF_IS_THUNK | NF_STACK_ARGS_GT8 | NF_READS_RETADDR | NF_LARGE_VAR_BANK | NF_IS_CHKSTK)) != 0u32
+        || st.unknowns > 0u32
+        || stack_b > 3936u32
+        || is_special_abi_name(raw_nv)
+        || has_unknown_callee
+    let eff_summary = if opts.native_x64 && force_unknown && !keep_summary {
+        ir.Summary.unknown(abi_id)
+    } else {
+        summary
+    }
+    FearFuncResult { summary: eff_summary, meta }
 }
 
 pub struct FearChunkResult {
@@ -1393,6 +1495,22 @@ pub fn run_all_fear_functions(
     sched: Schedule,
     opts: emit.FearOptions,
     jobs: u64,
+) -> FearExportData needs { std.tasks.Tasks } {
+    let keep_all = SlicePlan.keep_all(prog.num_functions())
+    run_all_fear_functions_sliced(maps, data, prog, names, bnames, abi_id, sched, opts, jobs, keep_all)
+}
+
+pub fn run_all_fear_functions_sliced(
+    maps: [FlatMap],
+    data: [u8],
+    prog: discover.Program,
+    names: emit.NameTable,
+    bnames: BloodNameMap,
+    abi_id: u8,
+    sched: Schedule,
+    opts: emit.FearOptions,
+    jobs: u64,
+    slice: SlicePlan,
 ) -> FearExportData needs { std.tasks.Tasks } {
     let nf = prog.num_functions()
     let summaries = Vec.with_capacity<ir.Summary>(nf)
@@ -1428,19 +1546,28 @@ pub fn run_all_fear_functions(
     let small_ids = Vec.new<u32>()
     let nw = sched.wave_start.len()
 
+    let kept_wave_ids = Vec.new<u32>()
     for wi in 0u64..nw {
         let ws = sched.wave_start[wi].to_u64()
         let wl = sched.wave_len[wi].to_u64()
         let we = ws + wl
+        kept_wave_ids.clear()
         for pos in ws..we {
-            wave_of[sched.order[pos].to_u64()] = wi.to_u32()
+            let fid = sched.order[pos]
+            let fu = fid.to_u64()
+            wave_of[fu] = wi.to_u32()
+            if slice.is_kept(fu) {
+                kept_wave_ids.push(fid)
+            }
         }
-        if use_par && wl >= n_buckets * 4u64 && n_buckets > 1u64 {
+        let kwl = kept_wave_ids.len()
+        if kwl == 0u64 { continue }
+        if use_par && kwl >= n_buckets * 4u64 && n_buckets > 1u64 {
             big_ids.clear()
             small_ids.clear()
-            let order_all = sched.order.view_of()
-            for pos in ws..we {
-                let fid = order_all[pos]
+            let kw_v = kept_wave_ids.view_of()
+            for pos in 0u64..kwl {
+                let fid = kw_v[pos]
                 if prog.funcs[fid.to_u64()].insns >= 256u32 {
                     big_ids.push(fid)
                 } else {
@@ -1460,8 +1587,8 @@ pub fn run_all_fear_functions(
                 cur = cur + b_big + b_sml
             }
             bucket_ids.clear()
-            for _z in 0u64..wl { bucket_ids.push(0u32) }
-            let bids = bucket_ids.slice_mut(0u64, wl)
+            for _z in 0u64..kwl { bucket_ids.push(0u32) }
+            let bids = bucket_ids.slice_mut(0u64, kwl)
             for i in 0u64..nb {
                 let bi = i % n_buckets
                 let p = bucket_end[bi]
@@ -1541,10 +1668,11 @@ pub fn run_all_fear_functions(
         } else {
             let bidx = blobs.len().to_u32()
             seq_blob.clear()
-            let wave_ids = Vec.with_capacity<u64>(wl)
-            let wave_sums = Vec.with_capacity<ir.Summary>(wl)
-            for pos in ws..we {
-                let id = sched.order[pos].to_u64()
+            let wave_ids = Vec.with_capacity<u64>(kwl)
+            let wave_sums = Vec.with_capacity<ir.Summary>(kwl)
+            let kw_v = kept_wave_ids.view_of()
+            for pos in 0u64..kwl {
+                let id = kw_v[pos].to_u64()
                 tmp.clear()
                 tmp_srefs.clear()
                 let res = decompile_func_fear_raw(maps, data, prog, names, bnames, abi_id, id, summaries.view_of(), opts, mut tmp, mut w, mut tmp_srefs)
@@ -1569,24 +1697,22 @@ pub fn run_all_fear_functions(
         }
     }
 
-    // Second-pass re-emit for callers in SCC cycles or earlier waves whose callees turned out
-    // to read non-ABI volatile GPRs (`rax`, `r10`, `r11`) — e.g. MSVC `/guard:cf`
-    // `_guard_dispatch_icall` (`f_qsort` and ~1,000 callers in `ntoskrnl.exe` wave < 35).
-    // Uses finalized `summaries` without mutating them, so 100% sound & convergent in one pass.
+    // Second-pass re-emit for kept callers in SCC cycles or earlier waves whose callees
+    // finalized known summaries (either revealing non-ABI volatile GPR reads `rax`/`r10`/`r11`
+    // such as MSVC `/guard:cf` `_guard_dispatch_icall`, or tightening XMM/r8/r9 liveness across
+    // cyclic SCC edges that were still unknown during pass 1).
     let reemit_ids = Vec.new<u32>()
     for id in 0u64..nf {
+        if !slice.is_kept(id) { continue }
         let my_wave = wave_of[id]
         let cs = prog.callee_start[id].to_u64()
         let ce = prog.callee_start[id + 1u64].to_u64()
         let needs_reemit = false
         for k in cs..ce {
             let cid = prog.callees[k].function_id().to_u64()
-            if cid < nf && wave_of[cid] >= my_wave && summaries[cid].known {
-                let cr = summaries[cid].reads
-                if cr.has(core.RREG_RAX) || cr.has(core.RREG_R10) || cr.has(core.RREG_R11) {
-                    needs_reemit = true
-                    break
-                }
+            if cid < nf && slice.is_kept(cid) && wave_of[cid] >= my_wave && summaries[cid].known {
+                needs_reemit = true
+                break
             }
         }
         if needs_reemit {
@@ -1767,6 +1893,51 @@ fn write_fear_rodata_sharded(
     std.sys.Fs.write(join_path(out_path, "fear_rodata.blood"), mbuf.view_of().to_vec())?
 }
 
+fn write_fear_native_wrappers_sharded(
+    nw: [u8],
+    out_path: view str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let gmark: [u8] = b"// --- NATIVE_WRAPPER_GROUP_"
+    let rmark: [u8] = b"// --- NATIVE_WRAPPER_ROOT\n"
+    let starts = Vec.new<u64>()
+    let root_pos: u64 = nw.len()
+    let i: u64 = 0u64
+    while i < nw.len() {
+        if nw[i] == 47u8 && i + gmark.len() <= nw.len() && starts_with_at(nw, i, gmark) {
+            starts.push(i)
+            i = i + gmark.len()
+        } else if nw[i] == 47u8 && i + rmark.len() <= nw.len() && starts_with_at(nw, i, rmark) {
+            root_pos = i
+            break
+        } else {
+            i = i + 1u64
+        }
+    }
+    let ng = starts.len()
+    if ng <= 2u64 || root_pos >= nw.len() {
+        std.sys.Fs.write(join_path(out_path, "fear_native_wrappers.blood"), nw.to_vec())?
+        return ()
+    }
+    let gbuf = std.bytes.Bytes.with_capacity(131072u64)
+    for g in 0u64..ng {
+        let b_start = starts[g]
+        let b_end = if g + 1u64 < ng { starts[g + 1u64] } else { root_pos }
+        gbuf.clear()
+        gbuf.push_str("namespace ")
+        gbuf.push_str(FEAR_PKG_NAME)
+        gbuf.push_str("\n\n")
+        gbuf.push_bytes(nw[b_start..b_end])
+        let fname = "fear_native_wrappers_g${g}.blood"
+        std.sys.Fs.write(join_path(out_path, fname), gbuf.view_of().to_vec())?
+    }
+    let rbuf = std.bytes.Bytes.with_capacity(4096u64)
+    rbuf.push_str("namespace ")
+    rbuf.push_str(FEAR_PKG_NAME)
+    rbuf.push_str("\n\n")
+    rbuf.push_bytes(nw[root_pos..nw.len()])
+    std.sys.Fs.write(join_path(out_path, "fear_native_wrappers.blood"), rbuf.view_of().to_vec())?
+}
+
 fn join_path(dir: view str, name: view str) -> str {
     let db: [u8] = dir
     if db.len() > 0u64 && db[db.len() - 1u64] == 47u8 {
@@ -1789,17 +1960,63 @@ pub fn write_fear_export(
     out_path: view str,
     single_file: bool,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let keep_all = SlicePlan.keep_all(prog.num_functions())
+    write_fear_export_ex(img, prog, names, bnames, plan, exp, out_path, single_file, keep_all, false, false, "flex_nt_")?
+}
+
+pub fn write_fear_export_ex(
+    img: image.Image,
+    prog: discover.Program,
+    names: emit.NameTable,
+    bnames: BloodNameMap,
+    plan: ClusterPlan,
+    exp: FearExportData,
+    out_path: view str,
+    single_file: bool,
+    slice: SlicePlan,
+    freestanding: bool,
+    exports_table: bool,
+    export_prefix: view str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_fear_export_full(img, prog, names, bnames, plan, exp, out_path, single_file, slice, freestanding, false, exports_table, export_prefix)?
+}
+
+pub fn write_fear_export_full(
+    img: image.Image,
+    prog: discover.Program,
+    names: emit.NameTable,
+    bnames: BloodNameMap,
+    plan: ClusterPlan,
+    exp: FearExportData,
+    out_path: view str,
+    single_file: bool,
+    slice: SlicePlan,
+    freestanding: bool,
+    native_x64: bool,
+    exports_table: bool,
+    export_prefix: view str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
     if single_file {
         let out = std.bytes.Bytes.with_capacity(exp.total_bytes + 32768u64)
-        emit.write_fear_prelude(mut out)
+        if native_x64 {
+            emit.write_fear_prelude_native(mut out)
+        } else if freestanding {
+            emit.write_fear_prelude_kernel(mut out)
+        } else {
+            emit.write_fear_prelude(mut out)
+        }
         out.push_str("\n// flex Fear Mode single-file output: ")
-        out.push_u64(prog.num_functions())
+        out.push_u64(slice.kept_funcs)
         out.push_str(" functions of a ")
         out.push_str(format_name(img))
         out.push_str(" X86_64 image\n\n")
         let nf = prog.num_functions()
         for id in 0u64..nf {
+            if !slice.is_kept(id) { continue }
             push_fear_func_text(exp, id, mut out)
+        }
+        if freestanding || native_x64 {
+            out.push_str("pub fn fear_kernel_ping() -> u64 { 0x464c4558u64 }\n")
         }
         out.push_str("pub fn main() {}\n")
         std.sys.Fs.write(out_path.to_owned(), std.bytes.Bytes.into_vec(move out))?
@@ -1812,26 +2029,62 @@ pub fn write_fear_export(
 
     // package.blood
     buf.clear()
-    emit_fear_package_manifest(FEAR_PKG_NAME, mut buf)
+    if native_x64 {
+        emit_fear_package_manifest_native(FEAR_PKG_NAME, export_prefix, mut buf)
+    } else if freestanding {
+        emit_fear_package_manifest_kernel(FEAR_PKG_NAME, export_prefix, mut buf)
+    } else {
+        emit_fear_package_manifest_ex(FEAR_PKG_NAME, exports_table, export_prefix, mut buf)
+    }
     std.sys.Fs.write(join_path(out_path, "package.blood"), buf.view_of().to_vec())?
 
     // fear_prelude.blood
     buf.clear()
-    emit.write_fear_prelude(mut buf)
+    if native_x64 {
+        emit.write_fear_prelude_native(mut buf)
+    } else if freestanding {
+        emit.write_fear_prelude_kernel(mut buf)
+    } else {
+        emit.write_fear_prelude(mut buf)
+    }
     std.sys.Fs.write(join_path(out_path, "fear_prelude.blood"), buf.view_of().to_vec())?
 
-    // fear_rodata.blood (sharded into 64-chunk `fear_rodata_gN.blood` files when > 64 chunks
-    // so multi-tens-of-MB images like stealth-app.exe compile cleanly under blood build).
+    // fear_rodata.blood (minimal metadata stub in freestanding kernel mode; sharded live data in host mode).
     buf.clear()
-    emit_fear_rodata_init(img, prog, names, mut buf)
-    write_fear_rodata_sharded(buf.view_of(), out_path)?
+    if freestanding || native_x64 {
+        emit_fear_rodata_kernel(img, names, mut buf)
+        std.sys.Fs.write(join_path(out_path, "fear_rodata.blood"), buf.view_of().to_vec())?
+    } else {
+        emit_fear_rodata_init(img, prog, names, mut buf)
+        write_fear_rodata_sharded(buf.view_of(), out_path)?
+    }
 
-    // fear_dispatch.blood (isolated from rodata so LLVM/blood compile both in parallel).
+    // Compute `--native-x64` safety plan up front so `fear_dispatch.blood` and `mod_NNNN.blood`
+    // can bridge direct/indirect calls of `safe=0` standard-ABI functions (`dvrt_va_in_body`,
+    // `calls_chkstk`, `special_abi`, `unknowns>0`, `invpcid`/`vmfunc`, banned sections) back
+    // into unmodified native `ntoskrnl.exe` via `Hal.native_call_x64`.
+    let nplan_opt: Option<NativePlan> = if native_x64 {
+        .Some(build_native_plan(img, prog, bnames, slice, exp.metas.view_of(), export_prefix))
+    } else {
+        .None
+    }
+    let empty_bridge = Vec.new<u8>()
+    let empty_disp = Vec.new<u8>()
+    let bridge_v = match nplan_opt {
+        .Some(np) => np.bridge_to_native.view_of(),
+        .None => empty_bridge.view_of(),
+    }
+    let disp_rax_v = match nplan_opt {
+        .Some(np) => np.dispatch_rax_stub.view_of(),
+        .None => empty_disp.view_of(),
+    }
+
+    // fear_dispatch.blood (balanced BST range dispatcher; KASLR RVA-based in `--native-x64`).
     buf.clear()
     buf.push_str("namespace ")
     buf.push_str(FEAR_PKG_NAME)
     buf.push_str("\n")
-    emit_fear_dispatch(img, prog, bnames, mut buf)
+    emit_fear_dispatch_full(img, prog, bnames, slice, freestanding, native_x64, exp.metas.view_of(), bridge_v, mut buf)
     std.sys.Fs.write(join_path(out_path, "fear_dispatch.blood"), buf.view_of().to_vec())?
 
     // fear_image_sections.tsv (full section map for unbounded binary loaders)
@@ -1846,7 +2099,11 @@ pub fn write_fear_export(
 
     // main.blood
     buf.clear()
-    emit_fear_main_stub(prog, plan, bnames, mut buf)
+    if freestanding || native_x64 {
+        emit_fear_main_stub_kernel_ex(prog, plan, slice, exports_table, native_x64, mut buf)
+    } else {
+        emit_fear_main_stub(prog, plan, bnames, mut buf)
+    }
     std.sys.Fs.write(join_path(out_path, "main.blood"), buf.view_of().to_vec())?
 
     // Build struct/ivar field-offset annotation table from DWARF + Objective-C metadata.
@@ -1877,7 +2134,32 @@ pub fn write_fear_export(
         push_module_header(prog, plan, bnames, mi.to_u32(), mut buf)
         let funcs = plan.module_funcs(mi)
         for fid in funcs {
-            push_fear_func_text(exp, fid.to_u64(), mut buf)
+            let fu = fid.to_u64()
+            if native_x64 && fu < disp_rax_v.len() && disp_rax_v[fu] != 0u8 {
+                let rva = prog.funcs[fu].entry.to_u64()
+                let va = prog.image_base + rva
+                buf.push_str("// ")
+                push_func_name(prog, fu, mut buf)
+                buf.push_str(" @ ")
+                core.push_hex_0x(mut buf, va)
+                buf.push_str(" (native-x64 CFG/retpoline indirect dispatch -> fear_dispatch(mem.rax))\npub fn ")
+                bnames.push_name(fu, mut buf)
+                buf.push_str("(mut mem: Mem, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { Hal } {\n    fear_dispatch(mut mem, mem.rax, a0, a1, a2, a3, a4, a5)\n}\n\n")
+            } else if native_x64 && fu < bridge_v.len() && bridge_v[fu] != 0u8 {
+                let rva = prog.funcs[fu].entry.to_u64()
+                let va = prog.image_base + rva
+                buf.push_str("// ")
+                push_func_name(prog, fu, mut buf)
+                buf.push_str(" @ ")
+                core.push_hex_0x(mut buf, va)
+                buf.push_str(" (native-x64 bridge -> unmodified native x86-64)\npub fn ")
+                bnames.push_name(fu, mut buf)
+                buf.push_str("(mut mem: Mem, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { Hal } {\n    fear_indirect_call(mut mem, fear_img_va(")
+                core.push_hex_0x(mut buf, rva)
+                buf.push_str("u64), a0, a1, a2, a3, a4, a5)\n}\n\n")
+            } else {
+                push_fear_func_text(exp, fu, mut buf)
+            }
         }
         let fns = if mi < 10u64 {
             "mod_000${mi}.blood"
@@ -1911,4 +2193,33 @@ pub fn write_fear_export(
     buf.clear()
     emit_fear_types_blood(img, prog, bnames, mut buf)
     std.sys.Fs.write(join_path(out_path, "fear_types.blood"), buf.view_of().to_vec())?
+
+    // fear_slice_report.tsv (when slicing is active)
+    if slice.active {
+        buf.clear()
+        emit_fear_slice_report_tsv(prog, plan, bnames, slice, mut buf)
+        std.sys.Fs.write(join_path(out_path, "fear_slice_report.tsv"), buf.view_of().to_vec())?
+    }
+
+    // fear_exports.blood + fear_exports_table.h + fear_exports.tsv (when --exports-table / --kernel / --native-x64 is active)
+    if exports_table {
+        let eb_buf = std.bytes.Bytes.with_capacity(16384u64)
+        let eh_buf = std.bytes.Bytes.with_capacity(16384u64)
+        let et_buf = std.bytes.Bytes.with_capacity(16384u64)
+        let empty_fw = Vec.new<u32>()
+        let fw_v = match nplan_opt {
+            .Some(np) => np.wrapper_frame_words.view_of(),
+            .None => empty_fw.view_of(),
+        }
+        emit_fear_exports_artifacts_sized(img, prog, bnames, slice, export_prefix, freestanding || native_x64, native_x64, fw_v, mut eb_buf, mut eh_buf, mut et_buf)
+        std.sys.Fs.write(join_path(out_path, "fear_exports.blood"), eb_buf.view_of().to_vec())?
+        std.sys.Fs.write(join_path(out_path, "fear_exports_table.h"), eh_buf.view_of().to_vec())?
+        std.sys.Fs.write(join_path(out_path, "fear_exports.tsv"), et_buf.view_of().to_vec())?
+    }
+
+    // fear_native_manifest.tsv + fear_native_wrappers[_gN].blood (when --native-x64 is active)
+    if nplan_opt is .Some(np) {
+        std.sys.Fs.write(join_path(out_path, "fear_native_manifest.tsv"), np.manifest.view_of().to_vec())?
+        write_fear_native_wrappers_sharded(np.wrappers.view_of(), out_path)?
+    }
 }

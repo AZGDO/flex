@@ -882,6 +882,13 @@ pub fn load_pe(data: [u8]) -> Builder fails { LoadError } {
     b
 }
 
+fn wr_le32(mut buf: Vec<u8>, off: u64, val: u32) {
+    buf[off + 0u64] = (val & 0xffu32).to_u8()
+    buf[off + 1u64] = ((val >> 8u32) & 0xffu32).to_u8()
+    buf[off + 2u64] = ((val >> 16u32) & 0xffu32).to_u8()
+    buf[off + 3u64] = ((val >> 24u32) & 0xffu32).to_u8()
+}
+
 fn wr_le64(mut buf: Vec<u8>, off: u64, val: u64) {
     buf[off + 0u64] = (val & 0xffu64).to_u8()
     buf[off + 1u64] = ((val >> 8u64) & 0xffu64).to_u8()
@@ -914,8 +921,143 @@ fn pe_rva_to_foff_raw(data: [u8], sec_table: u64, sec_count: u64, headers_size: 
     .None
 }
 
-// Rebase a PE32+ AMD64 image buffer in pure Blood by updating OptionalHeader.ImageBase
-// and applying all IMAGE_REL_BASED_DIR64 base relocations. Returns None if not PE32+ or already at new_base.
+// Applies Win11 24H2+ PE Dynamic Value Relocation Table (DVRT) Symbol 7
+// (`IMAGE_DYNAMIC_RELOCATION_FUNCTION_OVERRIDE`) unconditional single-target
+// overrides (`rva_sz == 4`) directly to `e8`/`e9` `rel32` call/jmp sites in `out`.
+fn pe_apply_dvrt_overrides_in_place(
+    data: [u8],
+    sec_table: u64,
+    sec_count: u64,
+    headers_size: u64,
+    opt_off: u64,
+    dir_count: u64,
+    mut out: Vec<u8>,
+) -> u32 {
+    if dir_count <= DIR_LOAD_CONFIG || opt_off + 112u64 + (DIR_LOAD_CONFIG + 1u64) * 8u64 > data.len() {
+        return 0u32
+    }
+    let lc_dir_off = opt_off + 112u64 + DIR_LOAD_CONFIG * 8u64
+    let lc_rva = le32(data, lc_dir_off).to_u64()
+    if lc_rva == 0u64 { return 0u32 }
+    let .Some(lc_fo) = pe_rva_to_foff_raw(data, sec_table, sec_count, headers_size, lc_rva, 0xe8u64) else {
+        return 0u32
+    }
+    let lc_struct_sz = le32(data, lc_fo).to_u64()
+    if lc_struct_sz < 0xe8u64 { return 0u32 }
+    let dvrt_off = le32(data, lc_fo + 0xe0u64).to_u64()
+    let dvrt_sec = le16(data, lc_fo + 0xe4u64).to_u64()
+    if dvrt_sec == 0u64 || dvrt_sec > sec_count { return 0u32 }
+    let so = sec_table + (dvrt_sec - 1u64) * PE_SECTION_SIZE
+    if so + PE_SECTION_SIZE > data.len() { return 0u32 }
+    let dvrt_raw_sz = le32(data, so + 16u64).to_u64()
+    let dvrt_raw_off = le32(data, so + 20u64).to_u64()
+    if dvrt_off + 8u64 > dvrt_raw_sz || dvrt_raw_off + dvrt_off + 8u64 > data.len() {
+        return 0u32
+    }
+    let tfo = dvrt_raw_off + dvrt_off
+    let ver = le32(data, tfo)
+    if ver != 1u32 { return 0u32 }
+    let tsz = le32(data, tfo + 4u64).to_u64()
+    let end = tfo + 8u64 + tsz
+    if end > data.len() || end < tfo + 8u64 { return 0u32 }
+
+    let applied: u32 = 0u32
+    let pos = tfo + 8u64
+    while pos + 12u64 <= end {
+        let sym = le64(data, pos)
+        let bsz = le32(data, pos + 8u64).to_u64()
+        let next_pos = pos + 12u64 + bsz
+        if next_pos > end || next_pos < pos + 12u64 { break }
+        if sym == 7u64 && bsz >= 4u64 {
+            let func_ov_sz = le32(data, pos + 12u64).to_u64()
+            let fend = pos + 16u64 + func_ov_sz
+            if fend <= next_pos && fend >= pos + 16u64 {
+                let p = pos + 16u64
+                while p + 16u64 <= fend {
+                    let orig_rva = le32(data, p).to_u64()
+                    let rva_sz = le32(data, p + 8u64).to_u64()
+                    let base_rel_sz = le32(data, p + 12u64).to_u64()
+                    let bp = p + 16u64 + rva_sz
+                    let bend = bp + base_rel_sz
+                    if bp < p + 16u64 || bend < bp || bend > fend { break }
+                    // Unconditional single-target function override (e.g. Win11 26100 0x6a71cc -> 0x543780).
+                    if rva_sz == 4u64 {
+                        let ov_rva = le32(data, p + 16u64).to_u64()
+                        if ov_rva != 0u64 && ov_rva != orig_rva {
+                            let rp = bp
+                            while rp + 8u64 <= bend {
+                                let page_rva = le32(data, rp).to_u64()
+                                let block_sz = le32(data, rp + 4u64).to_u64()
+                                if block_sz < 8u64 || block_sz > bend - rp { break }
+                                let cnt = (block_sz - 8u64) / 2u64
+                                for ei in 0u64..cnt {
+                                    let ent = le16(data, rp + 8u64 + ei * 2u64)
+                                    if ent == 0u16 { continue }
+                                    let site_rva = page_rva.wrapping_add((ent & 0xfffu16).to_u64())
+                                    if pe_rva_to_foff_raw(data, sec_table, sec_count, headers_size, site_rva, 4u64) is .Some(fo) {
+                                        if fo >= 1u64 && (data[fo - 1u64] == 0xe8u8 || data[fo - 1u64] == 0xe9u8) {
+                                            let cur_rel = le32(data, fo).cast_signed().to_i64().cast_unsigned()
+                                            let cur_tgt = site_rva.wrapping_add(4u64).wrapping_add(cur_rel) & 0xffff_ffffu64
+                                            if cur_tgt == orig_rva {
+                                                let new_rel = ov_rva.wrapping_sub(site_rva.wrapping_add(4u64)).to_u32()
+                                                wr_le32(mut out, fo, new_rel)
+                                                applied = applied + 1u32
+                                            }
+                                        }
+                                    }
+                                }
+                                rp = rp + block_sz
+                            }
+                        }
+                    }
+                    p = bend
+                }
+            }
+        }
+        pos = next_pos
+    }
+    applied
+}
+
+// Applies unconditional Win11 24H2+ DVRT Symbol 7 function overrides to a PE32+ AMD64 buffer
+// when present; fast O(1) `.None` return for images without DVRT Symbol 7 overrides.
+pub fn pe_apply_dvrt_bytes(data: [u8]) -> Option<Vec<u8>> {
+    if data.len() < 0x100u64 { return .None }
+    if data[0u64] != 0x4du8 || data[1u64] != 0x5au8 { return .None }
+    let pe_off = le32(data, 0x3cu64).to_u64()
+    if pe_off + 24u64 > data.len() { return .None }
+    if data[pe_off] != 0x50u8 || data[pe_off + 1u64] != 0x45u8 || data[pe_off + 2u64] != 0u8 || data[pe_off + 3u64] != 0u8 {
+        return .None
+    }
+    let coff_off = pe_off + 4u64
+    let machine = le16(data, coff_off)
+    let sec_count = le16(data, coff_off + 2u64).to_u64()
+    let opt_size = le16(data, coff_off + 16u64).to_u64()
+    let opt_off = coff_off + 20u64
+    if opt_off + 112u64 > data.len() { return .None }
+    if machine != IMAGE_FILE_MACHINE_AMD64 || le16(data, opt_off) != PE32_PLUS_MAGIC { return .None }
+    let headers_size = le32(data, opt_off + 60u64).to_u64()
+    let dir_count = le32(data, opt_off + 108u64).to_u64()
+    let sec_table = opt_off + opt_size
+    if dir_count <= DIR_LOAD_CONFIG || opt_off + 112u64 + (DIR_LOAD_CONFIG + 1u64) * 8u64 > data.len() {
+        return .None
+    }
+    let lc_rva = le32(data, opt_off + 112u64 + DIR_LOAD_CONFIG * 8u64).to_u64()
+    if lc_rva == 0u64 { return .None }
+    let .Some(lc_fo) = pe_rva_to_foff_raw(data, sec_table, sec_count, headers_size, lc_rva, 0xe8u64) else {
+        return .None
+    }
+    if le32(data, lc_fo).to_u64() < 0xe8u64 { return .None }
+    if le16(data, lc_fo + 0xe4u64) == 0u16 { return .None }
+
+    let out = data.to_vec()
+    let applied = pe_apply_dvrt_overrides_in_place(data, sec_table, sec_count, headers_size, opt_off, dir_count, mut out)
+    if applied > 0u32 { .Some(move out) } else { .None }
+}
+
+// Rebase a PE32+ AMD64 image buffer in pure Blood by updating OptionalHeader.ImageBase,
+// applying all IMAGE_REL_BASED_DIR64 base relocations, and applying unconditional DVRT Symbol 7
+// function overrides. Returns None if not PE32+ or already at new_base with no DVRT overrides.
 pub fn pe_rebase_bytes(data: [u8], new_base: u64) -> Option<Vec<u8>> {
     if data.len() < 0x100u64 { return .None }
     if data[0u64] != 0x4du8 || data[1u64] != 0x5au8 { return .None }
@@ -932,7 +1074,9 @@ pub fn pe_rebase_bytes(data: [u8], new_base: u64) -> Option<Vec<u8>> {
     if opt_off + 112u64 > data.len() { return .None }
     if machine != IMAGE_FILE_MACHINE_AMD64 || le16(data, opt_off) != PE32_PLUS_MAGIC { return .None }
     let orig_base = le64(data, opt_off + 24u64)
-    if orig_base == new_base { return .None }
+    if orig_base == new_base {
+        return pe_apply_dvrt_bytes(data)
+    }
     let headers_size = le32(data, opt_off + 60u64).to_u64()
     let dir_count = le32(data, opt_off + 108u64).to_u64()
     let sec_table = opt_off + opt_size
@@ -966,5 +1110,236 @@ pub fn pe_rebase_bytes(data: [u8], new_base: u64) -> Option<Vec<u8>> {
             }
         }
     }
+    let _ = pe_apply_dvrt_overrides_in_place(data, sec_table, sec_count, headers_size, opt_off, dir_count, mut out)
     .Some(move out)
+}
+
+fn push_pe_reloc_blocks_rvas(data: [u8], bp_in: u64, bend: u64, mut out: Vec<u64>) {
+    let rp = bp_in
+    while rp + 8u64 <= bend {
+        let page_rva = le32(data, rp).to_u64()
+        let block_sz = le32(data, rp + 4u64).to_u64()
+        if block_sz < 8u64 || block_sz > bend - rp { break }
+        let cnt = (block_sz - 8u64) / 2u64
+        for ei in 0u64..cnt {
+            let ent = le16(data, rp + 8u64 + ei * 2u64)
+            if ent == 0u16 { continue }
+            out.push(page_rva.wrapping_add((ent & 0xfffu16).to_u64()))
+        }
+        rp = rp + block_sz
+    }
+}
+
+// Collects all RVAs modified by ANY PE Dynamic Value Relocation Table (DVRT) entry
+// (Symbol 3/4/5/7 function overrides, retpoline/import/indirection patches, and VA relocs)
+// so `--native-x64` never places a 5-byte `E9 rel32` trampoline over a DVRT-patched site.
+pub fn pe_dvrt_reloc_rvas(data: [u8]) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if data.len() < 0x100u64 { return out }
+    if data[0u64] != 0x4du8 || data[1u64] != 0x5au8 { return out }
+    let pe_off = le32(data, 0x3cu64).to_u64()
+    if pe_off + 24u64 > data.len() { return out }
+    if data[pe_off] != 0x50u8 || data[pe_off + 1u64] != 0x45u8 || data[pe_off + 2u64] != 0u8 || data[pe_off + 3u64] != 0u8 {
+        return out
+    }
+    let coff_off = pe_off + 4u64
+    let machine = le16(data, coff_off)
+    let sec_count = le16(data, coff_off + 2u64).to_u64()
+    let opt_size = le16(data, coff_off + 16u64).to_u64()
+    let opt_off = coff_off + 20u64
+    if opt_off + 112u64 > data.len() { return out }
+    if machine != IMAGE_FILE_MACHINE_AMD64 || le16(data, opt_off) != PE32_PLUS_MAGIC { return out }
+    let headers_size = le32(data, opt_off + 60u64).to_u64()
+    let dir_count = le32(data, opt_off + 108u64).to_u64()
+    let sec_table = opt_off + opt_size
+    if dir_count <= DIR_LOAD_CONFIG || opt_off + 112u64 + (DIR_LOAD_CONFIG + 1u64) * 8u64 > data.len() {
+        return out
+    }
+    let lc_rva = le32(data, opt_off + 112u64 + DIR_LOAD_CONFIG * 8u64).to_u64()
+    if lc_rva == 0u64 { return out }
+    let .Some(lc_fo) = pe_rva_to_foff_raw(data, sec_table, sec_count, headers_size, lc_rva, 0xe8u64) else {
+        return out
+    }
+    if le32(data, lc_fo).to_u64() < 0xe8u64 { return out }
+    let dvrt_off = le32(data, lc_fo + 0xe0u64).to_u64()
+    let dvrt_sec = le16(data, lc_fo + 0xe4u64).to_u64()
+    if dvrt_sec == 0u64 || dvrt_sec > sec_count { return out }
+    let so = sec_table + (dvrt_sec - 1u64) * PE_SECTION_SIZE
+    if so + PE_SECTION_SIZE > data.len() { return out }
+    let dvrt_raw_sz = le32(data, so + 16u64).to_u64()
+    let dvrt_raw_off = le32(data, so + 20u64).to_u64()
+    if dvrt_off + 8u64 > dvrt_raw_sz || dvrt_raw_off + dvrt_off + 8u64 > data.len() { return out }
+    let tfo = dvrt_raw_off + dvrt_off
+    if le32(data, tfo) != 1u32 { return out }
+    let tsz = le32(data, tfo + 4u64).to_u64()
+    let end = tfo + 8u64 + tsz
+    if end > data.len() || end < tfo + 8u64 { return out }
+
+    let pos = tfo + 8u64
+    while pos + 12u64 <= end {
+        let sym = le64(data, pos)
+        let bsz = le32(data, pos + 8u64).to_u64()
+        let next_pos = pos + 12u64 + bsz
+        if next_pos > end || next_pos < pos + 12u64 { break }
+        if sym == 7u64 && bsz >= 4u64 {
+            // IMAGE_DYNAMIC_RELOCATION_FUNCTION_OVERRIDE: header + per-override reloc blocks
+            let func_ov_sz = le32(data, pos + 12u64).to_u64()
+            let fend = pos + 16u64 + func_ov_sz
+            if fend <= next_pos && fend >= pos + 16u64 {
+                let p = pos + 16u64
+                while p + 16u64 <= fend {
+                    let rva_sz = le32(data, p + 8u64).to_u64()
+                    let base_rel_sz = le32(data, p + 12u64).to_u64()
+                    let bp = p + 16u64 + rva_sz
+                    let bend = bp + base_rel_sz
+                    if bp < p + 16u64 || bend < bp || bend > fend { break }
+                    push_pe_reloc_blocks_rvas(data, bp, bend, mut out)
+                    p = bend
+                }
+            }
+        } else if sym == 3u64 || sym == 4u64 || sym == 5u64 {
+            // Guard import/indirection/switchtree control transfer entries:
+            // packed as IMAGE_BASE_RELOCATION blocks (sym 3: 4B entries, sym 4/5: 2B entries).
+            let rp = pos + 12u64
+            while rp + 8u64 <= next_pos {
+                let page_rva = le32(data, rp).to_u64()
+                let block_sz = le32(data, rp + 4u64).to_u64()
+                if block_sz < 8u64 || block_sz > next_pos - rp { break }
+                let stride: u64 = if sym == 3u64 { 4u64 } else { 2u64 }
+                let ep = rp + 8u64
+                while ep + stride <= rp + block_sz {
+                    let w0 = le16(data, ep)
+                    if w0 != 0u16 {
+                        out.push(page_rva.wrapping_add((w0 & 0xfffu16).to_u64()))
+                    }
+                    ep = ep + stride
+                }
+                rp = rp + block_sz
+            }
+        } else {
+            // Standard IMAGE_BASE_RELOCATION blocks (VA self-map / PFN relocs like 0xfffff680...).
+            push_pe_reloc_blocks_rvas(data, pos + 12u64, next_pos, mut out)
+        }
+        pos = next_pos
+    }
+    out
+}
+
+// Collects ONLY DVRT VA relocation RVAs (`sym >= 0x10000`, e.g. Win11 PFN `0xffffde0000000000`
+// and PTE/PDE/PPE/PXE `0xfffff68000000000` self-map constants randomized by `winload.efi`).
+// Note: DVRT VA blocks encode entries with `rtype == 0` (`ent = page_offset != 0`, `0` padding).
+pub fn pe_dvrt_va_reloc_rvas(data: [u8]) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if data.len() < 0x100u64 { return out }
+    if data[0u64] != 0x4du8 || data[1u64] != 0x5au8 { return out }
+    let pe_off = le32(data, 0x3cu64).to_u64()
+    if pe_off + 24u64 > data.len() { return out }
+    if data[pe_off] != 0x50u8 || data[pe_off + 1u64] != 0x45u8 || data[pe_off + 2u64] != 0u8 || data[pe_off + 3u64] != 0u8 {
+        return out
+    }
+    let coff_off = pe_off + 4u64
+    let machine = le16(data, coff_off)
+    let sec_count = le16(data, coff_off + 2u64).to_u64()
+    let opt_size = le16(data, coff_off + 16u64).to_u64()
+    let opt_off = coff_off + 20u64
+    if opt_off + 112u64 > data.len() { return out }
+    if machine != IMAGE_FILE_MACHINE_AMD64 || le16(data, opt_off) != PE32_PLUS_MAGIC { return out }
+    let headers_size = le32(data, opt_off + 60u64).to_u64()
+    let dir_count = le32(data, opt_off + 108u64).to_u64()
+    let sec_table = opt_off + opt_size
+    if dir_count <= DIR_LOAD_CONFIG || opt_off + 112u64 + (DIR_LOAD_CONFIG + 1u64) * 8u64 > data.len() {
+        return out
+    }
+    let lc_rva = le32(data, opt_off + 112u64 + DIR_LOAD_CONFIG * 8u64).to_u64()
+    if lc_rva == 0u64 { return out }
+    let .Some(lc_fo) = pe_rva_to_foff_raw(data, sec_table, sec_count, headers_size, lc_rva, 0xe8u64) else {
+        return out
+    }
+    if le32(data, lc_fo).to_u64() < 0xe8u64 { return out }
+    let dvrt_off = le32(data, lc_fo + 0xe0u64).to_u64()
+    let dvrt_sec = le16(data, lc_fo + 0xe4u64).to_u64()
+    if dvrt_sec == 0u64 || dvrt_sec > sec_count { return out }
+    let so = sec_table + (dvrt_sec - 1u64) * PE_SECTION_SIZE
+    if so + PE_SECTION_SIZE > data.len() { return out }
+    let dvrt_raw_sz = le32(data, so + 16u64).to_u64()
+    let dvrt_raw_off = le32(data, so + 20u64).to_u64()
+    if dvrt_off + 8u64 > dvrt_raw_sz || dvrt_raw_off + dvrt_off + 8u64 > data.len() { return out }
+    let tfo = dvrt_raw_off + dvrt_off
+    if le32(data, tfo) != 1u32 { return out }
+    let tsz = le32(data, tfo + 4u64).to_u64()
+    let end = tfo + 8u64 + tsz
+    if end > data.len() || end < tfo + 8u64 { return out }
+
+    let pos = tfo + 8u64
+    while pos + 12u64 <= end {
+        let sym = le64(data, pos)
+        let bsz = le32(data, pos + 8u64).to_u64()
+        let next_pos = pos + 12u64 + bsz
+        if next_pos > end || next_pos < pos + 12u64 { break }
+        if sym >= 0x10000u64 {
+            push_pe_reloc_blocks_rvas(data, pos + 12u64, next_pos, mut out)
+        }
+        pos = next_pos
+    }
+    out
+}
+
+fn pe_load_config_target_rvas(data: [u8], offs: [u64]) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if data.len() < 0x100u64 { return out }
+    if data[0u64] != 0x4du8 || data[1u64] != 0x5au8 { return out }
+    let pe_off = le32(data, 0x3cu64).to_u64()
+    if pe_off + 24u64 > data.len() { return out }
+    if data[pe_off] != 0x50u8 || data[pe_off + 1u64] != 0x45u8 || data[pe_off + 2u64] != 0u8 || data[pe_off + 3u64] != 0u8 {
+        return out
+    }
+    let coff_off = pe_off + 4u64
+    let machine = le16(data, coff_off)
+    let sec_count = le16(data, coff_off + 2u64).to_u64()
+    let opt_size = le16(data, coff_off + 16u64).to_u64()
+    let opt_off = coff_off + 20u64
+    if opt_off + 112u64 > data.len() { return out }
+    if machine != IMAGE_FILE_MACHINE_AMD64 || le16(data, opt_off) != PE32_PLUS_MAGIC { return out }
+    let img_base = le64(data, opt_off + 24u64)
+    let headers_size = le32(data, opt_off + 60u64).to_u64()
+    let dir_count = le32(data, opt_off + 108u64).to_u64()
+    let sec_table = opt_off + opt_size
+    if dir_count <= DIR_LOAD_CONFIG || opt_off + 112u64 + (DIR_LOAD_CONFIG + 1u64) * 8u64 > data.len() {
+        return out
+    }
+    let lc_rva = le32(data, opt_off + 112u64 + DIR_LOAD_CONFIG * 8u64).to_u64()
+    if lc_rva == 0u64 { return out }
+    let .Some(lc_fo) = pe_rva_to_foff_raw(data, sec_table, sec_count, headers_size, lc_rva, 0x80u64) else {
+        return out
+    }
+    let lc_sz = le32(data, lc_fo).to_u64()
+    for off in offs {
+        if off + 8u64 <= lc_sz && lc_fo + off + 8u64 <= data.len() {
+            let slot_va = le64(data, lc_fo + off)
+            if slot_va > img_base {
+                let slot_rva = slot_va - img_base
+                if pe_rva_to_foff_raw(data, sec_table, sec_count, headers_size, slot_rva, 8u64) is .Some(sfo) {
+                    let tgt_va = le64(data, sfo)
+                    if tgt_va > img_base {
+                        out.push(tgt_va - img_base)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// Extracts target RVAs of LoadConfig GuardCF / GuardXFG check & dispatch helpers
+// (`+0x70`, `+0x78`, `+0x118`, `+0x120`, `+0x128`) which preserve caller volatile regs.
+pub fn pe_guard_cf_helper_rvas(data: [u8]) -> Vec<u64> {
+    let offs: [u64; 5] = [0x70u64, 0x78u64, 0x118u64, 0x120u64, 0x128u64]
+    pe_load_config_target_rvas(data, offs)
+}
+
+// Extracts ONLY LoadConfig GuardCF / GuardXFG dispatch helper RVAs (`+0x78`, `+0x120`, `+0x128`)
+// that jump indirectly to `RAX` (must emit `fear_dispatch(mut mem, mem.rax, ...)` in `--native-x64`).
+pub fn pe_guard_cf_dispatch_rvas(data: [u8]) -> Vec<u64> {
+    let offs: [u64; 3] = [0x78u64, 0x120u64, 0x128u64]
+    pe_load_config_target_rvas(data, offs)
 }

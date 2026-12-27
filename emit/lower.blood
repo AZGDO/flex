@@ -497,12 +497,18 @@ fn val_flows_from_scalar_fop(func: EmitFunc, id: u32, depth: u32) -> bool {
     }
     let r = func.insts[id.to_u64()]
     let lane = (r.sub >> 5u8) & 7u8
-    if lane == 0u8 && r.op >= OP_FADD && r.op <= OP_FROUND && (r.bits == 32u16 || r.bits == 64u16) {
+    if lane == 0u8 && (r.bits == 32u16 || r.bits == 64u16)
+        && ((r.op >= OP_FADD && r.op <= OP_FROUND) || r.op == OP_FCONVERT || r.op == OP_SITOF || r.op == OP_UITOF)
+    {
         return true
     }
     if r.op == OP_INSERT && r.arg_len >= 2u32 {
         let iv = func.args[r.arg_start.to_u64() + 1u64]
         return val_flows_from_scalar_fop(func, iv, depth - 1u32)
+    }
+    if r.op == OP_ZEXT && r.arg_len >= 1u32 {
+        let sv = func.args[r.arg_start.to_u64()]
+        return val_flows_from_scalar_fop(func, sv, depth - 1u32)
     }
     if r.op == OP_SELECT && r.arg_len >= 3u32 {
         let tv = func.args[r.arg_start.to_u64() + 1u64]
@@ -526,87 +532,209 @@ fn val_flows_from_scalar_fop(func: EmitFunc, id: u32, depth: u32) -> bool {
     false
 }
 
-pub fn lower(func: EmitFunc, regions: EmitRegions, opts: EmitOptions, mut s: EmitScratch, mut stats: EmitStats) {
+fn call_inst_of_calldef(func: EmitFunc, cd_id: u32) -> u32 {
+    if cd_id == NONE_U32 || cd_id.to_u64() >= func.insts.len() {
+        return NONE_U32
+    }
+    let bi = func.insts[cd_id.to_u64()].block.to_u64()
+    if bi < func.blocks.len() {
+        let bstart = func.blocks[bi].first_inst.to_u64()
+        loop (pos: u64 = cd_id.to_u64()) {
+            if pos <= bstart { break NONE_U32 }
+            let prev = pos - 1u64
+            let pop = func.insts[prev].op
+            if pop == OP_CALL { break prev.to_u32() }
+            if pop != OP_CALLDEF { break NONE_U32 }
+            continue(prev)
+        }
+    } else {
+        NONE_U32
+    }
+}
+
+@overflow(wrap)
+fn val_scalar_float_bits(func: EmitFunc, id: u32, vec_ret0: u16, depth: u32) -> u16 {
+    if depth == 0u32 || id == NONE_U32 || id.to_u64() >= func.insts.len() {
+        return 0u16
+    }
+    let r = func.insts[id.to_u64()]
+    if r.bits == 32u16 || r.bits == 64u16 {
+        return r.bits
+    }
+    if r.op == OP_INSERT && r.arg_len >= 2u32 && r.aux == 0u32 {
+        let iv = func.args[r.arg_start.to_u64() + 1u64]
+        if iv.to_u64() < func.insts.len() {
+            let ib = func.insts[iv.to_u64()].bits
+            if ib == 32u16 || ib == 64u16 { return ib }
+        }
+        return 0u16
+    }
+    if r.op == OP_ZEXT && r.arg_len >= 1u32 {
+        let sv = func.args[r.arg_start.to_u64()]
+        if sv.to_u64() < func.insts.len() {
+            let sb = func.insts[sv.to_u64()].bits
+            if sb == 32u16 || sb == 64u16 { return sb }
+        }
+        return 0u16
+    }
+    if r.op == OP_CALLDEF && r.aux.to_u16() == vec_ret0 {
+        let call_id = call_inst_of_calldef(func, id)
+        if call_id != NONE_U32 {
+            return func.site_ret_float_bits_of(func.insts[call_id.to_u64()].aux)
+        }
+        return 0u16
+    }
+    if r.op == OP_SELECT && r.arg_len >= 3u32 {
+        let tb = val_scalar_float_bits(func, func.args[r.arg_start.to_u64() + 1u64], vec_ret0, depth - 1u32)
+        let fb = val_scalar_float_bits(func, func.args[r.arg_start.to_u64() + 2u64], vec_ret0, depth - 1u32)
+        return if tb >= fb { tb } else { fb }
+    }
+    if r.op == OP_PARAM && r.block.to_u64() < func.blocks.len() {
+        let pblk = func.blocks[r.block.to_u64()]
+        let pk = id - pblk.first_inst
+        if pk < pblk.num_params {
+            let best: u16 = 0u16
+            for e in func.edges {
+                if e.target == r.block && pk < e.arg_len {
+                    let av = func.edge_args[e.arg_start.to_u64() + pk.to_u64()]
+                    if av != id {
+                        let ab = val_scalar_float_bits(func, av, vec_ret0, depth - 1u32)
+                        if ab > best { best = ab }
+                    }
+                }
+            }
+            return best
+        }
+    }
+    0u16
+}
+
+fn ret_use_count(func: EmitFunc, opts: EmitOptions, val_id: u32) -> u32 {
+    let cnt: u32 = 0u32
+    let nb = func.blocks.len()
+    for bi in 0u64..nb {
+        let blk = func.blocks[bi]
+        if !blk.live || blk.term == NONE_U32 { continue }
+        let trec = func.insts[blk.term.to_u64()]
+        if trec.op != OP_RETURN { continue }
+        for ai in 0u32..trec.arg_len {
+            if !entry_shown(func, blk.term, ai, opts.raw) { continue }
+            if func.args[trec.arg_start.to_u64() + ai.to_u64()] == val_id {
+                cnt = cnt + 1u32
+            }
+        }
+    }
+    cnt
+}
+
+fn internal_uses_of(func: EmitFunc, s: EmitScratch, opts: EmitOptions, val_id: u32) -> u32 {
+    let vi = val_id.to_u64()
+    if vi >= s.uses.len() { return 0u32 }
+    let u = s.uses[vi]
+    if u > 1u32 {
+        let ru = ret_use_count(func, opts, val_id)
+        if u > ru { return u - ru }
+    }
+    // Sub-register writes (e.g. `add eax, 3; cvtsi2sd xmm0, eax`) wrap the 32-bit value in
+    // `OP_ZEXT(v32, 64)` for 64-bit `rax`, while internal consumers read `v32` directly.
+    if vi < func.insts.len() && func.insts[vi].op == OP_ZEXT && func.insts[vi].arg_len >= 1u32 {
+        let inner = func.args[func.insts[vi].arg_start.to_u64()].to_u64()
+        if inner < s.uses.len() && s.uses[inner] > 1u32 {
+            return s.uses[inner] - 1u32
+        }
+    }
+    0u32
+}
+
+fn call_consumes_reg(func: EmitFunc, s: EmitScratch, opts: EmitOptions, call_id: u32, target_reg: u16) -> bool {
+    if call_id == NONE_U32 || target_reg == NO_REG || call_id.to_u64() >= func.insts.len() {
+        return false
+    }
+    let bi = func.insts[call_id.to_u64()].block.to_u64()
+    if bi >= func.blocks.len() { return false }
+    let blk = func.blocks[bi]
+    let bend = blk.first_inst.to_u64() + blk.num_insts.to_u64()
+    loop (di: u64 = call_id.to_u64() + 1u64) {
+        if di >= bend || func.insts[di].op != OP_CALLDEF { break false }
+        if func.insts[di].aux.to_u16() == target_reg
+            && (s.flg[di] & FLG_NEEDED) != 0u8
+            && internal_uses_of(func, s, opts, di.to_u32()) > 0u32
+        {
+            break true
+        }
+        continue(di + 1u64)
+    }
+}
+
+fn val_consumed_by_sink(func: EmitFunc, s: EmitScratch, val_id: u32) -> bool {
+    let n_insts = func.insts.len()
+    for ii in 0u64..n_insts {
+        if (s.flg[ii] & FLG_NEEDED) == 0u8 { continue }
+        let rec = func.insts[ii]
+        let op = rec.op
+        if op == OP_STORE && rec.arg_len >= 2u32 {
+            let sv = func.args[rec.arg_start.to_u64() + 1u64]
+            if sv == val_id { return true }
+            let svi = sv.to_u64()
+            if svi < n_insts && (func.insts[svi].op == OP_TRUNC || func.insts[svi].op == OP_EXTRACT)
+                && func.insts[svi].arg_len >= 1u32 && func.args[func.insts[svi].arg_start.to_u64()] == val_id
+            {
+                return true
+            }
+        } else if (op == OP_FCMP || op == OP_FTOSI || op == OP_FTOUI) && rec.arg_len >= 1u32 {
+            for ai in 0u32..rec.arg_len {
+                let a = func.args[rec.arg_start.to_u64() + ai.to_u64()]
+                if a == val_id { return true }
+                let avi = a.to_u64()
+                if avi < n_insts && (func.insts[avi].op == OP_TRUNC || func.insts[avi].op == OP_EXTRACT)
+                    && func.insts[avi].arg_len >= 1u32 && func.args[func.insts[avi].arg_start.to_u64()] == val_id
+                {
+                    return true
+                }
+            }
+        } else if (op == OP_CALL || op == OP_TAILCALL) && rec.arg_len >= 2u32 {
+            for ai in 1u32..rec.arg_len {
+                if func.args[rec.arg_start.to_u64() + ai.to_u64()] == val_id {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+fn run_dce_pass(func: EmitFunc, opts: EmitOptions, mut s: EmitScratch, filter_ret_reg: u16) {
     let n_insts = func.insts.len()
     let n_blocks = func.blocks.len()
-    let n_regs = func.reg_names.len()
     let insts_v = func.insts.view_of()
     let args_v = func.args.view_of()
     let blocks_v = func.blocks.view_of()
     let edges_v = func.edges.view_of()
     let edge_args_v = func.edge_args.view_of()
-    let rpo_v = func.rpo.view_of()
 
     reset_u32(mut s.uses, n_insts, 0u32)
     reset_u32(mut s.user, n_insts, NONE_U32)
-    reset_u8(mut s.cls, n_insts, CLS_NONE)
     reset_u8(mut s.flg, n_insts, 0u8)
-    reset_u32(mut s.epoch, n_insts, 0u32)
-    reset_u32(mut s.sens, n_insts, NO_SENS)
-    reset_u8(mut s.depth, n_insts, 0u8)
-    reset_u32(mut s.var_of, n_insts, NONE_U32)
-    reset_u32(mut s.first_entry, n_regs, NONE_U32)
     s.work.clear()
-    s.vars.clear()
-    s.inputs.clear()
-    s.frame_objs.clear()
-    s.moves.clear()
-    s.body.clear()
-    s.locals.clear()
-    s.labels.clear()
-    s.arg_blocks.clear()
-    s.next_num = 1u32
-    reset_bool(mut s.label_used, n_blocks, false)
-    reset_bool(mut s.label_dup, n_blocks, false)
-    reset_u8(mut s.label_kind, n_blocks, 0u8)
 
-    // 1. Seed roots for dead-code elimination + compute barrier epochs per block.
     for bi in 0u64..n_blocks {
         let blk = blocks_v[bi]
-        if !blk.live {
-            continue
-        }
+        if !blk.live { continue }
         let start = blk.first_inst.to_u64()
         let end = start + blk.num_insts.to_u64()
-        let cur_epoch: u32 = 0u32
         for ii in start..end {
-            s.epoch[ii] = cur_epoch
             let rec = insts_v[ii]
             let op = rec.op
-            if op == OP_ENTRY_REG {
-                let ri = rec.aux.to_u64()
-                if ri < n_regs && s.first_entry[ri] == NONE_U32 {
-                    s.first_entry[ri] = ii.to_u32()
-                }
-            }
             let is_root = op == OP_STORE || op == OP_CALL || op == OP_UNKNOWN
                 || (op == OP_INTRINSIC && (rec.bits == 0u16 || is_side_effect_intr(rec.aux, rec.sub)))
                 || op == OP_TRAPIF || op_may_trap(op) || op_is_terminator(op)
             if is_root {
                 mark_needed(mut s, ii.to_u32())
             }
-            if is_barrier(op) {
-                cur_epoch = cur_epoch + 1u32
-            }
         }
     }
 
-    // Pre-collect blocks that actually have edge args (sparse on real code!).
-    if edge_args_v.len() > 0u64 {
-        for bi in 0u64..n_blocks {
-            let blk = blocks_v[bi]
-            if !blk.live { continue }
-            let e_start = blk.first_edge.to_u64()
-            let e_end = e_start + blk.num_edges.to_u64()
-            for ei in e_start..e_end {
-                if edges_v[ei].arg_len > 0u32 {
-                    s.arg_blocks.push(bi.to_u32())
-                    break
-                }
-            }
-        }
-    }
-    // 2. Propagate needed backwards via worklist (skipping hidden snapshot entries).
     loop {
         loop {
             let wl = s.work.len()
@@ -620,6 +748,12 @@ pub fn lower(func: EmitFunc, regions: EmitRegions, opts: EmitOptions, mut s: Emi
             let has_site = op_has_site(op)
             let a_s = rec.arg_start.to_u64()
             for ai in 0u32..rec.arg_len {
+                if op == OP_RETURN && filter_ret_reg != NO_REG {
+                    let site = func.sites[rec.aux.to_u64()]
+                    if ai >= site.read_len || func.site_reads[site.read_start.to_u64() + ai.to_u64()] != filter_ret_reg {
+                        continue
+                    }
+                }
                 if has_site && !entry_shown(func, inst_id, ai, opts.raw) {
                     let keep_sp = false
                     if opts.show_call_sp && op == OP_CALL && ai >= 1u32 {
@@ -701,6 +835,318 @@ pub fn lower(func: EmitFunc, regions: EmitRegions, opts: EmitOptions, mut s: Emi
                 }
             }
         }
+    }
+}
+
+@overflow(wrap)
+fn select_return_shape(func: EmitFunc, opts: EmitOptions, mut s: EmitScratch) -> bool {
+    let n_insts = func.insts.len()
+    let n_blocks = func.blocks.len()
+    s.ret_kind = 0u8
+    s.ret_reg = NO_REG
+    s.ret_float_bits = 0u16
+    let has_tailcall = false
+    let tail_ret_reg: u16 = NO_REG
+    let tail_ret_fbits: u16 = 0u16
+    let mod_rax = false
+    let mod_xmm0 = false
+    let rax_nonconst_ret_only = false
+    let rax_is_const = false
+    let rax_all_spurious_calldef = true
+    let xmm0_explicit_ret_only = false
+    let xmm0_from_vec_call = false
+    let xmm0_is_fop = false
+    let xmm0_sink_used = false
+    let xmm0_float_bits: u16 = 0u16
+    let shown_count: u32 = 0u32
+    let last_shown_reg: u16 = NO_REG
+    let int_ret0: u16 = if func.int_results.len() > 0u64 { func.int_results[0u64] } else { NO_REG }
+    let vec_ret0: u16 = if func.vec_results.len() > 0u64 { func.vec_results[0u64] } else { NO_REG }
+
+    // Check if the function computes any scalar float arithmetic/conversion.
+    let has_scalar_fop = false
+    let scalar_fbits: u16 = 0u16
+    for ii in 0u64..n_insts {
+        if (s.flg[ii] & FLG_NEEDED) != 0u8 {
+            let r = func.insts[ii]
+            let lane = (r.sub >> 5u8) & 7u8
+            if lane == 0u8 && (r.bits == 32u16 || r.bits == 64u16)
+                && ((r.op >= OP_FADD && r.op <= OP_FROUND) || r.op == OP_FCONVERT || r.op == OP_SITOF || r.op == OP_UITOF)
+            {
+                has_scalar_fop = true
+                if r.bits > scalar_fbits { scalar_fbits = r.bits }
+            }
+        }
+    }
+
+    for bi in 0u64..n_blocks {
+        let blk = func.blocks[bi]
+        if !blk.live || blk.term == NONE_U32 { continue }
+        let trec = func.insts[blk.term.to_u64()]
+        if trec.op == OP_TAILCALL {
+            let tc_site = func.sites[trec.aux.to_u64()]
+            if !tc_site.noreturn {
+                has_tailcall = true
+                let tr = func.site_ret_reg_of(trec.aux)
+                if tr != NO_REG {
+                    tail_ret_reg = tr
+                    tail_ret_fbits = func.site_ret_float_bits_of(trec.aux)
+                }
+            }
+        } else if trec.op == OP_RETURN {
+            let site = func.sites[trec.aux.to_u64()]
+            let ret_rax_val = NONE_U32
+            let ret_xmm0_val = NONE_U32
+            for ai in 0u32..trec.arg_len {
+                if !entry_shown(func, blk.term, ai, opts.raw) { continue }
+                if ai < site.read_len {
+                    let r = func.site_reads[site.read_start.to_u64() + ai.to_u64()]
+                    let val_id = func.args[trec.arg_start.to_u64() + ai.to_u64()]
+                    let is_unchanged = val_id.to_u64() < n_insts
+                        && func.insts[val_id.to_u64()].op == OP_ENTRY_REG
+                        && func.insts[val_id.to_u64()].aux.to_u16() == r
+                    if !is_unchanged {
+                        if r == int_ret0 {
+                            mod_rax = true
+                            ret_rax_val = val_id
+                        } else if r == vec_ret0 {
+                            mod_xmm0 = true
+                            ret_xmm0_val = val_id
+                        }
+                    }
+                    if shown_count == 0u32 || last_shown_reg != r {
+                        if shown_count == 0u32 {
+                            last_shown_reg = r
+                        }
+                        shown_count = shown_count + 1u32
+                    }
+                }
+            }
+            if ret_xmm0_val != NONE_U32 && ret_xmm0_val.to_u64() < n_insts {
+                let xrec = func.insts[ret_xmm0_val.to_u64()]
+                let x_iuses = internal_uses_of(func, s, opts, ret_xmm0_val)
+                let x_is_vec_call = false
+                if xrec.op == OP_CALLDEF {
+                    let call_id = call_inst_of_calldef(func, ret_xmm0_val)
+                    if call_id != NONE_U32 && func.site_ret_reg_of(func.insts[call_id.to_u64()].aux) == vec_ret0 {
+                        x_is_vec_call = true
+                        xmm0_from_vec_call = true
+                    }
+                }
+                let x_is_scalar_fp_width = xrec.op != OP_PARAM && xrec.op != OP_ENTRY_REG && (xrec.bits == 32u16 || xrec.bits == 64u16)
+                if x_iuses == 0u32 && (x_is_vec_call || (xrec.op != OP_CALLDEF && xrec.op != OP_EFFECTDEF && (x_is_scalar_fp_width || val_flows_from_scalar_fop(func, ret_xmm0_val, 4u32)))) {
+                    xmm0_explicit_ret_only = true
+                }
+                if val_flows_from_scalar_fop(func, ret_xmm0_val, 4u32) {
+                    xmm0_is_fop = true
+                }
+                let fb = val_scalar_float_bits(func, ret_xmm0_val, vec_ret0, 4u32)
+                if fb > xmm0_float_bits { xmm0_float_bits = fb }
+            }
+            if ret_rax_val != NONE_U32 && ret_rax_val.to_u64() < n_insts {
+                let rrec = func.insts[ret_rax_val.to_u64()]
+                let r_iuses = internal_uses_of(func, s, opts, ret_rax_val)
+                let r_spurious = false
+                if rrec.op == OP_CALLDEF {
+                    let call_id = call_inst_of_calldef(func, ret_rax_val)
+                    if call_id != NONE_U32 {
+                        let cret = func.site_ret_reg_of(func.insts[call_id.to_u64()].aux)
+                        if cret == vec_ret0 && vec_ret0 != NO_REG {
+                            r_spurious = true
+                        } else if r_iuses == 0u32 && call_consumes_reg(func, s, opts, call_id, vec_ret0) {
+                            r_spurious = true
+                        } else if r_iuses == 0u32 && ret_xmm0_val != NONE_U32 && ret_xmm0_val.to_u64() < n_insts {
+                            let xop = func.insts[ret_xmm0_val.to_u64()].op
+                            if xop != OP_CALLDEF && xop != OP_EFFECTDEF && internal_uses_of(func, s, opts, ret_xmm0_val) == 0u32 {
+                                let xfb = val_scalar_float_bits(func, ret_xmm0_val, vec_ret0, 4u32)
+                                if xfb > 0u16 || val_flows_from_scalar_fop(func, ret_xmm0_val, 4u32) {
+                                    r_spurious = true
+                                }
+                            }
+                        }
+                    }
+                }
+                if !r_spurious {
+                    rax_all_spurious_calldef = false
+                    if r_iuses == 0u32 {
+                        rax_nonconst_ret_only = true
+                    }
+                    if rrec.op == OP_CONST || rrec.op == OP_CONST_WIDE {
+                        rax_is_const = true
+                    }
+                }
+            }
+        }
+    }
+
+    if mod_rax && mod_xmm0 && xmm0_is_fop && !xmm0_explicit_ret_only && !rax_nonconst_ret_only && !rax_is_const {
+        for bi in 0u64..n_blocks {
+            let blk = func.blocks[bi]
+            if !blk.live || blk.term == NONE_U32 { continue }
+            let trec = func.insts[blk.term.to_u64()]
+            if trec.op != OP_RETURN { continue }
+            let site = func.sites[trec.aux.to_u64()]
+            for ai in 0u32..trec.arg_len {
+                if !entry_shown(func, blk.term, ai, opts.raw) { continue }
+                if ai < site.read_len && func.site_reads[site.read_start.to_u64() + ai.to_u64()] == vec_ret0 {
+                    let val_id = func.args[trec.arg_start.to_u64() + ai.to_u64()]
+                    if val_consumed_by_sink(func, s, val_id) {
+                        xmm0_sink_used = true
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    let eff_xmm0_bits = if xmm0_float_bits > 0u16 {
+        xmm0_float_bits
+    } else if has_scalar_fop {
+        scalar_fbits
+    } else {
+        0u16
+    }
+
+    if mod_xmm0 && !mod_rax {
+        s.ret_kind = 1u8
+        s.ret_reg = vec_ret0
+        s.ret_float_bits = eff_xmm0_bits
+    } else if mod_rax && !mod_xmm0 {
+        s.ret_kind = 1u8
+        s.ret_reg = int_ret0
+    } else if mod_rax && mod_xmm0 {
+        let pick_xmm0 = (xmm0_from_vec_call && rax_all_spurious_calldef)
+            || (xmm0_explicit_ret_only && (!rax_nonconst_ret_only || rax_all_spurious_calldef))
+            || (xmm0_is_fop && !xmm0_sink_used && !rax_nonconst_ret_only && !rax_is_const)
+        if pick_xmm0 {
+            s.ret_kind = 1u8
+            s.ret_reg = vec_ret0
+            s.ret_float_bits = eff_xmm0_bits
+        } else {
+            s.ret_kind = 1u8
+            s.ret_reg = int_ret0
+        }
+    } else if shown_count == 1u32 && func.is_first_result(last_shown_reg) {
+        s.ret_kind = 1u8
+        s.ret_reg = last_shown_reg
+        if last_shown_reg == vec_ret0 && vec_ret0 != NO_REG {
+            s.ret_float_bits = eff_xmm0_bits
+        }
+    } else if has_tailcall && tail_ret_reg != NO_REG {
+        s.ret_kind = 1u8
+        s.ret_reg = tail_ret_reg
+        if tail_ret_reg == vec_ret0 && vec_ret0 != NO_REG {
+            s.ret_float_bits = tail_ret_fbits
+        }
+    } else if has_tailcall && int_ret0 != NO_REG {
+        s.ret_kind = 1u8
+        s.ret_reg = int_ret0
+    } else if shown_count > 0u32 && func.is_first_result(last_shown_reg) {
+        s.ret_kind = 1u8
+        s.ret_reg = last_shown_reg
+        if last_shown_reg == vec_ret0 && vec_ret0 != NO_REG {
+            s.ret_float_bits = eff_xmm0_bits
+        }
+    }
+
+    // Check if any OP_RETURN had a shown register other than s.ret_reg (for C-mode dead return-reg pruning).
+    if s.ret_kind != 1u8 { return false }
+    for bi in 0u64..n_blocks {
+        let blk = func.blocks[bi]
+        if !blk.live || blk.term == NONE_U32 { continue }
+        let trec = func.insts[blk.term.to_u64()]
+        if trec.op != OP_RETURN { continue }
+        let site = func.sites[trec.aux.to_u64()]
+        for ai in 0u32..trec.arg_len {
+            if !entry_shown(func, blk.term, ai, opts.raw) { continue }
+            if ai < site.read_len && func.site_reads[site.read_start.to_u64() + ai.to_u64()] != s.ret_reg {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn lower(func: EmitFunc, regions: EmitRegions, opts: EmitOptions, mut s: EmitScratch, mut stats: EmitStats) {
+    let n_insts = func.insts.len()
+    let n_blocks = func.blocks.len()
+    let n_regs = func.reg_names.len()
+    let insts_v = func.insts.view_of()
+    let args_v = func.args.view_of()
+    let blocks_v = func.blocks.view_of()
+    let edges_v = func.edges.view_of()
+    let edge_args_v = func.edge_args.view_of()
+    let rpo_v = func.rpo.view_of()
+
+    reset_u32(mut s.uses, n_insts, 0u32)
+    reset_u32(mut s.user, n_insts, NONE_U32)
+    reset_u8(mut s.cls, n_insts, CLS_NONE)
+    reset_u8(mut s.flg, n_insts, 0u8)
+    reset_u32(mut s.epoch, n_insts, 0u32)
+    reset_u32(mut s.sens, n_insts, NO_SENS)
+    reset_u8(mut s.depth, n_insts, 0u8)
+    reset_u32(mut s.var_of, n_insts, NONE_U32)
+    reset_u32(mut s.first_entry, n_regs, NONE_U32)
+    s.work.clear()
+    s.vars.clear()
+    s.inputs.clear()
+    s.frame_objs.clear()
+    s.moves.clear()
+    s.body.clear()
+    s.locals.clear()
+    s.labels.clear()
+    s.arg_blocks.clear()
+    s.next_num = 1u32
+    reset_bool(mut s.label_used, n_blocks, false)
+    reset_bool(mut s.label_dup, n_blocks, false)
+    reset_u8(mut s.label_kind, n_blocks, 0u8)
+
+    // 1. Compute barrier epochs & first entry-reg per block.
+    for bi in 0u64..n_blocks {
+        let blk = blocks_v[bi]
+        if !blk.live {
+            continue
+        }
+        let start = blk.first_inst.to_u64()
+        let end = start + blk.num_insts.to_u64()
+        let cur_epoch: u32 = 0u32
+        for ii in start..end {
+            s.epoch[ii] = cur_epoch
+            let rec = insts_v[ii]
+            let op = rec.op
+            if op == OP_ENTRY_REG {
+                let ri = rec.aux.to_u64()
+                if ri < n_regs && s.first_entry[ri] == NONE_U32 {
+                    s.first_entry[ri] = ii.to_u32()
+                }
+            }
+            if is_barrier(op) {
+                cur_epoch = cur_epoch + 1u32
+            }
+        }
+    }
+
+    // Pre-collect blocks that actually have edge args (sparse on real code!).
+    if edge_args_v.len() > 0u64 {
+        for bi in 0u64..n_blocks {
+            let blk = blocks_v[bi]
+            if !blk.live { continue }
+            let e_start = blk.first_edge.to_u64()
+            let e_end = e_start + blk.num_edges.to_u64()
+            for ei in e_start..e_end {
+                if edges_v[ei].arg_len > 0u32 {
+                    s.arg_blocks.push(bi.to_u32())
+                    break
+                }
+            }
+        }
+    }
+    // 2. Propagate needed backwards via worklist (skipping hidden snapshot entries),
+    // then determine return shape and prune dead non-returned OP_RETURN regs in C mode.
+    run_dce_pass(func, opts, mut s, NO_REG)
+    let has_other_ret_reg = select_return_shape(func, opts, mut s)
+    if !opts.show_call_sp && !opts.raw && s.ret_kind == 1u8 && has_other_ret_reg {
+        run_dce_pass(func, opts, mut s, s.ret_reg)
     }
 
     // 3. Classify needed instructions in RPO order and determine inlineability.
@@ -1018,118 +1464,7 @@ pub fn lower(func: EmitFunc, regions: EmitRegions, opts: EmitOptions, mut s: Emi
         }
     }
 
-    // 7. Determine return shape (0=void, 1=single reg, 2=multiple regs).
-    // Prefer standard C ABI single-register returns (rax, then xmm0) over __regs_t so emitted
-    // functions stay ABI-compatible with real callers even when volatile rdx/xmm1 is clobbered
-    // by idiv, mul, or callee calls. When xmm0 is modified by a scalar float op and rax is only
-    // a loop counter/const (e.g. `double vec_dot(...)`), return double/float in xmm0!
-    s.ret_kind = 0u8
-    s.ret_reg = NO_REG
-    s.ret_float_bits = 0u16
-    let has_tailcall = false
-    let mod_rax = false
-    let mod_xmm0 = false
-    let xmm0_is_fop = false
-    let xmm0_float_bits: u16 = 0u16
-    let shown_count: u32 = 0u32
-    let last_shown_reg: u16 = NO_REG
-    let int_ret0: u16 = if func.int_results.len() > 0u64 { func.int_results[0u64] } else { NO_REG }
-    let vec_ret0: u16 = if func.vec_results.len() > 0u64 { func.vec_results[0u64] } else { NO_REG }
-    // Check if the function computes any scalar float arithmetic (used to detect `double` returns in xmm0).
-    let has_scalar_fop = false
-    let scalar_fbits: u16 = 0u16
-    for ii in 0u64..n_insts {
-        if (s.flg[ii] & FLG_NEEDED) != 0u8 {
-            let r = func.insts[ii]
-            let lane = (r.sub >> 5u8) & 7u8
-            if lane == 0u8 && r.op >= OP_FADD && r.op <= OP_FROUND && (r.bits == 32u16 || r.bits == 64u16) {
-                has_scalar_fop = true
-                if r.bits > scalar_fbits { scalar_fbits = r.bits }
-            }
-        }
-    }
-    let rax_is_call = false
-    for bi in 0u64..n_blocks {
-        let blk = func.blocks[bi]
-        if !blk.live || blk.term == NONE_U32 {
-            continue
-        }
-        let trec = func.insts[blk.term.to_u64()]
-        if trec.op == OP_TAILCALL {
-            has_tailcall = true
-        } else if trec.op == OP_RETURN {
-            let site = func.sites[trec.aux.to_u64()]
-            for ai in 0u32..trec.arg_len {
-                if !entry_shown(func, blk.term, ai, opts.raw) {
-                    continue
-                }
-                if ai < site.read_len {
-                    let r = func.site_reads[site.read_start.to_u64() + ai.to_u64()]
-                    let val_id = func.args[trec.arg_start.to_u64() + ai.to_u64()]
-                    let is_unchanged = val_id.to_u64() < n_insts
-                        && func.insts[val_id.to_u64()].op == OP_ENTRY_REG
-                        && func.insts[val_id.to_u64()].aux.to_u16() == r
-                    if !is_unchanged {
-                        if r == int_ret0 {
-                            mod_rax = true
-                            if val_id.to_u64() < n_insts && func.insts[val_id.to_u64()].op == OP_CALLDEF {
-                                rax_is_call = true
-                            }
-                        } else if r == vec_ret0 {
-                            mod_xmm0 = true
-                            if val_flows_from_scalar_fop(func, val_id, 4u32) {
-                                xmm0_is_fop = true
-                            }
-                            if val_id.to_u64() < n_insts {
-                                let vop = func.insts[val_id.to_u64()].op
-                                if vop == OP_INSERT && func.insts[val_id.to_u64()].arg_len >= 2u32 {
-                                    let iv = func.args[func.insts[val_id.to_u64()].arg_start.to_u64() + 1u64]
-                                    let ib = func.insts[iv.to_u64()].bits
-                                    if ib == 32u16 || ib == 64u16 {
-                                        xmm0_float_bits = ib
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if shown_count == 0u32 || last_shown_reg != r {
-                        if shown_count == 0u32 {
-                            last_shown_reg = r
-                        }
-                        shown_count = shown_count + 1u32
-                    }
-                }
-            }
-        }
-    }
-    if mod_xmm0 && has_scalar_fop && (xmm0_float_bits > 0u16 || !rax_is_call) && !mod_rax {
-        s.ret_kind = 1u8
-        s.ret_reg = vec_ret0
-        s.ret_float_bits = if xmm0_float_bits > 0u16 { xmm0_float_bits } else { scalar_fbits }
-    } else if mod_xmm0 && xmm0_is_fop && !rax_is_call {
-        // E.g. `double vec_dot(...)`: rax was modified as a loop counter while xmm0 holds the float accumulator.
-        s.ret_kind = 1u8
-        s.ret_reg = vec_ret0
-        s.ret_float_bits = if xmm0_float_bits > 0u16 { xmm0_float_bits } else { scalar_fbits }
-    } else if mod_rax {
-        s.ret_kind = 1u8
-        s.ret_reg = int_ret0
-    } else if mod_xmm0 {
-        s.ret_kind = 1u8
-        s.ret_reg = vec_ret0
-        if has_scalar_fop {
-            s.ret_float_bits = if xmm0_float_bits > 0u16 { xmm0_float_bits } else { scalar_fbits }
-        }
-    } else if shown_count == 1u32 && func.is_first_result(last_shown_reg) {
-        s.ret_kind = 1u8
-        s.ret_reg = last_shown_reg
-    } else if has_tailcall && int_ret0 != NO_REG {
-        s.ret_kind = 1u8
-        s.ret_reg = int_ret0
-    } else if shown_count > 0u32 && func.is_first_result(last_shown_reg) {
-        s.ret_kind = 1u8
-        s.ret_reg = last_shown_reg
-    }
+    // 7. Return shape was already determined in `select_return_shape` before C-mode DCE pruning.
 
     // 8. Collect frame objects from Load/Store addresses AND frame-address expressions (e.g. &local_7e8 passed to calls),
     // then sort+dedup once (O(F log F)).

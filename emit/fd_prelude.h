@@ -108,6 +108,17 @@ FD_INLINE float as_f32(uint32_t bits) { float f; __builtin_memcpy(&f, &bits, 4);
 FD_INLINE double as_f64(uint64_t bits) { double f; __builtin_memcpy(&f, &bits, 8); return f; }
 FD_INLINE uint32_t as_u32(float f) { uint32_t bits; __builtin_memcpy(&bits, &f, 4); return bits; }
 FD_INLINE uint64_t as_u64(double f) { uint64_t bits; __builtin_memcpy(&bits, &f, 8); return bits; }
+FD_INLINE uint128_t __fd_f64_to_u128(double x) { return (uint128_t)as_u64(x); }
+FD_INLINE uint128_t __fd_f32_to_u128(float x) { return (uint128_t)as_u32(x); }
+FD_INLINE uint128_t __fd_regs_to_u128(__regs_t r) { return r.reg[0]; }
+FD_INLINE uint128_t __fd_u128_id(uint128_t x) { return x; }
+#define __fd_xmm_ret(call) \
+    __builtin_choose_expr(__fd_is_void(call), ((call), (uint128_t)0), \
+        _Generic(__fd_value(call), \
+            double: __fd_f64_to_u128, \
+            float: __fd_f32_to_u128, \
+            __regs_t: __fd_regs_to_u128, \
+            default: __fd_u128_id)(__fd_value(call)))
 
 /* ---- widths without a C type ---- */
 

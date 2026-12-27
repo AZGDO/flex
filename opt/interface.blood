@@ -8,6 +8,205 @@ namespace opt
 // - RSP omitted from reads (always read).
 
 @overflow(wrap)
+fn ir_val_flows_from_scalar_fop(f: ir.Function, id: u32, depth: u32) -> bool {
+    let ni = f.num_insts()
+    if depth == 0u32 || id == core.NONE || id.to_u64() >= ni {
+        return false
+    }
+    let vi = id.to_u64()
+    let op = f.inst_op[vi]
+    let ty = f.inst_ty[vi]
+    let lane = ir.sub_lane(f.inst_sub[vi])
+    if lane == 0u8 && (ty == 32u16 || ty == 64u16)
+        && ((op >= ir.OP_FADD && op <= ir.OP_FROUND) || op == ir.OP_FCONVERT || op == ir.OP_SITOF || op == ir.OP_UITOF)
+    {
+        return true
+    }
+    if op == ir.OP_INSERT {
+        return ir_val_flows_from_scalar_fop(f, f.inst_b[vi], depth - 1u32)
+    }
+    if op == ir.OP_ZEXT {
+        return ir_val_flows_from_scalar_fop(f, f.inst_a[vi], depth - 1u32)
+    }
+    if op == ir.OP_SELECT {
+        return ir_val_flows_from_scalar_fop(f, f.inst_b[vi], depth - 1u32)
+            || ir_val_flows_from_scalar_fop(f, f.inst_c[vi], depth - 1u32)
+    }
+    if op == ir.OP_PARAM {
+        let blk = f.inst_block[vi]
+        if blk != core.NONE && blk.to_u64() < f.num_blocks() {
+            let pk = f.inst_a[vi]
+            let ne = f.num_edges()
+            for ei in 0u64..ne {
+                if f.edge_target[ei] == blk && pk < f.edge_arg_len[ei] {
+                    let av = f.pool[f.edge_arg_start[ei].to_u64() + pk.to_u64()]
+                    if av != id && ir_val_flows_from_scalar_fop(f, av, depth - 1u32) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+fn ir_val_scalar_float_bits(f: ir.Function, id: u32, depth: u32) -> u16 {
+    let ni = f.num_insts()
+    if depth == 0u32 || id == core.NONE || id.to_u64() >= ni {
+        return 0u16
+    }
+    let vi = id.to_u64()
+    let op = f.inst_op[vi]
+    let ty = f.inst_ty[vi]
+    if ty == 32u16 || ty == 64u16 {
+        return ty
+    }
+    if op == ir.OP_INSERT && f.inst_c[vi] == 0u32 {
+        let iv = f.inst_b[vi].to_u64()
+        if iv < ni {
+            let ib = f.inst_ty[iv]
+            if ib == 32u16 || ib == 64u16 { return ib }
+        }
+        return 0u16
+    }
+    if op == ir.OP_ZEXT {
+        let sv = f.inst_a[vi].to_u64()
+        if sv < ni {
+            let sb = f.inst_ty[sv]
+            if sb == 32u16 || sb == 64u16 { return sb }
+        }
+        return 0u16
+    }
+    if op == ir.OP_CALL_DEF && f.inst_c[vi] == core.RREG_XMM0 {
+        let ci = f.inst_a[vi].to_u64()
+        if ci < ni && f.inst_op[ci] == ir.OP_CALL {
+            let sid = f.inst_c[ci].to_u64()
+            if sid < f.site_ret_float_bits.len() {
+                return f.site_ret_float_bits[sid]
+            }
+        }
+        return 0u16
+    }
+    if op == ir.OP_SELECT {
+        let tb = ir_val_scalar_float_bits(f, f.inst_b[vi], depth - 1u32)
+        let fb = ir_val_scalar_float_bits(f, f.inst_c[vi], depth - 1u32)
+        return if tb >= fb { tb } else { fb }
+    }
+    if op == ir.OP_PARAM {
+        let blk = f.inst_block[vi]
+        if blk != core.NONE && blk.to_u64() < f.num_blocks() {
+            let pk = f.inst_a[vi]
+            let best: u16 = 0u16
+            let ne = f.num_edges()
+            for ei in 0u64..ne {
+                if f.edge_target[ei] == blk && pk < f.edge_arg_len[ei] {
+                    let av = f.pool[f.edge_arg_start[ei].to_u64() + pk.to_u64()]
+                    if av != id {
+                        let ab = ir_val_scalar_float_bits(f, av, depth - 1u32)
+                        if ab > best { best = ab }
+                    }
+                }
+            }
+            return best
+        }
+    }
+    0u16
+}
+
+fn ir_ret_use_count(f: ir.Function, cfg: ir.Cfg, val_id: u32) -> u32 {
+    let cnt: u32 = 0u32
+    for blk in cfg.rpo {
+        let last = f.blk_last[blk.to_u64()]
+        if last == core.NONE { continue }
+        let li = last.to_u64()
+        if f.inst_op[li] != ir.OP_RETURN { continue }
+        let ps = f.inst_a[li].to_u64()
+        let pn = f.inst_b[li].to_u64()
+        for k in 0u64..pn {
+            if f.pool[ps + k] == val_id {
+                cnt = cnt + 1u32
+            }
+        }
+    }
+    cnt
+}
+
+fn ir_internal_uses(f: ir.Function, cfg: ir.Cfg, val_id: u32) -> u32 {
+    let vi = val_id.to_u64()
+    if vi >= f.num_insts() { return 0u32 }
+    let u = f.inst_uses[vi]
+    if u > 1u32 {
+        let ru = ir_ret_use_count(f, cfg, val_id)
+        if u > ru { return u - ru }
+    }
+    // Sub-register writes (e.g. `add eax, 3; cvtsi2sd xmm0, eax`) wrap the 32-bit value in
+    // `OP_ZEXT(v32, 64)` for 64-bit `rax`, while internal consumers read `v32` directly.
+    if f.inst_op[vi] == ir.OP_ZEXT {
+        let inner = f.inst_a[vi].to_u64()
+        if inner < f.num_insts() && f.inst_uses[inner] > 1u32 {
+            return f.inst_uses[inner] - 1u32
+        }
+    }
+    0u32
+}
+
+fn ir_call_consumes_reg(f: ir.Function, cfg: ir.Cfg, call_inst: u32, target_reg: u32) -> bool {
+    let ni = f.num_insts()
+    if call_inst == core.NONE || call_inst.to_u64() >= ni { return false }
+    loop (cur: u32 = f.inst_next[call_inst.to_u64()]) {
+        if cur == core.NONE || cur.to_u64() >= ni { break false }
+        let ci = cur.to_u64()
+        if f.inst_op[ci] != ir.OP_CALL_DEF { break false }
+        if f.inst_c[ci] == target_reg && ir_internal_uses(f, cfg, cur) > 0u32 {
+            break true
+        }
+        continue(f.inst_next[ci])
+    }
+}
+
+fn ir_val_consumed_by_sink(f: ir.Function, cfg: ir.Cfg, val_id: u32) -> bool {
+    let ni = f.num_insts()
+    for blk in cfg.rpo {
+        let cur = f.blk_first[blk.to_u64()]
+        loop (id: u32 = cur) {
+            if id == core.NONE { break () }
+            let ii = id.to_u64()
+            let op = f.inst_op[ii]
+            if op == ir.OP_STORE {
+                let sv = f.inst_b[ii]
+                if sv == val_id { return true }
+                let svi = sv.to_u64()
+                if svi < ni && (f.inst_op[svi] == ir.OP_TRUNC || f.inst_op[svi] == ir.OP_EXTRACT) && f.inst_a[svi] == val_id {
+                    return true
+                }
+            } else if op == ir.OP_FCMP {
+                let a = f.inst_a[ii]
+                let b = f.inst_b[ii]
+                if a == val_id || b == val_id { return true }
+                let ai = a.to_u64()
+                let bi = b.to_u64()
+                if ai < ni && (f.inst_op[ai] == ir.OP_TRUNC || f.inst_op[ai] == ir.OP_EXTRACT) && f.inst_a[ai] == val_id { return true }
+                if bi < ni && (f.inst_op[bi] == ir.OP_TRUNC || f.inst_op[bi] == ir.OP_EXTRACT) && f.inst_a[bi] == val_id { return true }
+            } else if op == ir.OP_FTOSI || op == ir.OP_FTOUI {
+                let a = f.inst_a[ii]
+                if a == val_id { return true }
+                let ai = a.to_u64()
+                if ai < ni && (f.inst_op[ai] == ir.OP_TRUNC || f.inst_op[ai] == ir.OP_EXTRACT) && f.inst_a[ai] == val_id { return true }
+            } else if op == ir.OP_CALL || op == ir.OP_TAIL_CALL {
+                let ps = f.inst_a[ii].to_u64()
+                let pn = f.inst_b[ii].to_u64()
+                for k in 1u64..pn {
+                    if f.pool[ps + k] == val_id { return true }
+                }
+            }
+            continue(f.inst_next[ii])
+        }
+    }
+    false
+}
+
+@overflow(wrap)
 pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summary {
     let abi_id = f.abi_id
     if f.entry == core.NONE || f.num_blocks() == 0u64 || cfg.rpo.len() == 0u64 {
@@ -37,12 +236,24 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
 
     // 1. Collect entry registers actually read by reachable live instructions.
     // 2. Collect registers written/preserved/clobbered at OP_RETURN sites.
-    let ret_val_inst = core.NONE
     let ret_reg_found: u16 = 0xffffu16
     let ret_bits_found: u16 = 0u16
     let ret_float = false
     let any_ret_rax_modified = false
     let any_ret_xmm0_modified = false
+    let rax_bits_found: u16 = 64u16
+    let rax_nonconst_ret_only = false
+    let rax_is_const = false
+    let rax_all_spurious_calldef = true
+    let xmm0_explicit_ret_only = false
+    let xmm0_from_vec_call = false
+    let xmm0_is_fop = false
+    let xmm0_sink_used = false
+    let xmm0_float_bits: u16 = 0u16
+    let has_scalar_fop = false
+    let scalar_fbits: u16 = 0u16
+    let tail_ret_reg: u16 = 0xffffu16
+    let tail_ret_fbits: u16 = 0u16
 
     for blk in cfg.rpo {
         let cur = f.blk_first[blk.to_u64()]
@@ -51,6 +262,15 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
             let ii = id.to_u64()
             let next = f.inst_next[ii]
             let op = f.inst_op[ii]
+
+            let lane = ir.sub_lane(f.inst_sub[ii])
+            let ty = f.inst_ty[ii]
+            if lane == 0u8 && (ty == 32u16 || ty == 64u16)
+                && ((op >= ir.OP_FADD && op <= ir.OP_FROUND) || op == ir.OP_FCONVERT || op == ir.OP_SITOF || op == ir.OP_UITOF)
+            {
+                has_scalar_fop = true
+                if ty > scalar_fbits { scalar_fbits = ty }
+            }
 
             if op == ir.OP_ENTRY_REG {
                 let r = f.inst_c[ii]
@@ -67,6 +287,12 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
                     if !is_nr {
                         has_tail = true
                         has_return = true
+                        if site_id < f.site_ret_reg.len() && f.site_ret_reg[site_id] != 0xffffu16 {
+                            tail_ret_reg = f.site_ret_reg[site_id]
+                            if site_id < f.site_ret_float_bits.len() {
+                                tail_ret_fbits = f.site_ret_float_bits[site_id]
+                            }
+                        }
                         // Tail call can return whatever its target returns.
                         if site_id < f.site_writes.len() {
                             writes = core.RegSet.union(writes, core.RegSet.diff(f.site_writes[site_id], callee_saved))
@@ -85,6 +311,8 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
                 let site_id = f.inst_c[ii].to_u64()
                 if site_id < f.site_reads.len() {
                     let rref = f.site_reads[site_id]
+                    let ret_rax_val = core.NONE
+                    let ret_xmm0_val = core.NONE
                     for k in 0u32..rref.len {
                         let r = f.site_reg_pool[(rref.start + k).to_u64()].to_u32()
                         if r == core.RREG_RSP { continue }
@@ -102,17 +330,72 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
                                 writes.add(r)
                                 if r == core.RREG_RAX {
                                     any_ret_rax_modified = true
-                                    ret_val_inst = val
-                                    ret_reg_found = core.RREG_RAX.to_u16()
-                                    ret_bits_found = if vi < ni { f.inst_ty[vi] } else { 64u16 }
+                                    ret_rax_val = val
+                                    if vi < ni { rax_bits_found = f.inst_ty[vi] }
                                 } else if r == core.RREG_XMM0 {
                                     any_ret_xmm0_modified = true
-                                    if !any_ret_rax_modified {
-                                        ret_reg_found = core.RREG_XMM0.to_u16()
-                                        ret_bits_found = 64u16
-                                        ret_float = true
+                                    ret_xmm0_val = val
+                                }
+                            }
+                        }
+                    }
+                    if ret_xmm0_val != core.NONE && ret_xmm0_val.to_u64() < ni {
+                        let xvi = ret_xmm0_val.to_u64()
+                        let xop = f.inst_op[xvi]
+                        let x_iuses = ir_internal_uses(f, cfg, ret_xmm0_val)
+                        let x_is_vec_call = false
+                        if xop == ir.OP_CALL_DEF {
+                            let ci = f.inst_a[xvi].to_u64()
+                            if ci < ni && f.inst_op[ci] == ir.OP_CALL {
+                                let csid = f.inst_c[ci].to_u64()
+                                if csid < f.site_ret_reg.len() && f.site_ret_reg[csid] == core.RREG_XMM0.to_u16() {
+                                    x_is_vec_call = true
+                                    xmm0_from_vec_call = true
+                                }
+                            }
+                        }
+                        let x_is_scalar_fp_width = xop != ir.OP_PARAM && xop != ir.OP_ENTRY_REG && (f.inst_ty[xvi] == 32u16 || f.inst_ty[xvi] == 64u16)
+                        if x_iuses == 0u32 && (x_is_vec_call || (xop != ir.OP_CALL_DEF && xop != ir.OP_EFFECT_DEF && (x_is_scalar_fp_width || ir_val_flows_from_scalar_fop(f, ret_xmm0_val, 4u32)))) {
+                            xmm0_explicit_ret_only = true
+                        }
+                        if ir_val_flows_from_scalar_fop(f, ret_xmm0_val, 4u32) {
+                            xmm0_is_fop = true
+                        }
+                        let fb = ir_val_scalar_float_bits(f, ret_xmm0_val, 4u32)
+                        if fb > xmm0_float_bits { xmm0_float_bits = fb }
+                    }
+                    if ret_rax_val != core.NONE && ret_rax_val.to_u64() < ni {
+                        let rvi = ret_rax_val.to_u64()
+                        let rop = f.inst_op[rvi]
+                        let r_iuses = ir_internal_uses(f, cfg, ret_rax_val)
+                        let r_spurious = false
+                        if rop == ir.OP_CALL_DEF {
+                            let call_id = f.inst_a[rvi]
+                            let ci = call_id.to_u64()
+                            if ci < ni && f.inst_op[ci] == ir.OP_CALL {
+                                let csid = f.inst_c[ci].to_u64()
+                                if csid < f.site_ret_reg.len() && f.site_ret_reg[csid] == core.RREG_XMM0.to_u16() {
+                                    r_spurious = true
+                                } else if r_iuses == 0u32 && ir_call_consumes_reg(f, cfg, call_id, core.RREG_XMM0) {
+                                    r_spurious = true
+                                } else if r_iuses == 0u32 && ret_xmm0_val != core.NONE && ret_xmm0_val.to_u64() < ni {
+                                    let xop = f.inst_op[ret_xmm0_val.to_u64()]
+                                    if xop != ir.OP_CALL_DEF && xop != ir.OP_EFFECT_DEF && ir_internal_uses(f, cfg, ret_xmm0_val) == 0u32 {
+                                        let xfb = ir_val_scalar_float_bits(f, ret_xmm0_val, 4u32)
+                                        if xfb > 0u16 || ir_val_flows_from_scalar_fop(f, ret_xmm0_val, 4u32) {
+                                            r_spurious = true
+                                        }
                                     }
                                 }
+                            }
+                        }
+                        if !r_spurious {
+                            rax_all_spurious_calldef = false
+                            if r_iuses == 0u32 {
+                                rax_nonconst_ret_only = true
+                            }
+                            if rop == ir.OP_CONST || rop == ir.OP_CONST_WIDE {
+                                rax_is_const = true
                             }
                         }
                     }
@@ -124,6 +407,32 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
                 clobbers = core.RegSet.union(clobbers, core.RegSet.diff(abi_clob, abi_res))
             }
             continue(next)
+        }
+    }
+
+    // Only check sink uses on xmm0 in the rare tie-breaker where both rax and xmm0 were used internally.
+    if any_ret_rax_modified && any_ret_xmm0_modified && xmm0_is_fop && !xmm0_explicit_ret_only && !rax_nonconst_ret_only && !rax_is_const {
+        for blk in cfg.rpo {
+            let last = f.blk_last[blk.to_u64()]
+            if last == core.NONE { continue }
+            let li = last.to_u64()
+            if f.inst_op[li] != ir.OP_RETURN { continue }
+            let ps = f.inst_a[li].to_u64()
+            let pn = f.inst_b[li].to_u64()
+            let sid = f.inst_c[li].to_u64()
+            if sid >= f.site_reads.len() { continue }
+            let rref = f.site_reads[sid]
+            for k in 0u32..rref.len {
+                if k.to_u64() >= pn { break }
+                let r = f.site_reg_pool[(rref.start + k).to_u64()].to_u32()
+                if r == core.RREG_XMM0 {
+                    let val = f.pool[ps + k.to_u64()]
+                    if ir_val_consumed_by_sink(f, cfg, val) {
+                        xmm0_sink_used = true
+                    }
+                    break
+                }
+            }
         }
     }
 
@@ -142,7 +451,6 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
     seg_regs.add(core.RREG_FS_BASE)
     seg_regs.add(core.RREG_GS_BASE)
     reads = core.RegSet.diff(reads, seg_regs)
-    let _ = ret_val_inst
 
     let noreturn = !has_return && !has_tail
 
@@ -184,12 +492,53 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
         }
     }
 
-    // Refine return shape.
-    let ret_void = noreturn || (!any_ret_rax_modified && !any_ret_xmm0_modified)
+    // Refine return shape consistently with emit/lower.blood.
+    let eff_xmm0_bits = if xmm0_float_bits > 0u16 {
+        xmm0_float_bits
+    } else if has_scalar_fop {
+        scalar_fbits
+    } else {
+        0u16
+    }
+    if !noreturn {
+        if any_ret_xmm0_modified && !any_ret_rax_modified {
+            ret_reg_found = core.RREG_XMM0.to_u16()
+            ret_bits_found = if eff_xmm0_bits > 0u16 { eff_xmm0_bits } else { 128u16 }
+            ret_float = eff_xmm0_bits == 32u16 || eff_xmm0_bits == 64u16
+        } else if any_ret_rax_modified && !any_ret_xmm0_modified {
+            ret_reg_found = core.RREG_RAX.to_u16()
+            ret_bits_found = rax_bits_found
+            ret_float = false
+        } else if any_ret_rax_modified && any_ret_xmm0_modified {
+            let pick_xmm0 = (xmm0_from_vec_call && rax_all_spurious_calldef)
+                || (xmm0_explicit_ret_only && (!rax_nonconst_ret_only || rax_all_spurious_calldef))
+                || (xmm0_is_fop && !xmm0_sink_used && !rax_nonconst_ret_only && !rax_is_const)
+            if pick_xmm0 {
+                ret_reg_found = core.RREG_XMM0.to_u16()
+                ret_bits_found = if eff_xmm0_bits > 0u16 { eff_xmm0_bits } else { 128u16 }
+                ret_float = eff_xmm0_bits == 32u16 || eff_xmm0_bits == 64u16
+            } else {
+                ret_reg_found = core.RREG_RAX.to_u16()
+                ret_bits_found = rax_bits_found
+                ret_float = false
+            }
+        } else if has_tail && tail_ret_reg != 0xffffu16 {
+            ret_reg_found = tail_ret_reg
+            if tail_ret_reg == core.RREG_XMM0.to_u16() {
+                ret_bits_found = if tail_ret_fbits > 0u16 { tail_ret_fbits } else { 128u16 }
+                ret_float = tail_ret_fbits == 32u16 || tail_ret_fbits == 64u16
+            } else {
+                ret_bits_found = 64u16
+                ret_float = false
+            }
+        }
+    }
+    let ret_void = noreturn || ret_reg_found == 0xffffu16
     let ret_likely = has_opaque_call || has_tail
     if ret_void {
         ret_reg_found = 0xffffu16
         ret_bits_found = 0u16
+        ret_float = false
     }
 
     ir.Summary {

@@ -84,6 +84,10 @@ pub struct EmuCheckpoint {
     pub pc: u64,
     pub flags: u64,
     pub fs_base: u64,
+    pub sparc_y: u64,
+    pub sparc_npc: u64,
+    pub sparc_has_npc: bool,
+    pub sparc_win_stack: Vec<u64>,
     pub heap_ptr: u64,
     pub total_steps: u64,
 }
@@ -103,6 +107,10 @@ pub struct EmuCpu {
     pub pc: u64,
     pub flags: u64,
     pub fs_base: u64,
+    pub sparc_y: u64,
+    pub sparc_npc: u64,
+    pub sparc_has_npc: bool,
+    pub sparc_win_stack: Vec<u64>,
     pub mem: EmuMem,
     pub trace: EmuTrace,
     pub stack_base: u64,
@@ -138,6 +146,7 @@ pub fn EmuCpu.new(arch: u8) -> EmuCpu {
     let xregs: [u64; 32] = [0u64; 32]
     let vregs_lo: [u64; 32] = [0u64; 32]
     let vregs_hi: [u64; 32] = [0u64; 32]
+    let default_be = false
     if arch == session.ARCH_ARM64 {
         xregs[31] = DEFAULT_STACK_TOP
         xregs[30] = DEFAULT_RET_SENTINEL
@@ -155,6 +164,15 @@ pub fn EmuCpu.new(arch: u8) -> EmuCpu {
     } else if arch == session.ARCH_RISCV64 {
         xregs[2] = DEFAULT_STACK_TOP // sp
         xregs[1] = DEFAULT_RET_SENTINEL // ra
+    } else if arch == session.ARCH_SPARC32 {
+        default_be = true
+        xregs[14] = DEFAULT_STACK_TOP & 0x0fff_f000u64 // %sp
+        mem.map_region(xregs[14] - 0x10000u64, 0x20000u64, PERM_RW, "[stack32]")
+        xregs[15] = ((DEFAULT_RET_SENTINEL & 0xffff_ffffu64) - 8u64) & 0xffff_ffffu64 // %o7 (retl -> %o7 + 8)
+    } else if arch == session.ARCH_SPARC64 {
+        default_be = true
+        xregs[14] = DEFAULT_STACK_TOP - 2047u64 // %sp (V9 2047-byte stack bias)
+        xregs[15] = DEFAULT_RET_SENTINEL - 8u64 // %o7 (retl -> %o7 + 8)
     } else {
         xregs[29] = DEFAULT_STACK_TOP // MIPS $sp
         xregs[31] = DEFAULT_RET_SENTINEL // MIPS $ra
@@ -162,13 +180,17 @@ pub fn EmuCpu.new(arch: u8) -> EmuCpu {
 
     EmuCpu {
         arch,
-        is_be: false,
+        is_be: default_be,
         xregs,
         vregs_lo,
         vregs_hi,
         pc: 0u64,
         flags: 0u64,
         fs_base: DEFAULT_TLS_BASE,
+        sparc_y: 0u64,
+        sparc_npc: 0u64,
+        sparc_has_npc: false,
+        sparc_win_stack: Vec.new<u64>(),
         mem,
         trace: EmuTrace.new(),
         stack_base: DEFAULT_STACK_BASE,
@@ -218,10 +240,15 @@ pub fn EmuCpu.load_from_session(mut s: session.Session) -> EmuCpu {
     }
     // Also map zero-page/GOT-adjacent fallback stubs if entry_va is known.
     cpu.pc = s.entry_va
+    cpu.sparc_has_npc = false
     if s.arch == session.ARCH_ARM64 {
         cpu.xregs[30] = cpu.ret_sentinel
     } else if s.arch == session.ARCH_X86_64 {
         let _ = cpu.mem.write_u64(cpu.xregs[4], cpu.ret_sentinel)
+    } else if s.arch == session.ARCH_SPARC32 {
+        cpu.xregs[15] = ((cpu.ret_sentinel & 0xffff_ffffu64) - 8u64) & 0xffff_ffffu64
+    } else if s.arch == session.ARCH_SPARC64 {
+        cpu.xregs[15] = cpu.ret_sentinel - 8u64
     }
     // Also fix GOT / __la_symbol_ptr / __DATA_CONST pointers so direct calls to __stack_chk_guard succeed.
     // Scan pages with `PERM_W` or DATA/const names: Mach-O 64 chained ptr offset format.
@@ -306,6 +333,8 @@ pub fn EmuCpu.add_watch(mut cpu: EmuCpu, start: u64, len: u64, is_write: bool) {
 
 pub fn EmuCpu.checkpoint(mut cpu: EmuCpu) -> EmuCheckpoint {
     let mem_epoch = cpu.mem.checkpoint()
+    let win_cp = Vec.with_capacity<u64>(cpu.sparc_win_stack.len())
+    for v in cpu.sparc_win_stack { win_cp.push(v) }
     EmuCheckpoint {
         mem_epoch,
         xregs: cpu.xregs,
@@ -314,6 +343,10 @@ pub fn EmuCpu.checkpoint(mut cpu: EmuCpu) -> EmuCheckpoint {
         pc: cpu.pc,
         flags: cpu.flags,
         fs_base: cpu.fs_base,
+        sparc_y: cpu.sparc_y,
+        sparc_npc: cpu.sparc_npc,
+        sparc_has_npc: cpu.sparc_has_npc,
+        sparc_win_stack: move win_cp,
         heap_ptr: cpu.heap_ptr,
         total_steps: cpu.trace.total_steps,
     }
@@ -327,6 +360,11 @@ pub fn EmuCpu.restore(mut cpu: EmuCpu, cp: EmuCheckpoint) {
     cpu.pc = cp.pc
     cpu.flags = cp.flags
     cpu.fs_base = cp.fs_base
+    cpu.sparc_y = cp.sparc_y
+    cpu.sparc_npc = cp.sparc_npc
+    cpu.sparc_has_npc = cp.sparc_has_npc
+    cpu.sparc_win_stack.clear()
+    for v in cp.sparc_win_stack { cpu.sparc_win_stack.push(v) }
     cpu.heap_ptr = cp.heap_ptr
     cpu.trace.total_steps = cp.total_steps
     cpu.pending_watch = .None
@@ -364,6 +402,8 @@ pub fn EmuCpu.check_watch(mut cpu: EmuCpu, pc: u64, va: u64, size: u8, val: u64,
 // Helper to prepare a clean function call on ARM64 or x86-64.
 pub fn EmuCpu.prepare_call(mut cpu: EmuCpu, func_va: u64, args: [u64]) {
     cpu.pc = func_va
+    cpu.sparc_has_npc = false
+    cpu.sparc_win_stack.clear()
     if cpu.arch == session.ARCH_ARM64 {
         cpu.xregs[31] = cpu.stack_top
         cpu.xregs[30] = cpu.ret_sentinel
@@ -384,6 +424,19 @@ pub fn EmuCpu.prepare_call(mut cpu: EmuCpu, func_va: u64, args: [u64]) {
         cpu.xregs[14] = cpu.ret_sentinel & 0xffff_ffffu64
         let lim = if args.len() < 4u64 { args.len() } else { 4u64 }
         for i in 0u64..lim { cpu.xregs[i] = args[i] & 0xffff_ffffu64 }
+    } else if cpu.arch == session.ARCH_SPARC32 || cpu.arch == session.ARCH_SPARC64 {
+        let is_32 = cpu.arch == session.ARCH_SPARC32
+        if is_32 {
+            cpu.xregs[14] = cpu.stack_top & 0x0fff_f000u64
+            cpu.xregs[15] = ((cpu.ret_sentinel & 0xffff_ffffu64) - 8u64) & 0xffff_ffffu64
+        } else {
+            cpu.xregs[14] = cpu.stack_top - 2047u64
+            cpu.xregs[15] = cpu.ret_sentinel - 8u64
+        }
+        let lim = if args.len() < 6u64 { args.len() } else { 6u64 }
+        for i in 0u64..lim {
+            cpu.xregs[8u64 + i] = if is_32 { args[i] & 0xffff_ffffu64 } else { args[i] }
+        }
     } else {
         cpu.xregs[31] = cpu.ret_sentinel
         let lim = if args.len() < 4u64 { args.len() } else { 4u64 }
@@ -394,14 +447,33 @@ pub fn EmuCpu.prepare_call(mut cpu: EmuCpu, func_va: u64, args: [u64]) {
 pub fn EmuCpu.ret_val(cpu: EmuCpu) -> u64 {
     if cpu.arch == session.ARCH_RISCV64 { cpu.xregs[10] }
     else if cpu.arch == session.ARCH_MIPS32 || cpu.arch == session.ARCH_MIPS64 { cpu.xregs[2] }
+    else if cpu.arch == session.ARCH_SPARC32 || cpu.arch == session.ARCH_SPARC64 { cpu.xregs[8] }
     else { cpu.xregs[0] }
 }
 
 pub fn EmuCpu.set_reg_by_name(mut cpu: EmuCpu, name: str, val: u64) -> bool {
-    if name == "pc" || name == "rip" || name == "eip" { cpu.pc = val; return true }
-    if name == "flags" || name == "rflags" || name == "eflags" || name == "nzcv" || name == "cpsr" {
+    if name == "pc" || name == "rip" || name == "eip" { cpu.pc = val; cpu.sparc_has_npc = false; return true }
+    if name == "npc" { cpu.sparc_npc = val; cpu.sparc_has_npc = true; return true }
+    if name == "y" || name == "%y" { cpu.sparc_y = val & 0xffff_ffffu64; return true }
+    if name == "flags" || name == "rflags" || name == "eflags" || name == "nzcv" || name == "cpsr" || name == "ccr" {
         cpu.flags = val
         return true
+    }
+    if cpu.arch == session.ARCH_SPARC32 || cpu.arch == session.ARCH_SPARC64 {
+        let nm = if name.starts_with("%") && name.len() > 1u64 { name[1u64..name.len()] } else { name }
+        if nm == "sp" { cpu.xregs[14] = val; return true }
+        if nm == "fp" { cpu.xregs[30] = val; return true }
+        if nm.len() == 2u64 {
+            let p = nm.byte(0u64)
+            let d = nm.byte(1u64)
+            if d >= '0' && d <= '7' {
+                let n = (d - '0').to_u64()
+                if p == 'g' { if n != 0u64 { cpu.xregs[n] = val }; return true }
+                if p == 'o' { cpu.xregs[8u64 + n] = val; return true }
+                if p == 'l' { cpu.xregs[16u64 + n] = val; return true }
+                if p == 'i' { cpu.xregs[24u64 + n] = val; return true }
+            }
+        }
     }
     if cpu.arch == session.ARCH_ARM64 {
         if name == "sp" { cpu.xregs[31] = val; return true }
@@ -439,8 +511,26 @@ pub fn EmuCpu.set_reg_by_name(mut cpu: EmuCpu, name: str, val: u64) -> bool {
 
 pub fn EmuCpu.get_reg_by_name(cpu: EmuCpu, name: str) -> Option<u64> {
     if name == "pc" || name == "rip" || name == "eip" { return .Some(cpu.pc) }
-    if name == "flags" || name == "rflags" || name == "eflags" || name == "nzcv" || name == "cpsr" {
+    if name == "npc" { return .Some(if cpu.sparc_has_npc { cpu.sparc_npc } else { cpu.pc + 4u64 }) }
+    if name == "y" || name == "%y" { return .Some(cpu.sparc_y) }
+    if name == "flags" || name == "rflags" || name == "eflags" || name == "nzcv" || name == "cpsr" || name == "ccr" {
         return .Some(cpu.flags)
+    }
+    if cpu.arch == session.ARCH_SPARC32 || cpu.arch == session.ARCH_SPARC64 {
+        let nm = if name.starts_with("%") && name.len() > 1u64 { name[1u64..name.len()] } else { name }
+        if nm == "sp" { return .Some(cpu.xregs[14]) }
+        if nm == "fp" { return .Some(cpu.xregs[30]) }
+        if nm.len() == 2u64 {
+            let p = nm.byte(0u64)
+            let d = nm.byte(1u64)
+            if d >= '0' && d <= '7' {
+                let n = (d - '0').to_u64()
+                if p == 'g' { return .Some(if n == 0u64 { 0u64 } else { cpu.xregs[n] }) }
+                if p == 'o' { return .Some(cpu.xregs[8u64 + n]) }
+                if p == 'l' { return .Some(cpu.xregs[16u64 + n]) }
+                if p == 'i' { return .Some(cpu.xregs[24u64 + n]) }
+            }
+        }
     }
     if cpu.arch == session.ARCH_ARM64 {
         if name == "sp" { return .Some(cpu.xregs[31]) }
@@ -487,6 +577,10 @@ pub fn EmuCpu.step_one(mut cpu: EmuCpu) -> Option<StopReason> {
                 let ret_pc = cpu.mem.read_u64(cpu.xregs[4]) ?? cpu.ret_sentinel
                 cpu.xregs[4] = cpu.xregs[4] + 8u64
                 cpu.pc = ret_pc
+            } else if cpu.arch == session.ARCH_SPARC32 || cpu.arch == session.ARCH_SPARC64 {
+                cpu.xregs[8] = ret_v
+                cpu.pc = cpu.xregs[15] + 8u64
+                cpu.sparc_has_npc = false
             }
             cpu.trace.total_steps = cpu.trace.total_steps + 1u64
             return .None
@@ -529,6 +623,8 @@ pub fn EmuCpu.step_one(mut cpu: EmuCpu) -> Option<StopReason> {
         step_arm32(mut cpu)
     } else if cpu.arch == session.ARCH_RISCV64 {
         step_riscv64(mut cpu)
+    } else if cpu.arch == session.ARCH_SPARC32 || cpu.arch == session.ARCH_SPARC64 {
+        step_sparc(mut cpu)
     } else {
         step_mips(mut cpu)
     }

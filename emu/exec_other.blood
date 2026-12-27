@@ -1,7 +1,7 @@
 namespace emu
 
 // Core architectural execution engines for x86-32, ARM32, RISC-V 64 (RV64I/M + RVC),
-// and MIPS32/64 reusing flex's existing decoders.
+// MIPS32/64, and SPARC32/64 (V8/V9) reusing flex's existing decoders.
 
 @overflow(wrap)
 priv fn sext_bits(val: u64, bits: u64) -> u64 {
@@ -338,5 +338,420 @@ pub fn step_x86_32(mut cpu: EmuCpu) -> Option<StopReason> {
         }
         _ => return .Some(.UnknownInsn { va: pc, raw: ins.op.to_u64() })
     }
+    .None
+}
+
+// ---- SPARC32 / SPARC64 (V8 / V9) ----
+
+@overflow(wrap)
+priv fn sparc_mem_read(mut mem: EmuMem, addr: u64, sz: u8, is_be: bool) -> Option<u64> {
+    let v = mem.read_sized(addr, sz)?
+    if !is_be || sz == 1u8 { return .Some(v) }
+    if sz == 2u8 { return .Some(v.to_u16().swap_bytes().to_u64()) }
+    if sz == 4u8 { return .Some(v.to_u32().swap_bytes().to_u64()) }
+    .Some(v.swap_bytes())
+}
+
+@overflow(wrap)
+priv fn sparc_mem_write(mut mem: EmuMem, addr: u64, sz: u8, val: u64, is_be: bool) -> bool {
+    let w = if !is_be || sz == 1u8 {
+        val
+    } else if sz == 2u8 {
+        val.to_u16().swap_bytes().to_u64()
+    } else if sz == 4u8 {
+        val.to_u32().swap_bytes().to_u64()
+    } else {
+        val.swap_bytes()
+    }
+    mem.write_sized(addr, sz, w)
+}
+
+@overflow(wrap)
+priv fn sparc_eval_cc(flags: u64, cond: u8, use_xcc: bool) -> bool {
+    let bits = if use_xcc { (flags >> 4u64) & 0xfu64 } else { flags & 0xfu64 }
+    let n = (bits & 8u64) != 0u64
+    let z = (bits & 4u64) != 0u64
+    let v = (bits & 2u64) != 0u64
+    let c = (bits & 1u64) != 0u64
+    let base = match cond & 7u8 {
+        0u8 => false
+        1u8 => z
+        2u8 => z || (n != v)
+        3u8 => n != v
+        4u8 => c || z
+        5u8 => c
+        6u8 => n
+        _ => v
+    }
+    if (cond & 8u8) != 0u8 { !base } else { base }
+}
+
+@overflow(wrap)
+priv fn sparc_eval_rcond(val: u64, rcond: u8) -> bool {
+    let sv = std.u64.cast_signed(val)
+    match rcond & 7u8 {
+        1u8 => val == 0u64
+        2u8 => sv <= 0i64
+        3u8 => sv < 0i64
+        5u8 => val != 0u64
+        6u8 => sv > 0i64
+        7u8 => sv >= 0i64
+        _ => false
+    }
+}
+
+@overflow(wrap)
+priv fn sparc_calc_cc(res: u64, a: u64, b: u64, cin: u64, kind: u8) -> u64 {
+    // kind: 0 = logic/mul (v=0, c=0), 1 = add, 2 = sub
+    // Returns CCR: bits 0..3 = icc (N,Z,V,C), bits 4..7 = xcc (N,Z,V,C)
+    let r32 = res & 0xffff_ffffu64
+    let a32 = a & 0xffff_ffffu64
+    let b32 = b & 0xffff_ffffu64
+    let icc_n: u64 = if (r32 & 0x8000_0000u64) != 0u64 { 8u64 } else { 0u64 }
+    let icc_z: u64 = if r32 == 0u64 { 4u64 } else { 0u64 }
+    let icc_v: u64 = 0u64
+    let icc_c: u64 = 0u64
+    let xcc_n: u64 = if (res & 0x8000_0000_0000_0000u64) != 0u64 { 8u64 } else { 0u64 }
+    let xcc_z: u64 = if res == 0u64 { 4u64 } else { 0u64 }
+    let xcc_v: u64 = 0u64
+    let xcc_c: u64 = 0u64
+    if kind == 1u8 {
+        let s32 = a32 + b32 + cin
+        if s32 > 0xffff_ffffu64 { icc_c = 1u64 }
+        if (((a32 ^ b32 ^ 0xffff_ffffu64) & (a32 ^ r32) & 0x8000_0000u64) != 0u64) { icc_v = 2u64 }
+        let s64_1 = a + b
+        let c1 = s64_1 < a
+        let s64_2 = s64_1 + cin
+        let c2 = s64_2 < s64_1
+        if c1 || c2 { xcc_c = 1u64 }
+        if (((a ^ b ^ 0xffff_ffff_ffff_ffffu64) & (a ^ res) & 0x8000_0000_0000_0000u64) != 0u64) { xcc_v = 2u64 }
+    } else if kind == 2u8 {
+        if a32 < b32 || (a32 - b32) < cin { icc_c = 1u64 }
+        if (((a32 ^ b32) & (a32 ^ r32) & 0x8000_0000u64) != 0u64) { icc_v = 2u64 }
+        let d1 = a - b
+        if a < b || d1 < cin { xcc_c = 1u64 }
+        if (((a ^ b) & (a ^ res) & 0x8000_0000_0000_0000u64) != 0u64) { xcc_v = 2u64 }
+    }
+    ((xcc_n | xcc_z | xcc_v | xcc_c) << 4u64) | (icc_n | icc_z | icc_v | icc_c)
+}
+
+@overflow(wrap)
+priv fn sparc_do_save_window(mut cpu: EmuCpu) {
+    for i in 16u64..32u64 {
+        cpu.sparc_win_stack.push(cpu.xregs[i])
+    }
+    for i in 0u64..8u64 {
+        cpu.xregs[24u64 + i] = cpu.xregs[8u64 + i]
+    }
+    for i in 8u64..24u64 {
+        cpu.xregs[i] = 0u64
+    }
+}
+
+@overflow(wrap)
+priv fn sparc_do_restore_window(mut cpu: EmuCpu) {
+    for i in 0u64..8u64 {
+        cpu.xregs[8u64 + i] = cpu.xregs[24u64 + i]
+    }
+    if cpu.sparc_win_stack.len() >= 16u64 {
+        let base = cpu.sparc_win_stack.len() - 16u64
+        for i in 0u64..16u64 {
+            cpu.xregs[16u64 + i] = cpu.sparc_win_stack[base + i]
+        }
+        cpu.sparc_win_stack.truncate(base)
+    }
+}
+
+@overflow(wrap)
+pub fn step_sparc(mut cpu: EmuCpu) -> Option<StopReason> {
+    let is_32 = cpu.arch == session.ARCH_SPARC32
+    let mask = if is_32 { 0xffff_ffffu64 } else { 0xffff_ffff_ffff_ffffu64 }
+    let pc = cpu.pc & mask
+    let cur_npc = if cpu.sparc_has_npc { cpu.sparc_npc & mask } else { (pc + 4u64) & mask }
+    let .Some(raw_le) = cpu.mem.read_u32(pc) else {
+        return .Some(.UnmappedMem { va: pc, pc, is_write: false })
+    }
+    let raw = if cpu.is_be { raw_le.swap_bytes() } else { raw_le }
+    let ins = sparc.decode_one(pc, raw)
+
+    let rs1 = if ins.rs1 == 0u8 { 0u64 } else { cpu.xregs[ins.rs1.to_u64()] & mask }
+    let op2 = if ins.has_imm {
+        std.i64.cast_unsigned(ins.imm) & mask
+    } else if ins.rs2 == 0u8 {
+        0u64
+    } else {
+        cpu.xregs[ins.rs2.to_u64()] & mask
+    }
+    let rd = ins.rd.to_u64()
+
+    // Default hardware (pc, npc) advance: pc <- cur_npc, npc <- cur_npc + 4
+    let new_pc = cur_npc
+    let new_npc = (cur_npc + 4u64) & mask
+
+    match ins.op {
+        sparc.OP_NOP | sparc.OP_STBAR | sparc.OP_MEMBAR | sparc.OP_FLUSH | sparc.OP_PREFETCH => {}
+        sparc.OP_ILLTRAP => return .Some(.Breakpoint { va: pc })
+        sparc.OP_SETHI => {
+            if rd != 0u64 { cpu.xregs[rd] = std.i64.cast_unsigned(ins.imm) & 0xffff_ffffu64 }
+        }
+        sparc.OP_CALL => {
+            cpu.xregs[15] = pc
+            let tgt = ins.target & mask
+            cpu.trace.record_edge(pc, tgt, false, true)
+            new_npc = tgt
+        }
+        sparc.OP_BICC | sparc.OP_BPCC => {
+            let use_xcc = !is_32 && ins.op == sparc.OP_BPCC && ins.cc == sparc.CC_XCC
+            let taken = sparc_eval_cc(cpu.flags, ins.cond, use_xcc)
+            let tgt = ins.target & mask
+            if ins.cond == 8u8 {
+                cpu.trace.record_edge(pc, tgt, false, false)
+                if ins.annul {
+                    new_pc = tgt
+                    new_npc = (tgt + 4u64) & mask
+                } else {
+                    new_npc = tgt
+                }
+            } else if ins.cond == 0u8 {
+                if ins.annul {
+                    new_pc = (cur_npc + 4u64) & mask
+                    new_npc = (cur_npc + 8u64) & mask
+                }
+            } else if taken {
+                cpu.trace.record_edge(pc, tgt, false, false)
+                new_npc = tgt
+            } else if ins.annul {
+                new_pc = (cur_npc + 4u64) & mask
+                new_npc = (cur_npc + 8u64) & mask
+            }
+        }
+        sparc.OP_BPR => {
+            let taken = sparc_eval_rcond(rs1, ins.cond)
+            let tgt = ins.target & mask
+            if taken {
+                cpu.trace.record_edge(pc, tgt, false, false)
+                new_npc = tgt
+            } else if ins.annul {
+                new_pc = (cur_npc + 4u64) & mask
+                new_npc = (cur_npc + 8u64) & mask
+            }
+        }
+        sparc.OP_JMPL => {
+            let tgt = (rs1 + op2) & mask
+            if rd != 0u64 { cpu.xregs[rd] = pc }
+            cpu.trace.record_edge(pc, tgt, true, rd != 0u64)
+            new_npc = tgt
+        }
+        sparc.OP_RETURN => {
+            let tgt = (rs1 + op2) & mask
+            sparc_do_restore_window(mut cpu)
+            cpu.trace.record_edge(pc, tgt, true, false)
+            new_npc = tgt
+        }
+        sparc.OP_SAVE => {
+            let val = (rs1 + op2) & mask
+            sparc_do_save_window(mut cpu)
+            if rd != 0u64 { cpu.xregs[rd] = val }
+        }
+        sparc.OP_RESTORE => {
+            let val = (rs1 + op2) & mask
+            sparc_do_restore_window(mut cpu)
+            if rd != 0u64 { cpu.xregs[rd] = val }
+        }
+        sparc.OP_ADD | sparc.OP_ADDC | sparc.OP_TADDCC | sparc.OP_TADDCCTV => {
+            let cin: u64 = if ins.op == sparc.OP_ADDC { cpu.flags & 1u64 } else { 0u64 }
+            let res = (rs1 + op2 + cin) & mask
+            if rd != 0u64 { cpu.xregs[rd] = res }
+            if ins.sets_cc { cpu.flags = sparc_calc_cc(res, rs1, op2, cin, 1u8) }
+        }
+        sparc.OP_SUB | sparc.OP_SUBC | sparc.OP_TSUBCC | sparc.OP_TSUBCCTV => {
+            let cin: u64 = if ins.op == sparc.OP_SUBC { cpu.flags & 1u64 } else { 0u64 }
+            let res = (rs1 - op2 - cin) & mask
+            if rd != 0u64 { cpu.xregs[rd] = res }
+            if ins.sets_cc { cpu.flags = sparc_calc_cc(res, rs1, op2, cin, 2u8) }
+        }
+        sparc.OP_AND | sparc.OP_OR | sparc.OP_XOR | sparc.OP_ANDN | sparc.OP_ORN | sparc.OP_XNOR => {
+            let res = if ins.op == sparc.OP_AND { rs1 & op2 }
+                else if ins.op == sparc.OP_OR { rs1 | op2 }
+                else if ins.op == sparc.OP_XOR { rs1 ^ op2 }
+                else if ins.op == sparc.OP_ANDN { rs1 & (op2 ^ mask) }
+                else if ins.op == sparc.OP_ORN { (rs1 | (op2 ^ mask)) & mask }
+                else { (rs1 ^ op2 ^ mask) & mask }
+            if rd != 0u64 { cpu.xregs[rd] = res }
+            if ins.sets_cc { cpu.flags = sparc_calc_cc(res, rs1, op2, 0u64, 0u8) }
+        }
+        sparc.OP_SLL => {
+            let res = (rs1 << (op2 & 31u64)) & mask
+            if rd != 0u64 { cpu.xregs[rd] = res }
+        }
+        sparc.OP_SRL => {
+            let res = (rs1 & 0xffff_ffffu64) >> (op2 & 31u64)
+            if rd != 0u64 { cpu.xregs[rd] = res }
+        }
+        sparc.OP_SRA => {
+            let s32 = sext_bits(rs1 & 0xffff_ffffu64, 32u64)
+            let sh = std.u64.cast_signed(s32) >> (op2 & 31u64).to_i64()
+            let res = std.i64.cast_unsigned(sh) & mask
+            if rd != 0u64 { cpu.xregs[rd] = res }
+        }
+        sparc.OP_SLLX => {
+            if rd != 0u64 { cpu.xregs[rd] = rs1 << (op2 & 63u64) }
+        }
+        sparc.OP_SRLX => {
+            if rd != 0u64 { cpu.xregs[rd] = rs1 >> (op2 & 63u64) }
+        }
+        sparc.OP_SRAX => {
+            let sh = std.u64.cast_signed(rs1) >> (op2 & 63u64).to_i64()
+            if rd != 0u64 { cpu.xregs[rd] = std.i64.cast_unsigned(sh) }
+        }
+        sparc.OP_UMUL | sparc.OP_SMUL => {
+            let prod: u64 = if ins.op == sparc.OP_SMUL {
+                let sa = std.u64.cast_signed(sext_bits(rs1 & 0xffff_ffffu64, 32u64))
+                let sb = std.u64.cast_signed(sext_bits(op2 & 0xffff_ffffu64, 32u64))
+                std.i64.cast_unsigned(sa * sb)
+            } else {
+                (rs1 & 0xffff_ffffu64) * (op2 & 0xffff_ffffu64)
+            }
+            cpu.sparc_y = (prod >> 32u64) & 0xffff_ffffu64
+            let res = prod & mask
+            if rd != 0u64 { cpu.xregs[rd] = res }
+            if ins.sets_cc { cpu.flags = sparc_calc_cc(res, rs1, op2, 0u64, 0u8) }
+        }
+        sparc.OP_UDIV | sparc.OP_SDIV => {
+            let dividend = ((cpu.sparc_y & 0xffff_ffffu64) << 32u64) | (rs1 & 0xffff_ffffu64)
+            let d32 = op2 & 0xffff_ffffu64
+            if d32 == 0u64 { return .Some(.Fault { msg: "sparc divide by zero", va: pc }) }
+            let q: u64 = if ins.op == sparc.OP_SDIV {
+                let sd = std.u64.cast_signed(sext_bits(d32, 32u64))
+                std.i64.cast_unsigned(std.u64.cast_signed(dividend) / sd)
+            } else {
+                dividend / d32
+            }
+            let res = q & mask
+            if rd != 0u64 { cpu.xregs[rd] = res }
+            if ins.sets_cc { cpu.flags = sparc_calc_cc(res, rs1, op2, 0u64, 0u8) }
+        }
+        sparc.OP_MULX => {
+            if rd != 0u64 { cpu.xregs[rd] = (rs1 * op2) & mask }
+        }
+        sparc.OP_UDIVX => {
+            if op2 == 0u64 { return .Some(.Fault { msg: "sparc udivx by zero", va: pc }) }
+            if rd != 0u64 { cpu.xregs[rd] = (rs1 / op2) & mask }
+        }
+        sparc.OP_SDIVX => {
+            if op2 == 0u64 { return .Some(.Fault { msg: "sparc sdivx by zero", va: pc }) }
+            let q = if rs1 == 0x8000_0000_0000_0000u64 && op2 == 0xffff_ffff_ffff_ffffu64 {
+                rs1
+            } else {
+                std.i64.cast_unsigned(std.u64.cast_signed(rs1) / std.u64.cast_signed(op2))
+            }
+            if rd != 0u64 { cpu.xregs[rd] = q & mask }
+        }
+        sparc.OP_MOVCC => {
+            if !ins.is_fp_cc && sparc_eval_cc(cpu.flags, ins.cond, !is_32 && ins.cc == sparc.CC_XCC) {
+                if rd != 0u64 { cpu.xregs[rd] = op2 }
+            }
+        }
+        sparc.OP_MOVR => {
+            if sparc_eval_rcond(rs1, ins.cond) {
+                if rd != 0u64 { cpu.xregs[rd] = op2 }
+            }
+        }
+        sparc.OP_POPC => {
+            if rd != 0u64 { cpu.xregs[rd] = op2.popcount() }
+        }
+        sparc.OP_RD => {
+            if rd != 0u64 {
+                if ins.rs1 == 0u8 { cpu.xregs[rd] = cpu.sparc_y & 0xffff_ffffu64 }
+                else if ins.rs1 == 2u8 { cpu.xregs[rd] = cpu.flags & 0xffu64 }
+                else if ins.rs1 == 5u8 { cpu.xregs[rd] = pc }
+                else { cpu.xregs[rd] = 0u64 }
+            }
+        }
+        sparc.OP_WR => {
+            let v = rs1 ^ op2
+            if ins.rd == 0u8 { cpu.sparc_y = v & 0xffff_ffffu64 }
+            else if ins.rd == 2u8 { cpu.flags = v & 0xffu64 }
+        }
+        sparc.OP_LDUB | sparc.OP_LDSB | sparc.OP_LDUH | sparc.OP_LDSH | sparc.OP_LDUW | sparc.OP_LDSW | sparc.OP_LDX => {
+            let addr = (rs1 + op2) & mask
+            let .Some(v) = sparc_mem_read(mut cpu.mem, addr, ins.size, cpu.is_be) else {
+                return .Some(.UnmappedMem { va: addr, pc, is_write: false })
+            }
+            let out_v = if ins.is_signed { sext_bits(v, ins.size.to_u64() * 8u64) & mask } else { v & mask }
+            cpu.check_watch(pc, addr, ins.size, out_v, false)
+            if rd != 0u64 { cpu.xregs[rd] = out_v }
+        }
+        sparc.OP_LDD => {
+            let addr = (rs1 + op2) & mask
+            let .Some(hi) = sparc_mem_read(mut cpu.mem, addr, 4u8, cpu.is_be) else {
+                return .Some(.UnmappedMem { va: addr, pc, is_write: false })
+            }
+            let .Some(lo) = sparc_mem_read(mut cpu.mem, (addr + 4u64) & mask, 4u8, cpu.is_be) else {
+                return .Some(.UnmappedMem { va: (addr + 4u64) & mask, pc, is_write: false })
+            }
+            let r_even = rd & 30u64
+            if r_even != 0u64 { cpu.xregs[r_even] = hi }
+            cpu.xregs[r_even | 1u64] = lo
+        }
+        sparc.OP_STB | sparc.OP_STH | sparc.OP_STW | sparc.OP_STX => {
+            let addr = (rs1 + op2) & mask
+            let val = if rd == 0u64 { 0u64 } else { cpu.xregs[rd] & mask }
+            if !sparc_mem_write(mut cpu.mem, addr, ins.size, val, cpu.is_be) {
+                return .Some(.UnmappedMem { va: addr, pc, is_write: true })
+            }
+            cpu.check_watch(pc, addr, ins.size, val, true)
+        }
+        sparc.OP_STD => {
+            let addr = (rs1 + op2) & mask
+            let r_even = rd & 30u64
+            let hi = if r_even == 0u64 { 0u64 } else { cpu.xregs[r_even] }
+            let lo = cpu.xregs[r_even | 1u64]
+            if !sparc_mem_write(mut cpu.mem, addr, 4u8, hi, cpu.is_be) {
+                return .Some(.UnmappedMem { va: addr, pc, is_write: true })
+            }
+            if !sparc_mem_write(mut cpu.mem, (addr + 4u64) & mask, 4u8, lo, cpu.is_be) {
+                return .Some(.UnmappedMem { va: (addr + 4u64) & mask, pc, is_write: true })
+            }
+        }
+        sparc.OP_LDSTUB => {
+            let addr = (rs1 + op2) & mask
+            let .Some(old) = cpu.mem.read_u8(addr) else {
+                return .Some(.UnmappedMem { va: addr, pc, is_write: false })
+            }
+            if !cpu.mem.write_u8(addr, 0xffu8) {
+                return .Some(.UnmappedMem { va: addr, pc, is_write: true })
+            }
+            if rd != 0u64 { cpu.xregs[rd] = old.to_u64() }
+        }
+        sparc.OP_SWAP => {
+            let addr = (rs1 + op2) & mask
+            let .Some(old) = sparc_mem_read(mut cpu.mem, addr, 4u8, cpu.is_be) else {
+                return .Some(.UnmappedMem { va: addr, pc, is_write: false })
+            }
+            let newv = if rd == 0u64 { 0u64 } else { cpu.xregs[rd] & 0xffff_ffffu64 }
+            if !sparc_mem_write(mut cpu.mem, addr, 4u8, newv, cpu.is_be) {
+                return .Some(.UnmappedMem { va: addr, pc, is_write: true })
+            }
+            if rd != 0u64 { cpu.xregs[rd] = old }
+        }
+        sparc.OP_TCC => {
+            if sparc_eval_cc(cpu.flags, ins.cond, !is_32 && ins.cc == sparc.CC_XCC) {
+                if ins.flow == core.FLOW_TRAP {
+                    return .Some(.Breakpoint { va: pc })
+                }
+                cpu.pc = new_pc
+                cpu.sparc_npc = new_npc
+                cpu.sparc_has_npc = true
+                return handle_syscall_or_stop(mut cpu, cpu.xregs[1], pc)
+            }
+        }
+        _ => return .Some(.UnknownInsn { va: pc, raw: raw.to_u64() })
+    }
+
+    cpu.xregs[0] = 0u64
+    cpu.pc = new_pc
+    cpu.sparc_npc = new_npc
+    cpu.sparc_has_npc = true
     .None
 }

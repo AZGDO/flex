@@ -1,10 +1,10 @@
-/* fd_prelude.h: the types and helpers of fast-decomp's C-like output (docs/internals/EMIT.md).
+/* fd_prelude.h: the types and helpers of flex's C-like output.
  *
  * The dialect is C as gcc compiles it for x86-64 with -fwrapv -fno-strict-aliasing: arithmetic
  * on a printed type is modular, a conversion to a signed type keeps the low bits, `>>` of a
  * negative value is arithmetic. With this header, emitted functions that use only scalar
  * integer operations compile; the integer helpers are checked against the IR's semantics by
- * fd-emit's tests (compiled and run on random inputs). Float helpers follow the IR's
+ * emit's tests (compiled and run on random inputs). Float helpers follow the IR's
  * definitions but are not executed by those tests; lane-wise (`v_*`) and wider-than-128-bit
  * operations are named in the text but not defined here.
  *

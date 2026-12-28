@@ -1,12 +1,12 @@
 # flex Architecture & Frozen Contracts
 
-`flex` is a high-speed Blood rewrite of `fast-decomp` (x86-64 ELF64 + PE32+ static decompiler) targeting 100x+ speedup on Apple M1 Max (10 cores, 32 GiB RAM) while matching accuracy tiers (a) exact `functions` list, (b) exact `disasm` text, and (c) >=95% structural C match.
+`flex` is a high-speed Blood static decompiler (x86-64 ELF64 + PE32+) targeting Apple M1 Max (10 cores, 32 GiB RAM) with exact `functions` list, exact `disasm` text, and high structural C fidelity.
 
 ## Package Layout & Ownership (no circular deps)
 
 ```
-core        (@fd-audit)   ids, Va, ListRef, RegSet, BitSet, Worklist, U64Map (FxHash), fmt, Diagnostic, Insn, FuncGraph
-ir          (@fd-audit)   Ty/Sub/Op constants, SoA SSA Function, AbiDesc (SysV/Win64), Summary, Cfg, DomTree
+core        (@audit)      ids, Va, ListRef, RegSet, BitSet, Worklist, U64Map (FxHash), fmt, Diagnostic, Insn, FuncGraph
+ir          (@audit)      Ty/Sub/Op constants, SoA SSA Function, AbiDesc (SysV/Win64), Summary, Cfg, DomTree
 image       (@imager)     zero-copy mmap ELF64 + PE32+ loader -> Image
 x86         (@decoder)    table-driven x86-64 decoder -> core.Insn + Intel-syntax formatter
 discover    (@discover)   parallel function discovery + CFG recovery -> Program { FuncGraph[], call graph }
@@ -14,7 +14,7 @@ lift        (@lifter)     direct x86 -> SoA SSA IR (GVN/peephole, flag liveness,
 opt         (@lifter)     simplifier, stack analysis, interface/Summary, unthread
 structure   (@structurer) LoopForest, Regions, structure(), verify_regions(), Metrics
 emit        (@emitter)    lower/coalesce, direct C printer into std.bytes.Bytes, headers, fd_prelude.h
-cli         (@fd-audit)   pipeline driver, SCC/unit scheduler (PoolTasks), CLI commands & export sinks
+cli         (@audit)      pipeline driver, SCC/unit scheduler (PoolTasks), CLI commands & export sinks
 ```
 
 Dependency DAG:
@@ -69,14 +69,14 @@ Compact `Copy` interprocedural summary published bottom-up per function:
 - `known: bool`, `reads/writes/clobbers: core.RegSet`, `noreturn`, `balanced`, `variadic`, `stack_bytes: u32`, `read_widths: u32`, `param_mask/param_likely: u16`, `ret_reg/ret_bits: u16`, `ret_likely/ret_void/ret_float: bool`.
 
 ### 5. `image.Image` (owned by `@imager` in `flex/image/`)
-Zero-copy mmap ELF64/PE32+ loader mirroring `fd-image`.
+Zero-copy mmap ELF64/PE32+ loader.
 
 ### 6. `structure.Regions` (owned by `@structurer` in `flex/structure/`)
-Mirrors `fd-structure/src/regions.rs` 1:1 (Block/If/Switch/Loop nodes, Cond trees, Transfers, labels, is_copy, verify_regions, Metrics).
+Block/If/Switch/Loop nodes, Cond trees, Transfers, labels, is_copy, verify_regions, Metrics.
 
-## CLI Contract (mirrors fast-decomp)
-- `flex functions FILE [--name SUBSTR] [--json]` (exact TSV header + columns vs fast-decomp)
-- `flex disasm FILE (--function NAME | --address 0xVA) [--jobs N]` (exact text vs fast-decomp)
+## CLI Contract
+- `flex functions FILE [--name SUBSTR] [--json]` (TSV header + columns)
+- `flex disasm FILE (--function NAME | --address 0xVA) [--jobs N]`
 - `flex decompile FILE (--function NAME | --address 0xVA) [--jobs N] [--addresses] [--no-unthread]`
 - `flex export FILE --out OUT.c --single-file [--jobs N]` (address order, each fn starts `/* NAME @ 0xADDR`, writes `fd_prelude.h` next to it)
 - `flex info FILE`
@@ -88,4 +88,4 @@ Mirrors `fd-structure/src/regions.rs` 1:1 (Block/If/Switch/Loop nodes, Cond tree
 - Deterministic output for any `--jobs`.
 - Zero per-instruction heap allocation on hot paths; reuse buffers via `clear()`.
 - Use `@overflow(wrap)` on hash/wrap arithmetic hot paths.
-- Target: ~60-80 ns CPU/insn end-to-end (100x+ vs fast-decomp release).
+- Target: ~60-80 ns CPU/insn end-to-end.

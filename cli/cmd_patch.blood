@@ -1,0 +1,416 @@
+namespace cli
+
+// 6-Architecture Smart Patching CLI command group (`flex patch inspect|preview|apply|list|revert|export`).
+// Full parity with flex-gui's Smart Patch modal and flex-mcp's flex_patch_* tools.
+
+pub fn wb_parse_smart_patch_kind(opts: WbOpts) -> Result<session.SmartPatchKind, str> {
+    let k = wb_norm_action(opts.str_any("kind", "op", ""))
+    if k.len() == 0u64 {
+        return .Err("missing --kind (nop|invert_branch|force_jump|force_fallthrough|ret_zero|ret_one|ret_neg_one|ret_imm|breakpoint|assemble|raw_hex|revert)")
+    }
+    if k == "nop" { return .Ok(session.SmartPatchKind.Nop) }
+    if k == "invert_branch" || k == "invert" { return .Ok(session.SmartPatchKind.InvertBranch) }
+    if k == "force_jump" || k == "jump" { return .Ok(session.SmartPatchKind.ForceJump) }
+    if k == "force_fallthrough" || k == "fallthrough" { return .Ok(session.SmartPatchKind.ForceFallthrough) }
+    if k == "ret_zero" || k == "ret0" { return .Ok(session.SmartPatchKind.RetZero) }
+    if k == "ret_one" || k == "ret1" { return .Ok(session.SmartPatchKind.RetOne) }
+    if k == "ret_neg_one" || k == "ret_neg1" || k == "retm1" { return .Ok(session.SmartPatchKind.RetNegOne) }
+    if k == "ret_imm" {
+        return .Ok(session.SmartPatchKind.RetImm { value: opts.i64_or("value", 0i64) })
+    }
+    if k == "breakpoint" || k == "bp" || k == "trap" { return .Ok(session.SmartPatchKind.Breakpoint) }
+    if k == "assemble" || k == "asm" {
+        let asm = opts.str_any("asm", "asm_text", "")
+        if asm.len() == 0u64 { return .Err("missing --asm TEXT for --kind assemble") }
+        return .Ok(session.SmartPatchKind.Assemble { asm_text: asm })
+    }
+    if k == "raw_hex" || k == "hex_patch" || k == "bytes" {
+        let hx = opts.str_any("hex_text", "bytes", "")
+        if hx.len() == 0u64 && !opts.has("raw") { hx = opts.str_or("hex", "") }
+        if hx.len() == 0u64 { return .Err("missing --hex-text BYTES (or --bytes BYTES) for --kind raw_hex") }
+        return .Ok(session.SmartPatchKind.RawHex { hex_text: hx })
+    }
+    if k == "revert" {
+        let rlen = opts.u64_or("len", 4u64).to_u32()
+        return .Ok(session.SmartPatchKind.Revert { len: rlen })
+    }
+    .Err("invalid patch kind '${k}'")
+}
+
+fn write_patch_preview_out(p: session.PatchPreview, as_json: bool) needs { std.sys.Stdio } {
+    if as_json {
+        let w = std.json.Writer.with_capacity(512u64)
+        w.begin_object()
+        w.field_bool("ok", p.ok)
+        w.field_str("va", wb_format_hex_va(p.va))
+        w.field_str("arch", session.arch_display_name(p.arch))
+        w.field_str("fit_mode", wb_fit_mode_name(p.fit_mode))
+        w.field_str("orig_hex", wb_format_hex_bytes(p.orig_bytes.view_of(), true))
+        w.field_str("raw_assembled_hex", wb_format_hex_bytes(p.raw_assembled.view_of(), true))
+        w.field_str("adapted_hex", wb_format_hex_bytes(p.adapted_bytes.view_of(), true))
+        w.field_u64("pad_nops", p.pad_nops.to_u64())
+        w.field_bool("crosses_block_boundary", p.crosses_block_boundary)
+        w.field_bool("has_delay_slot_warn", p.has_delay_slot_warn)
+        w.field_str("decoded_preview", p.decoded_preview)
+        w.field_str("note", p.note)
+        if p.error.len() > 0u64 { w.field_str("error", p.error) }
+        w.end_object()
+        wb_write_json_out(move w)
+        return
+    }
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str(if p.ok { "ok: true\n" } else { "ok: false\n" })
+    out.push_str("va: ${wb_format_hex_va(p.va)}\n")
+    out.push_str("arch: ${session.arch_display_name(p.arch)}\n")
+    out.push_str("fit_mode: ${wb_fit_mode_name(p.fit_mode)}\n")
+    out.push_str("orig_hex: ${wb_format_hex_bytes(p.orig_bytes.view_of(), true)}\n")
+    out.push_str("raw_assembled_hex: ${wb_format_hex_bytes(p.raw_assembled.view_of(), true)}\n")
+    out.push_str("adapted_hex: ${wb_format_hex_bytes(p.adapted_bytes.view_of(), true)}\n")
+    out.push_str("pad_nops: ")
+    out.push_u64(p.pad_nops.to_u64())
+    out.push_str("\ncrosses_block_boundary: ")
+    out.push_str(if p.crosses_block_boundary { "true" } else { "false" })
+    out.push_str("\nhas_delay_slot_warn: ")
+    out.push_str(if p.has_delay_slot_warn { "true" } else { "false" })
+    if p.note.len() > 0u64 { out.push_str("\nnote: ${p.note}") }
+    if p.decoded_preview.len() > 0u64 { out.push_str("\ndecoded_preview:\n${p.decoded_preview}") }
+    if p.error.len() > 0u64 { out.push_str("\nerror: ${p.error}") }
+    out.push_byte('\n')
+    wb_write_stdout_str(out.to_str() ?? "")
+}
+
+pub fn wb_export_patched_binary(
+    cs: CliSession,
+    out_path: str,
+    chmod_exec: bool,
+    codesign_adhoc: bool,
+    as_json: bool,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let rep = cs.sess.apply_patches_to_file(out_path.clone()) catch { e => return .Err(e.message) }
+    let chmod_ok = false
+    if chmod_exec {
+        let cmd = std.sys.command("chmod")
+        cmd.args.push("+x")
+        cmd.args.push(out_path.clone())
+        if (try std.sys.run_bytes(cmd, 4096u64)) is .Ok(bo) {
+            chmod_ok = bo.status is .Code { code: 0u8 }
+        }
+    }
+    let signed_ok = false
+    if codesign_adhoc && rep.needs_codesign_hint {
+        let cmd = std.sys.command("codesign")
+        cmd.args.push("-f")
+        cmd.args.push("-s")
+        cmd.args.push("-")
+        cmd.args.push(out_path.clone())
+        if (try std.sys.run_bytes(cmd, 4096u64)) is .Ok(bo) {
+            signed_ok = bo.status is .Code { code: 0u8 }
+        }
+    }
+    if as_json {
+        let w = std.json.Writer.with_capacity(256u64)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("out_path", rep.out_path)
+        w.field_u64("total_patches", rep.total_patches)
+        w.field_u64("applied_bytes", rep.applied_bytes)
+        w.field_u64("skipped_bytes", rep.skipped_bytes)
+        w.field_u64("file_size", rep.file_size)
+        w.field_bool("chmod_exec_ok", chmod_ok)
+        w.field_bool("codesign_adhoc_ok", signed_ok)
+        w.end_object()
+        wb_write_json_out(move w)
+    } else {
+        let out = std.bytes.Bytes.with_capacity(256u64)
+        out.push_str("wrote: ${rep.out_path}\n")
+        out.push_str("total_patches: ")
+        out.push_u64(rep.total_patches)
+        out.push_str("\napplied_bytes: ")
+        out.push_u64(rep.applied_bytes)
+        out.push_str("\nskipped_bytes: ")
+        out.push_u64(rep.skipped_bytes)
+        out.push_str("\nfile_size: ")
+        out.push_u64(rep.file_size)
+        out.push_str("\nchmod_exec_ok: ")
+        out.push_str(if chmod_ok { "true" } else { "false" })
+        out.push_str("\ncodesign_adhoc_ok: ")
+        out.push_str(if signed_ok { "true" } else { "false" })
+        out.push_byte('\n')
+        wb_write_stdout_str(out.to_str() ?? "")
+    }
+    .Ok(())
+}
+
+pub fn wb_persist_patch_plan(mut cs: CliSession, plan: session.PatchPreview) needs { std.sys.Fs } {
+    if cs.fmap.path.len() == 0u64 { return }
+    if plan.fit_mode == session.PATCH_FIT_REVERT {
+        for i in 0u64..plan.orig_bytes.len() {
+            let _ = cs.fmap.delete_patch(plan.va + i) catch { _ => {} }
+        }
+    } else {
+        for i in 0u64..plan.adapted_bytes.len() {
+            let orig_b = if i < plan.orig_bytes.len() { plan.orig_bytes[i] } else { 0u8 }
+            let _ = cs.fmap.put_patch(db.PatchByte {
+                va: plan.va + i,
+                orig: orig_b,
+                patched: plan.adapted_bytes[i],
+                note: plan.note.clone(),
+            }) catch { _ => {} }
+        }
+    }
+}
+
+pub fn run_patch_cmd(argv: [str]) -> i64 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if argv.len() < 2u64 || argv[1u64] == "--help" || argv[1u64] == "-h" {
+        wb_write_stdout_str("usage: flex patch <inspect|preview|apply|list|revert|export> FILE [OPTIONS]\n  inspect  FILE --va VA|SYM [--db PATH] [--raw --arch ARCH --base VA] [--json]\n  preview  FILE --va VA|SYM --kind KIND [--asm TEXT | --hex-text BYTES | --value N | --len N] [--json]\n  apply    FILE --va VA|SYM --kind KIND [--asm TEXT | --hex-text BYTES | --value N] [--db PATH] [--out PATH] [--no-chmod] [--no-codesign] [--json]\n  list     FILE [--db PATH] [--json]\n  revert   FILE (--va VA|SYM [--len N] | --all) [--db PATH] [--out PATH] [--json]\n  export   FILE --out PATH [--db PATH] [--va VA --kind KIND ...] [--no-chmod] [--no-codesign] [--json]\n  kinds:   nop, invert_branch, force_jump, force_fallthrough, ret_zero, ret_one, ret_neg_one, ret_imm, breakpoint, assemble, raw_hex, revert\n")
+        return 0i64
+    }
+    let sub = wb_norm_action(argv[1u64])
+    let opts = match WbOpts.parse(argv, 2u64) {
+        .Ok(_v) => _v,
+        .Err(e) => { std.sys.Stdio.eprintln("flex patch: ${e}"); return 2i64 },
+    }
+    if opts.has("help") {
+        wb_write_stdout_str("usage: flex patch <inspect|preview|apply|list|revert|export> FILE [OPTIONS]\n")
+        return 0i64
+    }
+    let as_json = opts.has("json")
+    let file_path = opts.pos_or(0u64, opts.str_or("file", ""))
+    let cs = match wb_open_session(file_path, opts) {
+        .Ok(_v) => _v,
+        .Err(e) => { std.sys.Stdio.eprintln("flex patch: ${e}"); return 2i64 },
+    }
+
+    if sub == "inspect" {
+        let target = opts.str_any("va", "target", opts.str_or("address", ""))
+        let .Some(va) = wb_resolve_va(cs, target) else {
+            cs.close()
+            std.sys.Stdio.eprintln("flex patch inspect: missing or unresolved --va")
+            return 2i64
+        }
+        let avail = cs.sess.inspect_patch_capabilities(va)
+        let buf: Vec<u8> = []
+        let read_n = if avail.insn_len > 0u8 { avail.insn_len.to_u64() } else { 16u64 }
+        cs.read_bytes_rebased(va, read_n, mut buf)
+        let lines = session.decode_multiarch_lines(cs.sess.arch, cs.sess.is_be, va, buf.view_of())
+        let disasm_txt = if lines.len() > 0u64 { lines[0u64].text } else { "" }
+        if as_json {
+            let w = std.json.Writer.with_capacity(512u64)
+            w.begin_object()
+            w.field_str("va", wb_format_hex_va(va))
+            w.field_str("arch", session.arch_display_name(cs.sess.arch))
+            w.field_bool("valid", avail.valid)
+            w.field_u64("insn_len", avail.insn_len.to_u64())
+            w.field_str("current_hex", wb_format_hex_bytes(buf.view_of(), true))
+            if disasm_txt.len() > 0u64 { w.field_str("current_disasm", disasm_txt) }
+            w.field_bool("can_invert_branch", avail.can_invert_branch)
+            w.field_bool("can_force_jump", avail.can_force_jump)
+            w.field_bool("can_force_fallthrough", avail.can_force_fallthrough)
+            w.field_bool("is_call", avail.is_call)
+            w.field_bool("is_ret", avail.is_ret)
+            w.field_bool("is_patched", avail.is_patched)
+            if avail.branch_target != 0u64 { w.field_str("branch_target", wb_format_hex_va(avail.branch_target)) }
+            w.field_bool("has_delay_slot", avail.has_delay_slot)
+            w.end_object()
+            wb_write_json_out(move w)
+        } else {
+            let out = std.bytes.Bytes.with_capacity(512u64)
+            out.push_str("va: ${wb_format_hex_va(va)}\n")
+            out.push_str("arch: ${session.arch_display_name(cs.sess.arch)}\n")
+            out.push_str("valid: ")
+            out.push_str(if avail.valid { "true" } else { "false" })
+            out.push_str("\ninsn_len: ")
+            out.push_u64(avail.insn_len.to_u64())
+            out.push_str("\ncurrent_hex: ${wb_format_hex_bytes(buf.view_of(), true)}\n")
+            if disasm_txt.len() > 0u64 { out.push_str("current_disasm: ${disasm_txt}\n") }
+            out.push_str("can_invert_branch: ")
+            out.push_str(if avail.can_invert_branch { "true" } else { "false" })
+            out.push_str("\ncan_force_jump: ")
+            out.push_str(if avail.can_force_jump { "true" } else { "false" })
+            out.push_str("\ncan_force_fallthrough: ")
+            out.push_str(if avail.can_force_fallthrough { "true" } else { "false" })
+            out.push_str("\nis_call: ")
+            out.push_str(if avail.is_call { "true" } else { "false" })
+            out.push_str("\nis_ret: ")
+            out.push_str(if avail.is_ret { "true" } else { "false" })
+            out.push_str("\nis_patched: ")
+            out.push_str(if avail.is_patched { "true" } else { "false" })
+            if avail.branch_target != 0u64 { out.push_str("\nbranch_target: ${wb_format_hex_va(avail.branch_target)}") }
+            out.push_str("\nhas_delay_slot: ")
+            out.push_str(if avail.has_delay_slot { "true" } else { "false" })
+            out.push_byte('\n')
+            wb_write_stdout_str(out.to_str() ?? "")
+        }
+        cs.close()
+        return 0i64
+    }
+
+    if sub == "preview" {
+        let target = opts.str_any("va", "target", opts.str_or("address", ""))
+        let .Some(va) = wb_resolve_va(cs, target) else {
+            cs.close()
+            std.sys.Stdio.eprintln("flex patch preview: missing or unresolved --va")
+            return 2i64
+        }
+        let kind = match wb_parse_smart_patch_kind(opts) {
+            .Ok(_v) => _v,
+            .Err(e) => { cs.close(); std.sys.Stdio.eprintln("flex patch preview: ${e}"); return 2i64 },
+        }
+        let preview = cs.sess.preview_smart_patch(va, kind)
+        let ok = preview.ok
+        write_patch_preview_out(preview, as_json)
+        cs.close()
+        return if ok { 0i64 } else { 1i64 }
+    }
+
+    if sub == "apply" {
+        let target = opts.str_any("va", "target", opts.str_or("address", ""))
+        let .Some(va) = wb_resolve_va(cs, target) else {
+            cs.close()
+            std.sys.Stdio.eprintln("flex patch apply: missing or unresolved --va")
+            return 2i64
+        }
+        let kind = match wb_parse_smart_patch_kind(opts) {
+            .Ok(_v) => _v,
+            .Err(e) => { cs.close(); std.sys.Stdio.eprintln("flex patch apply: ${e}"); return 2i64 },
+        }
+        let plan = match cs.sess.apply_smart_patch(va, kind) {
+            .Ok(_v) => _v,
+            .Err(e) => { cs.close(); std.sys.Stdio.eprintln("flex patch apply: ${e}"); return 1i64 },
+        }
+        wb_persist_patch_plan(mut cs, plan)
+        wb_save_flx_if_attached(mut cs, opts)
+        let out_path = opts.str_any("out", "out_path", "")
+        if out_path.len() > 0u64 {
+            let chmod_exec = !opts.has("no_chmod")
+            let codesign_adhoc = !opts.has("no_codesign")
+            let res = wb_export_patched_binary(cs, out_path, chmod_exec, codesign_adhoc, as_json)
+            cs.close()
+            return match res {
+                .Ok(_) => 0i64
+                .Err(e) => { std.sys.Stdio.eprintln("flex patch apply --out: ${e}"); 1i64 }
+            }
+        }
+        write_patch_preview_out(plan, as_json)
+        cs.close()
+        return 0i64
+    }
+
+    if sub == "list" {
+        let entries = cs.sess.patches.sorted_entries()
+        if as_json {
+            let w = std.json.Writer.with_capacity(256u64)
+            w.begin_object()
+            w.field_u64("count", entries.len())
+            w.key("patches")
+            w.begin_array()
+            for p in entries {
+                w.begin_object()
+                w.field_str("va", wb_format_hex_va(p.va))
+                w.field_str("orig", wb_format_hex_bytes([p.orig], false))
+                w.field_str("patched", wb_format_hex_bytes([p.patched], false))
+                w.field_str("note", p.note)
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+            wb_write_json_out(move w)
+        } else {
+            let out = std.bytes.Bytes.with_capacity(entries.len() * 48u64 + 64u64)
+            out.push_str("va\torig\tpatched\tnote\n")
+            for p in entries {
+                out.push_str("${wb_format_hex_va(p.va)}\t${wb_format_hex_bytes([p.orig], false)}\t${wb_format_hex_bytes([p.patched], false)}\t${p.note}\n")
+            }
+            wb_write_stdout_str(out.to_str() ?? "")
+        }
+        cs.close()
+        return 0i64
+    }
+
+    if sub == "revert" {
+        let reverted: u64 = 0u64
+        if opts.has("all") {
+            let entries = cs.sess.patches.sorted_entries()
+            reverted = cs.sess.revert_all_patches()
+            if cs.fmap.path.len() > 0u64 {
+                for p in entries { let _ = cs.fmap.delete_patch(p.va) catch { _ => {} } }
+            }
+        } else {
+            let target = opts.str_any("va", "target", opts.str_or("address", ""))
+            let .Some(va) = wb_resolve_va(cs, target) else {
+                cs.close()
+                std.sys.Stdio.eprintln("flex patch revert: specify --va VA|SYM or --all")
+                return 2i64
+            }
+            let len = opts.u64_or("len", 1u64)
+            reverted = cs.sess.revert_patch_at(va, len)
+            if cs.fmap.path.len() > 0u64 {
+                for i in 0u64..len { let _ = cs.fmap.delete_patch(va + i) catch { _ => {} } }
+            }
+        }
+        wb_save_flx_if_attached(mut cs, opts)
+        let out_path = opts.str_any("out", "out_path", "")
+        if out_path.len() > 0u64 {
+            let chmod_exec = !opts.has("no_chmod")
+            let codesign_adhoc = !opts.has("no_codesign")
+            let res = wb_export_patched_binary(cs, out_path, chmod_exec, codesign_adhoc, as_json)
+            cs.close()
+            return match res {
+                .Ok(_) => 0i64
+                .Err(e) => { std.sys.Stdio.eprintln("flex patch revert --out: ${e}"); 1i64 }
+            }
+        }
+        if as_json {
+            let w = std.json.Writer.with_capacity(128u64)
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_u64("reverted_bytes", reverted)
+            w.end_object()
+            wb_write_json_out(move w)
+        } else {
+            wb_write_stdout_str("reverted_bytes: ${reverted}\n")
+        }
+        cs.close()
+        return 0i64
+    }
+
+    if sub == "export" {
+        let out_path = opts.str_any("out", "out_path", "")
+        if out_path.len() == 0u64 {
+            cs.close()
+            std.sys.Stdio.eprintln("flex patch export: missing --out PATH")
+            return 2i64
+        }
+        // Optional inline smart patch before export
+        if opts.has("kind") || opts.has("op") {
+            let target = opts.str_any("va", "target", opts.str_or("address", ""))
+            let .Some(va) = wb_resolve_va(cs, target) else {
+                cs.close()
+                std.sys.Stdio.eprintln("flex patch export: missing or unresolved --va for inline patch")
+                return 2i64
+            }
+            let kind = match wb_parse_smart_patch_kind(opts) {
+                .Ok(_v) => _v,
+                .Err(e) => { cs.close(); std.sys.Stdio.eprintln("flex patch export: ${e}"); return 2i64 },
+            }
+            let plan = match cs.sess.apply_smart_patch(va, kind) {
+                .Ok(_v) => _v,
+                .Err(e) => { cs.close(); std.sys.Stdio.eprintln("flex patch export: ${e}"); return 1i64 },
+            }
+            wb_persist_patch_plan(mut cs, plan)
+            wb_save_flx_if_attached(mut cs, opts)
+        }
+        let chmod_exec = !opts.has("no_chmod")
+        let codesign_adhoc = !opts.has("no_codesign")
+        let res = wb_export_patched_binary(cs, out_path, chmod_exec, codesign_adhoc, as_json)
+        cs.close()
+        return match res {
+            .Ok(_) => 0i64
+            .Err(e) => { std.sys.Stdio.eprintln("flex patch export: ${e}"); 1i64 }
+        }
+    }
+
+    cs.close()
+    std.sys.Stdio.eprintln("flex patch: unknown subcommand '${sub}' (expected inspect|preview|apply|list|revert|export)")
+    2i64
+}

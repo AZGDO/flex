@@ -321,10 +321,10 @@ Measured on **Apple M1 Max** (10 cores, 32 GiB, macOS arm64):
 - **Determinism (`1T == 10T`):** Byte-exact `cmp` verified on C exports up to `big-elf-musl` (`189,634,577 B`) and on Fear Mode workspaces (`m-musl-O2`, `lua-musl-O2`).
 - **Unit suites:** Passing across `structure` (`62/62`), `emit` (`14/14` + `7/7` fold), `image` (`131/131` + Mach-O/ObjC/DWARF/demangle/PDB/dyld_info + `8/8` multi-arch), `arm64` (`12/12`), `arm32` (`14/14`), `riscv64` (`12/12`), `mips` (`12/12`), and `x86_32` (`12/12`).
 
-Explore all 16 fixtures, Peak RSS, in-process timings, and optional `IDA Pro 9.4` / published `Ghidra 12.2` / `fast-decomp` comparisons on the **[interactive website](https://azgdo.github.io/flex/#benchmarks)**.
+Explore all 16 fixtures, Peak RSS, in-process timings, and optional `IDA Pro 9.4` / published `Ghidra 12.2` comparisons on the **[interactive website](https://azgdo.github.io/flex/#benchmarks)**.
 
 ---
 
-## Upstream & License
+## License
 
-Started as a Blood rewrite of [DimitriFourny/fast-decomp](https://github.com/DimitriFourny/fast-decomp) (MIT). Third-party target binaries used in local verification (`SQLite`, `Lua`, `zlib`/`minigzip`) remain subject to their respective licenses.
+Third-party target binaries used in local verification (`SQLite`, `Lua`, `zlib`/`minigzip`) remain subject to their respective licenses.

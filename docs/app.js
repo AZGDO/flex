@@ -956,7 +956,6 @@ pub fn fear_init_mem(mut mem: Mem) {
     view: ["10t", "1t", "rss", "inproc"].includes(params.get("view")) ? params.get("view") : "10t",
     filter: ["all", "sqlite", "lua", "big"].includes(params.get("filter")) ? params.get("filter") : "all",
     scale: params.get("scale") === "linear" ? "linear" : "log",
-    showFd: params.get("fd") === "1",
     query: params.get("q") || "",
     sortCol: "flex",
     sortDir: "desc",
@@ -983,7 +982,6 @@ pub fn fear_init_mem(mut mem: Mem) {
       if (benchState.view !== "10t") next.set("view", benchState.view); else next.delete("view");
       if (benchState.filter !== "all") next.set("filter", benchState.filter); else next.delete("filter");
       if (benchState.scale !== "log") next.set("scale", benchState.scale); else next.delete("scale");
-      if (benchState.showFd) next.set("fd", "1"); else next.delete("fd");
       if (benchState.query.trim()) next.set("q", benchState.query.trim()); else next.delete("q");
       const qs = next.toString();
       history.replaceState(null, "", `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash}`);
@@ -1010,12 +1008,6 @@ pub fn fear_init_mem(mut mem: Mem) {
       scaleBtn.setAttribute("aria-pressed", String(benchState.scale === "log"));
       scaleBtn.textContent = benchState.scale === "log" ? "Scale: Log" : "Scale: Linear";
     }
-    const fdBtn = document.getElementById("fd-toggle");
-    if (fdBtn) {
-      fdBtn.setAttribute("aria-pressed", String(benchState.showFd));
-      fdBtn.textContent = benchState.showFd ? "fast-decomp: Shown" : "fast-decomp: Hidden";
-    }
-    document.querySelectorAll(".fd-only").forEach((el) => { el.hidden = !benchState.showFd; });
 
     document.querySelectorAll("th[aria-sort]").forEach((th) => {
       const btn = th.querySelector("[data-sort]");
@@ -1041,22 +1033,19 @@ pub fn fear_init_mem(mut mem: Mem) {
       })
       .map((r) => {
         const flexVal = benchState.view === "1t" ? r.flex_1t_ms : benchState.view === "10t" ? r.flex_10t_ms : isMem ? r.flex_rss_mb : r.flex_total_10t_ms;
-        const fdVal = benchState.showFd ? (benchState.view === "1t" ? r.fd_1t_ms : benchState.view === "10t" ? r.fd_10t_ms : isMem ? r.fd_rss_mb : r.fd_total_10t_ms) : null;
         const idaVal = isMem ? (r.ida_rss_mb ?? null) : (r.ida_wall_ms ?? null);
         const ghidraVal = isMem ? (r.ghidra_pub_rss_mb ?? null) : (r.ghidra_pub_ms ?? null);
-        const refVal = idaVal ?? ghidraVal ?? fdVal;
-        const refKind = idaVal != null ? "vs IDA" : (ghidraVal != null ? "vs Gh*" : (fdVal != null ? "vs fd" : null));
-        return { ...r, flexVal, fdVal, idaVal, ghidraVal, refVal, refKind, ratio: flexVal > 0 && fdVal != null ? fdVal / flexVal : 0 };
+        const refVal = idaVal ?? ghidraVal;
+        const refKind = idaVal != null ? "vs IDA" : (ghidraVal != null ? "vs Gh*" : null);
+        return { ...r, flexVal, idaVal, ghidraVal, refVal, refKind };
       })
       .sort((a, b) => {
         let av = a.flexVal ?? -1;
         let bv = b.flexVal ?? -1;
         if (benchState.sortCol === "name") { av = a.name; bv = b.name; }
         else if (benchState.sortCol === "funcs") { av = a.funcs || 0; bv = b.funcs || 0; }
-        else if (benchState.sortCol === "fd") { av = a.fdVal ?? -1; bv = b.fdVal ?? -1; }
         else if (benchState.sortCol === "ida") { av = a.idaVal ?? -1; bv = b.idaVal ?? -1; }
         else if (benchState.sortCol === "ghidra") { av = a.ghidraVal ?? -1; bv = b.ghidraVal ?? -1; }
-        else if (benchState.sortCol === "ratio") { av = a.ratio; bv = b.ratio; }
         return av < bv ? (benchState.sortDir === "asc" ? -1 : 1) : av > bv ? (benchState.sortDir === "asc" ? 1 : -1) : 0;
       });
 
@@ -1088,7 +1077,7 @@ pub fn fear_init_mem(mut mem: Mem) {
     let maxVal = 0;
     let minVal = Infinity;
     for (const r of rows) {
-      for (const v of [r.flexVal, r.fdVal, r.idaVal, r.ghidraVal]) {
+      for (const v of [r.flexVal, r.idaVal, r.ghidraVal]) {
         if (v > 0) {
           maxVal = Math.max(maxVal, v);
           minVal = Math.min(minVal, v);
@@ -1107,7 +1096,6 @@ pub fn fear_init_mem(mut mem: Mem) {
           <div class="chart-label" title="${esc(r.name)}">${esc(r.name)}</div>
           <div class="chart-bars">
             ${bar("bar-flex", r.flexVal, `flex: ${fmt(r.flexVal)}`)}
-            ${bar("bar-fd", r.fdVal, `fast-decomp: ${fmt(r.fdVal)}`)}
             ${bar("bar-ida", r.idaVal, `IDA Pro 9.4: ${fmt(r.idaVal)}`)}
             ${bar("bar-ghidra", r.ghidraVal, `Ghidra 12.2*: ${fmt(r.ghidraVal)}`)}
           </div>
@@ -1122,8 +1110,6 @@ pub fn fear_init_mem(mut mem: Mem) {
           <td class="mono">${esc(r.name)}</td>
           <td class="num">${(r.funcs || 0).toLocaleString()}</td>
           <td class="num mono">${esc(fmt(r.flexVal))}</td>
-          <td class="num mono fd-only"${benchState.showFd ? "" : " hidden"}>${esc(fmt(r.fdVal))}</td>
-          <td class="num mono fd-only"${benchState.showFd ? "" : " hidden"}>${r.fdVal != null ? esc(fmtRatio(r.fdVal, r.flexVal)) : "—"}</td>
           <td class="num mono">${esc(fmt(r.idaVal))}</td>
           <td class="num mono">${esc(fmt(r.ghidraVal))}</td>
         </tr>
@@ -1141,10 +1127,6 @@ pub fn fear_init_mem(mut mem: Mem) {
   });
   document.getElementById("scale-toggle")?.addEventListener("click", () => {
     benchState.scale = benchState.scale === "log" ? "linear" : "log";
-    renderBench(false);
-  });
-  document.getElementById("fd-toggle")?.addEventListener("click", () => {
-    benchState.showFd = !benchState.showFd;
     renderBench(false);
   });
   benchSearch?.addEventListener("input", () => {
@@ -1529,7 +1511,6 @@ python3 tools/roundtrip.py --flex ./flex`,
     { id: "wb-vtbl",  label: "Workbench: Stripped C++ VTable (eval_shape)", group: "Specimen", run: () => { wbState.specimen = "vtable"; renderWorkbench(true); jumpTo("#workbench"); } },
     { id: "bmk-10t",  label: "Benchmarks: 10T Export Wall Time",         group: "Telemetry",  run: () => { benchState.view = "10t"; renderBench(true); jumpTo("#benchmarks"); } },
     { id: "bmk-rss",  label: "Benchmarks: Peak RSS Memory",              group: "Telemetry",  run: () => { benchState.view = "rss"; renderBench(true); jumpTo("#benchmarks"); } },
-    { id: "bmk-fd",   label: "Benchmarks: Toggle fast-decomp Reference", group: "Telemetry",  run: () => { benchState.showFd = !benchState.showFd; renderBench(true); jumpTo("#benchmarks"); } },
     { id: "thm-auto", label: "Appearance: Follow OS (Auto)",             group: "Theme",      run: () => { applyThemePref("auto", true, true); announce("Appearance set to Auto"); } },
     { id: "thm-dark", label: "Appearance: Matte Carbon Dark",            group: "Theme",      run: () => { applyThemePref("dark", true, true); announce("Switched to dark mode"); } },
     { id: "thm-lgt",  label: "Appearance: Machined Mineral Light",       group: "Theme",      run: () => { applyThemePref("light", true, true); announce("Switched to light mode"); } },

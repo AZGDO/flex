@@ -1,7 +1,6 @@
 namespace emit
 
 // Linear zero-AST lowering into reusable per-worker scratch arrays.
-// Mirrors fast-decomp's lower/classify.rs, lower/coalesce.rs, and lower/vars.rs.
 
 // Instruction lowering classes
 pub const CLS_NONE: u8 = 0u8
@@ -100,6 +99,10 @@ pub struct EmitScratch {
     pub ret_kind: u8,
     pub ret_reg: u16,
     pub ret_float_bits: u16, // 0 = integer, 32 = float, 64 = double
+    // Sorted target VAs of native_x64 callees with `NF_READS_RETADDR` (for exact ret_va store).
+    pub retaddr_vas_sorted: Vec<u64>,
+    // Sorted target VAs of proven `no_sp` native_x64 callees (never read/write `mem.sp`).
+    pub no_sp_vas_sorted: Vec<u64>,
 }
 
 pub fn EmitScratch.new() -> EmitScratch {
@@ -139,6 +142,22 @@ pub fn EmitScratch.new() -> EmitScratch {
         ret_kind: 0u8,
         ret_reg: NO_REG,
         ret_float_bits: 0u16,
+        retaddr_vas_sorted: Vec.new<u64>(),
+        no_sp_vas_sorted: Vec.new<u64>(),
+    }
+}
+
+pub fn EmitScratch.set_retaddr_vas(mut s: EmitScratch, vas: [u64]) {
+    s.retaddr_vas_sorted.clear()
+    for v in vas {
+        s.retaddr_vas_sorted.push(v)
+    }
+}
+
+pub fn EmitScratch.set_no_sp_vas(mut s: EmitScratch, vas: [u64]) {
+    s.no_sp_vas_sorted.clear()
+    for v in vas {
+        s.no_sp_vas_sorted.push(v)
     }
 }
 
@@ -324,6 +343,7 @@ fn is_side_effect_intr(intr: u32, sub: u8) -> bool {
     intr == 126u32 || intr == 142u32 || intr == 146u32
         || (intr >= 164u32 && intr <= 169u32)
         || (intr == 170u32 && sub == 0u8)
+        || intr == 173u32 || intr == 174u32
 }
 
 fn is_leaf_op(op: u8) -> bool {
@@ -533,13 +553,21 @@ fn val_flows_from_scalar_fop(func: EmitFunc, id: u32, depth: u32) -> bool {
 }
 
 fn call_inst_of_calldef(func: EmitFunc, cd_id: u32) -> u32 {
-    if cd_id == NONE_U32 || cd_id.to_u64() >= func.insts.len() {
+    let ci = cd_id.to_u64()
+    if ci >= func.insts.len() || func.insts[ci].op != OP_CALLDEF {
         return NONE_U32
     }
-    let bi = func.insts[cd_id.to_u64()].block.to_u64()
+    let rec = func.insts[ci]
+    if rec.arg_len >= 1u32 {
+        let a0 = func.args[rec.arg_start.to_u64()]
+        if a0.to_u64() < func.insts.len() && func.insts[a0.to_u64()].op == OP_CALL {
+            return a0
+        }
+    }
+    let bi = rec.block.to_u64()
     if bi < func.blocks.len() {
         let bstart = func.blocks[bi].first_inst.to_u64()
-        loop (pos: u64 = cd_id.to_u64()) {
+        loop (pos: u64 = ci) {
             if pos <= bstart { break NONE_U32 }
             let prev = pos - 1u64
             let pop = func.insts[prev].op
@@ -723,14 +751,22 @@ fn run_dce_pass(func: EmitFunc, opts: EmitOptions, mut s: EmitScratch, filter_re
         if !blk.live { continue }
         let start = blk.first_inst.to_u64()
         let end = start + blk.num_insts.to_u64()
+        let in_seh_depth: u32 = 0u32
         for ii in start..end {
             let rec = insts_v[ii]
             let op = rec.op
+            if op == OP_INTRINSIC && rec.aux == 173u32 {
+                in_seh_depth = in_seh_depth + 1u32
+            }
             let is_root = op == OP_STORE || op == OP_CALL || op == OP_UNKNOWN
                 || (op == OP_INTRINSIC && (rec.bits == 0u16 || is_side_effect_intr(rec.aux, rec.sub)))
+                || (op == OP_LOAD && in_seh_depth > 0u32)
                 || op == OP_TRAPIF || op_may_trap(op) || op_is_terminator(op)
             if is_root {
                 mark_needed(mut s, ii.to_u32())
+            }
+            if op == OP_INTRINSIC && rec.aux == 174u32 && in_seh_depth > 0u32 {
+                in_seh_depth = in_seh_depth - 1u32
             }
         }
     }
@@ -755,18 +791,26 @@ fn run_dce_pass(func: EmitFunc, opts: EmitOptions, mut s: EmitScratch, filter_re
                     }
                 }
                 if has_site && !entry_shown(func, inst_id, ai, opts.raw) {
-                    let keep_sp = false
-                    if opts.show_call_sp && op == OP_CALL && ai >= 1u32 {
+                    let keep_arg = false
+                    if opts.show_call_sp && (op == OP_CALL || op == OP_TAILCALL) && ai >= 1u32 {
                         let site = func.sites[rec.aux.to_u64()]
                         let r_idx = ai - 1u32
-                        if r_idx < site.read_len && func.site_reads[site.read_start.to_u64() + r_idx.to_u64()] == func.sp_reg {
+                        if r_idx < site.read_len {
+                            let reg = func.site_reads[site.read_start.to_u64() + r_idx.to_u64()]
                             let val_id = args_v[a_s + ai.to_u64()]
-                            if frame_offset(func, val_id, 3u32) is .Some(off) {
-                                keep_sp = off != 0i64
+                            if op == OP_CALL && reg == func.sp_reg {
+                                if frame_offset(func, val_id, 3u32) is .Some(off) {
+                                    keep_arg = off != 0i64
+                                }
+                            } else if val_id.to_u64() < func.insts.len() {
+                                let vrec = func.insts[val_id.to_u64()]
+                                if vrec.op == OP_UNDEF && vrec.sub == UNDEF_CLOBBER && vrec.aux.to_u16() == reg {
+                                    keep_arg = true
+                                }
                             }
                         }
                     }
-                    if !keep_sp {
+                    if !keep_arg {
                         continue
                     }
                 }
@@ -1178,6 +1222,7 @@ pub fn lower(func: EmitFunc, regions: EmitRegions, opts: EmitOptions, mut s: Emi
             } else if op == OP_CALLDEF || op == OP_EFFECTDEF || op == OP_RESULT {
                 s.cls[ii] = CLS_OUT
             } else if op == OP_STORE || op == OP_CALL || op == OP_UNKNOWN
+                || (op == OP_LOAD && s.uses[ii] == 0u32)
                 || (op == OP_INTRINSIC && (rec.bits == 0u16 || (s.uses[ii] == 0u32 && is_side_effect_intr(rec.aux, rec.sub))))
                 || op == OP_TRAPIF {
                 s.cls[ii] = CLS_STMT

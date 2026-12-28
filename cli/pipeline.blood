@@ -48,7 +48,7 @@ pub fn push_func_name(prog: discover.Program, id: u64, mut out: std.bytes.Bytes)
     }
 }
 
-// Writes the name source column matching fast-decomp `functions` TSV.
+// Writes the name source column for `functions` TSV.
 pub fn func_source_col(prog: discover.Program, id: u64) -> str {
     let f = prog.funcs[id]
     if f.name_len == 0u32 { return "-" }
@@ -78,7 +78,7 @@ pub fn push_c_name(prog: discover.Program, id: u64, mut out: std.bytes.Bytes) {
     }
 }
 
-// Writes comma-joined flags column matching fast-decomp `functions` TSV.
+// Writes comma-joined flags column for `functions` TSV.
 pub fn push_func_flags(prog: discover.Program, id: u64, mut out: std.bytes.Bytes) {
     let f = prog.funcs[id]
     let fl = f.flags
@@ -222,7 +222,7 @@ pub fn select_function(prog: discover.Program, args: CliArgs) -> Option<u64> {
     .None
 }
 
-// Formats exact `disasm` text matching fast-decomp (`verify/golden/disasm/*.txt`).
+// Formats `disasm` text output.
 pub fn emit_disasm(img: image.Image, prog: discover.Program, id: u64, mut out: std.bytes.Bytes) {
     let g = core.FuncGraph.new()
     prog.build_func_graph(id, mut g)
@@ -515,6 +515,7 @@ pub struct Worker {
     pub emit_s: emit.PipelineScratch,
     pub callees: lift.CalleeMap,
     pub name_buf: std.bytes.Bytes,
+    pub pdata_ranges: Vec<u64>,
 }
 
 pub fn Worker.new() -> Worker {
@@ -526,7 +527,114 @@ pub fn Worker.new() -> Worker {
         emit_s: emit.PipelineScratch.new(),
         callees: lift.CalleeMap.new(),
         name_buf: std.bytes.Bytes.with_capacity(128u64),
+        pdata_ranges: Vec.new<u64>(),
     }
+}
+
+pub fn Worker.set_pdata_ranges(mut w: Worker, ranges: [u64]) {
+    w.pdata_ranges.clear()
+    w.pdata_ranges.reserve(ranges.len())
+    for r in ranges {
+        w.pdata_ranges.push(r)
+    }
+}
+
+fn pdata_lookup_eff_size(sorted: [u64], rva: u64, fallback_sz: u64) -> u64 {
+    let n = sorted.len()
+    if n == 0u64 { return fallback_sz }
+    let key = rva << 32u64
+    let l: u64 = 0u64
+    let r: u64 = n
+    while l < r {
+        let m = l + ((r - l) >> 1u64)
+        if sorted[m] < key { l = m + 1u64 } else { r = m }
+    }
+    if l < n {
+        let pk = sorted[l]
+        if (pk >> 32u64) == rva {
+            let end_rva = pk & 0xffff_ffffu64
+            if end_rva > rva {
+                let psz = end_rva - rva
+                if psz < fallback_sz { return psz }
+            }
+        }
+    }
+    fallback_sz
+}
+
+fn dvrt_range_all_movabs(
+    maps: [FlatMap],
+    data: [u8],
+    g: core.FuncGraph,
+    base: u64,
+    lo_rva: u64,
+    hi_rva: u64,
+    sorted: [u64],
+) -> u32 {
+    // Returns: 0 = no DVRT VA in range, 1 = all verified movabs, 2 = at least one unverified.
+    let n = sorted.len()
+    let l: u64 = 0u64
+    let r: u64 = n
+    while l < r {
+        let m = l + ((r - l) >> 1u64)
+        if sorted[m] < lo_rva { l = m + 1u64 } else { r = m }
+    }
+    let found: u32 = 0u32
+    while l < n && sorted[l] < hi_rva {
+        let drva = sorted[l]
+        let dva = base + drva
+        let matched = false
+        for ins in g.insns {
+            if ins.op == x86.OP_MOV
+                && ins.op_count == 2u8
+                && ins.ops[1].kind == core.OP_IMM
+                && ins.ops[1].size == 8u8
+                && ins.len >= 10u8
+                && ins.va + ins.len.to_u64() - 8u64 == dva
+            {
+                let b = flat_bytes_at(maps, data, dva - 2u64, 2u64)
+                if b.len() == 2u64
+                    && (b[0u64] == 0x48u8 || b[0u64] == 0x49u8)
+                    && b[1u64] >= 0xb8u8
+                    && b[1u64] <= 0xbfu8
+                {
+                    matched = true
+                    break
+                }
+            }
+        }
+        if !matched { return 2u32 }
+        found = 1u32
+        l = l + 1u64
+    }
+    found
+}
+
+fn check_dvrt_all_movabs(
+    maps: [FlatMap],
+    data: [u8],
+    g: core.FuncGraph,
+    base: u64,
+    va: u64,
+    sz: u64,
+    sorted: [u64],
+    pdata_sorted: [u64],
+) -> bool {
+    if sorted.len() == 0u64 || va < base { return false }
+    let rva = va - base
+    let eff_sz = pdata_lookup_eff_size(pdata_sorted, rva, sz)
+    let any_found = false
+    let r0 = dvrt_range_all_movabs(maps, data, g, base, rva, rva + eff_sz, sorted)
+    if r0 == 2u32 { return false }
+    if r0 == 1u32 { any_found = true }
+    for blk in g.blocks {
+        if blk.start >= base && blk.end > blk.start {
+            let rb = dvrt_range_all_movabs(maps, data, g, base, blk.start - base, blk.end - base, sorted)
+            if rb == 2u32 { return false }
+            if rb == 1u32 { any_found = true }
+        }
+    }
+    any_found
 }
 
 // Decodes each block's byte range into `g.insns` using decode_into (avoids 120B return-by-value copy).
@@ -558,7 +666,7 @@ pub fn fill_graph_insns_raw(maps: [FlatMap], data: [u8], mut g: core.FuncGraph) 
     }
 }
 
-// Helper: emits a declaration stub for an import thunk (matches fast-decomp import-thunk output).
+// Helper: emits a declaration stub for an import thunk.
 fn emit_import_thunk(prog: discover.Program, abi_id: u8, id: u64, va: u64, sz: u64, insns: u64, mut name_buf: std.bytes.Bytes, mut out: std.bytes.Bytes) -> ir.Summary {
     name_buf.clear()
     push_func_name(prog, id, mut name_buf)
@@ -893,14 +1001,31 @@ fn seed_security_cookie_summaries(
     let nf = prog.num_functions()
     let seeded = std.Vec.zeroed_u8(nf)
     if abi_id != ir.ABI_WIN64 { return seeded }
+    let disp_rvas = image.pe_guard_cf_dispatch_rvas(data)
+    let disp_map = core.U64Map.with_capacity(disp_rvas.len() + 8u64)
+    for dr in disp_rvas {
+        let _ = disp_map.insert(dr, 1u32)
+    }
     let flags = core.RegSet.empty()
     flags.add(core.RREG_CF); flags.add(core.RREG_PF); flags.add(core.RREG_AF)
     flags.add(core.RREG_ZF); flags.add(core.RREG_SF); flags.add(core.RREG_OF)
     let cookie_clob = flags
     cookie_clob.add(core.RREG_RCX)
     for id in 0u64..nf {
-        let va = prog.image_base + prog.funcs[id].entry.to_u64()
-        if is_msvc_security_check_cookie(maps, data, va) {
+        let rva_s = prog.funcs[id].entry.to_u64()
+        let va = prog.image_base + rva_s
+        if disp_map.get_or_none(rva_s) != core.NONE {
+            let s = ir.Summary.unknown(abi_id)
+            s.known = true
+            s.noreturn = false
+            s.reads.add(core.RREG_RCX)
+            s.reads.add(core.RREG_RDX)
+            s.reads.add(core.RREG_R8)
+            s.reads.add(core.RREG_R9)
+            s.reads.add(core.RREG_RAX)
+            summaries[id] = s
+            seeded[id] = 1u8
+        } else if is_msvc_security_check_cookie(maps, data, va) {
             let s = ir.Summary.unknown(abi_id)
             s.known = true
             s.noreturn = false
@@ -1411,15 +1536,29 @@ pub fn decompile_func_fear_raw(
             w.callees.insert(cva, summaries[cid])
         } else if cid < prog.num_functions() && cid != id {
             has_unknown_callee = true
+            if opts.native_x64 && cid < summaries.len() {
+                let cva = prog.image_base + prog.funcs[cid].entry.to_u64()
+                w.callees.insert(cva, summaries[cid])
+            }
         }
     }
 
+    w.func.image_base = opts.image_base
+    w.func.image_end = opts.image_end
     let _ls = lift.lift_graph(w.graph, abi_id, w.callees, mut w.func, mut w.lift_s)
+    let seh_ok_flag: u32 = if w.lift_s.seh_emitted_ok { NF_SEH_EXCEPT1 } else { 0u32 }
+    w.func.image_base = opts.image_base
+    w.func.image_end = opts.image_end
     let summary = opt.optimize(mut w.func, mut w.opt_s)
     let nflags0: u32 = if opts.native_x64 {
-        let nf0 = classify_native_ir_flags(w.graph, w.func, abi_id, sz)
+        let nf0 = classify_native_ir_flags(w.graph, w.func, abi_id, sz) | seh_ok_flag
         let nf1 = if abi_id == ir.ABI_WIN64 && is_win64_chkstk(maps, data, va) { nf0 | NF_IS_CHKSTK | NF_CUSTOM_ABI } else { nf0 }
-        if abi_id == ir.ABI_WIN64 && is_msvc_security_check_cookie(maps, data, va) { nf1 | NF_IS_SEC_COOKIE | NF_CUSTOM_ABI } else { nf1 }
+        let nf2 = if abi_id == ir.ABI_WIN64 && is_msvc_security_check_cookie(maps, data, va) { nf1 | NF_IS_SEC_COOKIE | NF_CUSTOM_ABI } else { nf1 }
+        if w.lift_s.dvrt_va_enabled && check_dvrt_all_movabs(maps, data, w.graph, opts.image_base, va, sz, w.lift_s.dvrt_va_sorted.view_of(), w.pdata_ranges.view_of()) {
+            nf2 | NF_DVRT_ALL_LIFTED
+        } else {
+            nf2
+        }
     } else {
         0u32
     }
@@ -1431,7 +1570,7 @@ pub fn decompile_func_fear_raw(
         if dsp { nflags = nflags | NF_DYN_SP }
     }
     let st = emit.structure_and_emit_fear(w.func, sz, names, blood_nv, raw_nv, f.insns, opts, mut out, mut w.emit_s, mut str_refs_out)
-    if opts.native_x64 && st.chunked_bank_len > 128u32 {
+    if opts.native_x64 && st.chunked_bank_len > 1536u32 {
         nflags = nflags | NF_LARGE_VAR_BANK
     }
     out.push_byte(10u8)
@@ -1451,15 +1590,120 @@ pub fn decompile_func_fear_raw(
     // Keep CFG/retpoline/cookie helpers so callers still preserve `rax` (`_guard_dispatch_icall`).
     let keep_summary = (nflags & (NF_IS_CFG_DISPATCH | NF_IS_RETPOLINE_RAX | NF_IS_CFG_HELPER | NF_IS_SEC_COOKIE)) != 0u32
         || is_crt_or_cfg_name(raw_nv)
-    let force_unknown = (nflags & (NF_PRIV_CTX_ASM | NF_CUSTOM_ABI | NF_XMM_ABI | NF_IS_THUNK | NF_STACK_ARGS_GT8 | NF_READS_RETADDR | NF_LARGE_VAR_BANK | NF_IS_CHKSTK)) != 0u32
+    let force_unknown = (nflags & (NF_PRIV_CTX_ASM | NF_CUSTOM_ABI | NF_XMM_ABI | NF_IS_THUNK | NF_IS_CHKSTK)) != 0u32
         || st.unknowns > 0u32
         || stack_b > 3936u32
         || is_special_abi_name(raw_nv)
         || has_unknown_callee
     let eff_summary = if opts.native_x64 && force_unknown && !keep_summary {
-        ir.Summary.unknown(abi_id)
+        let us = ir.Summary.unknown(abi_id)
+        // For any non-indirect, non-fallback function whose direct callees all have known
+        // summaries (e.g. `sub_1402213e0`, `sub_140318580`, `sub_140921088` -> `sub_14048ba30`),
+        // keep conservative `reads` so callers pass all ABI args, but compute exact transitive
+        // `clobbers`/`writes` from `w.graph.insns` (excluding `FLOW_CALL` placeholders) plus
+        // callee summaries so callers do not turn untouched `/LTCG` registers (`r8`/`r9`/`r11`/`rcx`)
+        // into `fear_undef(...)` -> NULL-deref crashes.
+        let can_exact_clob = w.graph.insns.len() > 0u64
+            && !has_unknown_callee
+            && (nflags & (NF_IS_CHKSTK | NF_IS_THUNK)) == 0u32
+        if can_exact_clob {
+            for blk in w.graph.blocks {
+                let ek = blk.end_kind
+                if ek == core.END_FALL_OUT || ek == core.END_COND_FALL_OUT {
+                    if !blk.has_end_target {
+                        can_exact_clob = false
+                        break
+                    }
+                    if blk.end_target != va && w.callees.lookup(blk.end_target) is .None {
+                        can_exact_clob = false
+                        break
+                    }
+                } else if ek == core.END_COND_OUT {
+                    if !blk.has_end_target {
+                        can_exact_clob = false
+                        break
+                    }
+                    if (blk.end_target != va && w.callees.lookup(blk.end_target) is .None)
+                        || (blk.end != va && w.callees.lookup(blk.end) is .None)
+                    {
+                        can_exact_clob = false
+                        break
+                    }
+                } else if ek == core.END_INDIRECT_JUMP
+                    || ek == core.END_TRAP || ek == core.END_INVALID || ek == core.END_UNKNOWN
+                {
+                    can_exact_clob = false
+                    break
+                }
+            }
+        }
+        if can_exact_clob {
+            for ins in w.graph.insns {
+                if ins.flow == core.FLOW_ICALL || ins.flow == core.FLOW_IJMP
+                    || ins.flow == core.FLOW_SYSCALL || ins.flow == core.FLOW_TRAP
+                {
+                    can_exact_clob = false
+                    break
+                }
+            }
+        }
+        if can_exact_clob {
+            let exact_clob = core.RegSet.empty()
+            exact_clob.add(core.RREG_CF); exact_clob.add(core.RREG_PF); exact_clob.add(core.RREG_AF)
+            exact_clob.add(core.RREG_ZF); exact_clob.add(core.RREG_SF); exact_clob.add(core.RREG_OF)
+            let exact_wr = core.RegSet.empty()
+            let rw_mask: u64 = 0u64
+            for ins in w.graph.insns {
+                if ins.flow != core.FLOW_CALL {
+                    rw_mask = rw_mask | ins.reg_writes
+                }
+            }
+            for b in 0u32..58u32 {
+                if b != core.RREG_RSP && ((rw_mask >> b.to_u64()) & 1u64) != 0u64 {
+                    if b == core.RREG_RAX {
+                        exact_wr.add(b)
+                    } else {
+                        exact_clob.add(b)
+                    }
+                }
+            }
+            for k in cs..ce {
+                let cid = prog.callees[k].function_id().to_u64()
+                if cid == id || cid >= summaries.len() { continue }
+                let csum = summaries[cid]
+                for b in 0u32..58u32 {
+                    if b != core.RREG_RSP && (csum.clobbers.has(b) || csum.writes.has(b)) {
+                        if b == core.RREG_RAX {
+                            exact_wr.add(b)
+                        } else {
+                            exact_clob.add(b)
+                        }
+                    }
+                }
+            }
+            let cons_reads = summary.reads
+            cons_reads.add(core.RREG_RCX)
+            cons_reads.add(core.RREG_RDX)
+            cons_reads.add(core.RREG_R8)
+            cons_reads.add(core.RREG_R9)
+            us.known = true
+            us.reads = cons_reads
+            us.noreturn = summary.noreturn
+            us.clobbers = exact_clob
+            us.writes = exact_wr
+        }
+        us
     } else {
         summary
+    }
+    // In `--native-x64`, strip `xmm0..xmm3` from `eff_summary.reads` unless the function
+    // genuinely consumes incoming XMM arguments (`NF_XMM_ABI`). Prevents `OP_RETURN` and
+    // `Summary.unknown` from virally infecting pure-integer callers (`RtlInitUnicodeString`,
+    // `ObfDereferenceObject`, `ExFreePoolWithTag`, `wcslen`) with dead `mem.xmm0*` traffic.
+    if opts.native_x64 && !keep_summary && (nflags & NF_XMM_ABI) == 0u32 {
+        for xi in 0u32..4u32 {
+            eff_summary.reads.remove(core.RREG_XMM0 + xi)
+        }
     }
     FearFuncResult { summary: eff_summary, meta }
 }
@@ -1483,6 +1727,213 @@ pub struct FearExportData {
     pub total_bytes: u64,
 }
 
+// Computes conservative exact transitive clobbers/writes for small multi-function SCCs
+// (size 2..64, e.g. leaf AVL/RB helpers like `sub_1409aa809`/`sub_1409aa810`) whose peers
+// had `known == false` during the wave snapshot, preventing callers from turning untouched
+// `/LTCG` registers (`r10`/`r11`/`r8`/`r9`) into `fear_undef(...)` NULL pointers.
+fn try_fill_scc_exact_clobbers(
+    maps: [FlatMap],
+    data: [u8],
+    prog: discover.Program,
+    ws: u64,
+    we: u64,
+    sched: Schedule,
+    slice: SlicePlan,
+    abi_id: u8,
+    mut summaries: Vec<ir.Summary>,
+    metas: [FearFuncMeta],
+    seeded: [u8],
+    mut w: Worker,
+) {
+    let wl = we - ws
+    if wl < 2u64 { return }
+    let nf = prog.num_functions()
+    let seen = Vec.with_capacity<u32>(wl)
+    let cnts = Vec.with_capacity<u32>(wl)
+    for pos in ws..we {
+        let id = sched.order[pos].to_u64()
+        if id >= nf { continue }
+        let sc = sched.scc_of[id]
+        let found = false
+        for si in 0u64..seen.len() {
+            if seen[si] == sc {
+                cnts[si] = cnts[si] + 1u32
+                found = true
+                break
+            }
+        }
+        if !found {
+            seen.push(sc)
+            cnts.push(1u32)
+        }
+    }
+    let members = Vec.new<u64>()
+    let member_vas = Vec.new<u64>()
+    for si in 0u64..seen.len() {
+        let cnt = cnts[si]
+        if cnt < 2u32 || cnt > 64u32 { continue }
+        let sc = seen[si]
+        members.clear()
+        member_vas.clear()
+        let ok = true
+        for pos in ws..we {
+            let id = sched.order[pos].to_u64()
+            if id >= nf || sched.scc_of[id] != sc { continue }
+            if !slice.is_kept(id) || seeded[id] != 0u8 {
+                ok = false
+                break
+            }
+            if (metas[id].native_flags & (NF_IS_CHKSTK | NF_IS_THUNK)) != 0u32 {
+                ok = false
+                break
+            }
+            members.push(id)
+            member_vas.push(prog.image_base + prog.funcs[id].entry.to_u64())
+        }
+        if !ok || members.len() < 2u64 { continue }
+        let any_unknown = false
+        for id in members {
+            if !summaries[id].known {
+                any_unknown = true
+                break
+            }
+        }
+        if !any_unknown { continue }
+        let rw_mask: u64 = 0u64
+        let exact_clob = core.RegSet.empty()
+        exact_clob.add(core.RREG_CF); exact_clob.add(core.RREG_PF); exact_clob.add(core.RREG_AF)
+        exact_clob.add(core.RREG_ZF); exact_clob.add(core.RREG_SF); exact_clob.add(core.RREG_OF)
+        let exact_wr = core.RegSet.empty()
+        let valid = true
+        for mi in 0u64..members.len() {
+            if !valid { break }
+            let id = members[mi]
+            let cs = prog.callee_start[id].to_u64()
+            let ce = prog.callee_start[id + 1u64].to_u64()
+            for k in cs..ce {
+                let cid = prog.callees[k].function_id().to_u64()
+                if cid >= nf {
+                    valid = false
+                    break
+                }
+                if sched.scc_of[cid] != sc {
+                    if !summaries[cid].known {
+                        valid = false
+                        break
+                    }
+                    let csum = summaries[cid]
+                    for b in 0u32..58u32 {
+                        if b != core.RREG_RSP && (csum.clobbers.has(b) || csum.writes.has(b)) {
+                            if b == core.RREG_RAX {
+                                exact_wr.add(b)
+                            } else {
+                                exact_clob.add(b)
+                            }
+                        }
+                    }
+                }
+            }
+            if !valid { break }
+            prog.build_func_graph(id, mut w.graph)
+            fill_graph_insns_raw(maps, data, mut w.graph)
+            if w.graph.insns.len() == 0u64 {
+                valid = false
+                break
+            }
+            for blk in w.graph.blocks {
+                let ek = blk.end_kind
+                if ek == core.END_FALL_OUT || ek == core.END_COND_FALL_OUT {
+                    if !blk.has_end_target {
+                        valid = false
+                        break
+                    }
+                    let tgt = blk.end_target
+                    let t_ok = false
+                    for mva in member_vas {
+                        if mva == tgt { t_ok = true; break }
+                    }
+                    if !t_ok {
+                        for k in cs..ce {
+                            let cid = prog.callees[k].function_id().to_u64()
+                            if cid < nf && (prog.image_base + prog.funcs[cid].entry.to_u64()) == tgt
+                                && (sched.scc_of[cid] == sc || summaries[cid].known)
+                            {
+                                t_ok = true
+                                break
+                            }
+                        }
+                    }
+                    if !t_ok { valid = false; break }
+                } else if ek == core.END_COND_OUT {
+                    if !blk.has_end_target {
+                        valid = false
+                        break
+                    }
+                    let t1 = blk.end_target
+                    let t2 = blk.end
+                    let t1_ok = false
+                    let t2_ok = false
+                    for mva in member_vas {
+                        if mva == t1 { t1_ok = true }
+                        if mva == t2 { t2_ok = true }
+                    }
+                    for k in cs..ce {
+                        let cid = prog.callees[k].function_id().to_u64()
+                        if cid < nf && (sched.scc_of[cid] == sc || summaries[cid].known) {
+                            let cva = prog.image_base + prog.funcs[cid].entry.to_u64()
+                            if cva == t1 { t1_ok = true }
+                            if cva == t2 { t2_ok = true }
+                        }
+                    }
+                    if !t1_ok || !t2_ok { valid = false; break }
+                } else if ek == core.END_INDIRECT_JUMP
+                    || ek == core.END_TRAP || ek == core.END_INVALID || ek == core.END_UNKNOWN
+                {
+                    valid = false
+                    break
+                }
+            }
+            if !valid { break }
+            for ins in w.graph.insns {
+                if ins.flow == core.FLOW_ICALL || ins.flow == core.FLOW_IJMP
+                    || ins.flow == core.FLOW_SYSCALL || ins.flow == core.FLOW_TRAP
+                {
+                    valid = false
+                    break
+                }
+                if ins.flow != core.FLOW_CALL {
+                    rw_mask = rw_mask | ins.reg_writes
+                }
+            }
+        }
+        if !valid { continue }
+        for b in 0u32..58u32 {
+            if b != core.RREG_RSP && ((rw_mask >> b.to_u64()) & 1u64) != 0u64 {
+                if b == core.RREG_RAX {
+                    exact_wr.add(b)
+                } else {
+                    exact_clob.add(b)
+                }
+            }
+        }
+        let cons_reads = core.RegSet.empty()
+        cons_reads.add(core.RREG_RCX)
+        cons_reads.add(core.RREG_RDX)
+        cons_reads.add(core.RREG_R8)
+        cons_reads.add(core.RREG_R9)
+        for id in members {
+            if !summaries[id].known && seeded[id] == 0u8 {
+                let us = ir.Summary.unknown(abi_id)
+                us.known = true
+                us.reads = cons_reads
+                us.clobbers = exact_clob
+                us.writes = exact_wr
+                summaries[id] = us
+            }
+        }
+    }
+}
+
 // Parallel wave-scheduled Fear Mode emission producing deterministic per-function text,
 // index metadata, and string cross-references (identical between --jobs 1 and --jobs N).
 pub fn run_all_fear_functions(
@@ -1500,6 +1951,27 @@ pub fn run_all_fear_functions(
     run_all_fear_functions_sliced(maps, data, prog, names, bnames, abi_id, sched, opts, jobs, keep_all)
 }
 
+pub fn load_seh_scopes_for_func(mut ls: lift.LiftScratch, seh_scopes: [image.SehScope], func_rva: u32) {
+    ls.clear_seh_scopes()
+    if seh_scopes.len() == 0u64 { return }
+    let lo: u64 = 0u64
+    let hi: u64 = seh_scopes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if seh_scopes[mid].func_rva < func_rva {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let k = lo
+    while k < seh_scopes.len() && seh_scopes[k].func_rva == func_rva {
+        let sc = seh_scopes[k]
+        ls.push_seh_scope_kind(sc.begin_va, sc.end_va, sc.target_va, sc.filter_kind)
+        k = k + 1u64
+    }
+}
+
 pub fn run_all_fear_functions_sliced(
     maps: [FlatMap],
     data: [u8],
@@ -1511,6 +1983,23 @@ pub fn run_all_fear_functions_sliced(
     opts: emit.FearOptions,
     jobs: u64,
     slice: SlicePlan,
+) -> FearExportData needs { std.tasks.Tasks } {
+    let empty: [image.SehScope; 0] = []
+    run_all_fear_functions_sliced_seh(maps, data, prog, names, bnames, abi_id, sched, opts, jobs, slice, empty)
+}
+
+pub fn run_all_fear_functions_sliced_seh(
+    maps: [FlatMap],
+    data: [u8],
+    prog: discover.Program,
+    names: emit.NameTable,
+    bnames: BloodNameMap,
+    abi_id: u8,
+    sched: Schedule,
+    opts: emit.FearOptions,
+    jobs: u64,
+    slice: SlicePlan,
+    seh_scopes: [image.SehScope],
 ) -> FearExportData needs { std.tasks.Tasks } {
     let nf = prog.num_functions()
     let summaries = Vec.with_capacity<ir.Summary>(nf)
@@ -1533,6 +2022,18 @@ pub fn run_all_fear_functions_sliced(
     let use_par = jobs != 1u64
     let total_bytes: u64 = 0u64
     let w = Worker.new()
+    let dvrt_va_vec = if opts.native_x64 { image.pe_dvrt_va_reloc_rvas(data) } else { Vec.new<u64>() }
+    if dvrt_va_vec.len() > 0u64 {
+        sort_u64_vec(mut dvrt_va_vec)
+        w.lift_s.set_dvrt_va_rvas(dvrt_va_vec.view_of())
+    }
+    let dvrt_va_v = dvrt_va_vec.view_of()
+    let pdata_vec = if opts.native_x64 { image.pe_pdata_entry_ranges(data) } else { Vec.new<u64>() }
+    if pdata_vec.len() > 0u64 {
+        sort_u64_vec(mut pdata_vec)
+        w.set_pdata_ranges(pdata_vec.view_of())
+    }
+    let pdata_v = pdata_vec.view_of()
     let tmp = std.bytes.Bytes.with_capacity(8192u64)
     let tmp_srefs = Vec.new<u64>()
     let seq_blob = std.bytes.Bytes.with_capacity(65536u64)
@@ -1611,6 +2112,12 @@ pub fn run_all_fear_functions_sliced(
             let sview = summaries.view_of()
             let results = std.tasks.par_map_dynamic(spans.view_of(), 1u64) { sp =>
                 let lw = Worker.new()
+                if dvrt_va_v.len() > 0u64 {
+                    lw.lift_s.set_dvrt_va_rvas(dvrt_va_v)
+                }
+                if pdata_v.len() > 0u64 {
+                    lw.set_pdata_ranges(pdata_v)
+                }
                 let lbuf = std.bytes.Bytes.with_capacity(8192u64)
                 let lsrefs = Vec.new<u64>()
                 let cnt = sp.end - sp.start
@@ -1626,6 +2133,7 @@ pub fn run_all_fear_functions_sliced(
                     let id = order_view[pos].to_u64()
                     lbuf.clear()
                     lsrefs.clear()
+                    load_seh_scopes_for_func(mut lw.lift_s, seh_scopes, prog.funcs[id].entry)
                     let res = decompile_func_fear_raw(maps, data, prog, names, bnames, abi_id, id, sview, opts, mut lbuf, mut lw, mut lsrefs)
                     c_ids.push(id)
                     c_sums.push(res.summary)
@@ -1675,6 +2183,7 @@ pub fn run_all_fear_functions_sliced(
                 let id = kw_v[pos].to_u64()
                 tmp.clear()
                 tmp_srefs.clear()
+                load_seh_scopes_for_func(mut w.lift_s, seh_scopes, prog.funcs[id].entry)
                 let res = decompile_func_fear_raw(maps, data, prog, names, bnames, abi_id, id, summaries.view_of(), opts, mut tmp, mut w, mut tmp_srefs)
                 wave_ids.push(id)
                 wave_sums.push(res.summary)
@@ -1695,12 +2204,79 @@ pub fn run_all_fear_functions_sliced(
                 blobs.push(seq_blob.view_of().to_vec())
             }
         }
+        if opts.native_x64 {
+            try_fill_scc_exact_clobbers(maps, data, prog, ws, we, sched, slice, abi_id, mut summaries, metas.view_of(), seeded.view_of(), mut w)
+        }
     }
+
+    // Collect sorted VAs of `NF_READS_RETADDR` functions so pass-2 emits exact `ret_va` stores
+    // into `[mem.sp]` at Blood->Blood call sites targeting them (`v25b`).
+    let retaddr_va_vec = Vec.new<u64>()
+    if opts.native_x64 {
+        for id in 0u64..nf {
+            if slice.is_kept(id) && (metas[id].native_flags & NF_READS_RETADDR) != 0u32 {
+                retaddr_va_vec.push(prog.image_base + prog.funcs[id].entry.to_u64())
+            }
+        }
+        sort_u64_vec(mut retaddr_va_vec)
+    }
+    let retaddr_va_v = retaddr_va_vec.view_of()
+
+    // Compute greatest-fixed-point set of proven `no_sp` native_x64 callees (zero stack frame,
+    // zero incoming stack args/retaddr, zero indirects, zero native bridges) so pass-2 omits
+    // dead `__sp = mem.sp; mem.sp = fear_sub(...); mem.sp = __sp` boilerplate at source.
+    let no_sp_mark = std.Vec.zeroed_u8(nf)
+    let no_sp_va_vec = Vec.new<u64>()
+    if opts.native_x64 {
+        let sp_forbid: u32 = NF_USES_SP | NF_USES_STACK_ARGS | NF_STACK_ARGS_9_16
+            | NF_STACK_ARGS_17_24 | NF_STACK_ARGS_GT8 | NF_READS_RETADDR | NF_HAS_TAIL_CALL | NF_RETURNS_STACK_PTR
+            | NF_DYN_SP | NF_LARGE_VAR_BANK | NF_IS_THUNK | NF_IS_CHKSTK | NF_IS_CFG_DISPATCH
+            | NF_IS_RETPOLINE_RAX | NF_PRIV_CTX_ASM | NF_PRIV_UNMODELLED | NF_INT29_STUB
+            | NF_DATA_NOT_CODE | NF_SEH_EXCEPT1
+        for id in 0u64..nf {
+            if !slice.is_kept(id) { continue }
+            let mt = metas[id]
+            let nfg = mt.native_flags
+            if mt.stack_bytes != 0u32 || mt.indirects != 0u32 || mt.unknowns != 0u32 { continue }
+            if (nfg & sp_forbid) != 0u32 { continue }
+            let custom_ok = (nfg & NF_CUSTOM_ABI) == 0u32 || ((nfg & NF_IS_SEC_COOKIE) != 0u32 && mt.calls == 0u32)
+            if !custom_ok { continue }
+            let cs0 = prog.callee_start[id].to_u64()
+            let ce0 = prog.callee_start[id + 1u64].to_u64()
+            if mt.calls > 0u32 && cs0 == ce0 { continue }
+            no_sp_mark[id] = 1u8
+        }
+        let changed_nsp = true
+        while changed_nsp {
+            changed_nsp = false
+            for id in 0u64..nf {
+                if no_sp_mark[id] == 0u8 { continue }
+                let cs1 = prog.callee_start[id].to_u64()
+                let ce1 = prog.callee_start[id + 1u64].to_u64()
+                for k in cs1..ce1 {
+                    let cid = prog.callees[k].function_id().to_u64()
+                    if cid >= nf || no_sp_mark[cid] == 0u8 {
+                        no_sp_mark[id] = 0u8
+                        changed_nsp = true
+                        break
+                    }
+                }
+            }
+        }
+        for id in 0u64..nf {
+            if no_sp_mark[id] != 0u8 {
+                no_sp_va_vec.push(prog.image_base + prog.funcs[id].entry.to_u64())
+            }
+        }
+        sort_u64_vec(mut no_sp_va_vec)
+    }
+    let no_sp_va_v = no_sp_va_vec.view_of()
 
     // Second-pass re-emit for kept callers in SCC cycles or earlier waves whose callees
     // finalized known summaries (either revealing non-ABI volatile GPR reads `rax`/`r10`/`r11`
-    // such as MSVC `/guard:cf` `_guard_dispatch_icall`, or tightening XMM/r8/r9 liveness across
-    // cyclic SCC edges that were still unknown during pass 1).
+    // such as MSVC `/guard:cf` `_guard_dispatch_icall`, tightening XMM/r8/r9 liveness across
+    // cyclic SCC edges that were still unknown during pass 1, targeting `NF_READS_RETADDR`,
+    // or calling proven `no_sp` functions to drop dead `mem.sp` save/restore boilerplate).
     let reemit_ids = Vec.new<u32>()
     for id in 0u64..nf {
         if !slice.is_kept(id) { continue }
@@ -1710,7 +2286,10 @@ pub fn run_all_fear_functions_sliced(
         let needs_reemit = false
         for k in cs..ce {
             let cid = prog.callees[k].function_id().to_u64()
-            if cid < nf && slice.is_kept(cid) && wave_of[cid] >= my_wave && summaries[cid].known {
+            if cid < nf && slice.is_kept(cid) && (
+                (opts.native_x64 && ((metas[cid].native_flags & NF_READS_RETADDR) != 0u32 || no_sp_mark[cid] != 0u8))
+                || (wave_of[cid] >= my_wave && (summaries[cid].known || (opts.native_x64 && !summaries[cid].reads.has(core.RREG_XMM0))))
+            ) {
                 needs_reemit = true
                 break
             }
@@ -1737,6 +2316,18 @@ pub fn run_all_fear_functions_sliced(
             }
             let rres = std.tasks.par_map_dynamic(spans.view_of(), 1u64) { sp =>
                 let lw = Worker.new()
+                if dvrt_va_v.len() > 0u64 {
+                    lw.lift_s.set_dvrt_va_rvas(dvrt_va_v)
+                }
+                if pdata_v.len() > 0u64 {
+                    lw.set_pdata_ranges(pdata_v)
+                }
+                if retaddr_va_v.len() > 0u64 {
+                    lw.emit_s.emit_scratch.set_retaddr_vas(retaddr_va_v)
+                }
+                if no_sp_va_v.len() > 0u64 {
+                    lw.emit_s.emit_scratch.set_no_sp_vas(no_sp_va_v)
+                }
                 let lbuf = std.bytes.Bytes.with_capacity(8192u64)
                 let lsrefs = Vec.new<u64>()
                 let cnt = sp.end - sp.start
@@ -1752,6 +2343,7 @@ pub fn run_all_fear_functions_sliced(
                     let id = r_order[p].to_u64()
                     lbuf.clear()
                     lsrefs.clear()
+                    load_seh_scopes_for_func(mut lw.lift_s, seh_scopes, prog.funcs[id].entry)
                     let res = decompile_func_fear_raw(maps, data, prog, names, bnames, abi_id, id, sview, opts, mut lbuf, mut lw, mut lsrefs)
                     c_ids.push(id)
                     c_metas.push(res.meta)
@@ -1785,11 +2377,18 @@ pub fn run_all_fear_functions_sliced(
             }
         } else {
             let bidx = blobs.len().to_u32()
+            if retaddr_va_v.len() > 0u64 {
+                w.emit_s.emit_scratch.set_retaddr_vas(retaddr_va_v)
+            }
+            if no_sp_va_v.len() > 0u64 {
+                w.emit_s.emit_scratch.set_no_sp_vas(no_sp_va_v)
+            }
             seq_blob.clear()
             for ri in reemit_ids {
                 let id = ri.to_u64()
                 tmp.clear()
                 tmp_srefs.clear()
+                load_seh_scopes_for_func(mut w.lift_s, seh_scopes, prog.funcs[id].entry)
                 let res = decompile_func_fear_raw(maps, data, prog, names, bnames, abi_id, id, sview, opts, mut tmp, mut w, mut tmp_srefs)
                 metas[id] = res.meta
                 let flen = tmp.len()
@@ -2154,9 +2753,9 @@ pub fn write_fear_export_full(
                 core.push_hex_0x(mut buf, va)
                 buf.push_str(" (native-x64 bridge -> unmodified native x86-64)\npub fn ")
                 bnames.push_name(fu, mut buf)
-                buf.push_str("(mut mem: Mem, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { Hal } {\n    fear_indirect_call(mut mem, fear_img_va(")
+                buf.push_str("(mut mem: Mem, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { Hal } {\n    let _ = a4; let _ = a5\n    Hal.native_call_x64_sp(fear_img_va(")
                 core.push_hex_0x(mut buf, rva)
-                buf.push_str("u64), a0, a1, a2, a3, a4, a5)\n}\n\n")
+                buf.push_str("u64), a0, a1, a2, a3, mem.sp)\n}\n\n")
             } else {
                 push_fear_func_text(exp, fu, mut buf)
             }

@@ -1,0 +1,833 @@
+namespace cli
+
+// Dynamic & advanced RE CLI commands:
+// FLIRT signatures, 4-pass BinDiff, Live Debugger (debugserver/lldb-server/gdbserver),
+// Pure-Blood 6-Arch CPU Micro-Emulator, MBA/Opaque-Predicate Deobfuscation,
+// VM/Bytecode Devirtualizer, Interactive REPL, and JSON-RPC 2.0 handler.
+
+fn cli_clone_emu_trace(t: emu.EmuTrace) -> emu.EmuTrace {
+    let out = emu.EmuTrace.new()
+    out.enabled = t.enabled
+    out.record_insns = t.record_insns
+    out.record_hub_snaps = t.record_hub_snaps
+    out.total_steps = t.total_steps
+    out.max_hits = t.max_hits
+    out.elapsed_ns = t.elapsed_ns
+    for va in t.hot_path { out.hot_path.push(va) }
+    for e in t.edges {
+        out.edges.push(emu.EdgeRec { src_va: e.src_va, dst_va: e.dst_va, count: e.count, is_indirect: e.is_indirect, is_call: e.is_call })
+    }
+    for sn in t.hub_snapshots {
+        out.hub_snapshots.push(emu.RegSnapshot { pc: sn.pc, step: sn.step, xregs: sn.xregs, flags: sn.flags })
+    }
+    for p in t.self_mod_pages { out.self_mod_pages.push(p) }
+    for ti in t.insns {
+        out.insns.push(emu.TraceInsn {
+            pc: ti.pc, next_pc: ti.next_pc, opcode: ti.opcode,
+            dst_reg: ti.dst_reg, src_a: ti.src_a, src_b: ti.src_b,
+            imm: ti.imm, mem_addr: ti.mem_addr, mem_val: ti.mem_val, mem_size: ti.mem_size,
+            is_load: ti.is_load, is_store: ti.is_store, is_indirect: ti.is_indirect,
+            is_branch: ti.is_branch, is_call: ti.is_call, is_ret: ti.is_ret, cond_taken: ti.cond_taken,
+        })
+    }
+    out
+}
+
+pub fn run_flirt_cmd(argv: [str]) -> i64 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if argv.len() < 2u64 || argv[1u64] == "--help" {
+        wb_write_stdout_str("usage: flex flirt <stats|scan|load-fsig|save-fsig|add-sig> FILE [--path FSIG] [--target VA|SYM] [--name N] [--library L] [--min-conf F] [--db PATH] [--json]\n")
+        return 0i64
+    }
+    let sub = wb_norm_action(argv[1u64])
+    let opts = match WbOpts.parse(argv, 2u64) {
+        .Ok(_v) => _v,
+        .Err(e) => { std.sys.Stdio.eprintln("flex flirt: ${e}"); return 2i64 },
+    }
+    let cs = match wb_open_session(opts.pos_or(0u64, ""), opts) {
+        .Ok(_v) => _v,
+        .Err(e) => { std.sys.Stdio.eprintln("flex flirt: ${e}"); return 2i64 },
+    }
+    let fsig_path = opts.str_or("path", "")
+    if fsig_path.len() > 0u64 && sub != "save_fsig" {
+        let loaded_ok = try {
+            let loaded = sig.FlirtDb.load_text_file(fsig_path.clone())?
+            cs.flirt_db = move loaded
+            true
+        } catch {
+            _ => false
+        }
+        if !loaded_ok && sub == "load_fsig" {
+            cs.close(); std.sys.Stdio.eprintln("flex flirt: failed to load ${fsig_path}"); return 1i64
+        }
+    }
+    if sub == "stats" || sub == "load_fsig" {
+        let cnt = cs.flirt_db.len()
+        if opts.has("json") {
+            let w = std.json.Writer.with_capacity(128u64)
+            w.begin_object(); w.field_bool("ok", true); w.field_u64("signatures_loaded", cnt); w.end_object()
+            wb_write_json_out(move w)
+        } else { wb_write_stdout_str("signatures_loaded: ${cnt}\n") }
+        cs.close(); return 0i64
+    }
+    if sub == "scan" {
+        let min_conf = opts.f64_or("min_conf", 0.5).to_f32()
+        let fdb = std.mem.replace(mut cs.flirt_db, sig.FlirtDb.new())
+        let applied = sig.apply_flirt_to_session_min_conf(mut cs.sess, fdb, min_conf)
+        let n_sigs = fdb.len()
+        cs.flirt_db = move fdb
+        sync_cli_session_and_flxm(mut cs)
+        wb_save_flxm_if_attached(mut cs)
+        wb_save_flx_if_attached(mut cs, opts)
+        if opts.has("json") {
+            let w = std.json.Writer.with_capacity(128u64)
+            w.begin_object(); w.field_bool("ok", true); w.field_u64("matched_and_renamed", applied.to_u64()); w.field_u64("signatures_checked", n_sigs); w.end_object()
+            wb_write_json_out(move w)
+        } else { wb_write_stdout_str("matched_and_renamed: ${applied} (checked=${n_sigs})\n") }
+        cs.close(); return 0i64
+    }
+    if sub == "add_sig" {
+        let target = opts.str_any("target", "va", opts.str_or("function", ""))
+        let .Some(fid) = wb_resolve_func_id(cs, target) else {
+            cs.close(); std.sys.Stdio.eprintln("flex flirt add-sig: unresolved --target"); return 2i64
+        }
+        let f = cs.sess.funcs[fid.to_u64()]
+        let nm = opts.str_or("name", cs.sess.display_name_at(f.entry_va))
+        let lib = opts.str_or("library", "user")
+        let buf: Vec<u8> = []
+        cs.read_bytes_rebased(f.entry_va, 128u64, mut buf)
+        let fg = cs.sess.func_graph(fid)
+        let cfg_h = sig.CfgSig.from_func_graph(fg).compute_hash()
+        let mask_arr = sig.infer_x86_mask(buf.view_of())
+        let mask_v: Vec<u8> = []
+        for m in mask_arr { mask_v.push(m) }
+        let fsig = sig.generate_signature_lib(nm.clone(), lib.clone(), buf.view_of(), mask_v.view_of(), cfg_h)
+        let sid = cs.flirt_db.add(move fsig)
+        if fsig_path.len() > 0u64 {
+            let _ = cs.flirt_db.save_text_file(fsig_path.clone()) catch { _ => {} }
+        }
+        if opts.has("json") {
+            let w = std.json.Writer.with_capacity(128u64)
+            w.begin_object(); w.field_bool("ok", true); w.field_u64("sig_id", sid.to_u64()); w.field_str("name", nm); w.field_str("library", lib); w.end_object()
+            wb_write_json_out(move w)
+        } else { wb_write_stdout_str("added sig_id=${sid} name=${nm} library=${lib}\n") }
+        cs.close(); return 0i64
+    }
+    if sub == "save_fsig" {
+        if fsig_path.len() == 0u64 { cs.close(); std.sys.Stdio.eprintln("flex flirt save-fsig: missing --path"); return 2i64 }
+        cs.flirt_db.save_text_file(fsig_path.clone()) catch { _ => { cs.close(); std.sys.Stdio.eprintln("flex flirt save-fsig: failed"); return 1i64 } }
+        wb_write_stdout_str("saved ${cs.flirt_db.len()} sigs -> ${fsig_path}\n")
+        cs.close(); return 0i64
+    }
+    cs.close()
+    std.sys.Stdio.eprintln("flex flirt: unknown action '${sub}'")
+    2i64
+}
+
+pub fn run_bindiff_cmd(argv: [str]) -> i64 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let opts = match WbOpts.parse(argv, 1u64) {
+        .Ok(_v) => _v,
+        .Err(e) => { std.sys.Stdio.eprintln("flex bindiff: ${e}"); return 2i64 },
+    }
+    let path_a = opts.pos_or(0u64, "")
+    let path_b = opts.pos_or(1u64, "")
+    if path_a.len() == 0u64 || path_b.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: flex bindiff FILE_A FILE_B [--db-a PATH] [--db-b PATH] [--port-names] [--min-similarity 0.85] [--limit 200] [--json]")
+        return 2i64
+    }
+    let opts_a = WbOpts { positionals: [], bools: Map.new(), vals: Map.new(), multi: Map.new() }
+    let opts_b = WbOpts { positionals: [], bools: Map.new(), vals: Map.new(), multi: Map.new() }
+    let dba = opts.str_or("db_a", "")
+    let dbb = opts.str_or("db_b", "")
+    if dba.len() > 0u64 { opts_a.vals.insert("flxm", dba) }
+    if dbb.len() > 0u64 { opts_b.vals.insert("flxm", dbb) }
+    let csa = match wb_open_session(path_a.clone(), opts_a) {
+        .Ok(_v) => _v,
+        .Err(e) => { std.sys.Stdio.eprintln("flex bindiff: failed to open A: ${e}"); return 2i64 },
+    }
+    let csb = match wb_open_session(path_b.clone(), opts_b) {
+        .Ok(_v) => _v,
+        .Err(e) => { csa.close(); std.sys.Stdio.eprintln("flex bindiff: failed to open B: ${e}"); return 2i64 },
+    }
+    let sums_a = sig.func_summaries_from_session(csa.sess)
+    let sums_b = sig.func_summaries_from_session(csb.sess)
+    let report = sig.bindiff_functions(sums_a.view_of(), sums_b.view_of())
+    let min_sim = opts.f64_or("min_similarity", 0.85).to_f32()
+    let ported: u64 = 0u64
+    if opts.has("port_names") {
+        for m in report.matched {
+            if m.similarity >= min_sim {
+                let fa = sums_a[m.func_a.to_u64()]
+                let fb = sums_b[m.func_b.to_u64()]
+                if fa.name.len() > 0u64 && !fa.name.starts_with("sub_") {
+                    csb.sess.rename_at(fb.va, fa.name.clone())
+                    ported += 1u64
+                }
+            }
+        }
+        if ported > 0u64 {
+            sync_cli_session_and_flxm(mut csb)
+            wb_save_flxm_if_attached(mut csb)
+        }
+    }
+    let limit = opts.u64_or("limit", 200u64)
+    let cap = if report.matched.len() < limit { report.matched.len() } else { limit }
+    if opts.has("json") {
+        let w = std.json.Writer.with_capacity(1024u64)
+        w.begin_object()
+        w.field_str("file_a", path_a)
+        w.field_str("file_b", path_b)
+        w.field_u64("matched", report.matched.len())
+        w.field_u64("unmatched_a", report.unmatched_a.len())
+        w.field_u64("unmatched_b", report.unmatched_b.len())
+        w.field_f64("overall_similarity", report.overall_similarity.to_f64())
+        w.field_u64("names_ported", ported)
+        w.key("matches"); w.begin_array()
+        for i in 0u64..cap {
+            let m = report.matched[i]
+            let fa = sums_a[m.func_a.to_u64()]
+            let fb = sums_b[m.func_b.to_u64()]
+            w.begin_object()
+            w.field_str("va_a", wb_format_hex_va(fa.va)); w.field_str("name_a", fa.name)
+            w.field_str("va_b", wb_format_hex_va(fb.va)); w.field_str("name_b", fb.name)
+            w.field_f64("similarity", m.similarity.to_f64())
+            w.end_object()
+        }
+        w.end_array(); w.end_object()
+        wb_write_json_out(move w)
+    } else {
+        let out = std.bytes.Bytes.with_capacity(1024u64)
+        out.push_str("overall_similarity: ${report.overall_similarity}  matched: ${report.matched.len()}  unmatched_a: ${report.unmatched_a.len()}  unmatched_b: ${report.unmatched_b.len()}  ported: ${ported}\n")
+        out.push_str("va_a\tname_a\tva_b\tname_b\tsimilarity\n")
+        for i in 0u64..cap {
+            let m = report.matched[i]
+            let fa = sums_a[m.func_a.to_u64()]
+            let fb = sums_b[m.func_b.to_u64()]
+            out.push_str("${wb_format_hex_va(fa.va)}\t${fa.name}\t${wb_format_hex_va(fb.va)}\t${fb.name}\t${m.similarity}\n")
+        }
+        wb_write_stdout_str(out.to_str() ?? "")
+    }
+    csa.close()
+    csb.close()
+    0i64
+}
+
+pub fn run_deobf_cmd(argv: [str]) -> i64 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if argv.len() < 2u64 || argv[1u64] == "--help" {
+        wb_write_stdout_str("usage: flex deobf <expr|func|decrypt-buf> [ARG] [OPTIONS]\n  expr EXPR [--json]\n  func FILE --target VA|SYM [--db PATH] [--json]\n  decrypt-buf FILE [--entry VA|SYM] [--va VA] [--len N] [--max-steps N] [--no-commit] [--db PATH] [--out PATCHED] [--json]\n")
+        return 0i64
+    }
+    let sub = wb_norm_action(argv[1u64])
+    let opts = match WbOpts.parse(argv, 2u64) {
+        .Ok(_v) => _v,
+        .Err(e) => { std.sys.Stdio.eprintln("flex deobf: ${e}"); return 2i64 },
+    }
+    if sub == "expr" {
+        let expr = opts.str_or("expr", opts.pos_or(0u64, ""))
+        if expr.len() == 0u64 { std.sys.Stdio.eprintln("flex deobf expr: missing expression"); return 2i64 }
+        let res = opt.simplify_expr_text(expr)
+        if opts.has("json") {
+            let w = std.json.Writer.with_capacity(256u64)
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("original", res.original)
+            w.field_str("simplified", res.simplified)
+            w.field_bool("verified", res.verified)
+            w.field_u64("test_vectors", res.test_vectors.to_u64())
+            w.key("rules_applied"); w.begin_array()
+            for r in res.rules_applied { w.str(r) }
+            w.end_array(); w.end_object()
+            wb_write_json_out(move w)
+        } else {
+            let vs = if res.verified { "verified" } else { "UNVERIFIED" }
+            wb_write_stdout_str("${res.simplified} (${vs}, vectors=${res.test_vectors}, rules=${res.rules_applied.len()})\n")
+        }
+        return 0i64
+    }
+    let cs = match wb_open_session(opts.pos_or(0u64, ""), opts) {
+        .Ok(_v) => _v,
+        .Err(e) => { std.sys.Stdio.eprintln("flex deobf: ${e}"); return 2i64 },
+    }
+    if sub == "func" {
+        let target = opts.str_any("target", "function", opts.str_any("va", "address", opts.pos_or(1u64, "")))
+        let .Some(fid) = wb_resolve_func_id(cs, target) else {
+            cs.close(); std.sys.Stdio.eprintln("flex deobf func: unresolved target"); return 2i64
+        }
+        if cs.sess.decompile_func(fid) is .Some(fv) {
+            if opts.has("json") {
+                let w = std.json.Writer.with_capacity(1024u64)
+                w.begin_object(); w.field_bool("ok", true); w.field_u64("ir_bytes", fv.ir_text.len()); w.field_str("c_text", fv.c_text); w.end_object()
+                wb_write_json_out(move w)
+            } else { wb_write_stdout_str("${fv.c_text}\n") }
+        }
+        cs.close(); return 0i64
+    }
+    if sub == "decrypt_buf" {
+        let buf_va = opts.u64_or("va", 0u64)
+        let buf_len = opts.u64_or("len", 64u64)
+        let max_steps = opts.u64_or("max_steps", 50000u64)
+        let commit = !opts.has("no_commit")
+        let cpu = emu.EmuCpu.load_from_session(mut cs.sess)
+        let entry_s = opts.str_any("entry", "entry_va", "")
+        if entry_s.len() > 0u64 {
+            if wb_resolve_va(cs, entry_s) is .Some(eva) { cpu.prepare_call(eva, []) }
+        }
+        let sr = cpu.run(max_steps)
+        let diffs = cpu.mem.diff_dirty_ranges()
+        let committed: u64 = 0u64
+        if commit {
+            for d in diffs {
+                committed += cs.sess.apply_memory_commit(d.va, d.after.view_of(), "deobf_decrypt")
+                if cs.fmap.path.len() > 0u64 {
+                    for i in 0u64..d.after.len() {
+                        let _ = cs.fmap.put_patch(db.PatchByte { va: d.va + i, orig: 0u8, patched: d.after[i], note: "deobf_decrypt" }) catch { _ => {} }
+                    }
+                }
+            }
+        }
+        let out_bytes = if buf_va != 0u64 { cpu.mem.read_bytes(buf_va, buf_len) } else { Vec.new<u8>() }
+        if opts.has("json") {
+            let w = std.json.Writer.with_capacity(512u64)
+            w.begin_object(); w.field_bool("ok", true); w.field_str("stop_reason", sr.kind_name())
+            w.field_u64("dirty_ranges", diffs.len()); w.field_u64("bytes_committed", committed)
+            if out_bytes.len() > 0u64 {
+                w.field_str("hex", wb_format_hex_bytes(out_bytes.view_of(), true))
+                w.field_str("ascii", wb_format_ascii(out_bytes.view_of()))
+            }
+            w.end_object(); wb_write_json_out(move w)
+        } else {
+            wb_write_stdout_str("stop=${sr.kind_name()} dirty_ranges=${diffs.len()} committed=${committed}\n")
+            if out_bytes.len() > 0u64 {
+                wb_write_stdout_str("hex: ${wb_format_hex_bytes(out_bytes.view_of(), true)}\nascii: ${wb_format_ascii(out_bytes.view_of())}\n")
+            }
+        }
+        let out_p = opts.str_any("out", "out_path", "")
+        if out_p.len() > 0u64 {
+            let _ = wb_export_patched_binary(cs, out_p, !opts.has("no_chmod"), !opts.has("no_codesign"), false)
+        }
+        cs.close(); return 0i64
+    }
+    cs.close()
+    std.sys.Stdio.eprintln("flex deobf: unknown action '${sub}'")
+    2i64
+}
+
+fn write_cli_emu_regs(cpu: emu.EmuCpu, mut w: std.json.Writer) {
+    w.field_str("pc", wb_format_hex_va(cpu.pc))
+    w.field_str("flags", wb_format_hex_va(cpu.flags))
+    w.key("regs"); w.begin_object()
+    if cpu.arch == session.ARCH_ARM64 {
+        for i in 0u64..31u64 { w.field_str("x${i}", wb_format_hex_va(cpu.xregs[i])) }
+        w.field_str("sp", wb_format_hex_va(cpu.xregs[31]))
+    } else if cpu.arch == session.ARCH_X86_64 {
+        let names: [str; 16] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
+        for i in 0u64..16u64 { w.field_str(names[i], wb_format_hex_va(cpu.xregs[i])) }
+    } else if cpu.arch == session.ARCH_SPARC32 || cpu.arch == session.ARCH_SPARC64 {
+        let snames: [str; 32] = [
+            "g0", "g1", "g2", "g3", "g4", "g5", "g6", "g7",
+            "o0", "o1", "o2", "o3", "o4", "o5", "sp", "o7",
+            "l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7",
+            "i0", "i1", "i2", "i3", "i4", "i5", "fp", "i7",
+        ]
+        for i in 0u64..32u64 { w.field_str(snames[i], wb_format_hex_va(cpu.xregs[i])) }
+        w.field_str("y", wb_format_hex_va(cpu.sparc_y))
+        w.field_str("npc", wb_format_hex_va(if cpu.sparc_has_npc { cpu.sparc_npc } else { cpu.pc + 4u64 }))
+    } else {
+        for i in 0u64..32u64 { w.field_str("r${i}", wb_format_hex_va(cpu.xregs[i])) }
+    }
+    w.end_object()
+}
+
+pub fn run_emu_cmd(argv: [str]) -> i64 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if argv.len() < 2u64 || argv[1u64] == "--help" {
+        wb_write_stdout_str("usage: flex emu <run|step|run-until|regs|read-mem|trace|diff-memory|commit> FILE [OPTIONS]\n  --entry VA|SYM  --arg V (repeatable)  --stop-va VA  --max-steps N  --stop-on-self-mod\n  --set-reg REG:VAL  --write-mem VA:HEX  --hook VA[:TAG]  --stub-import VA:NAME[:RET]\n  --va VA --len N  --db PATH  --out PATCHED_BIN  --json\n")
+        return 0i64
+    }
+    let sub = wb_norm_action(argv[1u64])
+    let opts = match WbOpts.parse(argv, 2u64) {
+        .Ok(_v) => _v,
+        .Err(e) => { std.sys.Stdio.eprintln("flex emu: ${e}"); return 2i64 },
+    }
+    let cs = match wb_open_session(opts.pos_or(0u64, ""), opts) {
+        .Ok(_v) => _v,
+        .Err(e) => { std.sys.Stdio.eprintln("flex emu: ${e}"); return 2i64 },
+    }
+    let cpu = emu.EmuCpu.load_from_session(mut cs.sess)
+    cpu.stop_on_self_mod = opts.has("stop_on_self_mod")
+    cpu.trace.record_insns = true
+    cpu.trace.record_hub_snaps = true
+    cpu.mem.track_events = opts.has("track_mem")
+
+    let entry_s = opts.str_any("entry", "entry_va", "")
+    if entry_s.len() > 0u64 {
+        if wb_resolve_va(cs, entry_s) is .Some(eva) {
+            let cargs: Vec<u64> = []
+            for a_s in opts.list_of("arg") {
+                if wb_parse_u64(a_s) is .Some(n) { cargs.push(n) }
+            }
+            cpu.prepare_call(eva, cargs.view_of())
+        }
+    }
+    for sr in opts.list_of("set_reg") {
+        let (rname, val_s) = wb_split_first_colon(sr)
+        if wb_parse_u64(val_s) is .Some(v) { let _ = cpu.set_reg_by_name(rname, v) }
+    }
+    for wm in opts.list_of("write_mem") {
+        let (va_s, hx_s) = wb_split_first_colon(wm)
+        if wb_resolve_va(cs, va_s) is .Some(va) {
+            if wb_parse_hex_bytes(hx_s) is .Ok(bs) {
+                cpu.mem.map_region(va, bs.len(), emu.PERM_RWX, "[user]")
+                let _ = cpu.mem.write_bytes(va, bs.view_of())
+            }
+        }
+    }
+    for hk in opts.list_of("hook") {
+        let (va_s, tag) = wb_split_first_colon(hk)
+        if wb_resolve_va(cs, va_s) is .Some(va) { cpu.add_hook(va, if tag.len() > 0u64 { tag } else { "hook" }) }
+    }
+    for si in opts.list_of("stub_import") {
+        let (va_s, rest) = wb_split_first_colon(si)
+        let (nm, rv_s) = wb_split_first_colon(rest)
+        if wb_resolve_va(cs, va_s) is .Some(va) { cpu.register_import_stub(va, nm.clone()) }
+        if rv_s.len() > 0u64 {
+            if wb_parse_u64(rv_s) is .Some(rv) { cpu.ret_overrides.insert(nm, rv) }
+        }
+    }
+    if sub == "run_until" || opts.has("stop_va") {
+        let sv_s = opts.str_or("stop_va", "")
+        if sv_s.len() > 0u64 {
+            if wb_resolve_va(cs, sv_s) is .Some(sva) { cpu.add_breakpoint(sva) }
+        }
+    }
+    let max_steps = if sub == "step" { opts.u64_or("max_steps", 1u64) }
+        else if sub == "regs" && entry_s.len() == 0u64 { 0u64 }
+        else { opts.u64_or("max_steps", 100000u64) }
+    let sr = if max_steps > 0u64 { cpu.run(max_steps) } else { emu.StopReason.MaxSteps { steps: 0u64 } }
+
+    let diffs = cpu.mem.diff_dirty_ranges()
+    let committed: u64 = 0u64
+    let edges_added: u32 = 0u32
+    if sub == "commit" || opts.has("commit") {
+        for d in diffs {
+            committed += cs.sess.apply_memory_commit(d.va, d.after.view_of(), "emu_unpack")
+            if cs.fmap.path.len() > 0u64 {
+                for i in 0u64..d.after.len() {
+                    let _ = cs.fmap.put_patch(db.PatchByte { va: d.va + i, orig: 0u8, patched: d.after[i], note: "emu_unpack" }) catch { _ => {} }
+                }
+            }
+        }
+        let edges_v: Vec<(u64, u64)> = []
+        for e in cpu.trace.edges { if e.is_indirect || e.is_call { edges_v.push((e.src_va, e.dst_va)) } }
+        edges_added = cs.sess.add_discovered_edges(edges_v.view_of(), 2u8)
+        let ov = cpu.trace.to_dbg_trace_overlay()
+        let _ = dbg.apply_trace_to_session(mut cs.sess, ov)
+    }
+
+    if sub == "read_mem" {
+        let va = wb_resolve_va(cs, opts.str_or("va", "0")) ?? 0u64
+        let len = opts.u64_or("len", 64u64)
+        let bs = cpu.mem.read_bytes(va, len)
+        if opts.has("json") {
+            let w = std.json.Writer.with_capacity(256u64)
+            w.begin_object(); w.field_str("va", wb_format_hex_va(va)); w.field_u64("len", bs.len())
+            w.field_str("hex", wb_format_hex_bytes(bs.view_of(), true)); w.field_str("ascii", wb_format_ascii(bs.view_of())); w.end_object()
+            wb_write_json_out(move w)
+        } else {
+            wb_write_stdout_str("${wb_format_hex_va(va)}: ${wb_format_hex_bytes(bs.view_of(), true)} |${wb_format_ascii(bs.view_of())}|\n")
+        }
+        cs.close(); return 0i64
+    }
+    if opts.has("json") {
+        let w = std.json.Writer.with_capacity(1024u64)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("stop_reason", sr.kind_name())
+        w.field_u64("total_steps", cpu.trace.total_steps)
+        w.field_u64("unique_edges", cpu.trace.edges.len())
+        w.field_u64("self_mod_pages", cpu.mem.self_mod_pages.len())
+        w.field_u64("dirty_ranges", diffs.len())
+        w.field_u64("bytes_committed", committed)
+        w.field_u64("edges_added", edges_added.to_u64())
+        let stdout_txt = cpu.trace.stdout_text()
+        if stdout_txt.len() > 0u64 { w.field_str("stdout", stdout_txt) }
+        if sub == "diff_memory" || opts.has("diff") {
+            w.key("ranges"); w.begin_array()
+            let lim = if diffs.len() < 32u64 { diffs.len() } else { 32u64 }
+            for i in 0u64..lim {
+                let d = diffs[i]
+                let plen = if d.after.len() < 64u64 { d.after.len() } else { 64u64 }
+                w.begin_object()
+                w.field_str("va", wb_format_hex_va(d.va)); w.field_u64("len", d.len)
+                w.field_str("after_hex", wb_format_hex_bytes(d.after.view_of()[0u64..plen], true))
+                w.field_str("after_ascii", wb_format_ascii(d.after.view_of()[0u64..plen]))
+                w.end_object()
+            }
+            w.end_array()
+        }
+        write_cli_emu_regs(cpu, mut w)
+        w.end_object()
+        wb_write_json_out(move w)
+    } else {
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("stop: ${sr.kind_name()}  steps: ${cpu.trace.total_steps}  pc: ${wb_format_hex_va(cpu.pc)}  edges: ${cpu.trace.edges.len()}  self_mod_pages: ${cpu.mem.self_mod_pages.len()}  dirty_ranges: ${diffs.len()}\n")
+        if committed > 0u64 { out.push_str("committed_bytes: ${committed}  edges_added: ${edges_added}\n") }
+        let stdout_txt = cpu.trace.stdout_text()
+        if stdout_txt.len() > 0u64 { out.push_str("stdout:\n${stdout_txt}\n") }
+        if sub == "diff_memory" || opts.has("diff") {
+            for d in diffs {
+                let plen = if d.after.len() < 32u64 { d.after.len() } else { 32u64 }
+                out.push_str("  diff ${wb_format_hex_va(d.va)} (${d.len}B): ${wb_format_hex_bytes(d.after.view_of()[0u64..plen], true)}\n")
+            }
+        }
+        wb_write_stdout_str(out.to_str() ?? "")
+    }
+    let out_p = opts.str_any("out", "out_path", "")
+    if out_p.len() > 0u64 {
+        let _ = wb_export_patched_binary(cs, out_p, !opts.has("no_chmod"), !opts.has("no_codesign"), false)
+    }
+    cs.close()
+    0i64
+}
+
+pub fn run_vm_cmd(argv: [str]) -> i64 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if argv.len() < 2u64 || argv[1u64] == "--help" {
+        wb_write_stdout_str("usage: flex vm <detect-dispatchers|trace-vm|cluster-handlers|recover-isa|recover-vcfg|lift-devirt> FILE [--entry VA|SYM] [--arg V] [--max-steps N] [--func-name N] [--va VA] [--db PATH] [--json]\n")
+        return 0i64
+    }
+    let sub = wb_norm_action(argv[1u64])
+    let opts = match WbOpts.parse(argv, 2u64) {
+        .Ok(_v) => _v,
+        .Err(e) => { std.sys.Stdio.eprintln("flex vm: ${e}"); return 2i64 },
+    }
+    let cs = match wb_open_session(opts.pos_or(0u64, ""), opts) {
+        .Ok(_v) => _v,
+        .Err(e) => { std.sys.Stdio.eprintln("flex vm: ${e}"); return 2i64 },
+    }
+    let arch = cs.sess.arch
+    let entry_s = opts.str_any("entry", "entry_va", "")
+    let need_trace = sub == "trace_vm" || sub == "cluster_handlers" || sub == "recover_isa" || sub == "recover_vcfg" || sub == "lift_devirt" || entry_s.len() > 0u64
+    let traces: Vec<emu.EmuTrace> = []
+    let disps: Vec<vm.DispatcherCandidate> = []
+    if need_trace {
+        let cpu = emu.EmuCpu.load_from_session(mut cs.sess)
+        cpu.trace.record_insns = true
+        cpu.trace.record_hub_snaps = true
+        if entry_s.len() > 0u64 {
+            if wb_resolve_va(cs, entry_s) is .Some(eva) {
+                let cargs: Vec<u64> = []
+                for a_s in opts.list_of("arg") {
+                    if wb_parse_u64(a_s) is .Some(n) { cargs.push(n) }
+                }
+                cpu.prepare_call(eva, cargs.view_of())
+            }
+        }
+        let _sr = cpu.run(opts.u64_or("max_steps", 50000u64))
+        let tr = cli_clone_emu_trace(cpu.trace)
+        disps = vm.detect_dispatchers_from_trace(tr, arch)
+        traces.push(move tr)
+    } else {
+        disps = vm.detect_dispatchers_from_session(mut cs.sess)
+    }
+    if sub == "detect_dispatchers" || sub == "trace_vm" {
+        if opts.has("json") {
+            let w = std.json.Writer.with_capacity(512u64)
+            w.begin_object(); w.field_bool("ok", true); w.field_u64("dispatchers_found", disps.len())
+            w.key("dispatchers"); w.begin_array()
+            for d in disps {
+                w.begin_object()
+                w.field_str("hub_va", wb_format_hex_va(d.hub_va))
+                w.field_u64("hit_count", d.hit_count)
+                w.field_u64("unique_targets", d.unique_targets)
+                w.field_str("vm_style", d.vm_style)
+                w.field_str("vip_reg", vm.reg_label(arch, d.vip_reg))
+                w.field_str("vsp_reg", vm.reg_label(arch, d.vsp_reg))
+                w.field_u64("confidence", d.confidence.to_u64())
+                w.field_str("notes", d.notes)
+                w.end_object()
+            }
+            w.end_array(); w.end_object()
+            wb_write_json_out(move w)
+        } else {
+            let out = std.bytes.Bytes.with_capacity(512u64)
+            out.push_str("dispatchers_found: ${disps.len()}\n")
+            for d in disps {
+                out.push_str("${wb_format_hex_va(d.hub_va)}\t${d.vm_style}\thits=${d.hit_count}\ttargets=${d.unique_targets}\tvip=${vm.reg_label(arch, d.vip_reg)}\tvsp=${vm.reg_label(arch, d.vsp_reg)}\t${d.notes}\n")
+            }
+            wb_write_stdout_str(out.to_str() ?? "")
+        }
+        cs.close(); return 0i64
+    }
+    if disps.len() == 0u64 {
+        cs.close(); std.sys.Stdio.eprintln("flex vm: no VM dispatcher detected"); return 1i64
+    }
+    let handlers = vm.cluster_handlers_from_trace(traces[0u64], disps[0u64], arch)
+    if sub == "cluster_handlers" || sub == "recover_isa" {
+        if opts.has("json") {
+            let w = std.json.Writer.with_capacity(512u64)
+            w.begin_object(); w.field_bool("ok", true); w.field_u64("handler_count", handlers.len())
+            w.key("handlers"); w.begin_array()
+            for h in handlers {
+                w.begin_object()
+                w.field_u64("id", h.id.to_u64()); w.field_str("entry_va", wb_format_hex_va(h.entry_va))
+                w.field_str("semantic_op", h.semantic_name); w.field_u64("hit_count", h.hit_count.to_u64())
+                w.field_u64("mba_rewrites", h.mba_rewrites.to_u64()); w.end_object()
+            }
+            w.end_array(); w.end_object(); wb_write_json_out(move w)
+        } else {
+            let out = std.bytes.Bytes.with_capacity(512u64)
+            out.push_str("handlers: ${handlers.len()}\n")
+            for h in handlers { out.push_str("${h.id}\t${wb_format_hex_va(h.entry_va)}\t${h.semantic_name}\thits=${h.hit_count}\tmba=${h.mba_rewrites}\n") }
+            wb_write_stdout_str(out.to_str() ?? "")
+        }
+        cs.close(); return 0i64
+    }
+    let vcfg = vm.recover_vcfg(traces.view_of(), disps[0u64], handlers.view_of())
+    if sub == "recover_vcfg" {
+        if opts.has("json") {
+            let w = std.json.Writer.with_capacity(512u64)
+            w.begin_object(); w.field_bool("ok", true); w.field_str("vm_style", vcfg.vm_style)
+            w.field_u64("insn_count", vcfg.insns.len()); w.field_u64("block_count", vcfg.blocks.len())
+            w.field_u64("edge_count", vcfg.edges.len()); w.field_u64("loop_count", vcfg.loop_count.to_u64()); w.end_object()
+            wb_write_json_out(move w)
+        } else {
+            wb_write_stdout_str("vm_style=${vcfg.vm_style} insns=${vcfg.insns.len()} blocks=${vcfg.blocks.len()} edges=${vcfg.edges.len()} loops=${vcfg.loop_count}\n")
+        }
+        cs.close(); return 0i64
+    }
+    let fname = opts.str_or("func_name", "devirt_vm")
+    let rep = vm.lift_devirt(vcfg, handlers.view_of(), fname)
+    let func_va = opts.u64_or("va", disps[0u64].hub_va)
+    let _ = vm.register_vm_in_session_and_flxm(mut cs.sess, mut cs.fmap, func_va, disps[0u64], handlers.view_of(), mut rep)
+    cs.fmap.upsert_vm_meta_mem(db.VmMetaRec {
+        dispatcher_va: disps[0u64].hub_va, vip_reg: disps[0u64].vip_reg, vsp_reg: disps[0u64].vsp_reg,
+        vctx_reg: disps[0u64].vctx_reg, vkey_reg: disps[0u64].vkey_reg,
+        handler_count: rep.handler_count.to_u32(), insn_count: rep.insn_count.to_u32(),
+        mba_rewrites: rep.mba_simplified, vm_style: rep.vm_style.clone(),
+        isa_summary: "handlers=${rep.handler_count} blocks=${rep.block_count}",
+    })
+    wb_save_flxm_if_attached(mut cs)
+    if opts.has("json") {
+        let w = std.json.Writer.with_capacity(1024u64)
+        w.begin_object(); w.field_bool("ok", true); w.field_str("vm_style", rep.vm_style)
+        w.field_u64("handler_count", rep.handler_count); w.field_u64("insn_count", rep.insn_count)
+        w.field_u64("block_count", rep.block_count); w.field_str("c_code", rep.c_code); w.field_str("blood_code", rep.blood_code); w.end_object()
+        wb_write_json_out(move w)
+    } else {
+        wb_write_stdout_str("// vm_style=${rep.vm_style} handlers=${rep.handler_count} insns=${rep.insn_count} blocks=${rep.block_count}\n${rep.c_code}\n")
+    }
+    cs.close()
+    0i64
+}
+
+pub fn run_dbg_cmd(argv: [str]) -> i64 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if argv.len() < 2u64 || argv[1u64] == "--help" {
+        wb_write_stdout_str("usage: flex dbg <backend-info|launch|attach|connect> [FILE] [OPTIONS]\n  --host H  --port P  --backend auto|debugserver|lldb-server|gdbserver  --pid PID  --no-aslr\n  --bp VA (repeatable)  --stop-va VA  --max-steps N  --read-mem VA[:LEN]  --snapshot-elf PATH  --snapshot-flx PATH  --json\n")
+        return 0i64
+    }
+    let sub = wb_norm_action(argv[1u64])
+    let opts = match WbOpts.parse(argv, 2u64) {
+        .Ok(_v) => _v,
+        .Err(e) => { std.sys.Stdio.eprintln("flex dbg: ${e}"); return 2i64 },
+    }
+    if sub == "backend_info" {
+        let detected = dbg.detect_local_backend()
+        let is_ds = dbg.is_debugserver_backend(detected.clone())
+        if opts.has("json") {
+            let w = std.json.Writer.with_capacity(256u64)
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("auto_backend", detected)
+            w.field_bool("is_debugserver", is_ds)
+            w.field_str("debugserver_clt_path", dbg.DEBUGSERVER_CLT_PATH)
+            w.end_object()
+            wb_write_json_out(move w)
+        } else {
+            wb_write_stdout_str("auto_backend: ${detected}\nis_debugserver: ${is_ds}\ndebugserver_clt_path: ${dbg.DEBUGSERVER_CLT_PATH}\n")
+        }
+        return 0i64
+    }
+    let host = opts.str_or("host", "127.0.0.1")
+    let port = opts.u64_or("port", 12345u64).to_u16()
+    let req_backend = opts.str_or("backend", "auto")
+    let backend = if req_backend == "auto" { dbg.detect_local_backend() } else { req_backend }
+    let target_path = opts.pos_or(0u64, opts.str_or("file", ""))
+    let darch = if opts.str_or("arch", "") == "x86_64" { dbg.ARCH_X86_64 } else { dbg.ARCH_AARCH64 }
+    if sub == "connect" {
+        let c = dbg.TcpGdbClient.connect(host.clone(), port, darch) catch {
+            _ => { std.sys.Stdio.eprintln("flex dbg connect: failed ${host}:${port}"); return 1i64 }
+        }
+        let _ = (try c.handshake()).ok()
+        let pi = try c.process_info()
+        let regs = try c.read_all_regs()
+        let _ = (try c.detach()).ok()
+        c.close()
+        if opts.has("json") {
+            let w = std.json.Writer.with_capacity(256u64)
+            w.begin_object(); w.field_bool("ok", true); w.field_str("endpoint", "${host}:${port}")
+            if pi is .Ok(p) { w.field_u64("pid", p.pid.to_u64()); w.field_str("triple", p.triple) }
+            if regs is .Ok(rv) { w.field_u64("reg_count", rv.len()) }
+            w.end_object(); wb_write_json_out(move w)
+        } else { wb_write_stdout_str("connected and inspected ${host}:${port}\n") }
+        return 0i64
+    }
+    if sub == "launch" || sub == "attach" {
+        let cfg = dbg.LocalServerCfg { backend: backend.clone(), host, port, arch: darch }
+        let ld = if sub == "attach" {
+            let pid = opts.u64_or("pid", 0u64).to_u32()
+            if pid == 0u32 { std.sys.Stdio.eprintln("flex dbg attach: missing --pid"); return 2i64 }
+            dbg.attach_pid_and_connect(cfg, pid) catch {
+                _ => { std.sys.Stdio.eprintln("flex dbg attach: failed for PID ${pid}"); return 1i64 }
+            }
+        } else {
+            if target_path.len() == 0u64 { std.sys.Stdio.eprintln("flex dbg launch: missing FILE"); return 2i64 }
+            let targs = opts.list_of("arg")
+            dbg.launch_and_connect_opts(cfg, target_path, targs.view_of(), !opts.has("no_aslr")) catch {
+                _ => { std.sys.Stdio.eprintln("flex dbg launch: failed with ${backend}"); return 1i64 }
+            }
+        }
+        for bp_s in opts.list_of("bp") {
+            if wb_parse_u64(bp_s) is .Some(bva) { let _ = (try ld.client.set_breakpoint(0u8, bva, 4u64)).ok() }
+        }
+        if opts.has("stop_va") || opts.has("trace_until") {
+            let tcfg = dbg.TraceLoopConfig.steps(opts.u64_or("max_steps", 256u64))
+            if wb_parse_u64(opts.str_or("stop_va", "")) is .Some(sv) { tcfg.stop_va = sv; tcfg.has_stop_va = true }
+            let rep = try ld.client.run_until(tcfg)
+            if rep is .Ok(r) {
+                wb_write_stdout_str("trace stop=${r.stop_reason} pc=${wb_format_hex_va(r.final_pc)} steps=${r.steps_executed} edges=${r.overlay.unique_edge_count()}\n")
+            }
+        }
+        let regs = try ld.client.read_all_regs()
+        let mods = try ld.client.loaded_modules()
+        if opts.has("regions") {
+            if (try ld.client.enumerate_regions(opts.u64_or("va", 0u64), opts.u64_or("limit", 64u64))) is .Ok(rgs) {
+                for r in rgs { wb_write_stdout_str("region ${wb_format_hex_va(r.start)} size=${r.size} perm=${r.perm} ${r.name}\n") }
+            }
+        }
+        if opts.has("backtrace") {
+            if (try ld.client.walk_backtrace(opts.u64_or("limit", 32u64))) is .Ok(frs) {
+                for fr in frs { wb_write_stdout_str("#${fr.index} pc=${wb_format_hex_va(fr.pc)} sp=${wb_format_hex_va(fr.sp)} fp=${wb_format_hex_va(fr.fp)}\n") }
+            }
+        }
+        for rm in opts.list_of("read_mem") {
+            let (va_s, len_s) = wb_split_first_colon(rm)
+            let rva = wb_parse_u64(va_s) ?? 0u64
+            let rlen = wb_parse_u64(len_s) ?? 64u64
+            if (try ld.client.read_memory(rva, rlen)) is .Ok(bs) {
+                wb_write_stdout_str("mem ${wb_format_hex_va(rva)}: ${wb_format_hex_bytes(bs.view_of(), true)} |${wb_format_ascii(bs.view_of())}|\n")
+            }
+        }
+        for wm in opts.list_of("write_mem") {
+            let (va_s, hx_s) = wb_split_first_colon(wm)
+            if wb_parse_u64(va_s) is .Some(wva) {
+                if wb_parse_hex_bytes(hx_s) is .Ok(bs) {
+                    let _ = (try ld.client.write_memory(wva, bs.view_of())).ok()
+                }
+            }
+        }
+        let snap_elf = opts.str_or("snapshot_elf", "")
+        let snap_flx = opts.str_or("snapshot_flx", "")
+        if snap_elf.len() > 0u64 || snap_flx.len() > 0u64 {
+            let sva = opts.u64_or("va", 0u64)
+            let slen = opts.u64_or("len", 4096u64)
+            if (try ld.client.read_memory(sva, slen)) is .Ok(bytes) {
+                let snap = dbg.MemorySnapshot.new(darch, sva)
+                snap.add_region(sva, dbg.PERM_R | dbg.PERM_X, ".text", bytes.view_of())
+                if snap_elf.len() > 0u64 { let _ = dbg.snapshot_to_elf_file(snap, snap_elf.clone()) catch { _ => 0u64 } }
+                if snap_flx.len() > 0u64 { let _ = dbg.snapshot_to_flx(snap, snap_flx.clone()) catch { _ => 0u64 } }
+            }
+        }
+        ld.stop()
+        if opts.has("json") {
+            let w = std.json.Writer.with_capacity(512u64)
+            w.begin_object(); w.field_bool("ok", true); w.field_str("backend", backend)
+            if regs is .Ok(rv) { w.field_u64("reg_count", rv.len()) }
+            if mods is .Ok(mv) { w.field_u64("module_count", mv.len()) }
+            w.end_object(); wb_write_json_out(move w)
+        } else {
+            let rc = match regs { .Ok(rv) => rv.len(), .Err(_) => 0u64 }
+            let mc = match mods { .Ok(mv) => mv.len(), .Err(_) => 0u64 }
+            wb_write_stdout_str("dbg ${sub} ok (backend=${backend} regs=${rc} modules=${mc})\n")
+        }
+        return 0i64
+    }
+    std.sys.Stdio.eprintln("flex dbg: unknown action '${sub}' (expected backend-info|launch|attach|connect)")
+    2i64
+}
+
+fn repl_run_one(mut cs: CliSession, opts: WbOpts, line: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let t = line.trim()
+    if t.len() == 0u64 || t.starts_with("#") { return true }
+    if t == "quit" || t == "exit" { return false }
+    if t == "save" {
+        wb_save_flxm_if_attached(mut cs)
+        wb_save_flx_if_attached(mut cs, opts)
+        wb_write_stdout_str("saved\n")
+        return true
+    }
+    let resp = script.eval_repl_line(mut cs.sess, t)
+    wb_write_stdout_str("${resp}\n")
+    true
+}
+
+pub fn run_repl_cmd(argv: [str]) -> i64 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let opts = match WbOpts.parse(argv, 1u64) {
+        .Ok(_v) => _v,
+        .Err(e) => { std.sys.Stdio.eprintln("flex repl: ${e}"); return 2i64 },
+    }
+    let cs = match wb_open_session(opts.pos_or(0u64, ""), opts) {
+        .Ok(_v) => _v,
+        .Err(e) => { std.sys.Stdio.eprintln("flex repl: ${e}"); return 2i64 },
+    }
+    let cmd_s = opts.str_any("cmd", "command", "")
+    let script_p = opts.str_or("script", "")
+    if cmd_s.len() > 0u64 {
+        for ln in cmd_s.lines() { if !repl_run_one(mut cs, opts, ln) { break } }
+    } else if script_p.len() > 0u64 {
+        let txt = std.sys.Fs.read_text(script_p.clone()) catch {
+            _ => { cs.close(); std.sys.Stdio.eprintln("flex repl: failed to read ${script_p}"); return 1i64 }
+        }
+        for ln in txt.lines() { if !repl_run_one(mut cs, opts, ln) { break } }
+    } else {
+        let reader = std.io.StdinLineReader.new(std.io.Options.bounded(1_048_576u64))
+        loop {
+            let line_opt = reader.next_line() catch { _ => break }
+            let .Some(ln) = line_opt else { break }
+            if !repl_run_one(mut cs, opts, ln) { break }
+        }
+    }
+    wb_save_flxm_if_attached(mut cs)
+    wb_save_flx_if_attached(mut cs, opts)
+    cs.close()
+    0i64
+}
+
+pub fn run_rpc_cmd(argv: [str]) -> i64 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let opts = match WbOpts.parse(argv, 1u64) {
+        .Ok(_v) => _v,
+        .Err(e) => { std.sys.Stdio.eprintln("flex rpc: ${e}"); return 2i64 },
+    }
+    let cs = match wb_open_session(opts.pos_or(0u64, ""), opts) {
+        .Ok(_v) => _v,
+        .Err(e) => { std.sys.Stdio.eprintln("flex rpc: ${e}"); return 2i64 },
+    }
+    let policy = script.SafetyPolicy.mcp_readwrite_auto()
+    let cmd_s = opts.str_any("cmd", "payload", "")
+    if cmd_s.len() > 0u64 {
+        if script.handle_session_jsonrpc(mut cs.sess, policy, cmd_s) is .Some(resp) {
+            wb_write_stdout_str("${resp}\n")
+        }
+    } else {
+        let reader = std.io.StdinLineReader.new(std.io.Options.bounded(16_777_216u64))
+        loop {
+            let line_opt = reader.next_line() catch { _ => break }
+            let .Some(ln) = line_opt else { break }
+            if ln.trim().len() == 0u64 { continue }
+            if script.handle_session_jsonrpc(mut cs.sess, policy, ln) is .Some(resp) {
+                wb_write_stdout_str("${resp}\n")
+            }
+        }
+    }
+    wb_save_flxm_if_attached(mut cs)
+    wb_save_flx_if_attached(mut cs, opts)
+    cs.close()
+    0i64
+}

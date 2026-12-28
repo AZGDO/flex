@@ -308,3 +308,434 @@ pub fn msvc_eh_analyse(mut b: Builder, data: [u8], mut records: Vec<EhRecord>) {
     b.t.exception_handlers = handlers
     b.t.funclets = funclets
 }
+
+/// A validated Win64 SEH scope record (`filter_kind`: `1` = `EXCEPTION_EXECUTE_HANDLER`,
+/// `2` = `ExSystemExceptionFilter` / `PreviousMode != KernelMode`) whose entire range
+/// and jump target lie inside the primary or chained `.pdata` chunks of the function.
+@derive(Copy)
+pub struct SehScope {
+    pub func_rva: u32
+    pub begin_va: u64
+    pub end_va: u64
+    pub target_va: u64
+    pub filter_kind: u8
+}
+
+fn read_u32_le_img(img: Image, va: u64) -> Option<u32> {
+    match img.bytes_at(va, 4u64) {
+        .Mapped(b) => {
+            if b.len() < 4u64 { return .None }
+            let v = b[0u64].to_u32()
+                | (b[1u64].to_u32() << 8u32)
+                | (b[2u64].to_u32() << 16u32)
+                | (b[3u64].to_u32() << 24u32)
+            .Some(v)
+        }
+        _ => .None
+    }
+}
+
+fn eq_str_ascii(a: str, b: str) -> bool {
+    let ba: [u8] = a
+    let bb: [u8] = b
+    if ba.len() != bb.len() { return false }
+    for i in 0u64..ba.len() {
+        if ba[i] != bb[i] { return false }
+    }
+    true
+}
+
+fn is_gs_handler_check_seh_stub(img: Image, handler_va: u64, cspec_va: u64) -> bool {
+    if handler_va == 0u64 || cspec_va == 0u64 { return false }
+    match img.bytes_at(handler_va, 120u64) {
+        .Mapped(b) => {
+            if b.len() < 110u64 { return false }
+            // mov rax, rsp (48 8b c4) ... mov r10, [r9+0x38] (4d 8b 51 38) ... call rel32 __C_specific_handler
+            if b[0u64] != 0x48u8 || b[1u64] != 0x8bu8 || b[2u64] != 0xc4u8 { return false }
+            if b[25u64] != 0x4du8 || b[26u64] != 0x8bu8 || b[27u64] != 0x51u8 || b[28u64] != 0x38u8 { return false }
+            for off in 80u64..115u64 {
+                if b[off] == 0xe8u8 && off + 5u64 <= b.len() {
+                    let rel = b[off + 1u64].to_u32()
+                        | (b[off + 2u64].to_u32() << 8u32)
+                        | (b[off + 3u64].to_u32() << 16u32)
+                        | (b[off + 4u64].to_u32() << 24u32)
+                    let rel_i = rel.to_i32().to_i64()
+                    let tgt = (handler_va + off + 5u64).wrapping_add(rel_i.to_u64())
+                    if tgt == cspec_va { return true }
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+@derive(Copy)
+struct ChainChunk {
+    root: u64
+    start: u64
+    end: u64
+}
+
+fn seh_in_func_range(h_start: u64, h_end: u64, chains: [ChainChunk], lo: u64, hi: u64, bva: u64, eva: u64) -> bool {
+    if bva >= h_start && eva <= h_end { return true }
+    for k in lo..hi {
+        if bva >= chains[k].start && eva <= chains[k].end { return true }
+    }
+    false
+}
+
+fn seh_in_func_pt(h_start: u64, h_end: u64, chains: [ChainChunk], lo: u64, hi: u64, tva: u64) -> bool {
+    if tva >= h_start && tva < h_end { return true }
+    for k in lo..hi {
+        if tva >= chains[k].start && tva < chains[k].end { return true }
+    }
+    false
+}
+
+fn match_seh_epilog(b: [u8], pos: u64, frame_imm: u8) -> bool {
+    if pos + 6u64 > b.len() { return false }
+    b[pos] == 0x48u8 && b[pos + 1u64] == 0x83u8 && b[pos + 2u64] == 0xc4u8
+        && b[pos + 3u64] == frame_imm && b[pos + 4u64] == 0x5du8 && b[pos + 5u64] == 0xc3u8
+}
+
+/// Classifies a Win64 `__C_specific_handler` scope `HandlerAddress` (`flt_rva`) into:
+/// - `1u8`: unconditional `EXCEPTION_EXECUTE_HANDLER` (`flt == 1` or outlined `return 1` funclet)
+/// - `2u8`: `ExSystemExceptionFilter` / `KeGetCurrentThread()->PreviousMode != KernelMode`
+/// - `3u8`: unconditional `EXCEPTION_CONTINUE_SEARCH` (`return 0` funclet — no-op scope)
+/// - `0u8`: unsupported (including `__finally`, where `trva == 0`).
+fn classify_seh_filter(img: Image, base: u64, flt_rva: u32, ex_sys_flt_va: u64) -> u8 {
+    if flt_rva == 1u32 { return 1u8 }
+    if flt_rva == 0u32 { return 0u8 }
+    let flt_va = base + flt_rva.to_u64()
+    match img.bytes_at(flt_va, 80u64) {
+        .Mapped(b) => {
+            // Bare `mov eax, 1; ret` or `xor eax, eax; ret`
+            if b.len() >= 6u64 && b[0u64] == 0xb8u8 && b[1u64] == 1u8
+                && b[2u64] == 0u8 && b[3u64] == 0u8 && b[4u64] == 0u8 && b[5u64] == 0xc3u8 {
+                return 1u8
+            }
+            if b.len() >= 3u64 && (b[0u64] == 0x33u8 || b[0u64] == 0x31u8)
+                && b[1u64] == 0xc0u8 && b[2u64] == 0xc3u8 {
+                return 3u8
+            }
+            // Standard MSVC funclet frame: `push rbp; sub rsp, imm8; (mov rbp, rdx | lea rbp, [rdx+imm8])`
+            if b.len() < 17u64 || b[0u64] != 0x40u8 || b[1u64] != 0x55u8
+                || b[2u64] != 0x48u8 || b[3u64] != 0x83u8 || b[4u64] != 0xecu8 {
+                return 0u8
+            }
+            let bo: u64 = if b[6u64] == 0x48u8 && b[7u64] == 0x8bu8 && b[8u64] == 0xeau8 {
+                9u64
+            } else if b[6u64] == 0x48u8 && b[7u64] == 0x8du8 && b[8u64] == 0x6au8 {
+                10u64
+            } else {
+                return 0u8
+            }
+            let imm = b[5u64]
+            // Framed `xor eax, eax; epilog` (`EXCEPTION_CONTINUE_SEARCH`)
+            if bo + 8u64 <= b.len() && (b[bo] == 0x33u8 || b[bo] == 0x31u8) && b[bo + 1u64] == 0xc0u8
+                && match_seh_epilog(b, bo + 2u64, imm) {
+                return 3u8
+            }
+            if b.len() < bo + 11u64 { return 0u8 }
+            // Framed `mov eax, 1; epilog`
+            if b[bo] == 0xb8u8 && b[bo + 1u64] == 1u8 && b[bo + 2u64] == 0u8
+                && b[bo + 3u64] == 0u8 && b[bo + 4u64] == 0u8 && match_seh_epilog(b, bo + 5u64, imm) {
+                return 1u8
+            }
+            // Framed `call ExSystemExceptionFilter; [nop;] epilog`
+            if ex_sys_flt_va != 0u64 && b[bo] == 0xe8u8 {
+                let rel = b[bo + 1u64].to_u32()
+                    | (b[bo + 2u64].to_u32() << 8u32)
+                    | (b[bo + 3u64].to_u32() << 16u32)
+                    | (b[bo + 4u64].to_u32() << 24u32)
+                let tgt = (flt_va + bo + 5u64).wrapping_add(rel.to_i32().to_i64().to_u64())
+                if tgt == ex_sys_flt_va {
+                    if match_seh_epilog(b, bo + 5u64, imm) { return 2u8 }
+                    if bo + 12u64 <= b.len() && b[bo + 5u64] == 0x90u8 && match_seh_epilog(b, bo + 6u64, imm) { return 2u8 }
+                }
+                return 0u8
+            }
+            // Framed inline `mov rax, gs:[0x188]; spill/reload; mov cl, [rax+0x232]; spill/reload; test != 0; epilog`
+            if b.len() < bo + 33u64
+                || b[bo] != 0x65u8 || b[bo + 1u64] != 0x48u8 || b[bo + 2u64] != 0x8bu8 || b[bo + 3u64] != 0x04u8
+                || b[bo + 4u64] != 0x25u8 || b[bo + 5u64] != 0x88u8 || b[bo + 6u64] != 0x01u8 || b[bo + 7u64] != 0x00u8 || b[bo + 8u64] != 0x00u8 {
+                return 0u8
+            }
+            let pos: u64 = bo + 9u64
+            if b[pos] == 0x48u8 && b[pos + 1u64] == 0x89u8 && b[pos + 2u64] == 0x45u8
+                && b[pos + 4u64] == 0x48u8 && b[pos + 5u64] == 0x8bu8 && b[pos + 6u64] == 0x45u8
+                && b[pos + 3u64] == b[pos + 7u64] {
+                pos = pos + 8u64
+            } else if pos + 14u64 <= b.len()
+                && b[pos] == 0x48u8 && b[pos + 1u64] == 0x89u8 && b[pos + 2u64] == 0x85u8
+                && b[pos + 7u64] == 0x48u8 && b[pos + 8u64] == 0x8bu8 && b[pos + 9u64] == 0x85u8
+                && b[pos + 3u64] == b[pos + 10u64] && b[pos + 4u64] == b[pos + 11u64]
+                && b[pos + 5u64] == b[pos + 12u64] && b[pos + 6u64] == b[pos + 13u64] {
+                pos = pos + 14u64
+            } else if (b[pos] == 0x8au8 && b[pos + 1u64] == 0x88u8 && b[pos + 2u64] == 0x32u8
+                    && b[pos + 3u64] == 0x02u8 && b[pos + 4u64] == 0x00u8 && b[pos + 5u64] == 0x00u8)
+                || (pos + 7u64 <= b.len() && b[pos] == 0x0fu8 && b[pos + 1u64] == 0xb6u8
+                    && b[pos + 2u64] == 0x88u8 && b[pos + 3u64] == 0x32u8 && b[pos + 4u64] == 0x02u8
+                    && b[pos + 5u64] == 0x00u8 && b[pos + 6u64] == 0x00u8) {
+                // Direct `mov cl, [rax+0x232]` without redundant `[rbp+slot]` spill of `rax`.
+                pos = pos
+            } else {
+                return 0u8
+            }
+            if pos + 21u64 > b.len() { return 0u8 }
+            if b[pos] == 0x8au8 && b[pos + 1u64] == 0x88u8 && b[pos + 2u64] == 0x32u8
+                && b[pos + 3u64] == 0x02u8 && b[pos + 4u64] == 0x00u8 && b[pos + 5u64] == 0x00u8 {
+                pos = pos + 6u64
+            } else if pos + 7u64 <= b.len()
+                && b[pos] == 0x0fu8 && b[pos + 1u64] == 0xb6u8 && b[pos + 2u64] == 0x88u8
+                && b[pos + 3u64] == 0x32u8 && b[pos + 4u64] == 0x02u8
+                && b[pos + 5u64] == 0x00u8 && b[pos + 6u64] == 0x00u8 {
+                pos = pos + 7u64
+            } else {
+                return 0u8
+            }
+            if pos + 13u64 <= b.len() && b[pos] == 0x88u8 && b[pos + 1u64] == 0x4du8 {
+                let slot = b[pos + 2u64]
+                let rpos = pos + 3u64
+                if rpos + 10u64 <= b.len()
+                    && b[rpos] == 0x8au8 && b[rpos + 1u64] == 0x4du8 && b[rpos + 2u64] == slot
+                    && b[rpos + 3u64] == 0x33u8 && b[rpos + 4u64] == 0xc0u8
+                    && b[rpos + 5u64] == 0x84u8 && b[rpos + 6u64] == 0xc9u8
+                    && b[rpos + 7u64] == 0x0fu8 && b[rpos + 8u64] == 0x95u8 && b[rpos + 9u64] == 0xc0u8
+                    && match_seh_epilog(b, rpos + 10u64, imm) {
+                    return 2u8
+                }
+                if rpos + 11u64 <= b.len()
+                    && b[rpos] == 0x0fu8 && b[rpos + 1u64] == 0xb6u8 && b[rpos + 2u64] == 0x4du8 && b[rpos + 3u64] == slot
+                    && b[rpos + 4u64] == 0x33u8 && b[rpos + 5u64] == 0xc0u8
+                    && b[rpos + 6u64] == 0x84u8 && b[rpos + 7u64] == 0xc9u8
+                    && b[rpos + 8u64] == 0x0fu8 && b[rpos + 9u64] == 0x95u8 && b[rpos + 10u64] == 0xc0u8
+                    && match_seh_epilog(b, rpos + 11u64, imm) {
+                    return 2u8
+                }
+                if rpos + 12u64 <= b.len()
+                    && b[rpos] == 0x8au8 && b[rpos + 1u64] == 0x45u8 && b[rpos + 2u64] == slot
+                    && b[rpos + 3u64] == 0x33u8 && b[rpos + 4u64] == 0xc9u8
+                    && b[rpos + 5u64] == 0x84u8 && b[rpos + 6u64] == 0xc0u8
+                    && b[rpos + 7u64] == 0x0fu8 && b[rpos + 8u64] == 0x95u8 && b[rpos + 9u64] == 0xc1u8
+                    && b[rpos + 10u64] == 0x8bu8 && b[rpos + 11u64] == 0xc1u8
+                    && match_seh_epilog(b, rpos + 12u64, imm) {
+                    return 2u8
+                }
+                if rpos + 13u64 <= b.len()
+                    && b[rpos] == 0x0fu8 && b[rpos + 1u64] == 0xb6u8 && b[rpos + 2u64] == 0x45u8 && b[rpos + 3u64] == slot
+                    && b[rpos + 4u64] == 0x33u8 && b[rpos + 5u64] == 0xc9u8
+                    && b[rpos + 6u64] == 0x84u8 && b[rpos + 7u64] == 0xc0u8
+                    && b[rpos + 8u64] == 0x0fu8 && b[rpos + 9u64] == 0x95u8 && b[rpos + 10u64] == 0xc1u8
+                    && b[rpos + 11u64] == 0x8bu8 && b[rpos + 12u64] == 0xc1u8
+                    && match_seh_epilog(b, rpos + 13u64, imm) {
+                    return 2u8
+                }
+            }
+            // disp32 slot variants (`mov [rbp+disp32], cl; movzx ecx, [rbp+disp32]; xor eax, eax; test cl, cl; setne al; epilog`)
+            if pos + 23u64 <= b.len() && b[pos] == 0x88u8 && b[pos + 1u64] == 0x8du8 {
+                let s0 = b[pos + 2u64]
+                let s1 = b[pos + 3u64]
+                let s2 = b[pos + 4u64]
+                let s3 = b[pos + 5u64]
+                let rpos = pos + 6u64
+                if rpos + 16u64 <= b.len()
+                    && b[rpos] == 0x8au8 && b[rpos + 1u64] == 0x8du8
+                    && b[rpos + 2u64] == s0 && b[rpos + 3u64] == s1 && b[rpos + 4u64] == s2 && b[rpos + 5u64] == s3
+                    && b[rpos + 6u64] == 0x33u8 && b[rpos + 7u64] == 0xc0u8
+                    && b[rpos + 8u64] == 0x84u8 && b[rpos + 9u64] == 0xc9u8
+                    && b[rpos + 10u64] == 0x0fu8 && b[rpos + 11u64] == 0x95u8 && b[rpos + 12u64] == 0xc0u8
+                    && match_seh_epilog(b, rpos + 13u64, imm) {
+                    return 2u8
+                }
+                if rpos + 17u64 <= b.len()
+                    && b[rpos] == 0x0fu8 && b[rpos + 1u64] == 0xb6u8 && b[rpos + 2u64] == 0x8du8
+                    && b[rpos + 3u64] == s0 && b[rpos + 4u64] == s1 && b[rpos + 5u64] == s2 && b[rpos + 6u64] == s3
+                    && b[rpos + 7u64] == 0x33u8 && b[rpos + 8u64] == 0xc0u8
+                    && b[rpos + 9u64] == 0x84u8 && b[rpos + 10u64] == 0xc9u8
+                    && b[rpos + 11u64] == 0x0fu8 && b[rpos + 12u64] == 0x95u8 && b[rpos + 13u64] == 0xc0u8
+                    && match_seh_epilog(b, rpos + 14u64, imm) {
+                    return 2u8
+                }
+                if rpos + 18u64 <= b.len()
+                    && b[rpos] == 0x8au8 && b[rpos + 1u64] == 0x85u8
+                    && b[rpos + 2u64] == s0 && b[rpos + 3u64] == s1 && b[rpos + 4u64] == s2 && b[rpos + 5u64] == s3
+                    && b[rpos + 6u64] == 0x33u8 && b[rpos + 7u64] == 0xc9u8
+                    && b[rpos + 8u64] == 0x84u8 && b[rpos + 9u64] == 0xc0u8
+                    && b[rpos + 10u64] == 0x0fu8 && b[rpos + 11u64] == 0x95u8 && b[rpos + 12u64] == 0xc1u8
+                    && b[rpos + 13u64] == 0x8bu8 && b[rpos + 14u64] == 0xc1u8
+                    && match_seh_epilog(b, rpos + 15u64, imm) {
+                    return 2u8
+                }
+                if rpos + 19u64 <= b.len()
+                    && b[rpos] == 0x0fu8 && b[rpos + 1u64] == 0xb6u8 && b[rpos + 2u64] == 0x85u8
+                    && b[rpos + 3u64] == s0 && b[rpos + 4u64] == s1 && b[rpos + 5u64] == s2 && b[rpos + 6u64] == s3
+                    && b[rpos + 7u64] == 0x33u8 && b[rpos + 8u64] == 0xc9u8
+                    && b[rpos + 9u64] == 0x84u8 && b[rpos + 10u64] == 0xc0u8
+                    && b[rpos + 11u64] == 0x0fu8 && b[rpos + 12u64] == 0x95u8 && b[rpos + 13u64] == 0xc1u8
+                    && b[rpos + 14u64] == 0x8bu8 && b[rpos + 15u64] == 0xc1u8
+                    && match_seh_epilog(b, rpos + 16u64, imm) {
+                    return 2u8
+                }
+            }
+            0u8
+        }
+        _ => 0u8
+    }
+}
+
+fn is_empty_finally_funclet(img: Image, base: u64, flt_rva: u32) -> bool {
+    if flt_rva <= 1u32 { return false }
+    match img.bytes_at(base + flt_rva.to_u64(), 32u64) {
+        .Mapped(b) => {
+            if b.len() >= 1u64 && b[0u64] == 0xc3u8 { return true }
+            if b.len() >= 15u64
+                && b[0u64] == 0x40u8 && b[1u64] == 0x55u8
+                && b[2u64] == 0x48u8 && b[3u64] == 0x83u8 && b[4u64] == 0xecu8
+                && b[6u64] == 0x48u8 && b[7u64] == 0x8bu8 && b[8u64] == 0xeau8
+                && b[9u64] == 0x48u8 && b[10u64] == 0x83u8 && b[11u64] == 0xc4u8
+                && b[12u64] == b[5u64] && b[13u64] == 0x5du8 && b[14u64] == 0xc3u8 {
+                return true
+            }
+            if b.len() >= 21u64
+                && b[0u64] == 0x40u8 && b[1u64] == 0x55u8
+                && b[2u64] == 0x48u8 && b[3u64] == 0x81u8 && b[4u64] == 0xecu8
+                && b[9u64] == 0x48u8 && b[10u64] == 0x8bu8 && b[11u64] == 0xeau8
+                && b[12u64] == 0x48u8 && b[13u64] == 0x81u8 && b[14u64] == 0xc4u8
+                && b[15u64] == b[5u64] && b[16u64] == b[6u64]
+                && b[17u64] == b[7u64] && b[18u64] == b[8u64]
+                && b[19u64] == 0x5du8 && b[20u64] == 0xc3u8 {
+                return true
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Extracts all non-overlapping, function-chunk-contained (primary + chained `.pdata`)
+/// `__except(1)` and `__except(ExSystemExceptionFilter())` / `PreviousMode != 0` scopes
+/// backed by `__C_specific_handler` or `__GSHandlerCheck_SEH`.
+/// Also accepts pure no-op `EXCEPTION_CONTINUE_SEARCH` (`return 0`) and empty `__finally {}`
+/// funclets as `filter_kind = 3u8` (no catchpad/cleanup emitted).
+pub fn Image.pure_except1_scopes(img: Image) -> Vec<SehScope> {
+    let out = Vec.new<SehScope>()
+    if !(img.format() is .Pe) { return out }
+    let base = img.image_base()
+    if base == 0u64 { return out }
+    let cspec_va: u64 = 0u64
+    let ex_sys_flt_va: u64 = 0u64
+    let exps = img.exports()
+    for e in exps {
+        if eq_str_ascii(e.name, "__C_specific_handler") {
+            if e.va is .Some(v) { cspec_va = v }
+        } else if eq_str_ascii(e.name, "ExSystemExceptionFilter") {
+            if e.va is .Some(v) { ex_sys_flt_va = v }
+        }
+    }
+    if cspec_va == 0u64 { return out }
+    let hints = img.function_hints()
+    let chains = Vec.new<ChainChunk>()
+    let gs_seh_va: u64 = 0u64
+    for h in hints {
+        if h.flags.contains(HINT_CHAINED) && h.end > h.start {
+            if img.unwind_info(h) is .Some(ui) {
+                if ui.chain_root >= base {
+                    chains.push(ChainChunk { root: ui.chain_root, start: h.start, end: h.end })
+                }
+            }
+        }
+        if gs_seh_va == 0u64 && h.flags.contains(HINT_HANDLER) {
+            if img.unwind_info(h) is .Some(ui) {
+                if ui.handler != cspec_va && ui.handler != 0u64 {
+                    if is_gs_handler_check_seh_stub(img, ui.handler, cspec_va) {
+                        gs_seh_va = ui.handler
+                    }
+                }
+            }
+        }
+    }
+    std.slice.sort_unstable_by(mut chains.items.slice_mut(0u64, chains.len())) { a, c =>
+        a.root.cmp(c.root)
+    }
+    let chains_v = chains.view_of()
+    let cn = chains_v.len()
+    let tmp_b = Vec.new<u64>()
+    let tmp_e = Vec.new<u64>()
+    let tmp_t = Vec.new<u64>()
+    let tmp_k = Vec.new<u8>()
+    for h in hints {
+        if !h.flags.contains(HINT_HANDLER) || h.start < base || h.end <= h.start { continue }
+        let .Some(ui) = img.unwind_info(h) else { continue }
+        if ui.lsda == 0u64 { continue }
+        if ui.handler != cspec_va && (gs_seh_va == 0u64 || ui.handler != gs_seh_va) { continue }
+        let .Some(cnt) = read_u32_le_img(img, ui.lsda) else { continue }
+        if cnt == 0u32 || cnt > 512u32 { continue }
+        let clo: u64 = 0u64
+        let chi: u64 = cn
+        while clo < chi {
+            let mid = clo + ((chi - clo) >> 1u64)
+            if chains_v[mid].root < h.start { clo = mid + 1u64 } else { chi = mid }
+        }
+        let cend = clo
+        while cend < cn && chains_v[cend].root == h.start { cend = cend + 1u64 }
+        tmp_b.clear()
+        tmp_e.clear()
+        tmp_t.clear()
+        tmp_k.clear()
+        let ok = true
+        for k in 0u64..cnt.to_u64() {
+            let rec_va = ui.lsda + 4u64 + k * 16u64
+            let .Some(brva) = read_u32_le_img(img, rec_va) else { ok = false; break }
+            let .Some(erva) = read_u32_le_img(img, rec_va + 4u64) else { ok = false; break }
+            let .Some(flt) = read_u32_le_img(img, rec_va + 8u64) else { ok = false; break }
+            let .Some(trva) = read_u32_le_img(img, rec_va + 12u64) else { ok = false; break }
+            if brva >= erva { ok = false; break }
+            if trva == 0u32 {
+                if !is_empty_finally_funclet(img, base, flt) { ok = false; break }
+                let bva = base + brva.to_u64()
+                let eva = base + erva.to_u64()
+                if !seh_in_func_range(h.start, h.end, chains_v, clo, cend, bva, eva) { ok = false; break }
+                tmp_b.push(bva)
+                tmp_e.push(eva)
+                tmp_t.push(bva)
+                tmp_k.push(3u8)
+                continue
+            }
+            let fk = classify_seh_filter(img, base, flt, ex_sys_flt_va)
+            if fk == 0u8 { ok = false; break }
+            let bva = base + brva.to_u64()
+            let eva = base + erva.to_u64()
+            let tva = base + trva.to_u64()
+            if !seh_in_func_range(h.start, h.end, chains_v, clo, cend, bva, eva) { ok = false; break }
+            if !seh_in_func_pt(h.start, h.end, chains_v, clo, cend, tva) { ok = false; break }
+            tmp_b.push(bva)
+            tmp_e.push(eva)
+            tmp_t.push(tva)
+            tmp_k.push(fk)
+        }
+        if !ok { continue }
+        for i in 0u64..tmp_b.len() {
+            for j in (i + 1u64)..tmp_b.len() {
+                if tmp_b[i] < tmp_e[j] && tmp_b[j] < tmp_e[i] {
+                    ok = false
+                    break
+                }
+            }
+            if !ok { break }
+        }
+        if !ok { continue }
+        let frva = (h.start - base).to_u32()
+        for i in 0u64..tmp_b.len() {
+            out.push(SehScope { func_rva: frva, begin_va: tmp_b[i], end_va: tmp_e[i], target_va: tmp_t[i], filter_kind: tmp_k[i] })
+        }
+    }
+    std.slice.sort_unstable_by(mut out.items.slice_mut(0u64, out.len())) { a, c =>
+        match a.func_rva.cmp(c.func_rva) {
+            .Equal => a.begin_va.cmp(c.begin_va)
+            o => o
+        }
+    }
+    out
+}

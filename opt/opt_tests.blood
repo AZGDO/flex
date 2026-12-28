@@ -105,6 +105,15 @@ test "simplify folds constant branch and unreachable block" {
     assert summary.noreturn
 }
 
+test "int3 trap breakpoint summary is resumable, not noreturn" {
+    let f = ir.Function.new()
+    let b = f.add_block(0x3000u64)
+    let _tr = f.push_inst(b, ir.OP_TRAP, ir.pack_sub(ir.TRAP_BP, ir.LANE_SCALAR), ir.TY_VOID, 0u32, 0u32, 0u32, 0x3000u64)
+    let sc = OptScratch.new()
+    let summary = optimize(mut f, mut sc)
+    assert !summary.noreturn
+}
+
 test "stack promotion removes local store and load" {
     let f = ir.Function.new()
     f.abi_id = ir.ABI_SYSV
@@ -577,6 +586,137 @@ test "overlapping 16B store and interior 2B load are never dropped as dead store
     assert f.inst_op[ld24.to_u64()] == ir.OP_LOAD
     let _ = st0
     let _ = st0q
+}
+
+test "KASLR image VA constants are never folded with masks or non-image compares" {
+    let f = ir.Function.new()
+    f.image_base = 0x1_4000_0000u64
+    f.image_end = 0x1_4120_0000u64
+    let b0 = f.add_block(0x1_4034_bef0u64)
+    let img_a = f.push_const(b0, ir.TY_I64, 0x1_40fd_9af8u64, 0x1_4034_bef0u64)
+    let img_b = f.push_const(b0, ir.TY_I64, 0x1_40fd_9a00u64, 0x1_4034_bef0u64)
+    let mask = f.push_const(b0, ir.TY_I64, 0x7fff_ffff_ffff_fffcu64, 0x1_4034_bef0u64)
+    let masked = f.push_inst(b0, ir.OP_AND, 0u8, ir.TY_I64, img_a, mask, 0u32, 0x1_4034_bef4u64)
+    let cmp_hi = f.push_inst(b0, ir.OP_ICMP, ir.ICC_ULT, ir.TY_I1, img_a, mask, 0u32, 0x1_4034_bef8u64)
+    let diff = f.push_inst(b0, ir.OP_SUB, 0u8, ir.TY_I64, img_a, img_b, 0u32, 0x1_4034_befcu64)
+    let tr = f.push_inst(b0, ir.OP_TRUNC, 0u8, ir.TY_I32, img_a, 0u32, 0u32, 0x1_4034_bf00u64)
+    let c_and = f.push_inst(b0, ir.OP_ADD, 0u8, ir.TY_I64, masked, diff, 0u32, 0x1_4034_bf04u64)
+    let rr: [u16; 0] = []
+    let rs = f.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_NONE, ir.UNK_OTHER, false, rr)
+    let _rt = f.push_variadic(b0, ir.OP_RETURN, 0u8, ir.TY_VOID, [c_and, tr, cmp_hi], rs, 0x1_4034_bf08u64)
+    let sc = OptScratch.new()
+    let _sum = optimize(mut f, mut sc)
+    // AND(img_va, 0x7fff...c), ICMP(img_va, non-img), and TRUNC(img_va) must NOT fold.
+    assert f.inst_op[masked.to_u64()] == ir.OP_AND
+    assert f.inst_op[cmp_hi.to_u64()] == ir.OP_ICMP
+    assert f.inst_op[tr.to_u64()] == ir.OP_TRUNC
+    // Difference of two image VAs cancels KASLR delta and MAY fold to 0xf8.
+    assert f.inst_op[diff.to_u64()] == ir.OP_CONST
+    assert f.const_u64(diff) == 0xf8u64
+}
+
+test "correlated branch folds guarded bsf select and drops dead entry reg" {
+    let f = ir.Function.new()
+    f.abi_id = ir.ABI_WIN64
+    let b0 = f.add_block(0x1000u64)
+    let b_z = f.add_block(0x1010u64)
+    let b_nz = f.add_block(0x1020u64)
+    let rcx0 = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RCX, 0x1000u64)
+    let r10_0 = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_R10, 0x1000u64)
+    let c0 = f.push_const(b0, ir.TY_I64, 0u64, 0x1000u64)
+    let cmp_eq = f.push_inst(b0, ir.OP_ICMP, ir.ICC_EQ, ir.TY_I1, rcx0, c0, 0u32, 0x1004u64)
+    let e_z = f.new_edge(b_z, 0u64, [])
+    let _e_nz = f.new_edge(b_nz, 0u64, [])
+    let _br = f.push_inst(b0, ir.OP_BRANCH, 0u8, ir.TY_VOID, cmp_eq, e_z, 0u32, 0x1008u64)
+    let rr: [u16; 1] = [core.RREG_RAX.to_u16()]
+    let rs0 = f.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_NONE, ir.UNK_OTHER, false, rr)
+    let _rz = f.push_variadic(b_z, ir.OP_RETURN, 0u8, ir.TY_VOID, [c0], rs0, 0x1010u64)
+    let cmp_eq2 = f.push_inst(b_nz, ir.OP_ICMP, ir.ICC_EQ, ir.TY_I1, rcx0, c0, 0u32, 0x1020u64)
+    let ctz = f.push_inst(b_nz, ir.OP_CTZ, 0u8, ir.TY_I64, rcx0, 0u32, 0u32, 0x1020u64)
+    let sel = f.push_inst(b_nz, ir.OP_SELECT, 0u8, ir.TY_I64, cmp_eq2, r10_0, ctz, 0x1020u64)
+    let rs1 = f.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_NONE, ir.UNK_OTHER, false, rr)
+    let _rnz = f.push_variadic(b_nz, ir.OP_RETURN, 0u8, ir.TY_VOID, [sel], rs1, 0x1024u64)
+    let sc = OptScratch.new()
+    let summary = optimize(mut f, mut sc)
+    assert summary.known
+    assert !summary.reads.has(core.RREG_R10)
+    assert f.inst_uses[sel.to_u64()] == 0u32
+    assert f.inst_uses[r10_0.to_u64()] == 0u32
+}
+
+test "branch edge arg folds bsf select defined in branching block" {
+    let f = ir.Function.new()
+    f.abi_id = ir.ABI_WIN64
+    let b0 = f.add_block(0x1000u64)
+    let b_z = f.add_block(0x1010u64)
+    let b_nz = f.add_block(0x1020u64)
+    let rcx0 = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RCX, 0x1000u64)
+    let r10_0 = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_R10, 0x1000u64)
+    let c0 = f.push_const(b0, ir.TY_I64, 0u64, 0x1000u64)
+    let cmp_eq = f.push_inst(b0, ir.OP_ICMP, ir.ICC_EQ, ir.TY_I1, rcx0, c0, 0u32, 0x1004u64)
+    let ctz = f.push_inst(b0, ir.OP_CTZ, 0u8, ir.TY_I64, rcx0, 0u32, 0u32, 0x1004u64)
+    let sel = f.push_inst(b0, ir.OP_SELECT, 0u8, ir.TY_I64, cmp_eq, r10_0, ctz, 0x1004u64)
+    let e_z = f.new_edge(b_z, 0u64, [])
+    let _e_nz = f.new_edge(b_nz, 0u64, [sel])
+    let _br = f.push_inst(b0, ir.OP_BRANCH, 0u8, ir.TY_VOID, cmp_eq, e_z, 0u32, 0x1008u64)
+    let rr: [u16; 1] = [core.RREG_RAX.to_u16()]
+    let rs0 = f.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_NONE, ir.UNK_OTHER, false, rr)
+    let _rz = f.push_variadic(b_z, ir.OP_RETURN, 0u8, ir.TY_VOID, [c0], rs0, 0x1010u64)
+    let p_idx = f.add_param(b_nz, ir.TY_I64, 0x1020u64)
+    let rs1 = f.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_NONE, ir.UNK_OTHER, false, rr)
+    let _rnz = f.push_variadic(b_nz, ir.OP_RETURN, 0u8, ir.TY_VOID, [p_idx], rs1, 0x1024u64)
+    let sc = OptScratch.new()
+    let summary = optimize(mut f, mut sc)
+    assert summary.known
+    assert !summary.reads.has(core.RREG_R10)
+    assert f.inst_uses[sel.to_u64()] == 0u32
+    assert f.inst_uses[r10_0.to_u64()] == 0u32
+}
+
+test "correlated branch never mutates shared zext(select) aliased by CSE" {
+    // Reproduces sub_140a7d88c (Win11 26H2 ntoskrnl.exe):
+    //   movzx eax, si
+    //   bsf   edx, eax      ; sel = select(eax == 0, old_rdx32, ctz(eax)), z1 = zext(sel, 64)
+    //   jne   body          ; e0 -> body (uses z2 = zext(sel, 64), CSE'd to z1!), e1 -> exit (passes z1)
+    // Before the fix, simplify_correlated_selects called is_sole_edge_arg_use(f, z1, j_e1)
+    // BEFORE apply_forwarding resolved CSE alias z2 -> z1, saw only e1 using z1, and mutated
+    // z1's operand IN PLACE to old_rdx32 -- corrupting body's `z1 << 5` and dropping OP_CTZ!
+    let f = ir.Function.new()
+    f.abi_id = ir.ABI_WIN64
+    let b0 = f.add_block(0x1000u64)
+    let b_body = f.add_block(0x1010u64)
+    let b_exit = f.add_block(0x1020u64)
+    let rcx0 = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RCX, 0x1000u64)
+    let rdx0 = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RDX, 0x1000u64)
+    let c0_32 = f.push_const(b0, ir.TY_I32, 0u64, 0x1000u64)
+    let c5_64 = f.push_const(b0, ir.TY_I64, 5u64, 0x1010u64)
+    let x32 = f.push_inst(b0, ir.OP_TRUNC, 0u8, ir.TY_I32, rcx0, 0u32, 0u32, 0x1000u64)
+    let old32 = f.push_inst(b0, ir.OP_TRUNC, 0u8, ir.TY_I32, rdx0, 0u32, 0u32, 0x1000u64)
+    let is_z = f.push_inst(b0, ir.OP_ICMP, ir.ICC_EQ, ir.TY_I1, x32, c0_32, 0u32, 0x1004u64)
+    let is_nz = f.push_inst(b0, ir.OP_ICMP, ir.ICC_NE, ir.TY_I1, x32, c0_32, 0u32, 0x1008u64)
+    let ctz = f.push_inst(b0, ir.OP_CTZ, 0u8, ir.TY_I32, x32, 0u32, 0u32, 0x1004u64)
+    let sel = f.push_inst(b0, ir.OP_SELECT, 0u8, ir.TY_I32, is_z, old32, ctz, 0x1004u64)
+    let z1 = f.push_inst(b0, ir.OP_ZEXT, 0u8, ir.TY_I64, sel, 0u32, 0u32, 0x1004u64)
+    let e_body = f.new_edge(b_body, 0u64, [])
+    let _e_exit = f.new_edge(b_exit, 0u64, [z1])
+    let _br = f.push_inst(b0, ir.OP_BRANCH, 0u8, ir.TY_VOID, is_nz, e_body, 0u32, 0x1008u64)
+    // In b_body: mov eax, edx (zext(trunc(z1, 32), 64)) folds trunc->sel and CSEs z2->z1!
+    let tr_body = f.push_inst(b_body, ir.OP_TRUNC, 0u8, ir.TY_I32, z1, 0u32, 0u32, 0x1010u64)
+    let z2 = f.push_inst(b_body, ir.OP_ZEXT, 0u8, ir.TY_I64, tr_body, 0u32, 0u32, 0x1010u64)
+    let shl = f.push_inst(b_body, ir.OP_SHL, 0u8, ir.TY_I64, z2, c5_64, 0u32, 0x1014u64)
+    let rr: [u16; 1] = [core.RREG_RAX.to_u16()]
+    let rs_b = f.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_NONE, ir.UNK_OTHER, false, rr)
+    let _rb = f.push_variadic(b_body, ir.OP_RETURN, 0u8, ir.TY_VOID, [shl], rs_b, 0x1018u64)
+    let p_ex = f.add_param(b_exit, ir.TY_I64, 0x1020u64)
+    let rs_e = f.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_NONE, ir.UNK_OTHER, false, rr)
+    let _re = f.push_variadic(b_exit, ir.OP_RETURN, 0u8, ir.TY_VOID, [p_ex], rs_e, 0x1024u64)
+    let sc = OptScratch.new()
+    let summary = optimize(mut f, mut sc)
+    assert summary.known
+    assert f.inst_op[ctz.to_u64()] == ir.OP_CTZ
+    assert f.inst_uses[ctz.to_u64()] > 0u32
+    assert f.inst_a[z1.to_u64()] == sel
+    assert summary.reads.has(core.RREG_RDX)
 }
 
 test "summary selects xmm0 double return when rax is only internal scratch" {

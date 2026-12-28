@@ -77,6 +77,15 @@ pub struct LiftScratch {
     pub cur_selector: u32,
     pub explicit_wlo: u64,
     pub has_unknown_call: bool,
+    pub dvrt_va_map: core.U64Map,
+    pub dvrt_va_sorted: Vec<u64>,
+    pub dvrt_va_enabled: bool,
+    pub cur_dvrt_slot_rva: u64,
+    pub seh_begins: Vec<u64>,
+    pub seh_ends: Vec<u64>,
+    pub seh_targets: Vec<u64>,
+    pub seh_kinds: Vec<u8>,
+    pub seh_emitted_ok: bool,
 }
 
 pub fn LiftScratch.new() -> LiftScratch {
@@ -100,7 +109,248 @@ pub fn LiftScratch.new() -> LiftScratch {
         cur_selector: core.NONE,
         explicit_wlo: 0u64,
         has_unknown_call: false,
+        dvrt_va_map: core.U64Map.new(),
+        dvrt_va_sorted: Vec.new<u64>(),
+        dvrt_va_enabled: false,
+        cur_dvrt_slot_rva: 0u64,
+        seh_begins: Vec.new<u64>(),
+        seh_ends: Vec.new<u64>(),
+        seh_targets: Vec.new<u64>(),
+        seh_kinds: Vec.new<u8>(),
+        seh_emitted_ok: false,
     }
+}
+
+pub fn LiftScratch.clear_seh_scopes(mut s: LiftScratch) {
+    s.seh_begins.clear()
+    s.seh_ends.clear()
+    s.seh_targets.clear()
+    s.seh_kinds.clear()
+    s.seh_emitted_ok = false
+}
+
+pub fn LiftScratch.push_seh_scope(mut s: LiftScratch, begin_va: u64, end_va: u64, target_va: u64) {
+    s.push_seh_scope_kind(begin_va, end_va, target_va, 1u8)
+}
+
+pub fn LiftScratch.push_seh_scope_kind(mut s: LiftScratch, begin_va: u64, end_va: u64, target_va: u64, filter_kind: u8) {
+    s.seh_begins.push(begin_va)
+    s.seh_ends.push(end_va)
+    s.seh_targets.push(target_va)
+    s.seh_kinds.push(filter_kind)
+}
+
+fn active_seh_scope_va(s: LiftScratch, va: u64) -> u32 {
+    for k in 0u64..s.seh_begins.len() {
+        if k < s.seh_kinds.len() && s.seh_kinds[k] == 3u8 { continue }
+        if va >= s.seh_begins[k] && va < s.seh_ends[k] {
+            return (k + 1u64).to_u32()
+        }
+    }
+    0u32
+}
+
+fn insn_may_fault_seh(ins: core.Insn, rbp_is_frame: bool) -> bool {
+    if ins.flow == core.FLOW_CALL || ins.flow == core.FLOW_ICALL || ins.flow == core.FLOW_IJMP {
+        return true
+    }
+    if ins.op == x86.OP_LEA || ins.op == x86.OP_NOP || ins.op == x86.OP_RET
+        || ins.op == x86.OP_PUSH || ins.op == x86.OP_POP
+        || ins.op == x86.OP_DIV || ins.op == x86.OP_IDIV
+    {
+        return false
+    }
+    for k in 0u8..ins.op_count {
+        let op = ins.ops[k.to_u64()]
+        if op.kind == core.OP_MEM {
+            let is_local_rsp = op.base == (core.XREG_GPR64 + 4u8) && op.index == core.XREG_NONE
+                && op.seg == core.XREG_NONE && op.disp >= 0i64 && op.disp < 0x1000i64
+            let is_local_rbp = rbp_is_frame && op.base == (core.XREG_GPR64 + 5u8) && op.index == core.XREG_NONE
+                && op.seg == core.XREG_NONE && op.disp >= -0x400i64 && op.disp < 0x2000i64
+            if !is_local_rsp && !is_local_rbp {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn seh_block_gen_kill(bdata: core.FgBlockData, g: core.FuncGraph) -> (u64, u64) {
+    let killed: u64 = 0u64
+    let gen: u64 = 0u64
+    for k in 0u32..bdata.insns.len {
+        let ins = g.insns[(bdata.insns.start + k).to_u64()]
+        gen = gen | (ins.reg_reads & (0xFFFFu64 ^ killed))
+        if ins.flow == core.FLOW_CALL || ins.flow == core.FLOW_ICALL {
+            let arg_m: u64 = (1u64 << 1u64) | (1u64 << 2u64) | (1u64 << 8u64) | (1u64 << 9u64)
+            gen = gen | (arg_m & (0xFFFFu64 ^ killed))
+            let caller_saved: u64 = (1u64 << 0u64) | (1u64 << 1u64) | (1u64 << 2u64)
+                | (1u64 << 8u64) | (1u64 << 9u64) | (1u64 << 10u64) | (1u64 << 11u64)
+            killed = killed | caller_saved
+        } else if ins.op_count > 0u8 && ins.ops[0].kind == core.OP_REG && ins.ops[0].reg < 32u8 && ins.ops[0].size >= 4u8 {
+            let is_uncond_def = ins.op == x86.OP_MOV || ins.op == x86.OP_MOVZX || ins.op == x86.OP_MOVSX
+                || ins.op == x86.OP_MOVSXD || ins.op == x86.OP_LEA || ins.op == x86.OP_POP
+                || (ins.op == x86.OP_XOR && ins.op_count >= 2u8 && ins.ops[1].kind == core.OP_REG && ins.ops[0].reg == ins.ops[1].reg)
+            if is_uncond_def {
+                let rid = (ins.ops[0].reg & 15u8).to_u64()
+                if (ins.reg_writes & (1u64 << rid)) != 0u64 {
+                    killed = killed | (1u64 << rid)
+                }
+            }
+        }
+    }
+    (gen, killed)
+}
+
+fn compute_seh_target_live(g: core.FuncGraph, tb: u32) -> u64 {
+    let n_all = g.blocks.len()
+    if tb.to_u64() >= n_all { return 0xFFFFu64 }
+    let nodes: Vec<u32> = Vec.new()
+    let gens: Vec<u64> = Vec.new()
+    let kills: Vec<u64> = Vec.new()
+    let seeds: Vec<u64> = Vec.new()
+    let live_in: Vec<u64> = Vec.new()
+    let edge_start: Vec<u32> = Vec.new()
+    let edge_len: Vec<u32> = Vec.new()
+    let edge_tgt: Vec<u32> = Vec.new()
+    // BFS up to 48 reachable handler/epilogue blocks from `tb`.
+    nodes.push(tb)
+    let head: u64 = 0u64
+    while head < nodes.len() {
+        let bi = nodes[head].to_u64()
+        head = head + 1u64
+        if bi >= n_all { return 0xFFFFu64 }
+        let bdata = g.blocks[bi]
+        let (gn, kl) = seh_block_gen_kill(bdata, g)
+        gens.push(gn)
+        kills.push(kl)
+        live_in.push(gn)
+        let ek = bdata.end_kind
+        let sd: u64 = if ek == core.END_RETURN {
+            // RAX return + RSP + Win64 non-volatile GPRs (preserved unless epilogue pops them).
+            0xF0F9u64
+        } else if ek == core.END_TRAP {
+            0x0010u64
+        } else if ek == core.END_FALLTHROUGH || ek == core.END_JUMP || ek == core.END_COND_JUMP || ek == core.END_SWITCH {
+            0x0010u64
+        } else {
+            return 0xFFFFu64
+        }
+        seeds.push(sd)
+        let es = edge_tgt.len().to_u32()
+        let el: u32 = 0u32
+        if ek == core.END_FALLTHROUGH || ek == core.END_JUMP || ek == core.END_COND_JUMP || ek == core.END_SWITCH {
+            for ei in 0u32..bdata.edges.len {
+                let tgt = g.edges[(bdata.edges.start + ei).to_u64()].target
+                if tgt.to_u64() >= n_all { return 0xFFFFu64 }
+                let pos: u64 = nodes.len()
+                let found = false
+                for ni in 0u64..nodes.len() {
+                    if nodes[ni] == tgt {
+                        pos = ni
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    if nodes.len() >= 48u64 { return 0xFFFFu64 }
+                    nodes.push(tgt)
+                }
+                edge_tgt.push(pos.to_u32())
+                el = el + 1u32
+            }
+        }
+        edge_start.push(es)
+        edge_len.push(el)
+    }
+    let m = nodes.len()
+    let changed = true
+    let iter: u32 = 0u32
+    while changed && iter < 64u32 {
+        changed = false
+        iter = iter + 1u32
+        let i = m
+        while i > 0u64 {
+            i = i - 1u64
+            let lo = seeds[i]
+            let es = edge_start[i]
+            let el = edge_len[i]
+            for ej in 0u32..el {
+                lo = lo | live_in[edge_tgt[(es + ej).to_u64()].to_u64()]
+            }
+            let ni = gens[i] | (lo & (0xFFFFu64 ^ kills[i]))
+            if ni != live_in[i] {
+                live_in[i] = ni
+                changed = true
+            }
+        }
+    }
+    // `__except(1)` landing writes RAX = ExceptionCode, so pre-fault RAX is never live-in.
+    (live_in[0] | 0x0010u64) & (0xFFFFu64 ^ 1u64)
+}
+
+fn emit_seh_wrap_open(mut out: ir.Function, mut s: LiftScratch, scope_id: u32, va: u64) {
+    let sc = emit_const(mut out, mut s.gvn, s.ssa.cur_blk, ir.TY_I64, scope_id.to_u64(), va)
+    let p0 = out.pool.len().to_u32()
+    out.pool.push(sc)
+    let intr: u32 = if scope_id >= 1u32 && (scope_id - 1u32).to_u64() < s.seh_kinds.len()
+        && s.seh_kinds[(scope_id - 1u32).to_u64()] == 2u8 {
+        ir.INTR_SEH_ENTER_PM
+    } else {
+        ir.INTR_SEH_ENTER
+    }
+    let _ = out.push_inst(s.ssa.cur_blk, ir.OP_INTRINSIC, 0u8, ir.TY_VOID, p0, 1u32, intr, va)
+}
+
+fn emit_seh_wrap_close_and_branch(mut out: ir.Function, mut s: LiftScratch, scope_id: u32, tgt_blk: u32, va: u64) {
+    let sc = emit_const(mut out, mut s.gvn, s.ssa.cur_blk, ir.TY_I64, scope_id.to_u64(), va)
+    let p0 = out.pool.len().to_u32()
+    out.pool.push(sc)
+    let _ = out.push_inst(s.ssa.cur_blk, ir.OP_INTRINSIC, 0u8, ir.TY_VOID, p0, 1u32, ir.INTR_SEH_LEAVE, va)
+    let p1 = out.pool.len().to_u32()
+    out.pool.push(sc)
+    let hit = out.push_inst(s.ssa.cur_blk, ir.OP_INTRINSIC, 0u8, ir.TY_I64, p1, 1u32, ir.INTR_SEH_HIT, va)
+    let zero = emit_const(mut out, mut s.gvn, s.ssa.cur_blk, ir.TY_I64, 0u64, va)
+    let cond = out.push_inst(s.ssa.cur_blk, ir.OP_ICMP, ir.pack_sub(ir.ICC_NE, ir.LANE_SCALAR), ir.TY_I1, hit, zero, 0u32, va)
+    let catch_blk = out.add_block(va)
+    let next_blk = out.add_block(va)
+    s.ssa.ensure_block(catch_blk)
+    s.ssa.ensure_block(next_blk)
+    let saved_blk = s.ssa.cur_blk
+    s.ssa.set_syn_parent(catch_blk, saved_blk)
+    s.ssa.set_syn_parent(next_blk, saved_blk)
+    let e_catch = out.new_edge(catch_blk, 0u64, [])
+    let _e_next = out.new_edge(next_blk, 0u64, [])
+    let _br = out.push_inst(saved_blk, ir.OP_BRANCH, 0u8, ir.TY_VOID, cond, e_catch, 0u32, va)
+    // Emit synthetic __except(1) handler landing: RAX = ExceptionCode; jump to SCOPE_TABLE JumpTarget.
+    s.ssa.cur_blk = catch_blk
+    let csrc = saved_blk.to_u64() * s.ssa.stride
+    let cdst = catch_blk.to_u64() * s.ssa.stride
+    for r in 0u64..s.ssa.stride {
+        s.ssa.defs[cdst + r] = s.ssa.defs[csrc + r]
+    }
+    let cp = out.pool.len().to_u32()
+    let code_v = out.push_inst(catch_blk, ir.OP_INTRINSIC, 0u8, ir.TY_I64, cp, 0u32, ir.INTR_SEH_CODE, va)
+    s.ssa.set_reg(core.RREG_RAX, code_v)
+    let ej = out.new_edge(tgt_blk, 0u64, [])
+    let _j = out.push_inst(catch_blk, ir.OP_JUMP, 0u8, ir.TY_VOID, 0u32, 0u32, ej, va)
+    // Continue normal execution in `next_blk`.
+    s.ssa.cur_blk = next_blk
+    let ndst = next_blk.to_u64() * s.ssa.stride
+    for r in 0u64..s.ssa.stride {
+        s.ssa.defs[ndst + r] = s.ssa.defs[csrc + r]
+    }
+}
+
+pub fn LiftScratch.set_dvrt_va_rvas(mut s: LiftScratch, rvas: [u64]) {
+    s.dvrt_va_map.clear()
+    s.dvrt_va_sorted.clear()
+    for r in rvas {
+        let _ = s.dvrt_va_map.insert(r, 1u32)
+        s.dvrt_va_sorted.push(r)
+    }
+    s.dvrt_va_enabled = rvas.len() > 0u64
+    s.cur_dvrt_slot_rva = 0u64
 }
 
 fn want_flag(s: LiftScratch, mask: u8) -> bool {
@@ -267,6 +517,12 @@ fn read_op(mut f: ir.Function, mut s: LiftScratch, op: core.Operand) -> u32 {
     }
     if op.kind == core.OP_IMM {
         let ty = (if op.size == 0u8 { 8u16 } else { op.size.to_u16() * 8u16 })
+        if ty == 64u16 && s.cur_dvrt_slot_rva != 0u64 {
+            let slot_va = f.image_base + s.cur_dvrt_slot_rva
+            s.cur_dvrt_slot_rva = 0u64
+            let ea = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, slot_va, va)
+            return f.push_inst(blk, ir.OP_LOAD, 0u8, ir.TY_I64, ea, 0u32, 0u32, va)
+        }
         return emit_const(mut f, mut s.gvn, blk, ty, std.i64.cast_unsigned(op.disp), va)
     }
     if op.kind == core.OP_MEM {
@@ -433,7 +689,7 @@ pub fn emit_unknown_insn(mut f: ir.Function, mut s: LiftScratch, ins: core.Insn)
     let is_int80 = ins.op == x86.OP_INT && ins.op_count > 0u8 && ins.ops[0].kind == core.OP_IMM && ins.ops[0].disp == 0x80i64
     let is_int2e = ins.op == x86.OP_INT && ins.op_count > 0u8 && ins.ops[0].kind == core.OP_IMM && ins.ops[0].disp == 0x2ei64
     let reason: u8 = if ins.flow == core.FLOW_SYSCALL || ins.op == x86.OP_SYSCALL || ins.op == x86.OP_SYSENTER {
-        // Exact syscall state matching fd-x86/src/cx.rs:754-759.
+        // Syscall register/memory state.
         reads.add(core.RREG_RAX); reads.add(core.RREG_RDI); reads.add(core.RREG_RSI)
         reads.add(core.RREG_RDX); reads.add(core.RREG_R10); reads.add(core.RREG_R8)
         reads.add(core.RREG_R9); reads.add(core.RREG_RSP)
@@ -649,7 +905,11 @@ fn lift_plain_kind(mut f: ir.Function, mut s: LiftScratch, ins: core.Insn, k: u8
     }
     if k == K_PUSHF {
         let bits: u16 = if ins.op == x86.OP_PUSHFQ { 64u16 } else if ins.has_flag(core.IF_OPSIZE) { 16u16 } else { 64u16 }
-        let fv = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, 2u64, va)
+        let hw_fl = f.push_variadic(blk, ir.OP_INTRINSIC, 0u8, ir.TY_I64, [], ir.INTR_SYS_RDFLAGS, va)
+        let keep_mask = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, 0xffff_ffff_ffff_f72au64, va)
+        let fv = emit_binary(mut f, mut s.gvn, blk, ir.OP_AND, ir.TY_I64, hw_fl, keep_mask, va)
+        let res_b1 = emit_const(mut f, mut s.gvn, blk, ir.TY_I64, 2u64, va)
+        fv = emit_binary(mut f, mut s.gvn, blk, ir.OP_OR, ir.TY_I64, fv, res_b1, va)
         let f_regs: [u32; 7] = [core.RREG_CF, core.RREG_PF, core.RREG_AF, core.RREG_ZF, core.RREG_SF, core.RREG_DF, core.RREG_OF]
         let f_sh: [u64; 7] = [0u64, 2u64, 4u64, 6u64, 7u64, 10u64, 11u64]
         for fi in 0u64..7u64 {
@@ -680,6 +940,8 @@ fn lift_plain_kind(mut f: ir.Function, mut s: LiftScratch, ins: core.Insn, k: u8
             let bit = emit_extract(mut f, mut s.gvn, blk, ir.TY_I1, fv, f_sh[fi], va)
             s.ssa.set_reg(f_regs[fi], bit)
         }
+        let fv64 = if bits == 64u16 { fv } else { emit_zext(mut f, mut s.gvn, blk, ir.TY_I64, fv, va) }
+        let _wf = f.push_variadic(blk, ir.OP_INTRINSIC, 0u8, ir.TY_VOID, [fv64], ir.INTR_SYS_WRFLAGS_IF, va)
         return true
     }
     if k == K_LAHF {
@@ -1486,14 +1748,20 @@ fn lift_plain_kind(mut f: ir.Function, mut s: LiftScratch, ins: core.Insn, k: u8
         let a = if is_vex { read_op(mut f, mut s, ins.ops[1]) } else { read_op(mut f, mut s, ins.ops[0]) }
         let b = if is_vex { read_op(mut f, mut s, ins.ops[2]) } else { read_op(mut f, mut s, ins.ops[1]) }
         if a == core.NONE || b == core.NONE { return false }
-        let vty = f.inst_ty[a.to_u64()]
+        let aty = f.inst_ty[a.to_u64()]
+        let bty = f.inst_ty[b.to_u64()]
+        let vty = if bty > aty { bty } else { aty }
         if vty >= 128u16 && a != b {
+            let wa = if aty < vty { emit_zext(mut f, mut s.gvn, blk, vty, a, va) } else { a }
+            let wb = if bty < vty { emit_zext(mut f, mut s.gvn, blk, vty, b, va) } else { b }
             let intr = if k == K_VXOR { ir.INTR_VEC_XOR } else if k == K_VAND { ir.INTR_VEC_AND } else { ir.INTR_VEC_OR }
-            let r = push_vec_intr2(mut f, mut s, intr, 0u8, vty, a, b, va)
+            let r = push_vec_intr2(mut f, mut s, intr, 0u8, vty, wa, wb, va)
             return write_op(mut f, mut s, ins.ops[0], r)
         }
+        let wa = if aty < vty { emit_zext(mut f, mut s.gvn, blk, vty, a, va) } else { a }
+        let wb = if bty < vty { emit_zext(mut f, mut s.gvn, blk, vty, b, va) } else { b }
         let irop = if k == K_VXOR { ir.OP_XOR } else if k == K_VAND { ir.OP_AND } else { ir.OP_OR }
-        let r = emit_binary(mut f, mut s.gvn, blk, irop, vty, a, b, va)
+        let r = emit_binary(mut f, mut s.gvn, blk, irop, vty, wa, wb, va)
         return write_op(mut f, mut s, ins.ops[0], r)
     }
     if k == K_VANDN {
@@ -1501,13 +1769,17 @@ fn lift_plain_kind(mut f: ir.Function, mut s: LiftScratch, ins: core.Insn, k: u8
         let a = if is_vex { read_op(mut f, mut s, ins.ops[1]) } else { read_op(mut f, mut s, ins.ops[0]) }
         let b = if is_vex { read_op(mut f, mut s, ins.ops[2]) } else { read_op(mut f, mut s, ins.ops[1]) }
         if a == core.NONE || b == core.NONE { return false }
-        let vty = f.inst_ty[a.to_u64()]
+        let aty = f.inst_ty[a.to_u64()]
+        let bty = f.inst_ty[b.to_u64()]
+        let vty = if bty > aty { bty } else { aty }
+        let wa = if aty < vty { emit_zext(mut f, mut s.gvn, blk, vty, a, va) } else { a }
+        let wb = if bty < vty { emit_zext(mut f, mut s.gvn, blk, vty, b, va) } else { b }
         if vty >= 128u16 {
-            let r = push_vec_intr2(mut f, mut s, ir.INTR_VEC_ANDN, 0u8, vty, a, b, va)
+            let r = push_vec_intr2(mut f, mut s, ir.INTR_VEC_ANDN, 0u8, vty, wa, wb, va)
             return write_op(mut f, mut s, ins.ops[0], r)
         }
-        let na = emit_unary(mut f, mut s.gvn, blk, ir.OP_NOT, vty, a, va)
-        let r = emit_binary(mut f, mut s.gvn, blk, ir.OP_AND, vty, na, b, va)
+        let na = emit_unary(mut f, mut s.gvn, blk, ir.OP_NOT, vty, wa, va)
+        let r = emit_binary(mut f, mut s.gvn, blk, ir.OP_AND, vty, na, wb, va)
         return write_op(mut f, mut s, ins.ops[0], r)
     }
     if k == K_VFMA && ins.op_count >= 3u8 {
@@ -1675,7 +1947,7 @@ fn lift_plain_kind(mut f: ir.Function, mut s: LiftScratch, ins: core.Insn, k: u8
             s.ssa.set_reg(core.RREG_RDI, nrdi)
             return true
         }
-        // `rep movs*` / `rep stos*`: emit explicit count != 0 loop matching fd-x86 sem_str.rs.
+        // `rep movs*` / `rep stos*`: emit explicit count != 0 loop.
         let rcx0 = s.ssa.get_reg(mut f, core.RREG_RCX)
         let rdi0 = s.ssa.get_reg(mut f, core.RREG_RDI)
         let rsi0 = if is_stos { rdi0 } else { s.ssa.get_reg(mut f, core.RREG_RSI) }
@@ -2205,6 +2477,10 @@ fn lift_sys_insn(mut f: ir.Function, mut s: LiftScratch, ins: core.Insn) -> bool
         let _r = f.push_variadic(blk, ir.OP_INTRINSIC, 4u8, ir.TY_VOID, a1, ir.INTR_SYS_DT, va)
         return true
     }
+    if op == x86.OP_INT && ins.op_count > 0u8 && ins.ops[0].kind == core.OP_IMM && ins.ops[0].disp == 0x2ci64 {
+        let _r = f.push_variadic(blk, ir.OP_INTRINSIC, 0u8, ir.TY_VOID, [], ir.INTR_SYS_INT2C, va)
+        return true
+    }
     if op == x86.OP_INVPCID || op == x86.OP_WBINVD || op == x86.OP_MONITORX || op == x86.OP_MWAITX
         || op == x86.OP_INVLPG || op == x86.OP_CLWB || op == x86.OP_FNCLEX
         || op == x86.OP_TPAUSE || op == x86.OP_UMWAIT || op == x86.OP_UMONITOR || op == x86.OP_CLRSSBSY
@@ -2328,6 +2604,15 @@ fn emit_call_site(
                 reads = csum.reads
                 reads.add(core.RREG_RSP)
                 noreturn = noreturn || csum.noreturn
+            } else if abi_id == ir.ABI_WIN64 {
+                // Honor stripped `XMM0..XMM3` on non-XMM Win64 targets whose summary stayed
+                // `known == false` due to unknown/indirect sub-callees (e.g. `native_x64`).
+                for i in 0u32..4u32 {
+                    let xr = core.RREG_XMM0 + i
+                    if !csum.reads.has(xr) {
+                        reads.remove(xr)
+                    }
+                }
             }
         }
     }
@@ -2546,6 +2831,91 @@ pub fn lift_graph(
     s.has_unknown_call = has_unk_call
     s.ssa.build_preds(g)
 
+    let seh_target_bis = Vec.new<u32>()
+    let seh_target_live = Vec.new<u64>()
+    let seh_active = false
+    let rbp_is_frame = false
+    s.seh_emitted_ok = false
+    if s.seh_begins.len() > 0u64 {
+        let all_ok = true
+        let active_scopes: u64 = 0u64
+        for k in 0u64..s.seh_targets.len() {
+            if k < s.seh_kinds.len() && s.seh_kinds[k] == 3u8 { continue }
+            active_scopes = active_scopes + 1u64
+            let tva = s.seh_targets[k]
+            let found = core.NONE
+            for bi in 0u64..nb {
+                if g.blocks[bi].start == tva {
+                    found = bi.to_u32()
+                    break
+                }
+            }
+            if found == core.NONE {
+                all_ok = false
+                break
+            }
+            seh_target_bis.push(found)
+        }
+        if all_ok && active_scopes == 0u64 {
+            s.seh_emitted_ok = true
+        } else if all_ok {
+            // Skip functions containing `div`/`idiv` inside any scope (Wave 1 covers calls + mem ops).
+            for bi in 0u64..nb {
+                let irange = g.blocks[bi].insns
+                for k in 0u32..irange.len {
+                    let ins = g.insns[(irange.start + k).to_u64()]
+                    if (ins.op == x86.OP_DIV || ins.op == x86.OP_IDIV) && active_seh_scope_va(s, ins.va) != 0u32 {
+                        all_ok = false
+                        break
+                    }
+                }
+                if !all_ok { break }
+            }
+        }
+        if all_ok {
+            seh_active = true
+            // Detect immutable Win64 frame pointer (`lea rbp, [rsp+disp]` or `mov rbp, rsp` in entry block)
+            // so `[rbp+disp]` frame accesses inside `__try` don't emit redundant SEH scopes.
+            let rbp_setup = false
+            let rbp_clob = false
+            let entry_bi = out.entry.to_u64()
+            for bi in 0u64..nb {
+                let irange = g.blocks[bi].insns
+                for k in 0u32..irange.len {
+                    let ins = g.insns[(irange.start + k).to_u64()]
+                    let writes_rbp = (ins.reg_writes & (1u64 << 5u64)) != 0u64
+                    if !writes_rbp || ins.op == x86.OP_PUSH {
+                        continue
+                    }
+                    if ins.op == x86.OP_POP && active_seh_scope_va(s, ins.va) == 0u32 {
+                        continue
+                    }
+                    let is_frame_init = bi == entry_bi && !rbp_setup && ins.op_count >= 2u8
+                        && ins.ops[0].kind == core.OP_REG && ins.ops[0].reg == (core.XREG_GPR64 + 5u8)
+                        && ((ins.op == x86.OP_LEA && ins.ops[1].kind == core.OP_MEM
+                                && ins.ops[1].base == (core.XREG_GPR64 + 4u8)
+                                && ins.ops[1].index == core.XREG_NONE
+                                && ins.ops[1].seg == core.XREG_NONE
+                                && ins.ops[1].disp >= 0i64 && ins.ops[1].disp < 0x1000i64)
+                            || (ins.op == x86.OP_MOV && ins.ops[1].kind == core.OP_REG
+                                && ins.ops[1].reg == (core.XREG_GPR64 + 4u8)))
+                    if is_frame_init {
+                        rbp_setup = true
+                    } else if active_seh_scope_va(s, ins.va) != 0u32 || bi != entry_bi || rbp_setup {
+                        rbp_clob = true
+                    }
+                }
+            }
+            rbp_is_frame = rbp_setup && !rbp_clob
+            s.ssa.written_lo = s.ssa.written_lo | (1u64 << core.RREG_RAX.to_u64())
+            for tb in seh_target_bis {
+                s.ssa.mark_seh_target(tb)
+                seh_target_live.push(compute_seh_target_live(g, tb))
+            }
+            s.seh_emitted_ok = true
+        }
+    }
+
     // If the entry block has incoming back-edges (entry is a loop header),
     // prepend a synthetic preheader block so initial EntryReg values feed its
     // block params on a dedicated entry edge alongside the back-edge values.
@@ -2572,6 +2942,9 @@ pub fn lift_graph(
         let sw_load_va = 0u64
         let sw_has_load = false
         let sw_bound_proven = false
+        let open_seh_sk: u32 = 0u32
+        let open_seh_live: u64 = 0u64
+        let open_seh_va: u64 = 0u64
         if bdata.end_kind == core.END_SWITCH && bdata.has_end_target {
             let tid = bdata.end_target
             if tid < g.tables.len() {
@@ -2590,6 +2963,20 @@ pub fn lift_graph(
             s.cur_fused = (lbyte & LIVE_FUSED) != 0u8
             s.cur_va = ins.va
             s.cur_ea = core.NONE
+            s.cur_dvrt_slot_rva = 0u64
+            if s.dvrt_va_enabled
+                && ins.op == x86.OP_MOV
+                && ins.op_count == 2u8
+                && ins.ops[1].kind == core.OP_IMM
+                && ins.ops[1].size == 8u8
+                && ins.len >= 10u8
+                && ins.va >= out.image_base
+            {
+                let srva = (ins.va + ins.len.to_u64() - 8u64) - out.image_base
+                if s.dvrt_va_map.get_or_none(srva) != core.NONE {
+                    s.cur_dvrt_slot_rva = srva
+                }
+            }
             if (lbyte & LIVE_RESETS) != 0u8 {
                 s.ssa.flag_src_kind = FC_NONE
             }
@@ -2619,6 +3006,22 @@ pub fn lift_graph(
             }
 
             let is_last = off + 1u32 == bdata.insns.len
+            let is_term_here = is_last && (
+                (bdata.end_kind == core.END_RETURN && ins.flow == core.FLOW_RET)
+                || (bdata.end_kind == core.END_JUMP && bdata.edges.len == 1u32 && ins.flow == core.FLOW_JMP)
+                || (bdata.end_kind == core.END_COND_JUMP && bdata.edges.len == 2u32 && ins.flow == core.FLOW_JCC)
+                || (bdata.end_kind == core.END_COND_TAIL_CALL && bdata.edges.len == 1u32 && ins.flow == core.FLOW_JCC)
+                || (bdata.end_kind == core.END_SWITCH && bdata.has_end_target && ins.flow == core.FLOW_IJMP)
+                || bdata.end_kind == core.END_INDIRECT_JUMP
+                || bdata.end_kind == core.END_SWITCH
+                || (bdata.end_kind == core.END_TRAP && (ins.flow == core.FLOW_TRAP || (ins.op == x86.OP_INT && ins.op_count > 0u8 && ins.ops[0].kind == core.OP_IMM && ins.ops[0].disp == 0x29i64)))
+            )
+            if open_seh_sk != 0u32 && (is_term_here || ins.flow == core.FLOW_CALL || ins.flow == core.FLOW_ICALL || active_seh_scope_va(s, ins.va) != open_seh_sk) {
+                let tb_cl = seh_target_bis[(open_seh_sk - 1u32).to_u64()]
+                emit_seh_wrap_close_and_branch(mut out, mut s, open_seh_sk, tb_cl, open_seh_va)
+                open_seh_sk = 0u32
+                open_seh_live = 0u64
+            }
             if is_last && bdata.end_kind == core.END_RETURN && ins.flow == core.FLOW_RET {
                 let extra: u64 = if ins.op_count > 0u8 && ins.ops[0].kind == core.OP_IMM {
                     std.i64.cast_unsigned(ins.ops[0].disp)
@@ -2829,9 +3232,22 @@ pub fn lift_graph(
                     read_op(mut out, mut s, ins.ops[0])
                 }
                 if tval != core.NONE {
-                    let is_nr = is_last && bdata.end_kind == core.END_NORETURN_CALL
+                    let sk_c: u32 = if seh_active && !(is_last && bdata.end_kind == core.END_TAIL_CALL) {
+                        active_seh_scope_va(s, ins.va)
+                    } else {
+                        0u32
+                    }
+                    let is_nr = is_last && bdata.end_kind == core.END_NORETURN_CALL && sk_c == 0u32
+                    if sk_c != 0u32 {
+                        emit_seh_wrap_open(mut out, mut s, sk_c, ins.va)
+                    }
                     if emit_call_site(mut out, mut s, ins, tval, ins.target, ins.flow == core.FLOW_CALL && ins.target != 0u64, is_nr, false, callees) {
                         terminated = true
+                    }
+                    if sk_c != 0u32 {
+                        let tb_c = seh_target_bis[(sk_c - 1u32).to_u64()]
+                        emit_seh_wrap_close_and_branch(mut out, mut s, sk_c, tb_c, ins.va)
+                        terminated = false
                     }
                     s.stats.exact = s.stats.exact + 1u32
                     if terminated { break }
@@ -2839,6 +3255,30 @@ pub fn lift_graph(
                 }
             }
 
+            let sk_m: u32 = if seh_active && !is_last && insn_may_fault_seh(ins, rbp_is_frame) {
+                active_seh_scope_va(s, ins.va)
+            } else {
+                0u32
+            }
+            let ins_wr_gpr = ins.reg_writes & 0xFFFFu64
+            // Coalesce contiguous non-call ops in the same basic block and SEH scope
+            // as long as no prior op in the open scope can have a live target reg clobbered.
+            if open_seh_sk != 0u32 {
+                let hits_live = (ins_wr_gpr & open_seh_live) != 0u64
+                let diff_sk = sk_m != 0u32 && sk_m != open_seh_sk
+                if hits_live || diff_sk {
+                    let tb_cl = seh_target_bis[(open_seh_sk - 1u32).to_u64()]
+                    emit_seh_wrap_close_and_branch(mut out, mut s, open_seh_sk, tb_cl, open_seh_va)
+                    open_seh_sk = 0u32
+                    open_seh_live = 0u64
+                }
+            }
+            if sk_m != 0u32 && open_seh_sk == 0u32 {
+                emit_seh_wrap_open(mut out, mut s, sk_m, ins.va)
+                open_seh_sk = sk_m
+                open_seh_live = seh_target_live[(sk_m - 1u32).to_u64()]
+                open_seh_va = ins.va
+            }
             let kind = classify_x86_insn(ins)
             if lift_plain_kind(mut out, mut s, ins, kind) {
                 s.stats.exact = s.stats.exact + 1u32
@@ -2851,6 +3291,19 @@ pub fn lift_graph(
             } else {
                 emit_unknown_insn(mut out, mut s, ins)
             }
+            if open_seh_sk != 0u32 && (ins_wr_gpr & open_seh_live) != 0u64 {
+                let tb_m = seh_target_bis[(open_seh_sk - 1u32).to_u64()]
+                emit_seh_wrap_close_and_branch(mut out, mut s, open_seh_sk, tb_m, open_seh_va)
+                open_seh_sk = 0u32
+                open_seh_live = 0u64
+            }
+        }
+
+        if open_seh_sk != 0u32 {
+            let tb_end = seh_target_bis[(open_seh_sk - 1u32).to_u64()]
+            emit_seh_wrap_close_and_branch(mut out, mut s, open_seh_sk, tb_end, open_seh_va)
+            open_seh_sk = 0u32
+            open_seh_live = 0u64
         }
 
         if !terminated {
@@ -2865,6 +3318,18 @@ pub fn lift_graph(
                 let _tr = out.push_inst(s.ssa.cur_blk, ir.OP_TRAP, ir.pack_sub(ir.TRAP_OTHER, ir.LANE_SCALAR), ir.TY_VOID, 0u32, 0u32, 0u32, bdata.end)
             } else {
                 let _ur = out.push_inst(s.ssa.cur_blk, ir.OP_UNREACHABLE, 0u8, ir.TY_VOID, 0u32, 0u32, 0u32, bdata.end)
+            }
+        }
+        // Sync synthetic exit block's final register defs (e.g. after `rep movs*`/`stos*`/`cmps*`/`scas*`)
+        // back onto `blk` so CFG successors whose `s.ssa.preds` still reference `blk` observe all
+        // register writes, calls, and clobbers emitted in the split exit block.
+        let end_blk = s.ssa.cur_blk
+        let orig_blk = bi.to_u32()
+        if end_blk != orig_blk {
+            let src_start = end_blk.to_u64() * s.ssa.stride
+            let dst_start = bi * s.ssa.stride
+            for r in 0u64..s.ssa.stride {
+                s.ssa.defs[dst_start + r] = s.ssa.defs[src_start + r]
             }
         }
     }

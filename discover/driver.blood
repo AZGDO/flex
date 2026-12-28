@@ -1,7 +1,6 @@
 namespace discover
 
 // Whole-image function discovery driver and Program finalizer.
-// Mirrors crates/fd-discover/src/driver.rs and finalize.rs.
 
 const CANDIDATE_BUDGET: u32 = 2048u32
 const MAX_SETTLE_ITERATIONS: u64 = 256u64
@@ -37,6 +36,8 @@ pub struct Driver {
     stub_ranges: Vec<(u32, u32)>,
     hint_ranges: Vec<(u32, u32)>,
     chain_roots: core.U64Map,
+    seh_tgt_map: core.U64Map,
+    seh_tgt_rvas: Vec<u32>,
     leaf_unwinding: bool,
     junk: Bits,
     dead: Bits,
@@ -143,6 +144,28 @@ pub fn Driver.new(img: image.Image, opts: Options) -> Driver {
     normalize_ranges(mut stub_ranges)
     normalize_ranges(mut hint_ranges)
 
+    let seh_tgt_map = core.U64Map.new()
+    let seh_tgt_rvas = Vec.new<u32>()
+    let pex1 = img.pure_except1_scopes()
+    let pi: u64 = 0u64
+    while pi < pex1.len() {
+        let fr = pex1[pi].func_rva
+        let s0 = seh_tgt_rvas.len().to_u32()
+        while pi < pex1.len() && pex1[pi].func_rva == fr {
+            if pex1[pi].filter_kind != 3u8 {
+                let tva = pex1[pi].target_va
+                if ctx.space.code_rva(tva) is .Some(trva) {
+                    seh_tgt_rvas.push(trva)
+                }
+            }
+            pi = pi + 1u64
+        }
+        let sl = seh_tgt_rvas.len().to_u32() - s0
+        if sl > 0u32 && sl < 0x100u32 && s0 < 0x00ff_ffffu32 {
+            let _ = seh_tgt_map.insert(fr.to_u64(), (s0 << 8u32) | sl)
+        }
+    }
+
     let unwind_unreliable = false
     let warns = img.warnings()
     for w in warns {
@@ -162,6 +185,8 @@ pub fn Driver.new(img: image.Image, opts: Options) -> Driver {
         stub_ranges: move stub_ranges,
         hint_ranges: move hint_ranges,
         chain_roots: move chain_roots,
+        seh_tgt_map: move seh_tgt_map,
+        seh_tgt_rvas: move seh_tgt_rvas,
         leaf_unwinding: (img.format() is .Pe) && opts.use_hints && has_pdata,
         junk: empty_bits.clone_bits(),
         dead: empty_bits.clone_bits(),
@@ -636,11 +661,19 @@ fn Driver.explore_dirty(mut d: Driver, snap: ImgSnap, img_bytes: [u8], mut exp: 
     let tail_targets = Vec.new<u32>()
 
     if nb <= 1u64 {
+        let sr_v = d.seh_tgt_rvas.view_of()
         for id in ids {
             let idx = id.to_u64()
             let ent = d.funcs[idx].entry
             let cand = d.funcs[idx].stage > 1u8
-            let data = exp.explore(snap, img_bytes, d.ctx, ent, cand)
+            let sp_pk = d.seh_tgt_map.get_or_none(ent.to_u64())
+            let data = if sp_pk != core.NONE {
+                let s0 = (sp_pk >> 8u32).to_u64()
+                let sl = (sp_pk & 0xffu32).to_u64()
+                exp.explore_with_seeds(snap, img_bytes, d.ctx, ent, cand, sr_v[s0..(s0 + sl)])
+            } else {
+                exp.explore(snap, img_bytes, d.ctx, ent, cand)
+            }
             d.explorations = d.explorations + 1u64
             d.instructions_decoded = d.instructions_decoded + data.insns.to_u64()
             for c in data.calls {
@@ -658,10 +691,14 @@ fn Driver.explore_dirty(mut d: Driver, snap: ImgSnap, img_bytes: [u8], mut exp: 
             d.unchecked.push(id)
         }
     } else {
-        let work = Vec.with_capacity<(u32, u32, bool)>(n)
+        let work = Vec.with_capacity<(u32, u32, bool, u32, u32)>(n)
         for id in ids {
             let idx = id.to_u64()
-            work.push((id, d.funcs[idx].entry, d.funcs[idx].stage > 1u8))
+            let ent = d.funcs[idx].entry
+            let sp_pk = d.seh_tgt_map.get_or_none(ent.to_u64())
+            let s0: u32 = if sp_pk != core.NONE { sp_pk >> 8u32 } else { 0u32 }
+            let sl: u32 = if sp_pk != core.NONE { sp_pk & 0xffu32 } else { 0u32 }
+            work.push((id, ent, d.funcs[idx].stage > 1u8, s0, sl))
         }
         let spans = Vec.with_capacity<(u64, u64)>(nb)
         let chunk = (n + nb - 1u64) / nb
@@ -672,13 +709,20 @@ fn Driver.explore_dirty(mut d: Driver, snap: ImgSnap, img_bytes: [u8], mut exp: 
             spans.push((lo, hi))
         }
         let wv = work.view_of()
+        let sr_v = d.seh_tgt_rvas.view_of()
         let ctx_ref = d.ctx
         let results = std.tasks.par_map_dynamic(spans.view_of(), 1u64) { sp =>
             let wexp = Explorer.new(ctx_ref)
             let out = Vec.with_capacity<ExploreItem>(sp.1 - sp.0)
             for k in sp.0..sp.1 {
                 let job = wv[k]
-                let data = wexp.explore(snap, img_bytes, ctx_ref, job.1, job.2)
+                let data = if job.4 > 0u32 {
+                    let s0 = job.3.to_u64()
+                    let sl = job.4.to_u64()
+                    wexp.explore_with_seeds(snap, img_bytes, ctx_ref, job.1, job.2, sr_v[s0..(s0 + sl)])
+                } else {
+                    wexp.explore(snap, img_bytes, ctx_ref, job.1, job.2)
+                }
                 out.push(ExploreItem { id: job.0, data: move data })
             }
             out
@@ -1145,13 +1189,16 @@ fn unwinder_may_enter(f: FuncState, handlers: [(u32, u32)], unreliable: bool) ->
     false
 }
 
-fn follow_block(data: FuncData, target: u32, mut seen: Bits, mut work: Vec<u64>) {
+fn follow_block(data: FuncData, target: u32, entry: u32, ctx: Ctx, mut seen: Bits, mut work: Vec<u64>) -> bool {
     if data.block_at(target) is .Some(next) {
         let nu = next.to_u32()
         if !seen.get(nu) {
             seen.set(nu)
             work.push(next)
         }
+        false
+    } else {
+        target != entry && !ctx.noreturn.get(target)
     }
 }
 
@@ -1211,28 +1258,28 @@ fn may_return(f: FuncState, ctx: Ctx) -> bool {
             if !ends { return true }
         } else if k == KIND_COND_TAIL {
             if blk.payload != f.entry && !ctx.noreturn.get(blk.payload) { return true }
-            follow_block(data, bend, mut seen, mut work)
+            if follow_block(data, bend, f.entry, ctx, mut seen, mut work) { return true }
         } else if k == KIND_COND_FALL_OUT {
             if bend != f.entry && !ctx.noreturn.get(bend) { return true }
-            follow_block(data, blk.payload, mut seen, mut work)
+            if follow_block(data, blk.payload, f.entry, ctx, mut seen, mut work) { return true }
         } else if k == KIND_COND_OUT {
             if (blk.payload != f.entry && !ctx.noreturn.get(blk.payload)) || (bend != f.entry && !ctx.noreturn.get(bend)) {
                 return true
             }
         } else if k == KIND_FALLTHROUGH {
-            follow_block(data, bend, mut seen, mut work)
+            if follow_block(data, bend, f.entry, ctx, mut seen, mut work) { return true }
         } else if k == KIND_JUMP {
-            follow_block(data, blk.payload, mut seen, mut work)
+            if follow_block(data, blk.payload, f.entry, ctx, mut seen, mut work) { return true }
         } else if k == KIND_COND_JUMP {
-            follow_block(data, blk.payload, mut seen, mut work)
-            follow_block(data, bend, mut seen, mut work)
+            if follow_block(data, blk.payload, f.entry, ctx, mut seen, mut work) { return true }
+            if follow_block(data, bend, f.entry, ctx, mut seen, mut work) { return true }
         } else if k == KIND_SWITCH {
             let ti = blk.payload.to_u64()
             if ti < data.tables.len() {
                 let tr = data.tables[ti]
                 let ts = tr.targets_start.to_u64()
                 for j in ts..(ts + tr.targets_len.to_u64()) {
-                    follow_block(data, data.table_targets[j], mut seen, mut work)
+                    if follow_block(data, data.table_targets[j], f.entry, ctx, mut seen, mut work) { return true }
                 }
             }
         }

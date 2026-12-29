@@ -4,6 +4,7 @@ namespace image
 // Supports x86-64 and AArch64 (arm64 / arm64e) macOS/iOS binaries, zero-copy mmap.
 
 const MH_MAGIC_64: u32 = 0xfeedfacfu32
+const MH_FILESET: u32 = 12u32
 const FAT_MAGIC_BE: u32 = 0xcafebabeu32
 const FAT_CIGAM_LE: u32 = 0xbebafecau32
 const FAT_MAGIC_64_BE: u32 = 0xcafebabfu32
@@ -27,7 +28,14 @@ const LC_DYLD_INFO_ONLY: u32 = 0x80000022u32
 const LC_FUNCTION_STARTS: u32 = 0x26u32
 const LC_DATA_IN_CODE: u32 = 0x29u32
 const LC_MAIN: u32 = 0x80000028u32
+const LC_DYLD_EXPORTS_TRIE: u32 = 0x80000033u32
 const LC_DYLD_CHAINED_FIXUPS: u32 = 0x80000034u32
+const LC_FILESET_ENTRY: u32 = 0x80000035u32
+
+const EXPORT_SYMBOL_FLAGS_KIND_MASK: u64 = 0x03u64
+const EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE: u64 = 0x02u64
+const EXPORT_SYMBOL_FLAGS_REEXPORT: u64 = 0x08u64
+const EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER: u64 = 0x10u64
 
 const VM_PROT_READ: u32 = 1u32
 const VM_PROT_WRITE: u32 = 2u32
@@ -61,8 +69,12 @@ const DYLD_CHAINED_PTR_ARM64E: u16 = 1u16
 const DYLD_CHAINED_PTR_64: u16 = 2u16
 const DYLD_CHAINED_PTR_64_OFFSET: u16 = 6u16
 const DYLD_CHAINED_PTR_ARM64E_KERNEL: u16 = 7u16
+const DYLD_CHAINED_PTR_64_KERNEL_CACHE: u16 = 8u16
 const DYLD_CHAINED_PTR_ARM64E_USERLAND: u16 = 9u16
+const DYLD_CHAINED_PTR_ARM64E_FIRMWARE: u16 = 10u16
+const DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE: u16 = 11u16
 const DYLD_CHAINED_PTR_ARM64E_USERLAND24: u16 = 12u16
+const DYLD_CHAINED_PTR_ARM64E_SEGMENTED: u16 = 14u16
 
 fn be32(d: [u8], off: u64) -> u32 {
     (d[off].to_u32() << 24u32) |
@@ -115,11 +127,43 @@ fn macho_pick_fat_slice(data: [u8]) -> Option<(u64, u64)> {
     if best_prio > 0u32 { .Some((best_off, best_size)) } else { .None }
 }
 
-fn macho_is_code_section(seg_bytes: [u8], flags: u32) -> bool {
+fn macho_is_code_section(sec_bytes: [u8], flags: u32, perm: Perm) -> bool {
     if (flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) != 0u32 {
         return true
     }
-    bytes_eq(seg_bytes, b"__TEXT") && flags == 0u32
+    perm.executable() && bytes_eq(sec_bytes, b"__text")
+}
+
+fn macho_is_non_func_name(nb: [u8]) -> bool {
+    if bytes_eq(nb, b"_mh_execute_header") || bytes_eq(nb, b"__mh_execute_header") { return true }
+    if bytes_eq(nb, b"_mh_dylib_header") || bytes_eq(nb, b"__mh_dylib_header") { return true }
+    if bytes_eq(nb, b"_mh_bundle_header") || bytes_eq(nb, b"__mh_bundle_header") { return true }
+    if bytes_eq(nb, b"_mh_dylinker_header") || bytes_eq(nb, b"__mh_dylinker_header") { return true }
+    if nb.len() >= 7u64 && bytes_eq(nb[0u64..7u64], b"__objc_") { return true }
+    false
+}
+
+fn macho_va_in_code_section(b: Builder, va: u64) -> bool {
+    for i in 0u64..b.t.sections.len() {
+        let s = b.t.sections[i]
+        if s.kind is .Code && s.size > 0u64 && va >= s.va && (va - s.va) < s.size {
+            return true
+        }
+    }
+    false
+}
+
+fn macho_va_in_got_section(b: Builder, data: [u8], va: u64) -> bool {
+    for i in 0u64..b.t.sections.len() {
+        let s = b.t.sections[i]
+        if s.size > 0u64 && va >= s.va && (va - s.va) < s.size {
+            let nb = b.name_bytes(data, s.name)
+            if bytes_eq(nb, b"__auth_got") || bytes_eq(nb, b"__got") || bytes_eq(nb, b"__la_symbol_ptr") || bytes_eq(nb, b"__nl_symbol_ptr") {
+                return true
+            }
+        }
+    }
+    false
 }
 
 fn macho_section_kind(seg_bytes: [u8], sec_bytes: [u8], flags: u32, perm: Perm) -> SectionKind {
@@ -127,7 +171,7 @@ fn macho_section_kind(seg_bytes: [u8], sec_bytes: [u8], flags: u32, perm: Perm) 
     if stype == S_ZEROFILL || stype == S_GB_ZEROFILL || stype == S_THREAD_LOCAL_ZEROFILL {
         return .Bss
     }
-    if (flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) != 0u32 || perm.executable() && bytes_eq(sec_bytes, b"__text") {
+    if (flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) != 0u32 || (perm.executable() && bytes_eq(sec_bytes, b"__text")) {
         return .Code
     }
     if bytes_eq(seg_bytes, b"__DATA_CONST") || (bytes_eq(seg_bytes, b"__TEXT") && !bytes_eq(sec_bytes, b"__text")) {
@@ -139,8 +183,137 @@ fn macho_section_kind(seg_bytes: [u8], sec_bytes: [u8], flags: u32, perm: Perm) 
     .Other
 }
 
-fn macho_read_chained_fixups(mut b: Builder, data: [u8], slice_off: u64, slice_len: u64, dataoff: u64, datasize: u64, image_base: u64) {
-    let base = slice_off + dataoff
+fn macho_walk_chained_start(
+    mut b: Builder,
+    data: [u8],
+    slice_off: u64,
+    slice_end: u64,
+    seg_va: u64,
+    seg_foff: u64,
+    page_byte_off: u64,
+    ptr_fmt: u16,
+    stride: u64,
+    image_base: u64,
+    imp_base_idx: u64,
+    max_ptrs: u64,
+    seg_vas: [u64],
+) {
+    let is_arm64e_std = ptr_fmt == DYLD_CHAINED_PTR_ARM64E
+        || ptr_fmt == DYLD_CHAINED_PTR_ARM64E_KERNEL
+        || ptr_fmt == DYLD_CHAINED_PTR_ARM64E_USERLAND
+        || ptr_fmt == DYLD_CHAINED_PTR_ARM64E_USERLAND24
+        || ptr_fmt == DYLD_CHAINED_PTR_ARM64E_FIRMWARE
+    let is_64 = ptr_fmt == DYLD_CHAINED_PTR_64 || ptr_fmt == DYLD_CHAINED_PTR_64_OFFSET
+    let is_kcache = ptr_fmt == DYLD_CHAINED_PTR_64_KERNEL_CACHE || ptr_fmt == DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE
+    let is_seg = ptr_fmt == DYLD_CHAINED_PTR_ARM64E_SEGMENTED
+
+    let slot_va = sat_add(seg_va, page_byte_off)
+    let cur_file = sat_add(slice_off, sat_add(seg_foff, page_byte_off))
+    let steps: u64 = 0u64
+    while steps < 16384u64 && cur_file + 8u64 <= slice_end && cur_file + 8u64 <= data.len() {
+        steps += 1u64
+        let val = le64(data, cur_file)
+        let is_auth = false
+        let is_bind = false
+        let next_skip: u64 = 0u64
+        if is_arm64e_std {
+            is_auth = ((val >> 63u64) & 1u64) != 0u64
+            is_bind = ((val >> 62u64) & 1u64) != 0u64
+            next_skip = (val >> 51u64) & 0x7ffu64
+        } else if is_64 {
+            is_bind = ((val >> 63u64) & 1u64) != 0u64
+            next_skip = (val >> 51u64) & 0xfffu64
+        } else {
+            is_auth = ((val >> 63u64) & 1u64) != 0u64
+            next_skip = (val >> 51u64) & 0xfffu64
+        }
+
+        if is_bind {
+            let ord_mask: u64 = if ptr_fmt == DYLD_CHAINED_PTR_ARM64E_USERLAND24 || is_64 { 0xffffffu64 } else { 0xffffu64 }
+            let ord = val & ord_mask
+            let imp_idx = imp_base_idx + ord
+            if imp_idx < b.t.imports.len() {
+                if b.t.imports[imp_idx].slot == NO_ADDR {
+                    b.t.imports[imp_idx].slot = slot_va
+                } else if macho_va_in_got_section(b, data, slot_va) && !macho_va_in_got_section(b, data, b.t.imports[imp_idx].slot) {
+                    b.t.imports[imp_idx].slot = slot_va
+                }
+                if b.t.imports[imp_idx].addend == 0i64 && !is_auth {
+                    if is_arm64e_std {
+                        let raw_add = (val >> 32u64) & 0x7ffffu64
+                        if raw_add != 0u64 {
+                            b.t.imports[imp_idx].addend = macho_sext(raw_add, 19u32)
+                        }
+                    } else if is_64 {
+                        let raw_add = (val >> 24u64) & 0xffu64
+                        if raw_add != 0u64 {
+                            b.t.imports[imp_idx].addend = raw_add.cast_signed()
+                        }
+                    }
+                }
+            }
+        } else {
+            if b.t.pointer_slots.len() < max_ptrs {
+                let target: u64 = if is_kcache {
+                    let cache_level = (val >> 30u64) & 3u64
+                    if cache_level == 0u64 {
+                        sat_add(image_base, val & 0x3fffffffu64)
+                    } else {
+                        0u64
+                    }
+                } else if is_seg {
+                    let t_seg = (val >> 28u64) & 0xfu64
+                    let t_off = val & 0xfffffffu64
+                    if t_seg < seg_vas.len() { sat_add(seg_vas[t_seg], t_off) } else { 0u64 }
+                } else if is_arm64e_std {
+                    if is_auth {
+                        sat_add(image_base, val & 0xffffffffu64)
+                    } else if ptr_fmt == DYLD_CHAINED_PTR_ARM64E_USERLAND || ptr_fmt == DYLD_CHAINED_PTR_ARM64E_USERLAND24 || ptr_fmt == DYLD_CHAINED_PTR_ARM64E_KERNEL {
+                        let high = (val >> 43u64) & 0xffu64
+                        let tgt = sat_add(image_base, val & 0x7ffffffffffu64)
+                        tgt | (high << 56u64)
+                    } else {
+                        // DYLD_CHAINED_PTR_ARM64E / DYLD_CHAINED_PTR_ARM64E_FIRMWARE: unauth target is raw vmaddr + high8
+                        let tgt = val & 0x7ffffffffffu64
+                        let high = (val >> 43u64) & 0xffu64
+                        tgt | (high << 56u64)
+                    }
+                } else if ptr_fmt == DYLD_CHAINED_PTR_64_OFFSET {
+                    let tgt = sat_add(image_base, val & 0xfffffffffu64)
+                    let high = (val >> 36u64) & 0xffu64
+                    tgt | (high << 56u64)
+                } else {
+                    // DYLD_CHAINED_PTR_64: raw vmaddr + high8
+                    let tgt = val & 0xfffffffffu64
+                    let high = (val >> 36u64) & 0xffu64
+                    tgt | (high << 56u64)
+                }
+                if target != 0u64 {
+                    b.t.pointer_slots.push(PointerSlot { slot: slot_va, target })
+                }
+            }
+        }
+
+        if next_skip == 0u64 { break }
+        let delta = next_skip * stride
+        slot_va = sat_add(slot_va, delta)
+        cur_file = sat_add(cur_file, delta)
+    }
+}
+
+fn macho_read_chained_fixups(
+    mut b: Builder,
+    data: [u8],
+    slice_off: u64,
+    slice_len: u64,
+    dataoff: u64,
+    datasize: u64,
+    image_base: u64,
+    seg_vas: [u64],
+    seg_fileoffs: [u64],
+) {
+    let base = sat_add(slice_off, dataoff)
+    let slice_end = min_u64(sat_add(slice_off, slice_len), data.len())
     if dataoff >= slice_len || datasize < 28u64 || base + 28u64 > data.len() { return }
     let starts_off = le32(data, base + 4u64).to_u64()
     let imports_off = le32(data, base + 8u64).to_u64()
@@ -150,8 +323,9 @@ fn macho_read_chained_fixups(mut b: Builder, data: [u8], slice_off: u64, slice_l
 
     // Parse imports table first so bind fixups can reference import index directly.
     let imp_base_idx = b.t.imports.len()
-    let sym_pool_off = base + symbols_off
-    let imp_tbl_off = base + imports_off
+    let sym_pool_off = sat_add(base, symbols_off)
+    let imp_tbl_off = sat_add(base, imports_off)
+    let fixups_end = min_u64(sat_add(base, datasize), data.len())
     let ent_sz: u64 = if imports_format == DYLD_CHAINED_IMPORT {
         4u64
     } else if imports_format == DYLD_CHAINED_IMPORT_ADDEND {
@@ -164,28 +338,46 @@ fn macho_read_chained_fixups(mut b: Builder, data: [u8], slice_off: u64, slice_l
     if ent_sz > 0u64 && imports_count <= 131072u64 && imports_off < datasize && symbols_off < datasize {
         for i in 0u64..imports_count {
             let eoff = imp_tbl_off + i * ent_sz
-            if eoff + ent_sz > base + datasize || eoff + ent_sz > data.len() { break }
-            let raw = le32(data, eoff)
-            let lib_ord = (raw & 0xffu32).to_u64()
-            let weak = ((raw >> 8u32) & 1u32) != 0u32
-            let name_off = ((raw >> 9u32) & 0x7fffffu32).to_u64()
+            if eoff + ent_sz > fixups_end { break }
+            let lib_ord: u64 = 0u64
+            let weak = false
+            let name_off: u64 = 0u64
+            let imp_addend: i64 = 0i64
+            if imports_format == DYLD_CHAINED_IMPORT_ADDEND64 {
+                let raw64 = le64(data, eoff)
+                let lo16 = raw64 & 0xffffu64
+                lib_ord = if lo16 <= 0xfff0u64 { lo16 } else { 0u64 }
+                weak = ((raw64 >> 16u64) & 1u64) != 0u64
+                name_off = (raw64 >> 32u64) & 0xffffffffu64
+                imp_addend = le64(data, eoff + 8u64).cast_signed()
+            } else {
+                let raw = le32(data, eoff)
+                let lo8 = (raw & 0xffu32).to_u64()
+                lib_ord = if lo8 <= 0xf0u64 { lo8 } else { 0u64 }
+                weak = ((raw >> 8u32) & 1u32) != 0u32
+                name_off = ((raw >> 9u32) & 0x7fffffu32).to_u64()
+                if imports_format == DYLD_CHAINED_IMPORT_ADDEND {
+                    imp_addend = le32(data, eoff + 4u64).cast_signed().to_i64()
+                }
+            }
             let lib_name = if lib_ord > 0u64 && (lib_ord - 1u64) < b.t.libraries.len() {
                 b.t.libraries[lib_ord - 1u64]
             } else {
                 NAME_EMPTY
             }
-            let sym_name = match b.cstr_in(data, sym_pool_off + name_off, base + datasize) {
+            let sym_name = match b.cstr_in(data, sat_add(sym_pool_off, name_off), fixups_end) {
                 .Some(n) => n
                 .None => NAME_EMPTY
             }
             let row = ImportRow.new(lib_name, sym_name, NO_ADDR)
+            row.addend = imp_addend
             if weak { row.flags = IMPORT_WEAK }
             b.t.imports.push(row)
         }
     }
 
     // Walk segment chains for rebase pointer slots and import slot binding.
-    let sbase = base + starts_off
+    let sbase = sat_add(base, starts_off)
     if starts_off >= datasize || sbase + 4u64 > data.len() { return }
     let seg_count = le32(data, sbase).to_u64()
     if seg_count > 64u64 { return }
@@ -195,66 +387,162 @@ fn macho_read_chained_fixups(mut b: Builder, data: [u8], slice_off: u64, slice_l
         if ptr_off + 4u64 > data.len() { break }
         let seg_info_rel = le32(data, ptr_off).to_u64()
         if seg_info_rel == 0u64 { continue }
-        let info_off = sbase + seg_info_rel
+        let info_off = sat_add(sbase, seg_info_rel)
         if info_off + 24u64 > data.len() { continue }
+        let seg_info_sz = le32(data, info_off).to_u64()
+        let seg_info_end = if seg_info_sz >= 24u64 { min_u64(sat_add(info_off, seg_info_sz), fixups_end) } else { fixups_end }
         let page_size = le16(data, info_off + 4u64).to_u64()
         let ptr_fmt = le16(data, info_off + 6u64)
         let seg_offset = le64(data, info_off + 8u64)
         let page_count = le16(data, info_off + 20u64).to_u64()
         if page_size == 0u64 || page_count > 65536u64 { continue }
-        let is_arm64e = ptr_fmt == DYLD_CHAINED_PTR_ARM64E || ptr_fmt == DYLD_CHAINED_PTR_ARM64E_KERNEL || ptr_fmt == DYLD_CHAINED_PTR_ARM64E_USERLAND || ptr_fmt == DYLD_CHAINED_PTR_ARM64E_USERLAND24
-        let is_64 = ptr_fmt == DYLD_CHAINED_PTR_64 || ptr_fmt == DYLD_CHAINED_PTR_64_OFFSET
-        if !is_arm64e && !is_64 { continue }
-        let stride: u64 = if is_arm64e && ptr_fmt != DYLD_CHAINED_PTR_ARM64E_USERLAND && ptr_fmt != DYLD_CHAINED_PTR_ARM64E_USERLAND24 { 8u64 } else if is_arm64e { 8u64 } else { 4u64 }
+        let supported = ptr_fmt == DYLD_CHAINED_PTR_ARM64E
+            || ptr_fmt == DYLD_CHAINED_PTR_64
+            || ptr_fmt == DYLD_CHAINED_PTR_64_OFFSET
+            || ptr_fmt == DYLD_CHAINED_PTR_ARM64E_KERNEL
+            || ptr_fmt == DYLD_CHAINED_PTR_64_KERNEL_CACHE
+            || ptr_fmt == DYLD_CHAINED_PTR_ARM64E_USERLAND
+            || ptr_fmt == DYLD_CHAINED_PTR_ARM64E_FIRMWARE
+            || ptr_fmt == DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE
+            || ptr_fmt == DYLD_CHAINED_PTR_ARM64E_USERLAND24
+            || ptr_fmt == DYLD_CHAINED_PTR_ARM64E_SEGMENTED
+        if !supported { continue }
+        let stride: u64 = if ptr_fmt == DYLD_CHAINED_PTR_ARM64E || ptr_fmt == DYLD_CHAINED_PTR_ARM64E_USERLAND || ptr_fmt == DYLD_CHAINED_PTR_ARM64E_USERLAND24 {
+            8u64
+        } else if ptr_fmt == DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE {
+            1u64
+        } else {
+            4u64
+        }
+        let seg_va = if si < seg_vas.len() { seg_vas[si] } else { sat_add(image_base, seg_offset) }
+        let seg_foff = if si < seg_fileoffs.len() { seg_fileoffs[si] } else { seg_offset }
         for pi in 0u64..page_count {
             let ps_off = info_off + 22u64 + pi * 2u64
-            if ps_off + 2u64 > data.len() { break }
+            if ps_off + 2u64 > seg_info_end { break }
             let start = le16(data, ps_off)
             if start == 0xffffu16 { continue }
-            if (start & 0x8000u16) != 0u16 { continue } // skip overflow multi-chain pages safely
-            let cur_rel = seg_offset + pi * page_size + start.to_u64()
-            let cur_file = slice_off + cur_rel
-            let steps: u64 = 0u64
-            while steps < 16384u64 && cur_file + 8u64 <= data.len() {
-                steps += 1u64
-                let slot_va = image_base + cur_rel
-                let val = le64(data, cur_file)
-                let is_bind = ((val >> 63u64) & 1u64) != 0u64
-                let next_skip = (val >> 51u64) & 0xfffu64
-                if is_bind {
-                    let ord_mask: u64 = if ptr_fmt == DYLD_CHAINED_PTR_ARM64E_USERLAND24 { 0xffffffu64 } else { 0xffffu64 }
-                    let ord = val & ord_mask
-                    let imp_idx = imp_base_idx + ord
-                    if imp_idx < b.t.imports.len() && b.t.imports[imp_idx].slot == NO_ADDR {
-                        b.t.imports[imp_idx].slot = slot_va
-                    }
-                } else {
-                    if b.t.pointer_slots.len() < max_ptrs {
-                        let target: u64 = if ptr_fmt == DYLD_CHAINED_PTR_64_OFFSET || is_arm64e {
-                            let is_auth = is_arm64e && ((val >> 62u64) & 1u64) != 0u64
-                            if is_auth {
-                                image_base + (val & 0xffffffffu64)
-                            } else {
-                                let tgt = val & 0x7ffffffffffu64
-                                if ptr_fmt == DYLD_CHAINED_PTR_64_OFFSET { image_base + tgt } else { image_base + tgt }
-                            }
-                        } else {
-                            let tgt = val & 0xfffffffffu64
-                            let high = (val >> 36u64) & 0xffu64
-                            tgt | (high << 56u64)
-                        }
-                        if target != 0u64 {
-                            b.t.pointer_slots.push(PointerSlot { slot: slot_va, target })
-                        }
-                    }
+            if (start & 0x8000u16) != 0u16 {
+                // Multi-chain page: `start & 0x7fff` indexes into the overflow `page_start` array.
+                let ov_idx = (start & 0x7fffu16).to_u64()
+                let ov_steps: u64 = 0u64
+                let done = false
+                while !done && ov_steps < 4096u64 {
+                    let ov_off = info_off + 22u64 + ov_idx * 2u64
+                    if ov_off + 2u64 > seg_info_end { break }
+                    let entry = le16(data, ov_off)
+                    done = (entry & 0x8000u16) != 0u16
+                    let byte_off = (entry & 0x7fffu16).to_u64()
+                    macho_walk_chained_start(
+                        mut b, data, slice_off, slice_end, seg_va, seg_foff,
+                        pi * page_size + byte_off, ptr_fmt, stride, image_base, imp_base_idx, max_ptrs, seg_vas
+                    )
+                    ov_idx += 1u64
+                    ov_steps += 1u64
                 }
-                if next_skip == 0u64 { break }
-                let delta = next_skip * stride
-                cur_rel += delta
-                cur_file += delta
+            } else {
+                macho_walk_chained_start(
+                    mut b, data, slice_off, slice_end, seg_va, seg_foff,
+                    pi * page_size + start.to_u64(), ptr_fmt, stride, image_base, imp_base_idx, max_ptrs, seg_vas
+                )
             }
         }
     }
+}
+
+fn macho_walk_exports_node(
+    mut b: Builder,
+    trie: [u8],
+    node_off: u64,
+    text_vmaddr: u64,
+    mut prefix: Vec<u8>,
+    depth: u32,
+    mut budget: u64,
+) {
+    if depth >= 128u32 || budget == 0u64 || node_off >= trie.len() { return }
+    budget -= 1u64
+    let c = Cursor.at(trie, node_off)
+    let .Some(term_sz) = c.uleb() else { return }
+    if term_sz > 0u64 {
+        let term_start = c.pos
+        let term_end = min_u64(sat_add(term_start, term_sz), trie.len())
+        if term_start < term_end && prefix.len() > 0u64 {
+            let tc = Cursor.new(trie[term_start..term_end])
+            if tc.uleb() is .Some(flags) {
+                let pview = prefix.view_of()
+                let exp_name = b.arena_name(bytes_to_str(pview))
+                if (flags & EXPORT_SYMBOL_FLAGS_REEXPORT) != 0u64 {
+                    let _lib_ord = tc.uleb()
+                    let fwd_bs = tc.cstr() ?? pview[0u64..0u64]
+                    let fwd_name = if fwd_bs.len() > 0u64 {
+                        b.arena_name(bytes_to_str(fwd_bs))
+                    } else {
+                        exp_name
+                    }
+                    b.t.exports.push(ExportRow {
+                        name: exp_name,
+                        forwarder: .Some(fwd_name),
+                        va: NO_ADDR,
+                        ordinal: NO_INDEX,
+                        kind: .Other,
+                    })
+                } else if (flags & EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER) != 0u64 {
+                    if tc.uleb() is .Some(stub_off) {
+                        let _res_off = tc.uleb()
+                        let va = sat_add(text_vmaddr, stub_off)
+                        let kind: SymbolKind = if !macho_is_non_func_name(pview) && macho_va_in_code_section(b, va) { .Function } else { .Object }
+                        b.t.exports.push(ExportRow {
+                            name: exp_name,
+                            forwarder: .None,
+                            va,
+                            ordinal: NO_INDEX,
+                            kind,
+                        })
+                    }
+                } else {
+                    if tc.uleb() is .Some(sym_off) {
+                        let va = if (flags & EXPORT_SYMBOL_FLAGS_KIND_MASK) == EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE {
+                            sym_off
+                        } else {
+                            sat_add(text_vmaddr, sym_off)
+                        }
+                        let kind: SymbolKind = if !macho_is_non_func_name(pview) && macho_va_in_code_section(b, va) { .Function } else { .Object }
+                        b.t.exports.push(ExportRow {
+                            name: exp_name,
+                            forwarder: .None,
+                            va,
+                            ordinal: NO_INDEX,
+                            kind,
+                        })
+                    }
+                }
+            }
+        }
+        c.pos = term_end
+    }
+    let .Some(child_count) = c.u8() else { return }
+    for _ci in 0u64..child_count.to_u64() {
+        let saved = prefix.len()
+        let .Some(edge) = c.cstr() else { break }
+        for bi in 0u64..edge.len() {
+            prefix.push(edge[bi])
+        }
+        let .Some(child_off) = c.uleb() else {
+            prefix.truncate(saved)
+            break
+        }
+        if child_off != node_off && child_off < trie.len() && budget > 0u64 {
+            macho_walk_exports_node(mut b, trie, child_off, text_vmaddr, mut prefix, depth + 1u32, mut budget)
+        }
+        prefix.truncate(saved)
+    }
+}
+
+fn macho_read_exports_trie(mut b: Builder, data: [u8], slice_off: u64, dataoff: u64, datasize: u64, text_vmaddr: u64) {
+    if datasize == 0u64 { return }
+    let .Some(trie) = rd_slice(data, sat_add(slice_off, dataoff), datasize) else { return }
+    let prefix: Vec<u8> = Vec.with_capacity(256u64)
+    let budget: u64 = 262144u64
+    macho_walk_exports_node(mut b, trie, 0u64, text_vmaddr, mut prefix, 0u32, mut budget)
 }
 
 const REBASE_OPCODE_MASK: u8 = 0xf0u8
@@ -444,6 +732,200 @@ fn macho_read_data_in_code(mut b: Builder, data: [u8], slice_off: u64, dataoff: 
     }
 }
 
+pub fn macho_extract_fileset_entries(data: [u8]) -> Vec<FilesetEntry> {
+    let out: Vec<FilesetEntry> = []
+    let slice_off: u64 = 0u64
+    if data.len() >= 8u64 {
+        let magic_be = be32(data, 0u64)
+        if magic_be == FAT_MAGIC_BE || magic_be == FAT_MAGIC_64_BE {
+            if macho_pick_fat_slice(data) is .Some((off, _)) {
+                slice_off = off
+            } else {
+                return out
+            }
+        }
+    }
+    let .Some(hdr) = rd_slice(data, slice_off, 32u64) else { return out }
+    if le32(hdr, 0u64) != MH_MAGIC_64 { return out }
+    if le32(hdr, 12u64) != MH_FILESET { return out }
+    let ncmds = le32(hdr, 16u64).to_u64()
+    let sizeofcmds = le32(hdr, 20u64).to_u64()
+    let cmd_off = sat_add(slice_off, 32u64)
+    let cmds_end = min_u64(sat_add(cmd_off, sizeofcmds), data.len())
+    for _ci in 0u64..ncmds {
+        if cmd_off + 8u64 > cmds_end { break }
+        let cmd = le32(data, cmd_off)
+        let cmdsize = le32(data, cmd_off + 4u64).to_u64()
+        if cmdsize < 8u64 || cmd_off + cmdsize > cmds_end { break }
+        if cmd == LC_FILESET_ENTRY && cmdsize >= 32u64 {
+            let vmaddr = le64(data, cmd_off + 8u64)
+            let fileoff = le64(data, cmd_off + 16u64)
+            let id_off = le32(data, cmd_off + 24u64).to_u64()
+            let entry_id = if id_off < cmdsize {
+                let s_start = cmd_off + id_off
+                let s_end = cmd_off + cmdsize
+                let tail = data[s_start..s_end]
+                match cstr_len(tail) {
+                    .Some(l) => bytes_to_str(tail[0u64..l])
+                    .None => bytes_to_str(tail)
+                }
+            } else {
+                ""
+            }
+            out.push(FilesetEntry { vmaddr, fileoff, entry_id })
+        }
+        cmd_off += cmdsize
+    }
+    out
+}
+
+fn macho_load_symtab(
+    mut b: Builder,
+    data: [u8],
+    slice_off: u64,
+    symoff: u64,
+    nsyms: u64,
+    stroff: u64,
+    strsize: u64,
+    sect_ranges: [(u64, u64, bool)],
+    allow_undef_imports: bool,
+) {
+    let abs_sym = sat_add(slice_off, symoff)
+    let abs_str = sat_add(slice_off, stroff)
+    let str_end = min_u64(sat_add(abs_str, strsize), data.len())
+    let tbl = rd_table(data, abs_sym, nsyms, 16u64)
+    for i in 0u64..tbl.count {
+        let rec_off = i * 16u64
+        let strx = le32(tbl.bytes, rec_off).to_u64()
+        let n_type = tbl.bytes[rec_off + 4u64]
+        let n_sect = tbl.bytes[rec_off + 5u64]
+        let n_value = le64(tbl.bytes, rec_off + 8u64)
+        if (n_type & N_STAB) != 0u8 { continue }
+        let ntype = n_type & N_TYPE
+        let is_ext = (n_type & N_EXT) != 0u8
+        let is_pext = (n_type & N_PEXT) != 0u8
+        let name = if strx > 0u64 && abs_str + strx < str_end {
+            b.cstr_in(data, abs_str + strx, str_end) ?? NAME_EMPTY
+        } else {
+            NAME_EMPTY
+        }
+        if ntype == N_UNDF {
+            if is_ext && !name.is_empty() && allow_undef_imports {
+                b.t.imports.push(ImportRow.new(NAME_EMPTY, name, NO_ADDR))
+            }
+            continue
+        }
+        if ntype != N_SECT || n_value == 0u64 { continue }
+        let nb = b.name_bytes(data, name)
+        let in_code = false
+        if n_sect > 0u8 {
+            let sidx = (n_sect - 1u8).to_u64()
+            if sidx < sect_ranges.len() {
+                let sr = sect_ranges[sidx]
+                in_code = sr.2 && sr.1 > 0u64 && n_value >= sr.0 && (n_value - sr.0) < sr.1
+            }
+        }
+        let kind: SymbolKind = if in_code && !macho_is_non_func_name(nb) { .Function } else { .Object }
+        let binding: Binding = if is_ext && !is_pext { .Global } else { .Local }
+        b.t.symbols.push(SymbolRow {
+            va: n_value,
+            size: 0u64,
+            name,
+            kind,
+            binding,
+            source: .MachoSymtab,
+        })
+    }
+}
+
+fn macho_load_fileset_entry(
+    mut b: Builder,
+    data: [u8],
+    slice_off: u64,
+    entry_vmaddr: u64,
+    entry_fileoff: u64,
+) {
+    let hdr_off = sat_add(slice_off, entry_fileoff)
+    let .Some(hdr) = rd_slice(data, hdr_off, 32u64) else { return }
+    if le32(hdr, 0u64) != MH_MAGIC_64 { return }
+    let ncmds = le32(hdr, 16u64).to_u64()
+    let sizeofcmds = le32(hdr, 20u64).to_u64()
+    if ncmds > 4096u64 { return }
+    let cmd_off = sat_add(hdr_off, 32u64)
+    let cmds_end = min_u64(sat_add(cmd_off, sizeofcmds), data.len())
+
+    let kext_text_vmaddr = entry_vmaddr
+    let has_kext_text = false
+    let kext_sect_ranges: Vec<(u64, u64, bool)> = []
+    let kext_symtab: Option<(u64, u64, u64, u64)> = .None
+    let kext_fstarts: Option<(u64, u64)> = .None
+    let kext_dice: Option<(u64, u64)> = .None
+    let kext_exports: Option<(u64, u64)> = .None
+
+    for _ci in 0u64..ncmds {
+        if cmd_off + 8u64 > cmds_end { break }
+        let cmd = le32(data, cmd_off)
+        let cmdsize = le32(data, cmd_off + 4u64).to_u64()
+        if cmdsize < 8u64 || cmd_off + cmdsize > cmds_end { break }
+        if cmd == LC_SEGMENT_64 && cmdsize >= 72u64 {
+            let segname = b.fixed_name(data, cmd_off + 8u64, 16u64)
+            let vmaddr = le64(data, cmd_off + 24u64)
+            let initprot = le32(data, cmd_off + 60u64)
+            let nsects = le32(data, cmd_off + 64u64).to_u64()
+            let perm = macho_perm(initprot)
+            if !has_kext_text && bytes_eq(b.name_bytes(data, segname), b"__TEXT") {
+                kext_text_vmaddr = vmaddr
+                has_kext_text = true
+            }
+            let soff = cmd_off + 72u64
+            for _si in 0u64..nsects {
+                if soff + 80u64 > cmd_off + cmdsize { break }
+                let sname = b.fixed_name(data, soff, 16u64)
+                let saddr = le64(data, soff + 32u64)
+                let ssize = le64(data, soff + 40u64)
+                let sflags = le32(data, soff + 64u64)
+                let is_code = macho_is_code_section(b.name_bytes(data, sname), sflags, perm)
+                kext_sect_ranges.push((saddr, ssize, is_code))
+                soff += 80u64
+            }
+        } else if cmd == LC_SYMTAB && cmdsize >= 24u64 {
+            let symoff = le32(data, cmd_off + 8u64).to_u64()
+            let nsyms = le32(data, cmd_off + 12u64).to_u64()
+            let stroff = le32(data, cmd_off + 16u64).to_u64()
+            let strsize = le32(data, cmd_off + 20u64).to_u64()
+            if nsyms > 0u64 {
+                kext_symtab = .Some((symoff, nsyms, stroff, strsize))
+            }
+        } else if cmd == LC_FUNCTION_STARTS && cmdsize >= 16u64 {
+            let doff = le32(data, cmd_off + 8u64).to_u64()
+            let dsz = le32(data, cmd_off + 12u64).to_u64()
+            if dsz > 0u64 { kext_fstarts = .Some((doff, dsz)) }
+        } else if cmd == LC_DATA_IN_CODE && cmdsize >= 16u64 {
+            let doff = le32(data, cmd_off + 8u64).to_u64()
+            let dsz = le32(data, cmd_off + 12u64).to_u64()
+            if dsz > 0u64 { kext_dice = .Some((doff, dsz)) }
+        } else if cmd == LC_DYLD_EXPORTS_TRIE && cmdsize >= 16u64 {
+            let doff = le32(data, cmd_off + 8u64).to_u64()
+            let dsz = le32(data, cmd_off + 12u64).to_u64()
+            if dsz > 0u64 { kext_exports = .Some((doff, dsz)) }
+        }
+        cmd_off += cmdsize
+    }
+
+    if kext_symtab is .Some((symoff, nsyms, stroff, strsize)) {
+        macho_load_symtab(mut b, data, slice_off, symoff, nsyms, stroff, strsize, kext_sect_ranges.view_of(), false)
+    }
+    if kext_fstarts is .Some((doff, dsz)) {
+        macho_read_function_starts(mut b, data, slice_off, doff, dsz, kext_text_vmaddr)
+    }
+    if kext_dice is .Some((doff, dsz)) {
+        macho_read_data_in_code(mut b, data, slice_off, doff, dsz, kext_text_vmaddr)
+    }
+    if kext_exports is .Some((doff, dsz)) {
+        macho_read_exports_trie(mut b, data, slice_off, doff, dsz, kext_text_vmaddr)
+    }
+}
+
 pub fn load_macho(data: [u8]) -> Builder fails { LoadError } {
     let slice_off: u64 = 0u64
     let slice_len: u64 = data.len()
@@ -477,6 +959,8 @@ pub fn load_macho(data: [u8]) -> Builder fails { LoadError } {
     } else {
         fail LoadError.Unsupported { found: "Mach-O with unsupported CPU architecture" }
     }
+    let filetype = le32(hdr, 12u64)
+    let is_fileset = filetype == MH_FILESET
     let ncmds = le32(hdr, 16u64).to_u64()
     let sizeofcmds = le32(hdr, 20u64).to_u64()
     if slice_off + 32u64 + sizeofcmds > data.len() {
@@ -485,15 +969,19 @@ pub fn load_macho(data: [u8]) -> Builder fails { LoadError } {
 
     let b = Builder.new(slice_len, .MachO, arch, .Darwin)
     let raw_maps: Vec<Mapping> = []
-    let sect_is_code: Vec<bool> = []
+    let sect_ranges: Vec<(u64, u64, bool)> = []
     let text_vmaddr: u64 = 0u64
     let has_text: bool = false
     let symtab_cmd: Option<(u64, u64, u64, u64)> = .None
     let func_starts_cmd: Option<(u64, u64)> = .None
     let dice_cmd: Option<(u64, u64)> = .None
     let chained_cmd: Option<(u64, u64)> = .None
+    let exports_trie_cmd: Option<(u64, u64)> = .None
     let dyld_info_cmd: Option<(u64, u64, u64, u64, u64, u64)> = .None
+    let dyld_export_cmd: Option<(u64, u64)> = .None
     let seg_vas: Vec<u64> = []
+    let seg_fileoffs: Vec<u64> = []
+    let fileset_entries: Vec<(u64, u64)> = []
     let main_entry_off: Option<u64> = .None
     let thread_entry_va: Option<u64> = .None
 
@@ -520,6 +1008,7 @@ pub fn load_macho(data: [u8]) -> Builder fails { LoadError } {
             let nsects = le32(data, cmd_off + 64u64).to_u64()
             let perm = macho_perm(initprot)
             seg_vas.push(vmaddr)
+            seg_fileoffs.push(fileoff)
             if is_dwarf_seg {
                 b.t.debug.has_dwarf = true
             }
@@ -528,10 +1017,32 @@ pub fn load_macho(data: [u8]) -> Builder fails { LoadError } {
                 has_text = true
                 b.t.image_base = vmaddr
             }
+            let abs_foff = sat_add(slice_off, fileoff)
+            let clamped_fsz = if abs_foff <= data.len() { min_u64(filesize, data.len() - abs_foff) } else { 0u64 }
             if vmsize > 0u64 && !is_pagezero_seg && !is_dwarf_seg {
-                let abs_foff = sat_add(slice_off, fileoff)
-                let clamped_fsz = if abs_foff <= data.len() { min_u64(filesize, data.len() - abs_foff) } else { 0u64 }
                 raw_maps.push(Mapping { va: vmaddr, mem_size: vmsize, file_off: abs_foff, file_size: clamped_fsz, perm })
+                if is_fileset && nsects == 0u64 {
+                    let ckind: SectionKind = if perm.executable() {
+                        .Code
+                    } else if perm.writable() {
+                        .Data
+                    } else {
+                        .ReadOnlyData
+                    }
+                    b.t.sections.push(SectionRow {
+                        name: segname,
+                        segment: segname,
+                        va: vmaddr,
+                        size: vmsize,
+                        file_off: abs_foff,
+                        file_size: clamped_fsz,
+                        flags: 0u64,
+                        kind: ckind,
+                        perm,
+                        addressable: vmaddr != 0u64,
+                    })
+                    sect_ranges.push((vmaddr, vmsize, perm.executable()))
+                }
             }
             let soff = cmd_off + 72u64
             for _si in 0u64..nsects {
@@ -549,7 +1060,7 @@ pub fn load_macho(data: [u8]) -> Builder fails { LoadError } {
                 let s_fsize = if is_zf { 0u64 } else { ssize }
                 let skind = macho_section_kind(sseg_b, sname_b, sflags, perm)
                 let is_sec_dwarf = bytes_eq(sseg_b, b"__DWARF")
-                let is_sec_code = macho_is_code_section(sseg_b, sflags) || (skind is .Code)
+                let is_sec_code = macho_is_code_section(sname_b, sflags, perm) || (skind is .Code)
                 let abs_sfoff = sat_add(slice_off, sfileoff)
                 if is_sec_dwarf {
                     b.t.debug.has_dwarf = true
@@ -566,9 +1077,13 @@ pub fn load_macho(data: [u8]) -> Builder fails { LoadError } {
                     perm,
                     addressable: saddr != 0u64 && !is_sec_dwarf,
                 })
-                sect_is_code.push(is_sec_code)
+                sect_ranges.push((saddr, ssize, is_sec_code))
                 soff += 80u64
             }
+        } else if cmd == LC_FILESET_ENTRY && cmdsize >= 32u64 {
+            let entry_vm = le64(data, cmd_off + 8u64)
+            let entry_fo = le64(data, cmd_off + 16u64)
+            fileset_entries.push((entry_vm, entry_fo))
         } else if cmd == LC_SYMTAB && cmdsize >= 24u64 {
             let symoff = le32(data, cmd_off + 8u64).to_u64()
             let nsyms = le32(data, cmd_off + 12u64).to_u64()
@@ -603,6 +1118,8 @@ pub fn load_macho(data: [u8]) -> Builder fails { LoadError } {
             func_starts_cmd = .Some((le32(data, cmd_off + 8u64).to_u64(), le32(data, cmd_off + 12u64).to_u64()))
         } else if cmd == LC_DATA_IN_CODE && cmdsize >= 16u64 {
             dice_cmd = .Some((le32(data, cmd_off + 8u64).to_u64(), le32(data, cmd_off + 12u64).to_u64()))
+        } else if cmd == LC_DYLD_EXPORTS_TRIE && cmdsize >= 16u64 {
+            exports_trie_cmd = .Some((le32(data, cmd_off + 8u64).to_u64(), le32(data, cmd_off + 12u64).to_u64()))
         } else if cmd == LC_DYLD_CHAINED_FIXUPS && cmdsize >= 16u64 {
             chained_cmd = .Some((le32(data, cmd_off + 8u64).to_u64(), le32(data, cmd_off + 12u64).to_u64()))
         } else if (cmd == LC_DYLD_INFO || cmd == LC_DYLD_INFO_ONLY) && cmdsize >= 48u64 {
@@ -612,7 +1129,12 @@ pub fn load_macho(data: [u8]) -> Builder fails { LoadError } {
             let bnd_sz = le32(data, cmd_off + 20u64).to_u64()
             let lzy_off = le32(data, cmd_off + 32u64).to_u64()
             let lzy_sz = le32(data, cmd_off + 36u64).to_u64()
+            let exp_off = le32(data, cmd_off + 40u64).to_u64()
+            let exp_sz = le32(data, cmd_off + 44u64).to_u64()
             dyld_info_cmd = .Some((reb_off, reb_sz, bnd_off, bnd_sz, lzy_off, lzy_sz))
+            if exp_sz > 0u64 {
+                dyld_export_cmd = .Some((exp_off, exp_sz))
+            }
         } else if cmd == LC_DYSYMTAB {
             // Recognized load command; symbols/fixups carry main metadata.
         }
@@ -630,7 +1152,7 @@ pub fn load_macho(data: [u8]) -> Builder fails { LoadError } {
     }
 
     if chained_cmd is .Some((doff, dsz)) {
-        macho_read_chained_fixups(mut b, data, slice_off, slice_len, doff, dsz, b.t.image_base)
+        macho_read_chained_fixups(mut b, data, slice_off, slice_len, doff, dsz, b.t.image_base, seg_vas.view_of(), seg_fileoffs.view_of())
         b.sort_pointer_slots()
     } else if dyld_info_cmd is .Some((reb_off, reb_sz, bnd_off, bnd_sz, lzy_off, lzy_sz)) {
         macho_walk_rebase_opcodes(mut b, data, slice_off, reb_off, reb_sz, seg_vas.view_of())
@@ -639,46 +1161,14 @@ pub fn load_macho(data: [u8]) -> Builder fails { LoadError } {
         b.sort_pointer_slots()
     }
 
+    if exports_trie_cmd is .Some((eoff, esz)) {
+        macho_read_exports_trie(mut b, data, slice_off, eoff, esz, text_vmaddr)
+    } else if dyld_export_cmd is .Some((eoff, esz)) {
+        macho_read_exports_trie(mut b, data, slice_off, eoff, esz, text_vmaddr)
+    }
+
     if symtab_cmd is .Some((symoff, nsyms, stroff, strsize)) {
-        let abs_sym = slice_off + symoff
-        let abs_str = slice_off + stroff
-        let str_end = min_u64(abs_str + strsize, data.len())
-        let tbl = rd_table(data, abs_sym, nsyms, 16u64)
-        for i in 0u64..tbl.count {
-            let rec_off = i * 16u64
-            let strx = le32(tbl.bytes, rec_off).to_u64()
-            let n_type = tbl.bytes[rec_off + 4u64]
-            let n_sect = tbl.bytes[rec_off + 5u64]
-            let n_value = le64(tbl.bytes, rec_off + 8u64)
-            if (n_type & N_STAB) != 0u8 { continue }
-            let ntype = n_type & N_TYPE
-            let is_ext = (n_type & N_EXT) != 0u8
-            let is_pext = (n_type & N_PEXT) != 0u8
-            let name = if strx > 0u64 && abs_str + strx < str_end {
-                b.cstr_in(data, abs_str + strx, str_end) ?? NAME_EMPTY
-            } else {
-                NAME_EMPTY
-            }
-            if ntype == N_UNDF {
-                if is_ext && !name.is_empty() && chained_cmd is .None {
-                    b.t.imports.push(ImportRow.new(NAME_EMPTY, name, NO_ADDR))
-                }
-                continue
-            }
-            if ntype != N_SECT || n_value == 0u64 { continue }
-            let sect_idx = if n_sect > 0u8 { (n_sect - 1u8).to_u64() } else { 0u64 }
-            let in_code = sect_idx < sect_is_code.len() && sect_is_code[sect_idx]
-            let kind: SymbolKind = if in_code || b.t.map.is_executable(n_value) { .Function } else { .Object }
-            let binding: Binding = if is_ext && !is_pext { .Global } else { .Local }
-            b.t.symbols.push(SymbolRow {
-                va: n_value,
-                size: 0u64,
-                name,
-                kind,
-                binding,
-                source: .MachoSymtab,
-            })
-        }
+        macho_load_symtab(mut b, data, slice_off, symoff, nsyms, stroff, strsize, sect_ranges.view_of(), chained_cmd is .None)
     }
 
     if func_starts_cmd is .Some((doff, dsz)) {
@@ -686,6 +1176,12 @@ pub fn load_macho(data: [u8]) -> Builder fails { LoadError } {
     }
     if dice_cmd is .Some((doff, dsz)) {
         macho_read_data_in_code(mut b, data, slice_off, doff, dsz, text_vmaddr)
+    }
+
+    if is_fileset && fileset_entries.len() > 0u64 {
+        for fe in fileset_entries {
+            macho_load_fileset_entry(mut b, data, slice_off, fe.0, fe.1)
+        }
     }
 
     // Resolve __stubs / __auth_stubs thunks back to bound GOT/lazy-pointer import slots.

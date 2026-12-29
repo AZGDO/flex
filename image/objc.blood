@@ -6,7 +6,9 @@ namespace image
 // relative small method lists with 0x80000000 flag).
 
 const OBJC_SMALL_LIST_FLAG: u32 = 0x80000000u32
+const OBJC_DIRECT_SEL_FLAG: u32 = 0x40000000u32
 const OBJC_PTR_MASK: u64 = 0x0000ffffffffffffu64
+const OBJC_FAST_DATA_MASK: u64 = 0x0000fffffffffff8u64
 
 pub struct ObjcMethod {
     pub name: str
@@ -119,9 +121,13 @@ fn objc_parse_method_list_into(
             let name_rel = le32(rec, 0u64).cast_signed()
             let types_rel = le32(rec, 4u64).cast_signed()
             let imp_rel = le32(rec, 8u64).cast_signed()
-            // In small method lists, name_rel points to a selector pointer (selref).
+            // In small method lists, name_rel points to a selref pointer unless direct-sel flag is set.
             let selref_va = objc_rel_target(ent_va, name_rel)
-            sel_va = objc_read_ptr(b, data, selref_va) ?? selref_va
+            if (entsize_flags & OBJC_DIRECT_SEL_FLAG) != 0u32 {
+                sel_va = selref_va
+            } else {
+                sel_va = objc_read_ptr(b, data, selref_va) ?? selref_va
+            }
             types_va = objc_rel_target(ent_va + 4u64, types_rel)
             imp_va = objc_rel_target(ent_va + 8u64, imp_rel)
         } else {
@@ -179,15 +185,20 @@ pub fn macho_load_objc_symbols(mut b: Builder, data: [u8]) {
         if count <= 65536u64 {
             for i in 0u64..count {
                 let .Some(cls_va) = objc_read_ptr(b, data, cls_sec.va + i * 8u64) else { continue }
-                let .Some(ro_va) = objc_read_ptr(b, data, cls_va + 32u64) else { continue }
+                let .Some(raw_ro_va) = objc_read_ptr(b, data, cls_va + 32u64) else { continue }
+                let ro_va = raw_ro_va & OBJC_FAST_DATA_MASK
+                if ro_va == 0u64 { continue }
                 let cls_name = match objc_parse_class_ro(mut b, data, ro_va, true, false, "") {
                     .Some((n, _, _, _, _)) => n
                     .None => ""
                 }
                 if cls_name.len() == 0u64 { continue }
                 if objc_read_ptr(b, data, cls_va) is .Some(meta_va) {
-                    if objc_read_ptr(b, data, meta_va + 32u64) is .Some(meta_ro_va) {
-                        let _ = objc_parse_class_ro(mut b, data, meta_ro_va, true, true, cls_name)
+                    if objc_read_ptr(b, data, meta_va + 32u64) is .Some(raw_meta_ro) {
+                        let meta_ro_va = raw_meta_ro & OBJC_FAST_DATA_MASK
+                        if meta_ro_va != 0u64 {
+                            let _ = objc_parse_class_ro(mut b, data, meta_ro_va, true, true, cls_name)
+                        }
                     }
                 }
             }
@@ -290,6 +301,65 @@ fn objc_read_props_img(img: Image, list_va: u64, mut out: Vec<ObjcProperty>) {
     }
 }
 
+fn objc_read_ptr_img(img: Image, d: [u8], va: u64) -> u64 {
+    objc_strip_ptr(img.t.pointer_slot(va) ?? (img.t.map.read_u64(d, va) ?? 0u64))
+}
+
+fn objc_read_cstr_img(img: Image, d: [u8], va: u64) -> str {
+    if va == 0u64 { return "" }
+    match img.t.map.tail(d, va) {
+        .Some(t) => match cstr_len(t) { .Some(l) => bytes_to_str(t[0u64..l]), .None => "" }
+        .None => ""
+    }
+}
+
+fn objc_read_methods_img(img: Image, list_va: u64, is_class: bool, mut out: Vec<ObjcMethod>) -> u64 {
+    if list_va == 0u64 { return 0u64 }
+    let d = img.data.view_of()
+    let .Some(hdr) = img.t.map.slice(d, list_va, 8u64) else { return 0u64 }
+    let entsize_flags = le32(hdr, 0u64)
+    let count = le32(hdr, 4u64).to_u64()
+    if count == 0u64 || count > 65536u64 { return 0u64 }
+    let is_small = (entsize_flags & OBJC_SMALL_LIST_FLAG) != 0u32
+    let is_direct = (entsize_flags & OBJC_DIRECT_SEL_FLAG) != 0u32
+    let entsize = (entsize_flags & 0x0000ffffu32).to_u64()
+    if entsize < 12u64 { return 0u64 }
+    let base_va = list_va + 8u64
+    let parsed: u64 = 0u64
+    for i in 0u64..count {
+        let ent_va = base_va + i * entsize
+        let .Some(rec) = img.t.map.slice(d, ent_va, entsize) else { break }
+        let sel_va: u64 = 0u64
+        let types_va: u64 = 0u64
+        let imp_va: u64 = 0u64
+        if is_small {
+            let name_rel = le32(rec, 0u64).cast_signed()
+            let types_rel = le32(rec, 4u64).cast_signed()
+            let imp_rel = le32(rec, 8u64).cast_signed()
+            let selref_va = objc_rel_target(ent_va, name_rel)
+            if is_direct {
+                sel_va = selref_va
+            } else {
+                let p = objc_read_ptr_img(img, d, selref_va)
+                sel_va = if p != 0u64 { p } else { selref_va }
+            }
+            types_va = objc_rel_target(ent_va + 4u64, types_rel)
+            imp_va = objc_rel_target(ent_va + 8u64, imp_rel)
+        } else {
+            if entsize < 24u64 { break }
+            sel_va = objc_strip_ptr(img.t.pointer_slot(ent_va) ?? le64(rec, 0u64))
+            types_va = objc_strip_ptr(img.t.pointer_slot(ent_va + 8u64) ?? le64(rec, 8u64))
+            imp_va = objc_strip_ptr(img.t.pointer_slot(ent_va + 16u64) ?? le64(rec, 16u64))
+        }
+        let sel = objc_read_cstr_img(img, d, sel_va)
+        if sel.len() == 0u64 { continue }
+        let types_str = objc_read_cstr_img(img, d, types_va)
+        out.push(ObjcMethod { name: sel, types: types_str, imp: imp_va, is_class })
+        parsed += 1u64
+    }
+    if parsed > 0u64 { parsed } else { count }
+}
+
 /// Extracts structured Objective-C class, ivar, property, method, and protocol metadata
 /// from a loaded Mach-O image (read-only query).
 pub fn parse_objc_metadata(img: Image) -> ObjcMetadata {
@@ -298,13 +368,15 @@ pub fn parse_objc_metadata(img: Image) -> ObjcMetadata {
     let method_count: u64 = 0u64
     let d = img.data.view_of()
 
-    // Find __objc_classlist and __objc_protolist sections.
+    // Find __objc_classlist, __objc_catlist, and __objc_protolist sections.
     let cls_sec: Option<SectionRow> = .None
+    let cat_sec: Option<SectionRow> = .None
     let proto_sec: Option<SectionRow> = .None
     for i in 0u64..img.t.sections.len() {
         let s = img.t.sections[i]
         let nm = img.t.name_bytes(d, s.name)
         if bytes_eq(nm, b"__objc_classlist") { cls_sec = .Some(s) }
+        if bytes_eq(nm, b"__objc_catlist") { cat_sec = .Some(s) }
         if bytes_eq(nm, b"__objc_protolist") { proto_sec = .Some(s) }
     }
 
@@ -312,14 +384,12 @@ pub fn parse_objc_metadata(img: Image) -> ObjcMetadata {
         let count = ps.size / 8u64
         if count <= 65536u64 {
             for i in 0u64..count {
-                let pva = objc_strip_ptr(img.t.pointer_slot(ps.va + i * 8u64) ?? (img.t.map.read_u64(d, ps.va + i * 8u64) ?? 0u64))
+                let pva = objc_read_ptr_img(img, d, ps.va + i * 8u64)
                 if pva == 0u64 { continue }
-                let nptr = objc_strip_ptr(img.t.pointer_slot(pva + 8u64) ?? (img.t.map.read_u64(d, pva + 8u64) ?? 0u64))
-                if nptr == 0u64 { continue }
-                if img.t.map.tail(d, nptr) is .Some(t) {
-                    if cstr_len(t) is .Some(l) {
-                        protocols.push(bytes_to_str(t[0u64..l]))
-                    }
+                let nptr = objc_read_ptr_img(img, d, pva + 8u64)
+                let pname = objc_read_cstr_img(img, d, nptr)
+                if pname.len() > 0u64 {
+                    protocols.push(pname)
                 }
             }
         }
@@ -329,36 +399,52 @@ pub fn parse_objc_metadata(img: Image) -> ObjcMetadata {
         let count = cs.size / 8u64
         if count <= 65536u64 {
             for i in 0u64..count {
-                let cls_va = objc_strip_ptr(img.t.pointer_slot(cs.va + i * 8u64) ?? (img.t.map.read_u64(d, cs.va + i * 8u64) ?? 0u64))
+                let cls_va = objc_read_ptr_img(img, d, cs.va + i * 8u64)
                 if cls_va == 0u64 { continue }
-                let ro_va = objc_strip_ptr(img.t.pointer_slot(cls_va + 32u64) ?? (img.t.map.read_u64(d, cls_va + 32u64) ?? 0u64))
+                let ro_va = objc_read_ptr_img(img, d, cls_va + 32u64) & OBJC_FAST_DATA_MASK
                 if ro_va == 0u64 { continue }
                 let .Some(ro) = img.t.map.slice(d, ro_va, 72u64) else { continue }
                 let inst_size = le32(ro, 8u64)
                 let name_ptr = objc_strip_ptr(img.t.pointer_slot(ro_va + 24u64) ?? le64(ro, 24u64))
                 let ivar_ptr = objc_strip_ptr(img.t.pointer_slot(ro_va + 48u64) ?? le64(ro, 48u64))
                 let prop_ptr = objc_strip_ptr(img.t.pointer_slot(ro_va + 64u64) ?? le64(ro, 64u64))
-                let name = if name_ptr != 0u64 {
-                    match img.t.map.tail(d, name_ptr) {
-                        .Some(t) => match cstr_len(t) { .Some(l) => bytes_to_str(t[0u64..l]), .None => "" }
-                        .None => ""
-                    }
-                } else { "" }
+                let name = objc_read_cstr_img(img, d, name_ptr)
                 if name.len() == 0u64 { continue }
                 let ivars: Vec<ObjcIvar> = []
                 let props: Vec<ObjcProperty> = []
                 let methods: Vec<ObjcMethod> = []
                 objc_read_ivars_img(img, ivar_ptr, mut ivars)
                 objc_read_props_img(img, prop_ptr, mut props)
-                // Collect methods already attached to class (read-only count from symbol table matches).
+                // Collect instance methods (`-`).
                 let meth_va = objc_strip_ptr(img.t.pointer_slot(ro_va + 32u64) ?? le64(ro, 32u64))
-                if meth_va != 0u64 {
-                    if img.t.map.slice(d, meth_va, 8u64) is .Some(mhdr) {
-                        let mc = le32(mhdr, 4u64).to_u64()
-                        if mc <= 65536u64 { method_count += mc }
+                method_count += objc_read_methods_img(img, meth_va, false, mut methods)
+                // Collect metaclass class methods (`+`).
+                let meta_va = objc_read_ptr_img(img, d, cls_va)
+                if meta_va != 0u64 && meta_va != cls_va {
+                    let meta_ro_va = objc_read_ptr_img(img, d, meta_va + 32u64) & OBJC_FAST_DATA_MASK
+                    if meta_ro_va != 0u64 && meta_ro_va != ro_va {
+                        if img.t.map.slice(d, meta_ro_va, 72u64) is .Some(mro) {
+                            let meta_meth_va = objc_strip_ptr(img.t.pointer_slot(meta_ro_va + 32u64) ?? le64(mro, 32u64))
+                            method_count += objc_read_methods_img(img, meta_meth_va, true, mut methods)
+                        }
                     }
                 }
                 classes.push(ObjcClass { name, va: cls_va, instance_size: inst_size, methods, ivars, properties: props })
+            }
+        }
+    }
+
+    if cat_sec is .Some(cats) {
+        let count = cats.size / 8u64
+        if count <= 65536u64 {
+            for i in 0u64..count {
+                let cat_va = objc_read_ptr_img(img, d, cats.va + i * 8u64)
+                if cat_va == 0u64 { continue }
+                let imeth = objc_read_ptr_img(img, d, cat_va + 16u64)
+                let cmeth = objc_read_ptr_img(img, d, cat_va + 24u64)
+                let dummy: Vec<ObjcMethod> = []
+                method_count += objc_read_methods_img(img, imeth, false, mut dummy)
+                method_count += objc_read_methods_img(img, cmeth, true, mut dummy)
             }
         }
     }

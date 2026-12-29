@@ -1156,7 +1156,15 @@ fn plausible_target(
     if owned || ctx.foreign_part(rva, chk.entry) || ctx.data_boundary(rva, rva + 1u32) != NONE {
         return false
     }
+    if rva != chk.entry && ctx.entries.get(rva) {
+        if strict || ctx.strong.get(rva) { return false }
+        weak_hits.push(rva)
+        return true
+    }
     if strict {
+        if starts.get(rva) {
+            return true
+        }
         if !chk.has_reach {
             let strict_reach: u32 = 1u32 << 22u32
             let limit = if chk.entry <= 0xffff_ffffu32 - strict_reach { chk.entry + strict_reach } else { 0xffff_ffffu32 }
@@ -1164,14 +1172,51 @@ fn plausible_target(
             chk.reach = if next_e != NONE { next_e } else { limit }
             chk.has_reach = true
         }
-        if rva < chk.entry || rva >= chk.reach || !check_sweep_boundary(img_bytes, ctx, mut chk, mut sweep_starts, rva) {
+        let in_primary = rva >= chk.entry && rva < chk.reach
+            && check_sweep_boundary(img_bytes, ctx, mut chk, mut sweep_starts, rva)
+        let in_own_part = !in_primary && ctx.parts.get(rva) && !ctx.foreign_part(rva, chk.entry)
+        let in_cold_chunk = false
+        if !in_primary && !in_own_part {
+            // Allow targets in an already-discovered cold/secondary chunk of this function
+            // (no intervening entry, foreign part, or data boundary, and landing on a valid insn boundary).
+            let cold_max: u32 = 1u32 << 16u32
+            let scan_lo: u32 = if rva > cold_max { rva - cold_max } else { 0u32 }
+            let anchor = starts.next_set(scan_lo, rva)
+            while anchor != NONE {
+                let sep = ctx.entries.next_set(anchor + 1u32, rva + 1u32)
+                if sep == NONE { break }
+                anchor = starts.next_set(sep, rva)
+            }
+            if anchor != NONE && ctx.data_boundary(anchor, rva) == NONE {
+                let foreign_between = false
+                let pcur = ctx.parts.next_set(anchor + 1u32, rva + 1u32)
+                while pcur != NONE {
+                    if ctx.foreign_part(pcur, chk.entry) {
+                        foreign_between = true
+                        break
+                    }
+                    if pcur >= rva { break }
+                    pcur = ctx.parts.next_set(pcur + 1u32, rva + 1u32)
+                }
+                if !foreign_between {
+                    let cbytes = ctx.space.slice_from(img_bytes, anchor)
+                    let cva = ctx.space.va(anchor)
+                    let cur_rva = anchor
+                    let coff: u64 = 0u64
+                    let ctmp = core.Insn.invalid(cva)
+                    while cur_rva < rva && coff < cbytes.len() {
+                        let clen = decode_one(cbytes, coff, cva + coff, mut ctmp)
+                        if clen == 0u32 || ctmp.flow == core.FLOW_INVALID { break }
+                        coff = coff + clen.to_u64()
+                        cur_rva = cur_rva + clen
+                    }
+                    in_cold_chunk = cur_rva == rva
+                }
+            }
+        }
+        if !in_primary && !in_own_part && !in_cold_chunk {
             return false
         }
-    }
-    if rva != chk.entry && ctx.entries.get(rva) {
-        if strict || ctx.strong.get(rva) { return false }
-        weak_hits.push(rva)
-        return true
     }
     if starts.get(rva) { return true }
     if covered.get(rva) { return false }
@@ -1292,11 +1337,15 @@ fn classify_target(
     let selector = if has_first { first.index } else { load.index }
     let max_idx: u64 = 0u64
     let guarded = false
+    let narrow_bounded = false
     match m.bound(selector) {
         .Some(b) => {
             if b.0 < JT_MAX_ENTRIES {
                 max_idx = b.0
                 guarded = b.1
+                if !guarded && b.0 <= 1023u64 {
+                    narrow_bounded = true
+                }
             } else if b.1 {
                 return unres
             } else if !has_first && ctx.unproven_tables {
@@ -1316,7 +1365,7 @@ fn classify_target(
         }
     }
 
-    if !guarded && !ctx.unproven_tables {
+    if !guarded && !narrow_bounded && !ctx.unproven_tables {
         for i in 0u64..=max_idx {
             let raw_opt = if encoding.size == 8u8 {
                 read_pointer_entry(img, img_bytes, load.table, i)
@@ -1331,8 +1380,12 @@ fn classify_target(
         }
     }
 
-    let end_opt: Option<u64> = if guarded { .None } else { next_table_after(tables, load.table) }
+    let strict_scan = !guarded
+    let allow_zero_rva = guarded && img.is_pe && encoding.size == 4u8
+        && !encoding.signed && encoding.shift == 0u8 && encoding.base == img.image_base
+    let end_opt: Option<u64> = if !strict_scan { .None } else { next_table_after(tables, load.table) }
     let targets = Vec.with_capacity<u64>(if max_idx < 1024u64 { max_idx + 1u64 } else { 1024u64 })
+    let non_zero_targets: u64 = 0u64
     let last_entry: u64 = 0u64
     let sz_u64 = encoding.size.to_u64()
 
@@ -1348,6 +1401,7 @@ fn classify_target(
         } else {
             Option.Some(i)
         }
+        let is_zero_slot = false
         let target_opt: Option<u64> = match ei_opt {
             .Some(k) => {
                 if k > last_entry { last_entry = k }
@@ -1358,11 +1412,16 @@ fn classify_target(
                 }
                 match raw_opt {
                     .Some(raw) => {
-                        let va = encoding.decode(raw)
-                        if plausible_target(img_bytes, ctx, starts, covered, overlay, mut chk, mut sweep_starts, mut weak_hits, va, !guarded) {
-                            .Some(va)
+                        if allow_zero_rva && raw == 0u64 {
+                            is_zero_slot = true
+                            .Some(0u64)
                         } else {
-                            .None
+                            let va = encoding.decode(raw)
+                            if plausible_target(img_bytes, ctx, starts, covered, overlay, mut chk, mut sweep_starts, mut weak_hits, va, strict_scan) {
+                                .Some(va)
+                            } else {
+                                .None
+                            }
                         }
                     }
                     .None => .None
@@ -1371,7 +1430,10 @@ fn classify_target(
             .None => .None
         }
         match target_opt {
-            .Some(va) => targets.push(va)
+            .Some(va) => {
+                targets.push(va)
+                if !is_zero_slot { non_zero_targets = non_zero_targets + 1u64 }
+            }
             .None => {
                 if guarded { return unres }
                 break
@@ -1379,10 +1441,14 @@ fn classify_target(
         }
     }
 
-    let truncated = targets.len() != max_idx + 1u64
-    if truncated && targets.len() < JT_MIN_UNPROVEN {
+    if allow_zero_rva && non_zero_targets == 0u64 {
         return unres
     }
+    let partial = targets.len() != max_idx + 1u64
+    if partial && targets.len() < JT_MIN_UNPROVEN {
+        return unres
+    }
+    let truncated = partial && !narrow_bounded
     let e0_va = load.table
     let e0_len = if has_first { (last_entry + 1u64) * sz_u64 } else { targets.len() * sz_u64 }
     let e1_va = if has_first { first.table } else { 0u64 }

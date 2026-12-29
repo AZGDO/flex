@@ -31,6 +31,12 @@ pub struct Emitter {
     pub cur_inst: u32,
     pub cur_va: u64,
     pub smap: SourceMap,
+    pub data_refs: [u64; 128],
+    pub data_ref_len: u64,
+    pub data_refs_extra: Vec<u64>,
+    pub import_refs: [u64; 64],
+    pub import_ref_len: u64,
+    pub import_refs_extra: Vec<u64>,
 }
 
 pub fn Emitter.new() -> Emitter {
@@ -44,6 +50,42 @@ pub fn Emitter.new() -> Emitter {
         cur_inst: NONE_U32,
         cur_va: 0u64,
         smap: SourceMap.new(),
+        data_refs: [0u64; 128],
+        data_ref_len: 0u64,
+        data_refs_extra: Vec.new<u64>(),
+        import_refs: [0u64; 64],
+        import_ref_len: 0u64,
+        import_refs_extra: Vec.new<u64>(),
+    }
+}
+
+fn Emitter.record_data_ref(mut em: Emitter, val: u64) {
+    for i in 0u64..em.data_ref_len {
+        if em.data_refs[i] == val { return }
+    }
+    for i in 0u64..em.data_refs_extra.len() {
+        if em.data_refs_extra[i] == val { return }
+    }
+    if em.data_ref_len < 128u64 {
+        em.data_refs[em.data_ref_len] = val
+        em.data_ref_len = em.data_ref_len + 1u64
+    } else {
+        em.data_refs_extra.push(val)
+    }
+}
+
+fn Emitter.record_import_ref(mut em: Emitter, val: u64) {
+    for i in 0u64..em.import_ref_len {
+        if em.import_refs[i] == val { return }
+    }
+    for i in 0u64..em.import_refs_extra.len() {
+        if em.import_refs_extra[i] == val { return }
+    }
+    if em.import_ref_len < 64u64 {
+        em.import_refs[em.import_ref_len] = val
+        em.import_ref_len = em.import_ref_len + 1u64
+    } else {
+        em.import_refs_extra.push(val)
     }
 }
 
@@ -348,7 +390,7 @@ fn maybe_push_ascii_comment(mut out: std.bytes.Bytes, val: u64, bits: u16) {
     out.push_str("\" */")
 }
 
-fn push_const(mut out: std.bytes.Bytes, func: EmitFunc, names: NameTable, val: u64, bits: u16, is_signed: bool, bitwise: bool) {
+fn push_const(mut em: Emitter, mut out: std.bytes.Bytes, func: EmitFunc, names: NameTable, val: u64, bits: u16, is_signed: bool, bitwise: bool) {
     if bits == 1u16 {
         if val != 0u64 { out.push_str("true") } else { out.push_str("false") }
         return
@@ -364,10 +406,14 @@ fn push_const(mut out: std.bytes.Bytes, func: EmitFunc, names: NameTable, val: u
             } else if e.kind == ADDR_CODE || e.kind == ADDR_IMPORT {
                 let bs = names.bytes_of(e)
                 if is_identifier_bytes(bs) {
+                    if e.kind == ADDR_IMPORT {
+                        em.record_import_ref(val)
+                    }
                     out.push_bytes(bs)
                     return
                 }
             } else if e.kind == ADDR_DATA {
+                em.record_data_ref(val)
                 out.push_byte(38u8)
                 let bs = names.bytes_of(e)
                 if bs.len() > 0u64 && is_identifier_bytes(bs) {
@@ -487,7 +533,7 @@ fn push_expr(
     let bits = rec.bits
     if op == OP_CONST {
         let c_start = out.len()
-        push_const(mut out, func, names, rec.imm, bits, want_signed, em.bitwise)
+        push_const(mut em, mut out, func, names, rec.imm, bits, want_signed, em.bitwise)
         if em.record_map {
             record_const_ref_span(mut em.smap, names, rec.imm, bits, func.ptr_bits, c_start, out.len(), em.cur_va, em.cur_block, inst)
         }
@@ -741,6 +787,25 @@ fn push_expr(
     // Casts: ZExt / SExt / Trunc
     if (op == OP_ZEXT || op == OP_SEXT || op == OP_TRUNC) && rec.arg_len == 1u32 {
         let a = func.args[rec.arg_start.to_u64()]
+        let a_bits = func.insts[a.to_u64()].bits
+        if bits > 128u16 && a_bits <= 128u16 {
+            out.push_str(if a_bits <= 64u16 { "fd_v_u64((uint64_t)" } else { "fd_v_u128(" })
+            push_expr(mut em, mut out, func, names, mut s, a, P_NONE, false, false, depth + 1u32)
+            if a_bits <= 64u16 { out.push_byte(41u8) }
+            out.push_byte(41u8)
+            return
+        }
+        if op == OP_TRUNC && a_bits > 128u16 && bits <= 128u16 {
+            if bits <= 64u16 {
+                out.push_byte(40u8)
+                out.push_str(unsigned_type(bits.to_u32()))
+                out.push_byte(41u8)
+            }
+            out.push_str("fd_v_to_u128(")
+            push_expr(mut em, mut out, func, names, mut s, a, P_NONE, false, false, depth + 1u32)
+            out.push_byte(41u8)
+            return
+        }
         if op == OP_TRUNC && is_float_var_inst(s, a) {
             out.push_str(if bits == 32u16 { "as_u32(" } else { "as_u64(" })
             push_expr(mut em, mut out, func, names, mut s, a, P_NONE, false, false, depth + 1u32)
@@ -763,13 +828,29 @@ fn push_expr(
     if bprec != P_NONE && rec.arg_len == 2u32 {
         let a = func.args[rec.arg_start.to_u64()]
         let b = func.args[rec.arg_start.to_u64() + 1u64]
+        let a_is_float = is_float_var_inst(s, a) || is_float_producing_op(func.insts[a.to_u64()].op)
+        let b_is_float = is_float_var_inst(s, b) || is_float_producing_op(func.insts[b.to_u64()].op)
         // Out-of-range shift uses prelude helper for exact semantics.
         if (op == OP_SHL || op == OP_LSHR || op == OP_ASHR) && !is_const_in_range(func, b, bits) {
             out.push_str(helper_name(op, bits))
             out.push_byte(40u8)
-            push_expr(mut em, mut out, func, names, mut s, a, P_NONE, false, false, depth + 1u32)
+            if a_is_float {
+                let ab = func.insts[a.to_u64()].bits
+                out.push_str(if ab == 32u16 { "as_u32(" } else { "as_u64(" })
+                push_expr(mut em, mut out, func, names, mut s, a, P_NONE, false, false, depth + 1u32)
+                out.push_byte(41u8)
+            } else {
+                push_expr(mut em, mut out, func, names, mut s, a, P_NONE, false, false, depth + 1u32)
+            }
             out.push_str(", ")
-            push_expr(mut em, mut out, func, names, mut s, b, P_NONE, false, false, depth + 1u32)
+            if b_is_float {
+                let bb = func.insts[b.to_u64()].bits
+                out.push_str(if bb == 32u16 { "as_u32(" } else { "as_u64(" })
+                push_expr(mut em, mut out, func, names, mut s, b, P_NONE, false, false, depth + 1u32)
+                out.push_byte(41u8)
+            } else {
+                push_expr(mut em, mut out, func, names, mut s, b, P_NONE, false, false, depth + 1u32)
+            }
             out.push_byte(41u8)
             return
         }
@@ -777,7 +858,7 @@ fn push_expr(
         let parens = needs_parens(outer_prec, right, bprec)
         if parens { out.push_byte(40u8) }
         // Render adding a small negative two's-complement offset as subtraction (e.g. x - 0x38 instead of x + 0xffffffffffffffc8).
-        if op == OP_ADD && bits == 64u16 {
+        if op == OP_ADD && bits == 64u16 && !a_is_float {
             let brec = func.insts[b.to_u64()]
             if brec.op == OP_CONST {
                 let sv = std.u64.cast_signed(brec.imm)
@@ -799,23 +880,65 @@ fn push_expr(
             out.push_byte(40u8)
             out.push_str(st)
             out.push_byte(41u8)
-            push_expr(mut em, mut out, func, names, mut s, a, P_UNARY, false, true, depth + 1u32)
+            if a_is_float {
+                let ab = func.insts[a.to_u64()].bits
+                out.push_str(if ab == 32u16 { "as_u32(" } else { "as_u64(" })
+                push_expr(mut em, mut out, func, names, mut s, a, P_NONE, false, false, depth + 1u32)
+                out.push_byte(41u8)
+            } else {
+                push_expr(mut em, mut out, func, names, mut s, a, P_UNARY, false, true, depth + 1u32)
+            }
             out.push_str(bin_sym(op))
             out.push_byte(40u8)
             out.push_str(st)
             out.push_byte(41u8)
-            push_expr(mut em, mut out, func, names, mut s, b, P_UNARY, true, true, depth + 1u32)
+            if b_is_float {
+                let bb = func.insts[b.to_u64()].bits
+                out.push_str(if bb == 32u16 { "as_u32(" } else { "as_u64(" })
+                push_expr(mut em, mut out, func, names, mut s, b, P_NONE, false, false, depth + 1u32)
+                out.push_byte(41u8)
+            } else {
+                push_expr(mut em, mut out, func, names, mut s, b, P_UNARY, true, true, depth + 1u32)
+            }
         } else if op == OP_ASHR && bits >= 8u16 && bits <= 128u16 {
             out.push_byte(40u8)
             out.push_str(signed_type(bits.to_u32()))
             out.push_byte(41u8)
-            push_expr(mut em, mut out, func, names, mut s, a, P_UNARY, false, true, depth + 1u32)
+            if a_is_float {
+                let ab = func.insts[a.to_u64()].bits
+                out.push_str(if ab == 32u16 { "as_u32(" } else { "as_u64(" })
+                push_expr(mut em, mut out, func, names, mut s, a, P_NONE, false, false, depth + 1u32)
+                out.push_byte(41u8)
+            } else {
+                push_expr(mut em, mut out, func, names, mut s, a, P_UNARY, false, true, depth + 1u32)
+            }
             out.push_str(bin_sym(op))
-            push_expr(mut em, mut out, func, names, mut s, b, bprec, true, false, depth + 1u32)
+            if b_is_float {
+                let bb = func.insts[b.to_u64()].bits
+                out.push_str(if bb == 32u16 { "as_u32(" } else { "as_u64(" })
+                push_expr(mut em, mut out, func, names, mut s, b, P_NONE, false, false, depth + 1u32)
+                out.push_byte(41u8)
+            } else {
+                push_expr(mut em, mut out, func, names, mut s, b, bprec, true, false, depth + 1u32)
+            }
         } else {
-            push_expr(mut em, mut out, func, names, mut s, a, bprec, false, sgn, depth + 1u32)
+            if a_is_float {
+                let ab = func.insts[a.to_u64()].bits
+                out.push_str(if ab == 32u16 { "as_u32(" } else { "as_u64(" })
+                push_expr(mut em, mut out, func, names, mut s, a, P_NONE, false, false, depth + 1u32)
+                out.push_byte(41u8)
+            } else {
+                push_expr(mut em, mut out, func, names, mut s, a, bprec, false, sgn, depth + 1u32)
+            }
             out.push_str(bin_sym(op))
-            push_expr(mut em, mut out, func, names, mut s, b, bprec, true, sgn, depth + 1u32)
+            if b_is_float {
+                let bb = func.insts[b.to_u64()].bits
+                out.push_str(if bb == 32u16 { "as_u32(" } else { "as_u64(" })
+                push_expr(mut em, mut out, func, names, mut s, b, P_NONE, false, false, depth + 1u32)
+                out.push_byte(41u8)
+            } else {
+                push_expr(mut em, mut out, func, names, mut s, b, bprec, true, sgn, depth + 1u32)
+            }
         }
         em.bitwise = saved_bw
         if parens { out.push_byte(41u8) }
@@ -970,15 +1093,30 @@ fn push_expr(
     if op == OP_CONCAT && rec.arg_len == 2u32 {
         let hi = func.args[rec.arg_start.to_u64()]
         let lo = func.args[rec.arg_start.to_u64() + 1u64]
+        let hi_bits = func.insts[hi.to_u64()].bits
         let lo_bits = func.insts[lo.to_u64()].bits
+        let hi_flt = is_float_var_inst(s, hi) || is_float_producing_op(func.insts[hi.to_u64()].op)
+        let lo_flt = is_float_var_inst(s, lo) || is_float_producing_op(func.insts[lo.to_u64()].op)
         out.push_str("((")
         out.push_str(unsigned_type(bits.to_u32()))
         out.push_byte(41u8)
-        push_expr(mut em, mut out, func, names, mut s, hi, P_UNARY, false, false, depth + 1u32)
+        if hi_flt {
+            out.push_str(if hi_bits == 32u16 { "as_u32(" } else { "as_u64(" })
+            push_expr(mut em, mut out, func, names, mut s, hi, P_NONE, false, false, depth + 1u32)
+            out.push_byte(41u8)
+        } else {
+            push_expr(mut em, mut out, func, names, mut s, hi, P_UNARY, false, false, depth + 1u32)
+        }
         out.push_str(" << ")
         dec(mut out, lo_bits.to_u64())
         out.push_str(" | ")
-        push_expr(mut em, mut out, func, names, mut s, lo, P_BOR, true, false, depth + 1u32)
+        if lo_flt {
+            out.push_str(if lo_bits == 32u16 { "as_u32(" } else { "as_u64(" })
+            push_expr(mut em, mut out, func, names, mut s, lo, P_NONE, false, false, depth + 1u32)
+            out.push_byte(41u8)
+        } else {
+            push_expr(mut em, mut out, func, names, mut s, lo, P_BOR, true, false, depth + 1u32)
+        }
         out.push_byte(41u8)
         return
     }
@@ -1099,6 +1237,9 @@ fn push_call(
     let site = func.sites[rec.aux.to_u64()]
     if site.target != NONE_U64 {
         let fn_start = out.len()
+        if site.target != func.va && !site.noreturn && ((site.mem & 0x40u8) != 0u8 || (names.lookup_kind(site.target, ADDR_IMPORT) is .Some(_))) {
+            em.record_import_ref(site.target)
+        }
         push_func_name(mut out, names, site.target)
         if em.record_map {
             em.smap.push(fn_start.to_u32(), (out.len() - fn_start).to_u32(), rec.va, em.cur_block, inst_id, ENTITY_FUNC, (site.target & 0xffff_ffffu64).to_u32())
@@ -1278,12 +1419,31 @@ fn emit_edge_copies(
             out.push_str(" = ")
             let dst_is_float = m.dst.to_u64() < s.vars.len() && s.vars[m.dst.to_u64()].vclass == VAR_FLOAT
             let dst_bits = if m.dst.to_u64() < s.vars.len() { s.vars[m.dst.to_u64()].bits } else { 64u16 }
+            let src_bits = if m.src_var != NONE_U32 && m.src_var.to_u64() < s.vars.len() {
+                s.vars[m.src_var.to_u64()].bits
+            } else {
+                func.insts[m.src.to_u64()].bits
+            }
             let src_is_float = if m.src_var != NONE_U32 {
                 m.src_var.to_u64() < s.vars.len() && s.vars[m.src_var.to_u64()].vclass == VAR_FLOAT
             } else {
                 is_float_var_inst(s, m.src) || is_float_producing_op(func.insts[m.src.to_u64()].op)
             }
-            if !dst_is_float && src_is_float {
+            if dst_bits <= 128u16 && src_bits > 128u16 {
+                if dst_bits <= 64u16 {
+                    out.push_str("(uint64_t)")
+                }
+                out.push_str("fd_v_to_u128(")
+                if m.src_var != NONE_U32 { push_var_name(mut out, func, mut s, m.src_var) }
+                else { push_expr(mut em, mut out, func, names, mut s, m.src, P_NONE, false, false, 0u32) }
+                out.push_byte(41u8)
+            } else if dst_bits > 128u16 && src_bits <= 128u16 {
+                out.push_str(if src_bits <= 64u16 { "fd_v_u64((uint64_t)" } else { "fd_v_u128(" })
+                if m.src_var != NONE_U32 { push_var_name(mut out, func, mut s, m.src_var) }
+                else { push_expr(mut em, mut out, func, names, mut s, m.src, P_NONE, false, false, 0u32) }
+                if src_bits <= 64u16 { out.push_byte(41u8) }
+                out.push_byte(41u8)
+            } else if !dst_is_float && src_is_float {
                 let sbits = if m.src_var != NONE_U32 { s.vars[m.src_var.to_u64()].bits } else { func.insts[m.src.to_u64()].bits }
                 out.push_str(if sbits == 32u16 { "as_u32(" } else { "as_u64(" })
                 if m.src_var != NONE_U32 { push_var_name(mut out, func, mut s, m.src_var) }
@@ -1459,8 +1619,11 @@ fn emit_block_body(
                     }
                     continue(di + 1u64)
                 }
+                let is_void_callee = (site.mem & 0x80u8) != 0u8
                 let site_ret = func.site_ret_reg_of(rec.aux)
-                let chosen = if site_ret == prim_vec && prim_vec != NO_REG && vec_var != NONE_U32 {
+                let chosen = if is_void_callee {
+                    NONE_U32
+                } else if site_ret == prim_vec && prim_vec != NO_REG && vec_var != NONE_U32 {
                     vec_var
                 } else if prim_var != NONE_U32 {
                     prim_var
@@ -1745,12 +1908,19 @@ fn emit_terminator(
     } else if op == OP_TAILCALL {
         push_indent(mut out, em.indent)
         let tc_site = func.sites[trec.aux.to_u64()]
+        let tc_void = (tc_site.mem & 0x80u8) != 0u8
         if s.ret_kind == 0u8 {
             push_call(mut em, mut out, func, names, mut s, opts, blk.term)
             out.push_str("; return;")
-        } else if tc_site.noreturn {
+        } else if tc_site.noreturn || tc_void {
             push_call(mut em, mut out, func, names, mut s, opts, blk.term)
-            out.push_str("; return 0;")
+            if s.ret_kind == 2u8 {
+                out.push_str("; return __regs(0);")
+            } else if s.ret_float_bits > 0u16 {
+                out.push_str("; return 0.0;")
+            } else {
+                out.push_str("; return 0;")
+            }
         } else if s.ret_kind == 2u8 {
             out.push_str("return __tailcall(")
             push_call(mut em, mut out, func, names, mut s, opts, blk.term)
@@ -2062,6 +2232,14 @@ fn emit_nodes(
                     let ee = find_cond_arm_edge(func, regions, head_node.cond, false, 0u32)
                     // Only print while(c) when header arm edges carry no parallel copies (STRUCTURE.md §2).
                     if !edge_has_needed_copies(func, s, te) && !edge_has_needed_copies(func, s, ee) {
+                        let hb = head_node.block.to_u64()
+                        if !head_node.is_copy && hb < s.label_used.len() && s.label_used[hb] {
+                            if em.indent > 1u32 {
+                                push_indent(mut out, em.indent - 1u32)
+                            }
+                            push_label_name(mut out, func, s, head_node.block)
+                            out.push_str(":\n")
+                        }
                         let neg = te != NONE_U32 && regions.transfers[te.to_u64()].kind == TR_BREAK
                         push_indent(mut out, em.indent)
                         out.push_str("while (")
@@ -2248,7 +2426,54 @@ fn emit_single_node(
     }
 }
 
+fn emit_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn is_c_keyword_bytes(bs: [u8]) -> bool {
+    emit_bytes_eq(bs, b"auto") || emit_bytes_eq(bs, b"break") || emit_bytes_eq(bs, b"case") || emit_bytes_eq(bs, b"char")
+        || emit_bytes_eq(bs, b"const") || emit_bytes_eq(bs, b"continue") || emit_bytes_eq(bs, b"default") || emit_bytes_eq(bs, b"do")
+        || emit_bytes_eq(bs, b"double") || emit_bytes_eq(bs, b"else") || emit_bytes_eq(bs, b"enum") || emit_bytes_eq(bs, b"extern")
+        || emit_bytes_eq(bs, b"float") || emit_bytes_eq(bs, b"for") || emit_bytes_eq(bs, b"goto") || emit_bytes_eq(bs, b"if")
+        || emit_bytes_eq(bs, b"inline") || emit_bytes_eq(bs, b"int") || emit_bytes_eq(bs, b"long") || emit_bytes_eq(bs, b"register")
+        || emit_bytes_eq(bs, b"restrict") || emit_bytes_eq(bs, b"return") || emit_bytes_eq(bs, b"short") || emit_bytes_eq(bs, b"signed")
+        || emit_bytes_eq(bs, b"sizeof") || emit_bytes_eq(bs, b"static") || emit_bytes_eq(bs, b"struct") || emit_bytes_eq(bs, b"switch")
+        || emit_bytes_eq(bs, b"typedef") || emit_bytes_eq(bs, b"union") || emit_bytes_eq(bs, b"unsigned") || emit_bytes_eq(bs, b"void")
+        || emit_bytes_eq(bs, b"volatile") || emit_bytes_eq(bs, b"while") || emit_bytes_eq(bs, b"bool") || emit_bytes_eq(bs, b"true")
+        || emit_bytes_eq(bs, b"false")
+}
+
+fn emit_bytes_eq_str(bs: [u8], s: view str) -> bool {
+    if bs.len() != s.len() { return false }
+    for i in 0u64..bs.len() {
+        if bs[i] != s.byte(i) { return false }
+    }
+    true
+}
+
+fn sym_conflicts_with_func_or_inputs(func: EmitFunc, names: NameTable, s: EmitScratch, bs: [u8]) -> bool {
+    if names.lookup(func.va) is .Some(fe) {
+        if (fe.kind == ADDR_CODE || fe.kind == ADDR_IMPORT) && emit_bytes_eq(names.bytes_of(fe), bs) {
+            return true
+        }
+    }
+    for vid in s.inputs {
+        let vi = vid.to_u64()
+        if vi < s.vars.len() {
+            if emit_bytes_eq_str(bs, func.reg_name(s.vars[vi].reg)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 fn emit_header(
+    em: Emitter,
     mut out: std.bytes.Bytes,
     func: EmitFunc,
     names: NameTable,
@@ -2446,6 +2671,95 @@ fn emit_header(
         out.push_byte(10u8)
         declared = true
     }
+
+    // Extern declarations for referenced data globals and import thunks (deduplicated).
+    let total_imp = em.import_ref_len + em.import_refs_extra.len()
+    for ii in 0u64..total_imp {
+        let iva = if ii < em.import_ref_len { em.import_refs[ii] } else { em.import_refs_extra[ii - em.import_ref_len] }
+        let has_named = false
+        let imp_bs: [u8] = b""
+        if names.lookup(iva) is .Some(ie) {
+            if ie.kind == ADDR_IMPORT || ie.kind == ADDR_CODE {
+                let bs = names.bytes_of(ie)
+                if bs.len() > 0u64 && is_identifier_bytes(bs) {
+                    has_named = true
+                    imp_bs = bs
+                }
+            }
+        }
+        if has_named {
+            if is_c_keyword_bytes(imp_bs) || sym_conflicts_with_func_or_inputs(func, names, s, imp_bs) {
+                continue
+            }
+            let dup = false
+            for pi in 0u64..ii {
+                let pva = if pi < em.import_ref_len { em.import_refs[pi] } else { em.import_refs_extra[pi - em.import_ref_len] }
+                if names.lookup(pva) is .Some(pe) {
+                    if (pe.kind == ADDR_IMPORT || pe.kind == ADDR_CODE) && emit_bytes_eq(names.bytes_of(pe), imp_bs) {
+                        dup = true
+                        break
+                    }
+                }
+            }
+            if !dup {
+                push_indent(mut out, 1u32)
+                out.push_str("extern uint64_t ")
+                out.push_bytes(imp_bs)
+                out.push_str("();\n")
+                declared = true
+            }
+        } else {
+            push_indent(mut out, 1u32)
+            out.push_str("extern uint64_t sub_")
+            hex_digits(mut out, iva)
+            out.push_str("();\n")
+            declared = true
+        }
+    }
+    let total_data = em.data_ref_len + em.data_refs_extra.len()
+    for di in 0u64..total_data {
+        let dva = if di < em.data_ref_len { em.data_refs[di] } else { em.data_refs_extra[di - em.data_ref_len] }
+        if names.lookup(dva) is .Some(de) {
+            if de.kind != ADDR_DATA { continue }
+            let bs = names.bytes_of(de)
+            if bs.len() > 0u64 && is_identifier_bytes(bs) {
+                if is_c_keyword_bytes(bs) || sym_conflicts_with_func_or_inputs(func, names, s, bs) {
+                    continue
+                }
+                let dup = false
+                for pi in 0u64..di {
+                    let pva = if pi < em.data_ref_len { em.data_refs[pi] } else { em.data_refs_extra[pi - em.data_ref_len] }
+                    if names.lookup(pva) is .Some(pe) {
+                        if pe.kind == ADDR_DATA && emit_bytes_eq(names.bytes_of(pe), bs) { dup = true; break }
+                    }
+                }
+                if !dup {
+                    for ii in 0u64..total_imp {
+                        let iva = if ii < em.import_ref_len { em.import_refs[ii] } else { em.import_refs_extra[ii - em.import_ref_len] }
+                        if names.lookup(iva) is .Some(ie) {
+                            if (ie.kind == ADDR_IMPORT || ie.kind == ADDR_CODE) && emit_bytes_eq(names.bytes_of(ie), bs) {
+                                dup = true
+                                break
+                            }
+                        }
+                    }
+                }
+                if !dup {
+                    push_indent(mut out, 1u32)
+                    out.push_str("extern uint8_t ")
+                    out.push_bytes(bs)
+                    out.push_str(";\n")
+                    declared = true
+                }
+            } else {
+                push_indent(mut out, 1u32)
+                out.push_str("extern uint8_t g_")
+                hex_digits(mut out, dva)
+                out.push_str(";\n")
+                declared = true
+            }
+        }
+    }
     if declared {
         out.push_byte(10u8)
     }
@@ -2489,6 +2803,71 @@ fn redirect_non_header_continues(func: EmitFunc, mut regions: EmitRegions, mut s
     }
 }
 
+fn mark_transfer_goto_label(func: EmitFunc, regions: EmitRegions, mut s: EmitScratch, edge_id: u32, inner_break: u32, inner_cont: u32) {
+    if edge_id == NONE_U32 || edge_id.to_u64() >= regions.transfers.len() || edge_id.to_u64() >= func.edges.len() {
+        return
+    }
+    let tr = regions.transfers[edge_id.to_u64()]
+    let emits_goto = tr.kind == TR_GOTO
+        || (tr.kind == TR_BREAK && tr.node != inner_break)
+        || (tr.kind == TR_CONTINUE && tr.node != inner_cont)
+    if emits_goto {
+        let tgt = func.edges[edge_id.to_u64()].target.to_u64()
+        if tgt < s.label_used.len() {
+            s.label_used[tgt] = true
+        }
+    }
+}
+
+fn mark_emitted_goto_labels(func: EmitFunc, regions: EmitRegions, mut s: EmitScratch, first: u32, inner_break: u32, inner_cont: u32, depth: u32) {
+    if depth > 256u32 { return }
+    loop (cur: u32 = first) {
+        if cur == NONE_U32 || cur.to_u64() >= regions.nodes.len() {
+            break
+        }
+        let node = regions.nodes[cur.to_u64()]
+        if node.kind == NODE_BLOCK {
+            let bi = node.block.to_u64()
+            if bi < func.blocks.len() {
+                let blk = func.blocks[bi]
+                if blk.term != NONE_U32 && func.insts[blk.term.to_u64()].op == OP_JUMP && blk.num_edges >= 1u32 {
+                    mark_transfer_goto_label(func, regions, mut s, blk.first_edge, inner_break, inner_cont)
+                }
+            }
+        } else if node.kind == NODE_IF {
+            let then_edge = find_cond_arm_edge(func, regions, node.cond, true, 0u32)
+            let else_edge = find_cond_arm_edge(func, regions, node.cond, false, 0u32)
+            if node.a != NONE_U32 {
+                mark_emitted_goto_labels(func, regions, mut s, node.a, inner_break, inner_cont, depth + 1u32)
+            } else {
+                mark_transfer_goto_label(func, regions, mut s, then_edge, inner_break, inner_cont)
+            }
+            if node.b != NONE_U32 {
+                mark_emitted_goto_labels(func, regions, mut s, node.b, inner_break, inner_cont, depth + 1u32)
+            } else {
+                mark_transfer_goto_label(func, regions, mut s, else_edge, inner_break, inner_cont)
+            }
+        } else if node.kind == NODE_SWITCH {
+            let c_start = node.a.to_u64()
+            let c_end = c_start + node.b.to_u64()
+            for ci in c_start..c_end {
+                let cs = regions.cases[ci]
+                if cs.body != NONE_U32 {
+                    mark_emitted_goto_labels(func, regions, mut s, cs.body, cur, inner_cont, depth + 1u32)
+                } else if cs.num_edges > 0u32 {
+                    let rep = regions.case_edges[cs.first_edge.to_u64()]
+                    mark_transfer_goto_label(func, regions, mut s, rep, cur, inner_cont)
+                }
+            }
+        } else if node.kind == NODE_LOOP {
+            if node.a != NONE_U32 {
+                mark_emitted_goto_labels(func, regions, mut s, node.a, cur, cur, depth + 1u32)
+            }
+        }
+        continue(node.next)
+    }
+}
+
 // Public entry point: lowers and prints one function directly into `out`, returning EmitStats.
 // `s` is cleared and reused across calls (zero steady-state allocation).
 pub fn emit(
@@ -2503,6 +2882,10 @@ pub fn emit(
     let em = Emitter.new()
     lower(func, regions, opts, mut s, mut em.stats)
     redirect_non_header_continues(func, mut regions, mut s)
+    mark_emitted_goto_labels(func, regions, mut s, regions.root, NONE_U32, NONE_U32, 0u32)
+    if regions.unreachable_root != NONE_U32 {
+        mark_emitted_goto_labels(func, regions, mut s, regions.unreachable_root, NONE_U32, NONE_U32, 0u32)
+    }
     // Collect label entries and precompute duplicate-address flags once (O(L log L)).
     for bi in 0u64..s.label_used.len() {
         if s.label_used[bi] && bi < func.blocks.len() {
@@ -2530,7 +2913,7 @@ pub fn emit(
         emit_nodes(mut em, mut body_buf, func, regions, names, mut s, opts, regions.unreachable_root, NONE_U32, NONE_U32, false)
     }
     // Emit header + declarations directly into `out`, then append `body_buf`.
-    emit_header(mut out, func, names, mut s, opts)
+    emit_header(em, mut out, func, names, mut s, opts)
     out.push_bytes(body_buf.view_of())
     out.push_str("}\n")
     s.body = move body_buf
@@ -2556,6 +2939,10 @@ pub fn emit_with_map(
     em.smap.clear()
     lower(func, regions, opts, mut s, mut em.stats)
     redirect_non_header_continues(func, mut regions, mut s)
+    mark_emitted_goto_labels(func, regions, mut s, regions.root, NONE_U32, NONE_U32, 0u32)
+    if regions.unreachable_root != NONE_U32 {
+        mark_emitted_goto_labels(func, regions, mut s, regions.unreachable_root, NONE_U32, NONE_U32, 0u32)
+    }
     for bi in 0u64..s.label_used.len() {
         if s.label_used[bi] && bi < func.blocks.len() {
             s.labels.push(LabelEntry { va: func.blocks[bi].va, block: bi.to_u32() })
@@ -2581,7 +2968,7 @@ pub fn emit_with_map(
         emit_nodes(mut em, mut body_buf, func, regions, names, mut s, opts, regions.unreachable_root, NONE_U32, NONE_U32, false)
     }
     let body_spans = em.smap.spans.len()
-    emit_header(mut out, func, names, mut s, opts)
+    emit_header(em, mut out, func, names, mut s, opts)
     let hdr_len = (out.len() - before).to_u32()
     em.smap.shift_range(0u64, body_spans, hdr_len)
     if hdr_len > 0u32 {

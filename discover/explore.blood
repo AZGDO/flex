@@ -515,6 +515,17 @@ fn Explorer.run(mut e: Explorer, img: ImgSnap, img_bytes: [u8], ctx: Ctx, start:
             payload = NONE
             break
         } else {
+            let sop = e.cursors[range_idx].insn.op
+            if sop == x86.OP_RETF || sop == x86.OP_IRET || sop == x86.OP_IRETD || sop == x86.OP_IRETQ
+                || sop == x86.OP_SYSRET || sop == x86.OP_SYSRETQ
+                || sop == x86.OP_SYSEXIT || sop == x86.OP_SYSEXITQ
+                || sop == x86.OP_UIRET || sop == x86.OP_RSM
+            {
+                ip = next
+                kind = KIND_RETURN
+                payload = NONE
+                break
+            }
             ip = next
             e.diag(.UnknownBlockEnd, last, DMSG_UNFOLLOWED_TRANSFER)
             kind = KIND_UNKNOWN
@@ -621,7 +632,7 @@ fn Explorer.fix_edges(mut e: Explorer, ctx: Ctx, report: bool) {
         } else if k == KIND_COND_JUMP && !has_end && other && has_pay {
             new_k = KIND_COND_FALL_OUT
         } else if k == KIND_COND_TAIL && !has_end && other {
-            new_k = KIND_COND_OUT; msg = DMSG_COND_OUT
+            new_k = KIND_COND_OUT
         } else if (k == KIND_COND_JUMP || k == KIND_COND_TAIL || k == KIND_FALLTHROUGH) && !has_end {
             new_k = KIND_UNKNOWN; msg = DMSG_MISSING_FALLTHROUGH
         } else if k == KIND_COND_JUMP && !has_pay {
@@ -631,7 +642,7 @@ fn Explorer.fix_edges(mut e: Explorer, ctx: Ctx, report: bool) {
         }
         e.blocks[i].set_kind(new_k)
         if new_k == KIND_TAIL_CALL || new_k == KIND_COND_TAIL
-            || (new_k == KIND_COND_FALL_OUT && !ctx.entries.get(bend))
+            || ((new_k == KIND_COND_FALL_OUT || new_k == KIND_COND_OUT) && !ctx.entries.get(bend))
         {
             e.flags = e.flags | DFLAG_DANGLING
         }
@@ -808,6 +819,96 @@ fn effect_key(start: u32, end: u32, reg: u8) -> u64 {
     core.fx_hash_u32(h, reg.to_u32())
 }
 
+// Extended forward block effect tracking intra-block bitmask ANDs and 32/64-bit reg-to-reg copies.
+@overflow(wrap)
+fn block_effect_ext(bytes: [u8], va: u64, reg_num: u8, win64: bool) -> RegEffect {
+    let n = bytes.len()
+    let off: u64 = 0u64
+    let insn = core.Insn.invalid(va)
+    let state: [RegEffect; 16] = [RegEffect.Keep; 16]
+    while off < n {
+        let len = decode_one(bytes, off, va + off, mut insn)
+        if len == 0u32 || insn.flow == core.FLOW_INVALID {
+            return RegEffect.Set { fact: .Unknown }
+        }
+        off = off + len.to_u64()
+        if insn.flow == core.FLOW_CALL || insn.flow == core.FLOW_ICALL {
+            for k in 0u8..16u8 {
+                if !call_preserves(k, win64) {
+                    state[k.to_u64()] = RegEffect.Set { fact: .Unknown }
+                }
+            }
+            continue
+        }
+        let rw = insn.reg_writes & 0xffffu64
+        if rw == 0u64 { continue }
+        let cond = insn.has_flag(core.IF_COND_EXEC)
+        let op0_g: i32 = if insn.op_count >= 1u8 && insn.ops[0].kind == core.OP_REG {
+            xreg_gpr64_num(insn.ops[0].reg)
+        } else { -1i32 }
+        for k in 0u8..16u8 {
+            if ((rw >> k.to_u64()) & 1u64) == 0u64 { continue }
+            let ki = k.to_u64()
+            if cond {
+                state[ki] = RegEffect.Set { fact: .Unknown }
+            } else if k.to_i32() == op0_g && insn.op == x86.OP_MOV && insn.op_count == 2u8
+                && insn.ops[1].kind == core.OP_REG
+                && xreg_is_gpr64(insn.ops[0].reg) && xreg_is_gpr64(insn.ops[1].reg)
+            {
+                let src = xreg_gpr64_num(insn.ops[1].reg).to_u8()
+                if src != k {
+                    state[ki] = match state[src.to_u64()] {
+                        .Keep => RegEffect.Copy { src }
+                        .Copy { src: s2 } => if s2 == k { RegEffect.Keep } else { RegEffect.Copy { src: s2 } }
+                        .Set { fact } => RegEffect.Set { fact }
+                    }
+                }
+            } else if k.to_i32() == op0_g && insn.op == x86.OP_MOV && insn.op_count == 2u8
+                && insn.ops[1].kind == core.OP_REG
+                && xreg_is_gpr32(insn.ops[0].reg) && xreg_is_gpr32(insn.ops[1].reg)
+            {
+                let src = xreg_gpr64_num(insn.ops[1].reg).to_u8()
+                state[ki] = match state[src.to_u64()] {
+                    .Set { fact } => match fact {
+                        .Zext { bits } => if bits <= 32u8 {
+                            RegEffect.Set { fact: .Zext { bits } }
+                        } else {
+                            RegEffect.Set { fact: .Zext { bits: 32u8 } }
+                        }
+                        .Const { value } => RegEffect.Set { fact: .Const { value: value & 0xffff_ffffu64 } }
+                        _ => RegEffect.Set { fact: .Zext { bits: 32u8 } }
+                    }
+                    _ => RegEffect.Set { fact: .Zext { bits: 32u8 } }
+                }
+            } else if k.to_i32() == op0_g && insn.op == x86.OP_AND && insn.op_count >= 2u8
+                && insn.ops[1].kind == core.OP_IMM
+                && (xreg_is_gpr64(insn.ops[0].reg) || xreg_is_gpr32(insn.ops[0].reg))
+            {
+                let mask_w: u64 = if xreg_is_gpr32(insn.ops[0].reg) { 0xffff_ffffu64 } else { 0xffff_ffff_ffff_ffffu64 }
+                let keep = op_imm_u64(insn.ops[1]) & mask_w
+                if (keep & (keep + 1u64)) == 0u64 {
+                    let bits = keep.popcount().to_u8()
+                    state[ki] = if bits == 0u8 {
+                        RegEffect.Set { fact: .Const { value: 0u64 } }
+                    } else if bits < 64u8 {
+                        RegEffect.Set { fact: .Zext { bits } }
+                    } else {
+                        RegEffect.Set { fact: written_fact(insn, k) }
+                    }
+                } else {
+                    state[ki] = RegEffect.Set { fact: written_fact(insn, k) }
+                }
+            } else {
+                state[ki] = RegEffect.Set { fact: written_fact(insn, k) }
+            }
+        }
+    }
+    match state[reg_num.to_u64()] {
+        .Copy { src } => if src == reg_num { RegEffect.Keep } else { RegEffect.Copy { src } }
+        other => other
+    }
+}
+
 fn Explorer.compute_reg_effects(mut e: Explorer, img_bytes: [u8], ctx: Ctx, reg: u8) -> Vec<RegEffect> {
     let nb = e.blocks.len()
     let effects = Vec.with_capacity<RegEffect>(nb)
@@ -822,7 +923,7 @@ fn Explorer.compute_reg_effects(mut e: Explorer, img_bytes: [u8], ctx: Ctx, reg:
             let blen = (bend - b.start).to_u64()
             let bs = ctx.space.slice_from(img_bytes, b.start)
             let eff = if bs.len() >= blen {
-                block_effect(bs[0u64..blen], ctx.space.va(b.start), reg, ctx.win64)
+                block_effect_ext(bs[0u64..blen], ctx.space.va(b.start), reg, ctx.win64)
             } else {
                 RegEffect.Set { fact: .Unknown }
             }
@@ -1344,9 +1445,11 @@ fn Explorer.resolve_pending(mut e: Explorer, img: ImgSnap, img_bytes: [u8], ctx:
             .Table { proof: tp } => {
                 let ts = e.table_targets.len().to_u32()
                 for va in tp.targets {
-                    let rva = ctx.space.code_rva(va) ?? NONE
+                    let rva = if va == 0u64 { NONE } else { ctx.space.code_rva(va) ?? NONE }
                     e.table_targets.push(rva)
-                    e.stack.push(rva)
+                    if rva != NONE {
+                        e.stack.push(rva)
+                    }
                 }
                 e.runs[idx].kind = KIND_SWITCH
                 e.runs[idx].payload = e.tables.len().to_u32()
@@ -1404,7 +1507,8 @@ fn Explorer.tables_hold(mut e: Explorer, img: ImgSnap, img_bytes: [u8], ctx: Ctx
         let tl = tr.targets_len.to_u64()
         let all_blocks = true
         for j in ts..(ts + tl) {
-            if e.block_at(e.table_targets[j]) is .None {
+            let tt = e.table_targets[j]
+            if tt != NONE && (e.block_at(tt) is .None) {
                 all_blocks = false
                 break
             }
@@ -1417,7 +1521,7 @@ fn Explorer.tables_hold(mut e: Explorer, img: ImgSnap, img_bytes: [u8], ctx: Ctx
                     if now.table_va == tr.table_va && now.truncated == tr.truncated && now.targets.len() == tl {
                         let ok = true
                         for j in 0u64..tl {
-                            let got = ctx.space.code_rva(now.targets[j]) ?? NONE
+                            let got = if now.targets[j] == 0u64 { NONE } else { ctx.space.code_rva(now.targets[j]) ?? NONE }
                             if got != e.table_targets[ts + j] { ok = false; break }
                         }
                         same = ok
@@ -1770,7 +1874,7 @@ fn Explorer.finish(mut e: Explorer, img_bytes: [u8], ctx: Ctx) -> FuncData {
     for b in data.blocks {
         let k = b.kind()
         if k == KIND_INVALID { data.flags = data.flags | DFLAG_INVALID }
-        else if k == KIND_UNKNOWN || k == KIND_COND_OUT { data.flags = data.flags | DFLAG_UNKNOWN }
+        else if k == KIND_UNKNOWN { data.flags = data.flags | DFLAG_UNKNOWN }
     }
     for d in e.diags {
         data.diags.push(d)

@@ -37,6 +37,7 @@ pub struct Driver {
     hint_ranges: Vec<(u32, u32)>,
     chain_roots: core.U64Map,
     seh_tgt_map: core.U64Map,
+    seh_tgt_spans: Vec<(u32, u32)>,
     seh_tgt_rvas: Vec<u32>,
     leaf_unwinding: bool,
     junk: Bits,
@@ -78,9 +79,20 @@ fn starts_with_str_bytes(s: view str, prefix: view str) -> bool {
     true
 }
 
+fn contains_u64_sorted(s: [u64], v: u64) -> bool {
+    let pos = std.slice.partition_point(s) { x => x < v }
+    pos < s.len() && s[pos] == v
+}
+
 pub fn Driver.new(img: image.Image, opts: Options) -> Driver {
     let ctx = Ctx.build(img, opts.unproven_tables)
     let hints = img.function_hints()
+    let lsda_info = if opts.use_hints {
+        img.eh_lsda_info()
+    } else {
+        image.EhLsdaInfo { parsed_fdes: [], landing_pads: [] }
+    }
+    let parsed_lsda_v = lsda_info.parsed_fdes.view_of()
     let handler_ranges = Vec.new<(u32, u32)>()
     let stub_ranges = Vec.new<(u32, u32)>()
     let hint_ranges = Vec.new<(u32, u32)>()
@@ -90,7 +102,11 @@ pub fn Driver.new(img: image.Image, opts: Options) -> Driver {
     for i in 0u64..hints.len() {
         let h = hints[i]
         if h.source is .Pdata { has_pdata = true }
-        if h.flags.contains(image.HINT_HANDLER) || h.flags.contains(image.HINT_LSDA) {
+        let lsda_resolved = (h.source is .EhFrame)
+            && !h.flags.contains(image.HINT_HANDLER)
+            && h.flags.contains(image.HINT_LSDA)
+            && contains_u64_sorted(parsed_lsda_v, h.start)
+        if h.flags.contains(image.HINT_HANDLER) || (h.flags.contains(image.HINT_LSDA) && !lsda_resolved) {
             if h.end > 0u64 {
                 if ctx.space.rva(h.start) is .Some(s) {
                     if ctx.space.rva(h.end) is .Some(e) {
@@ -145,24 +161,54 @@ pub fn Driver.new(img: image.Image, opts: Options) -> Driver {
     normalize_ranges(mut hint_ranges)
 
     let seh_tgt_map = core.U64Map.new()
+    let seh_tgt_spans = Vec.new<(u32, u32)>()
     let seh_tgt_rvas = Vec.new<u32>()
+    let raw_seeds = Vec.new<u64>()
     let pex1 = img.pure_except1_scopes()
-    let pi: u64 = 0u64
-    while pi < pex1.len() {
-        let fr = pex1[pi].func_rva
-        let s0 = seh_tgt_rvas.len().to_u32()
-        while pi < pex1.len() && pex1[pi].func_rva == fr {
-            if pex1[pi].filter_kind != 3u8 && pex1[pi].filter_kind != 7u8 {
-                let tva = pex1[pi].target_va
-                if ctx.space.code_rva(tva) is .Some(trva) {
-                    seh_tgt_rvas.push(trva)
+    for pi in 0u64..pex1.len() {
+        if pex1[pi].filter_kind != 3u8 && pex1[pi].filter_kind != 7u8 {
+            if ctx.space.code_rva(pex1[pi].target_va) is .Some(trva) {
+                let fr = pex1[pi].func_rva
+                if trva != fr {
+                    raw_seeds.push((fr.to_u64() << 32u64) | trva.to_u64())
                 }
             }
-            pi = pi + 1u64
         }
-        let sl = seh_tgt_rvas.len().to_u32() - s0
-        if sl > 0u32 && sl < 0x100u32 && s0 < 0x00ff_ffffu32 {
-            let _ = seh_tgt_map.insert(fr.to_u64(), (s0 << 8u32) | sl)
+    }
+    if opts.use_hints {
+        let eh_lps = lsda_info.landing_pads
+        for li in 0u64..eh_lps.len() {
+            let lp = eh_lps[li]
+            if ctx.space.code_rva(lp.func_va) is .Some(fr) {
+                if ctx.space.code_rva(lp.pad_va) is .Some(trva) {
+                    if trva != fr {
+                        raw_seeds.push((fr.to_u64() << 32u64) | trva.to_u64())
+                    }
+                }
+            }
+        }
+    }
+    if raw_seeds.len() > 0u64 {
+        std.slice.sort_u64(mut raw_seeds.slice_mut(0u64, raw_seeds.len()))
+        let ri: u64 = 0u64
+        while ri < raw_seeds.len() {
+            let fr = (raw_seeds[ri] >> 32u64).to_u32()
+            let s0 = seh_tgt_rvas.len().to_u32()
+            let prev_t: u32 = NONE
+            while ri < raw_seeds.len() && (raw_seeds[ri] >> 32u64).to_u32() == fr {
+                let trva = (raw_seeds[ri] & 0xffff_ffffu64).to_u32()
+                if trva != prev_t {
+                    seh_tgt_rvas.push(trva)
+                    prev_t = trva
+                }
+                ri = ri + 1u64
+            }
+            let sl = seh_tgt_rvas.len().to_u32() - s0
+            if sl > 0u32 {
+                let span_idx = seh_tgt_spans.len().to_u32()
+                seh_tgt_spans.push((s0, sl))
+                let _ = seh_tgt_map.insert(fr.to_u64(), span_idx)
+            }
         }
     }
 
@@ -186,6 +232,7 @@ pub fn Driver.new(img: image.Image, opts: Options) -> Driver {
         hint_ranges: move hint_ranges,
         chain_roots: move chain_roots,
         seh_tgt_map: move seh_tgt_map,
+        seh_tgt_spans: move seh_tgt_spans,
         seh_tgt_rvas: move seh_tgt_rvas,
         leaf_unwinding: (img.format() is .Pe) && opts.use_hints && has_pdata,
         junk: empty_bits.clone_bits(),
@@ -638,6 +685,73 @@ fn scan_one_gap(
     GapOut { gap_idx, accepted, rejected, dead: dead_out, explorations, decoded }
 }
 
+fn explore_with_filtered_seeds(
+    mut exp: Explorer,
+    snap: ImgSnap,
+    img_bytes: [u8],
+    ctx: Ctx,
+    ent: u32,
+    cand: bool,
+    raw_seeds: [u32],
+) -> FuncData {
+    let any_entry = false
+    for sd in raw_seeds {
+        if sd == ent || ctx.entries.get(sd) {
+            any_entry = true
+            break
+        }
+    }
+    if !any_entry {
+        return exp.explore_with_seeds(snap, img_bytes, ctx, ent, cand, raw_seeds)
+    }
+    let kept = Vec.with_capacity<u32>(raw_seeds.len())
+    for sd in raw_seeds {
+        if sd != ent && !ctx.entries.get(sd) {
+            kept.push(sd)
+        }
+    }
+    if kept.len() > 0u64 {
+        exp.explore_with_seeds(snap, img_bytes, ctx, ent, cand, kept.view_of())
+    } else {
+        exp.explore(snap, img_bytes, ctx, ent, cand)
+    }
+}
+
+fn Driver.inherit_seh_targets(mut d: Driver, owner: u32, part: u32) {
+    let p_span_idx = d.seh_tgt_map.get_or_none(part.to_u64())
+    if p_span_idx == core.NONE { return }
+    let p_sp = d.seh_tgt_spans[p_span_idx.to_u64()]
+    let p_s0 = p_sp.0.to_u64()
+    let p_sl = p_sp.1.to_u64()
+    if p_sl == 0u64 { return }
+
+    let merged = Vec.new<u32>()
+    let o_span_idx = d.seh_tgt_map.get_or_none(owner.to_u64())
+    if o_span_idx != core.NONE {
+        let o_sp = d.seh_tgt_spans[o_span_idx.to_u64()]
+        let o_s0 = o_sp.0.to_u64()
+        let o_sl = o_sp.1.to_u64()
+        for k in o_s0..(o_s0 + o_sl) {
+            merged.push(d.seh_tgt_rvas[k])
+        }
+    }
+    for k in p_s0..(p_s0 + p_sl) {
+        let sd = d.seh_tgt_rvas[k]
+        if sd != owner {
+            merged.push(sd)
+        }
+    }
+    sort_dedup_u32(mut merged)
+    if merged.len() == 0u64 { return }
+    let new_s0 = d.seh_tgt_rvas.len().to_u32()
+    for sd in merged {
+        d.seh_tgt_rvas.push(sd)
+    }
+    let new_idx = d.seh_tgt_spans.len().to_u32()
+    d.seh_tgt_spans.push((new_s0, merged.len().to_u32()))
+    let _ = d.seh_tgt_map.insert(owner.to_u64(), new_idx)
+}
+
 fn Driver.explore_dirty(mut d: Driver, snap: ImgSnap, img_bytes: [u8], mut exp: Explorer) needs { std.tasks.Tasks } {
     let ids = Vec.new<u32>()
     for id in d.dirty {
@@ -672,11 +786,12 @@ fn Driver.explore_dirty(mut d: Driver, snap: ImgSnap, img_bytes: [u8], mut exp: 
             let idx = id.to_u64()
             let ent = d.funcs[idx].entry
             let cand = d.funcs[idx].stage > 1u8
-            let sp_pk = d.seh_tgt_map.get_or_none(ent.to_u64())
-            let data = if sp_pk != core.NONE {
-                let s0 = (sp_pk >> 8u32).to_u64()
-                let sl = (sp_pk & 0xffu32).to_u64()
-                exp.explore_with_seeds(snap, img_bytes, d.ctx, ent, cand, sr_v[s0..(s0 + sl)])
+            let sp_idx = d.seh_tgt_map.get_or_none(ent.to_u64())
+            let data = if sp_idx != core.NONE {
+                let sp = d.seh_tgt_spans[sp_idx.to_u64()]
+                let s0 = sp.0.to_u64()
+                let sl = sp.1.to_u64()
+                explore_with_filtered_seeds(mut exp, snap, img_bytes, d.ctx, ent, cand, sr_v[s0..(s0 + sl)])
             } else {
                 exp.explore(snap, img_bytes, d.ctx, ent, cand)
             }
@@ -701,9 +816,9 @@ fn Driver.explore_dirty(mut d: Driver, snap: ImgSnap, img_bytes: [u8], mut exp: 
         for id in ids {
             let idx = id.to_u64()
             let ent = d.funcs[idx].entry
-            let sp_pk = d.seh_tgt_map.get_or_none(ent.to_u64())
-            let s0: u32 = if sp_pk != core.NONE { sp_pk >> 8u32 } else { 0u32 }
-            let sl: u32 = if sp_pk != core.NONE { sp_pk & 0xffu32 } else { 0u32 }
+            let sp_idx = d.seh_tgt_map.get_or_none(ent.to_u64())
+            let s0: u32 = if sp_idx != core.NONE { d.seh_tgt_spans[sp_idx.to_u64()].0 } else { 0u32 }
+            let sl: u32 = if sp_idx != core.NONE { d.seh_tgt_spans[sp_idx.to_u64()].1 } else { 0u32 }
             work.push((id, ent, d.funcs[idx].stage > 1u8, s0, sl))
         }
         let spans = Vec.with_capacity<(u64, u64)>(nb)
@@ -725,7 +840,7 @@ fn Driver.explore_dirty(mut d: Driver, snap: ImgSnap, img_bytes: [u8], mut exp: 
                 let data = if job.4 > 0u32 {
                     let s0 = job.3.to_u64()
                     let sl = job.4.to_u64()
-                    wexp.explore_with_seeds(snap, img_bytes, ctx_ref, job.1, job.2, sr_v[s0..(s0 + sl)])
+                    explore_with_filtered_seeds(mut wexp, snap, img_bytes, ctx_ref, job.1, job.2, sr_v[s0..(s0 + sl)])
                 } else {
                     wexp.explore(snap, img_bytes, ctx_ref, job.1, job.2)
                 }
@@ -977,6 +1092,7 @@ fn Driver.merge_weak(mut d: Driver) -> bool {
         if !d.ctx.has_active_entry_depth(entry) {
             d.ctx.set_entry_depth(entry, DEPTH_UNKNOWN)
         }
+        d.inherit_seh_targets(owner, entry)
         d.dirty.push(jumper)
         d.merged_fragments = d.merged_fragments + 1u64
     }
@@ -1208,7 +1324,7 @@ fn follow_block(data: FuncData, target: u32, entry: u32, ctx: Ctx, mut seen: Bit
     }
 }
 
-fn may_return(f: FuncState, ctx: Ctx) -> bool {
+fn may_return(f: FuncState, ctx: Ctx, extra_seeds: [u32]) -> bool {
     let data = f.data
     let ent_opt = data.block_at(f.entry)
     let .Some(ent) = ent_opt else { return true }
@@ -1217,6 +1333,15 @@ fn may_return(f: FuncState, ctx: Ctx) -> bool {
     let work = Vec.new<u64>()
     seen.set(ent.to_u32())
     work.push(ent)
+    for sd in extra_seeds {
+        if data.block_at(sd) is .Some(sb) {
+            let sbu = sb.to_u32()
+            if !seen.get(sbu) {
+                seen.set(sbu)
+                work.push(sb)
+            }
+        }
+    }
 
     while work.len() > 0u64 {
         let top = work.len() - 1u64
@@ -1304,13 +1429,25 @@ fn Driver.infer_noreturn(mut d: Driver) -> bool {
     let has_index = false
     let rev_keys = Vec.new<u64>() // (callee_rva << 32) | caller_id
 
+    let empty_seeds: [u32; 0] = []
+    let sr_v = d.seh_tgt_rvas.view_of()
+
     loop {
         let round = Vec.new<u32>()
         for id in candidates {
             let idx = id.to_u64()
             if !d.funcs[idx].alive || !d.funcs[idx].explored { continue }
             if d.ctx.noreturn.get(d.funcs[idx].entry) { continue }
-            if !may_return(d.funcs[idx], d.ctx)
+            let sp_idx = d.seh_tgt_map.get_or_none(d.funcs[idx].entry.to_u64())
+            let ret_ok = if sp_idx != core.NONE {
+                let sp = d.seh_tgt_spans[sp_idx.to_u64()]
+                let s0 = sp.0.to_u64()
+                let sl = sp.1.to_u64()
+                may_return(d.funcs[idx], d.ctx, sr_v[s0..(s0 + sl)])
+            } else {
+                may_return(d.funcs[idx], d.ctx, empty_seeds)
+            }
+            if !ret_ok
                 && !unwinder_may_enter(d.funcs[idx], d.handler_ranges.view_of(), d.unwind_unreliable)
             {
                 round.push(d.funcs[idx].entry)
@@ -1488,8 +1625,8 @@ fn Driver.settle(mut d: Driver, snap: ImgSnap, img_bytes: [u8], mut exp: Explore
         if d.requeue_stale() { continue }
         if d.drop_entries_in_tables() { continue }
         if d.merge_weak() { continue }
-        if d.split_shared(img_bytes) { continue }
         if d.infer_noreturn() { continue }
+        if d.split_shared(img_bytes) { continue }
         if d.infer_plt_noreturn() { continue }
         break
     }

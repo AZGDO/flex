@@ -3,8 +3,20 @@ namespace image
 const DW_EH_PE_OMIT: u8 = 0xffu8
 const DW_EH_PE_PCREL: u8 = 0x10u8
 const DW_EH_PE_DATAREL: u8 = 0x30u8
+const DW_EH_PE_FUNCREL: u8 = 0x40u8
 const DW_EH_PE_ALIGNED: u8 = 0x50u8
 const DW_EH_PE_INDIRECT: u8 = 0x80u8
+
+@derive(Copy, Eq)
+pub struct EhLandingPad {
+    pub func_va: u64
+    pub pad_va: u64
+}
+
+pub struct EhLsdaInfo {
+    pub parsed_fdes: Vec<u64>
+    pub landing_pads: Vec<EhLandingPad>
+}
 
 @derive(Copy)
 pub struct Cie {
@@ -262,4 +274,135 @@ pub fn parse_eh_frame(mut b: Builder, data: [u8], table: [u8], table_va: u64, da
     if skipped > 0u32 {
         b.warn(.Unwind, "unreadable .eh_frame FDEs skipped", table_va)
     }
+}
+
+fn read_encoded_img(
+    img: Image,
+    mut c: Cursor,
+    encoding: u8,
+    field_va: u64,
+    datarel: u64,
+    funcrel: u64,
+) -> Option<EncodedPtr> {
+    if encoding == DW_EH_PE_OMIT {
+        return .None
+    }
+    let base: u64 = match encoding & 0x70u8 {
+        0u8 => 0u64
+        DW_EH_PE_PCREL => field_va
+        DW_EH_PE_DATAREL => datarel
+        DW_EH_PE_FUNCREL => funcrel
+        DW_EH_PE_ALIGNED => {
+            c.skip(0u64.wrapping_sub(field_va) & 7u64)?
+            0u64
+        }
+        _ => return .None
+    }
+    let raw: u64 = match encoding & 0x0fu8 {
+        0x00u8 | 0x04u8 | 0x0cu8 => c.u64()?
+        0x01u8 => c.uleb()?
+        0x02u8 => c.u16()?.to_u64()
+        0x03u8 => c.u32()?.to_u64()
+        0x09u8 => c.sleb()?.cast_unsigned()
+        0x0au8 => c.u16()?.to_i16().to_i64().cast_unsigned()
+        0x0bu8 => c.u32()?.to_i32().to_i64().cast_unsigned()
+        _ => return .None
+    }
+    let value: u64 = base.wrapping_add(raw)
+    if (encoding & DW_EH_PE_INDIRECT) != 0u8 && raw != 0u64 {
+        value = img.read_pointer(value)?
+    }
+    .Some(EncodedPtr { raw, value })
+}
+
+fn parse_lsda_landing_pads(img: Image, func_va: u64, func_end: u64, lsda_va: u64, mut out: Vec<EhLandingPad>) -> bool {
+    let .Some(tail) = img.bytes_from(lsda_va) else { return false }
+    let c = Cursor.new(tail)
+    let .Some(lpstart_enc) = c.u8() else { return false }
+    let lpstart: u64 = if lpstart_enc != DW_EH_PE_OMIT {
+        let field_va = lsda_va.wrapping_add(c.pos)
+        let .Some(p) = read_encoded_img(img, mut c, lpstart_enc, field_va, lsda_va, func_va) else { return false }
+        p.value
+    } else {
+        func_va
+    }
+    let .Some(ttype_enc) = c.u8() else { return false }
+    if ttype_enc != DW_EH_PE_OMIT {
+        if c.uleb().is_none() { return false }
+    }
+    let .Some(cs_enc) = c.u8() else { return false }
+    if cs_enc == DW_EH_PE_OMIT { return true }
+    let .Some(cs_len) = c.uleb() else { return false }
+    let .Some(cs_end) = checked_add(c.pos, cs_len) else { return false }
+    if cs_end > tail.len() { return false }
+    let cs_val_enc = cs_enc & 0x0fu8
+    let budget: u32 = 4096u32
+    while c.pos < cs_end && budget > 0u32 {
+        budget -= 1u32
+        if read_encoded_img(img, mut c, cs_val_enc, 0u64, lsda_va, func_va).is_none() { return false }
+        if read_encoded_img(img, mut c, cs_val_enc, 0u64, lsda_va, func_va).is_none() { return false }
+        let .Some(cs_lp) = read_encoded_img(img, mut c, cs_val_enc, 0u64, lsda_va, func_va) else { return false }
+        if c.uleb().is_none() { return false }
+        if cs_lp.raw == 0u64 { continue }
+        let pad_va = lpstart.wrapping_add(cs_lp.raw)
+        if pad_va == func_va || !img.is_executable(pad_va) { continue }
+        // When lpstart is omitted (default = func_va), every landing pad lies strictly within its owning FDE.
+        if lpstart_enc == DW_EH_PE_OMIT && func_end > func_va && (pad_va < func_va || pad_va >= func_end) {
+            continue
+        }
+        out.push(EhLandingPad { func_va, pad_va })
+    }
+    c.pos == cs_end
+}
+
+/// Parses Itanium C++ LSDA (`.gcc_except_table`) call-site tables referenced by `.eh_frame` FDEs
+/// and returns both the cleanly parsed FDE start addresses and sorted, deduplicated landing pads.
+pub fn Image.eh_lsda_info(img: Image) -> EhLsdaInfo {
+    let parsed_fdes: Vec<u64> = []
+    let out: Vec<EhLandingPad> = []
+    let hints = img.function_hints()
+    for i in 0u64..hints.len() {
+        let h = hints[i]
+        if (h.source is .EhFrame) && h.flags.contains(HINT_LSDA) {
+            if img.unwind_info(h) is .Some(ui) && ui.lsda != 0u64 {
+                if parse_lsda_landing_pads(img, h.start, h.end, ui.lsda, mut out) {
+                    parsed_fdes.push(h.start)
+                }
+            }
+        }
+    }
+    if parsed_fdes.len() > 1u64 {
+        std.slice.sort_u64(mut parsed_fdes.items.slice_mut(0u64, parsed_fdes.len()))
+        let pw: u64 = 1u64
+        for pr in 1u64..parsed_fdes.len() {
+            if parsed_fdes[pr] != parsed_fdes[pw - 1u64] {
+                if pw != pr { parsed_fdes[pw] = parsed_fdes[pr] }
+                pw += 1u64
+            }
+        }
+        parsed_fdes.truncate(pw)
+    }
+    if out.len() > 1u64 {
+        std.slice.sort_unstable_by(mut out.items.slice_mut(0u64, out.len())) { a, c =>
+            match a.func_va.cmp(c.func_va) {
+                .Equal => a.pad_va.cmp(c.pad_va)
+                o => o
+            }
+        }
+        let w: u64 = 1u64
+        for r in 1u64..out.len() {
+            if out[r].func_va != out[w - 1u64].func_va || out[r].pad_va != out[w - 1u64].pad_va {
+                if w != r { out[w] = out[r] }
+                w += 1u64
+            }
+        }
+        out.truncate(w)
+    }
+    EhLsdaInfo { parsed_fdes, landing_pads: out }
+}
+
+/// Parses Itanium C++ LSDA (`.gcc_except_table`) call-site tables referenced by `.eh_frame` FDEs
+/// and returns sorted, deduplicated `(func_va, pad_va)` exception landing pads.
+pub fn Image.eh_landing_pads(img: Image) -> Vec<EhLandingPad> {
+    img.eh_lsda_info().landing_pads
 }

@@ -1,7 +1,19 @@
 namespace cli
 
-// Multi-architecture CLI driver for ELF32/64 (x86-32, ARM32, AArch64, RISC-V 64, MIPS32/64, SPARC32/64 LE/BE)
-// and PE32 (x86-32) images loaded via `image.parse_multi_image`.
+// Multi-architecture CLI driver for ELF32/64 (x86-32, ARM32/Thumb, AArch64, RISC-V 64,
+// MIPS32/64, SPARC32/64 LE/BE) and PE32/PE32+ (x86-32, ARM32, ARM64) images loaded via
+// `image.parse_multi_image`.
+
+const MULTI_MAX_FUNC_SPAN: u64 = 262144u64
+
+struct MultiFuncRec {
+    va: u64,
+    code_va: u64,
+    size: u64,
+    raw_name: str,
+    demangled: str,
+    blood_name: str,
+}
 
 fn build_multi_ident(raw: str, va: u64) -> str {
     let nb = std.bytes.Bytes.with_capacity(64u64)
@@ -10,71 +22,307 @@ fn build_multi_ident(raw: str, va: u64) -> str {
     nb.to_str() ?? "f_sub"
 }
 
-fn find_multi_func(m: image.MultiImage, args: CliArgs) -> Option<u64> {
-    for i in 0u64..m.symbols.len() {
-        let s = m.symbols[i]
-        let dm = image.demangle(s.name)
-        if args.has_address && s.va == args.address { return .Some(i) }
-        if args.has_func_name && (s.name == args.func_name || dm == args.func_name) { return .Some(i) }
+fn strip_leading_underscore(s: str) -> str {
+    if s.len() > 1u64 && s.byte(0u64) == 95u8 { s[1u64..s.len()].clone() } else { s.clone() }
+}
+
+fn multi_code_va(arch: u8, va: u64) -> u64 {
+    if arch == image.MULTI_ARCH_ARM32 { va & 0xfffffffffffffffeu64 } else { va }
+}
+
+fn multi_section_end(m: image.MultiImage, code_va: u64) -> u64 {
+    for sec in m.sections {
+        if code_va >= sec.va && (code_va - sec.va) < sec.size {
+            return sec.va + sec.size
+        }
+    }
+    code_va + 4096u64
+}
+
+fn multi_func_len(m: image.MultiImage, va: u64, size: u64) -> u64 {
+    let code_va = multi_code_va(m.arch, va)
+    if size > 0u64 {
+        return if size <= MULTI_MAX_FUNC_SPAN { size } else { MULTI_MAX_FUNC_SPAN }
+    }
+    let sec_end = multi_section_end(m, code_va)
+    let max_end = code_va + MULTI_MAX_FUNC_SPAN
+    let next_va = if sec_end > code_va && sec_end < max_end { sec_end } else { max_end }
+    for s in m.symbols {
+        if !s.is_func { continue }
+        let scv = multi_code_va(m.arch, s.va)
+        if scv > code_va && scv < next_va { next_va = scv }
+    }
+    if next_va > code_va { next_va - code_va } else { 4u64 }
+}
+
+// Builds a deterministic, VA-sorted, collision-free function table for a MultiImage.
+// Deduplicates identical blood_names by appending `_<hex_va>` (and `_<idx>` if still colliding).
+fn build_multi_func_table(m: image.MultiImage, data: [u8]) -> Vec<MultiFuncRec> {
+    let out: Vec<MultiFuncRec> = []
+    let seen_vas = Set.new<u64>()
+    for s in m.symbols {
+        if !s.is_func { continue }
+        let cv = multi_code_va(m.arch, s.va)
+        if seen_vas.contains(cv) { continue }
+        let _ = seen_vas.insert(cv)
+        out.push(MultiFuncRec {
+            va: s.va,
+            code_va: cv,
+            size: s.size,
+            raw_name: s.name.clone(),
+            demangled: image.demangle(s.name),
+            blood_name: "",
+        })
+    }
+    // Stripped ARM64 ELF/PE fallback discovery when <= 1 symbol exists.
+    if m.arch == image.MULTI_ARCH_ARM64 && out.len() <= 1u64 {
+        let disc = session.discover_stripped_arm64_multi(m, data)
+        for df in disc {
+            if seen_vas.contains(df.va) { continue }
+            let _ = seen_vas.insert(df.va)
+            let hb = std.bytes.Bytes.with_capacity(24u64)
+            hb.push_str("sub_")
+            core.push_hex_u64(mut hb, df.va)
+            let nm = hb.to_str() ?? "sub"
+            out.push(MultiFuncRec {
+                va: df.va,
+                code_va: df.va,
+                size: 0u64,
+                raw_name: nm.clone(),
+                demangled: nm,
+                blood_name: "",
+            })
+        }
+    }
+    if out.len() > 1u64 {
+        std.slice.sort_unstable_by(mut out.items.slice_mut(0u64, out.len())) { a, b =>
+            match a.code_va.cmp(b.code_va) {
+                .Equal => a.va.cmp(b.va)
+                o => o
+            }
+        }
+    }
+    // Resolve exact spans (capped at 256 KB) and assign collision-free Blood identifiers.
+    let used_names = Set.new<str>()
+    let nf = out.len()
+    for i in 0u64..nf {
+        let cv = out[i].code_va
+        if out[i].size > 0u64 {
+            if out[i].size > MULTI_MAX_FUNC_SPAN {
+                out[i].size = MULTI_MAX_FUNC_SPAN
+            }
+        } else {
+            let sec_end = multi_section_end(m, cv)
+            let cap_end = cv + MULTI_MAX_FUNC_SPAN
+            let end_va = if sec_end > cv && sec_end < cap_end { sec_end } else { cap_end }
+            if i + 1u64 < nf && out[i + 1u64].code_va > cv && out[i + 1u64].code_va < end_va {
+                end_va = out[i + 1u64].code_va
+            }
+            out[i].size = if end_va > cv { end_va - cv } else { 4u64 }
+        }
+        let base_bn = build_multi_ident(out[i].raw_name, out[i].va)
+        let final_bn = if used_names.contains(base_bn) {
+            let cb = std.bytes.Bytes.with_capacity(base_bn.len() + 24u64)
+            cb.push_str(base_bn)
+            cb.push_byte('_')
+            cb.push_hex(out[i].va, 0u64, std.enc.Case.Lower)
+            let cand = cb.to_str() ?? base_bn
+            if used_names.contains(cand) {
+                "${cand}_${i}"
+            } else {
+                cand
+            }
+        } else {
+            base_bn
+        }
+        let _ = used_names.insert(final_bn.clone())
+        out[i].blood_name = final_bn
+    }
+    out
+}
+
+fn find_multi_func(funcs: [MultiFuncRec], arch: u8, args: CliArgs) -> Option<u64> {
+    if args.has_address {
+        let q = args.address
+        let q_clean = multi_code_va(arch, q)
+        for i in 0u64..funcs.len() {
+            if funcs[i].va == q || funcs[i].code_va == q_clean { return .Some(i) }
+        }
+        // Fallback: containing function [code_va, code_va + size)
+        for i in 0u64..funcs.len() {
+            let cv = funcs[i].code_va
+            let sz = funcs[i].size
+            if q_clean >= cv && sz > 0u64 && (q_clean - cv) < sz {
+                return .Some(i)
+            }
+        }
+        return .None
+    }
+    if args.has_func_name {
+        let q = args.func_name
+        let q_nu = strip_leading_underscore(q)
+        for i in 0u64..funcs.len() {
+            let f = funcs[i]
+            if f.raw_name == q || f.demangled == q || f.blood_name == q {
+                return .Some(i)
+            }
+            if strip_leading_underscore(f.raw_name) == q_nu || strip_leading_underscore(f.demangled) == q_nu {
+                return .Some(i)
+            }
+        }
     }
     .None
 }
 
-fn multi_func_len(m: image.MultiImage, va: u64, size: u64) -> u64 {
-    let max_len: u64 = if size > 0u64 && size <= 8192u64 { size } else { 1024u64 }
-    if size == 0u64 {
-        let next_va = va + max_len
-        for s in m.symbols {
-            if s.is_func && s.va > va && s.va < next_va { next_va = s.va }
+fn decompile_multi_one_with_tables(
+    m: image.MultiImage,
+    data: [u8],
+    funcs: [MultiFuncRec],
+    idx: u64,
+    want_fear: bool,
+    arm64_syms: [arm64.ArmSym],
+    arm32_syms: [arm32.Arm32Sym],
+    rv_syms: [riscv64.RvSym],
+    mips_syms: [mips.MipsSym],
+    sparc_syms: [sparc.SparcSym],
+    x32_syms: [x86_32.X32Sym],
+    mut out: std.bytes.Bytes,
+) {
+    let f = funcs[idx]
+    let span = if f.size > 0u64 { f.size } else { multi_func_len(m, f.va, 0u64) }
+    // Mask bit 0 for ARM32 Thumb symbols when slicing bytes, but pass original `f.va`
+    // (preserving bit 0 = 1) into `arm32.decompile_arm32_fear`.
+    let .Some(bs) = m.bytes_at(data, f.code_va, span) else { return }
+    if m.arch == image.MULTI_ARCH_ARM64 {
+        if want_fear {
+            let _ = arm64.decompile_arm64_fear(f.va, f.blood_name, f.raw_name, f.demangled, bs, arm64_syms, mut out)
+        } else {
+            let c_name = if f.raw_name.len() > 0u64 { f.raw_name } else { f.blood_name }
+            let _ = arm64.decompile_arm64_c(f.va, c_name, f.raw_name, f.demangled, bs, arm64_syms, mut out)
         }
-        max_len = next_va - va
+    } else if m.arch == image.MULTI_ARCH_ARM32 {
+        let _ = arm32.decompile_arm32_fear(f.va, f.blood_name, f.raw_name, f.demangled, bs, arm32_syms, mut out)
+    } else if m.arch == image.MULTI_ARCH_RISCV64 {
+        let _ = riscv64.decompile_riscv64_fear(f.va, f.blood_name, f.raw_name, f.demangled, bs, rv_syms, mut out)
+    } else if m.arch == image.MULTI_ARCH_MIPS32 || m.arch == image.MULTI_ARCH_MIPS64 {
+        let _ = mips.decompile_mips_fear(f.va, f.blood_name, f.raw_name, f.demangled, bs, m.is_be, mips_syms, mut out)
+    } else if m.arch == image.MULTI_ARCH_SPARC32 || m.arch == image.MULTI_ARCH_SPARC64 {
+        let _ = sparc.decompile_sparc_fear(f.va, f.blood_name, f.raw_name, f.demangled, bs, m.arch == image.MULTI_ARCH_SPARC64, m.is_be, sparc_syms, mut out)
+    } else if m.arch == image.MULTI_ARCH_X86_32 {
+        let _ = x86_32.decompile_x86_32_fear(f.va, f.blood_name, f.raw_name, f.demangled, bs, x32_syms, mut out)
     }
-    max_len
 }
 
-fn decompile_multi_one(m: image.MultiImage, data: [u8], idx: u64, mut out: std.bytes.Bytes) {
-    let s = m.symbols[idx]
-    let span = multi_func_len(m, s.va, s.size)
-    let .Some(bs) = m.bytes_at(data, s.va, span) else { return }
-    let bn = build_multi_ident(s.name, s.va)
-    let dm = image.demangle(s.name)
-    if m.arch == image.MULTI_ARCH_ARM64 {
-        let syms: Vec<arm64.ArmSym> = []
-        for x in m.symbols {
-            if x.is_func { syms.push(arm64.ArmSym { va: x.va, blood_name: build_multi_ident(x.name, x.va), raw_name: x.name.clone() }) }
-        }
-        let _ = arm64.decompile_arm64_fear(s.va, bn, s.name, dm, bs, syms.view_of(), mut out)
-    } else if m.arch == image.MULTI_ARCH_ARM32 {
-        let syms: Vec<arm32.Arm32Sym> = []
-        for x in m.symbols {
-            if x.is_func { syms.push(arm32.Arm32Sym { va: x.va, blood_name: build_multi_ident(x.name, x.va), raw_name: x.name.clone() }) }
-        }
-        let _ = arm32.decompile_arm32_fear(s.va, bn, s.name, dm, bs, syms.view_of(), mut out)
-    } else if m.arch == image.MULTI_ARCH_RISCV64 {
-        let syms: Vec<riscv64.RvSym> = []
-        for x in m.symbols {
-            if x.is_func { syms.push(riscv64.RvSym { va: x.va, blood_name: build_multi_ident(x.name, x.va), raw_name: x.name.clone() }) }
-        }
-        let _ = riscv64.decompile_riscv64_fear(s.va, bn, s.name, dm, bs, syms.view_of(), mut out)
-    } else if m.arch == image.MULTI_ARCH_MIPS32 || m.arch == image.MULTI_ARCH_MIPS64 {
-        let syms: Vec<mips.MipsSym> = []
-        for x in m.symbols {
-            if x.is_func { syms.push(mips.MipsSym { va: x.va, blood_name: build_multi_ident(x.name, x.va), raw_name: x.name.clone() }) }
-        }
-        let _ = mips.decompile_mips_fear(s.va, bn, s.name, dm, bs, m.is_be, syms.view_of(), mut out)
-    } else if m.arch == image.MULTI_ARCH_SPARC32 || m.arch == image.MULTI_ARCH_SPARC64 {
-        let syms: Vec<sparc.SparcSym> = []
-        for x in m.symbols {
-            if x.is_func { syms.push(sparc.SparcSym { va: x.va, blood_name: build_multi_ident(x.name, x.va), raw_name: x.name.clone() }) }
-        }
-        let _ = sparc.decompile_sparc_fear(s.va, bn, s.name, dm, bs, m.arch == image.MULTI_ARCH_SPARC64, m.is_be, syms.view_of(), mut out)
-    } else if m.arch == image.MULTI_ARCH_X86_32 {
-        let syms: Vec<x86_32.X32Sym> = []
-        for x in m.symbols {
-            if x.is_func { syms.push(x86_32.X32Sym { va: x.va, blood_name: build_multi_ident(x.name, x.va), raw_name: x.name.clone() }) }
-        }
-        let _ = x86_32.decompile_x86_32_fear(s.va, bn, s.name, dm, bs, syms.view_of(), mut out)
+fn emit_multi_fear_rodata(m: image.MultiImage, data: [u8], standalone_file: bool, mut out: std.bytes.Bytes) {
+    if standalone_file {
+        out.push_str("namespace ")
+        out.push_str(FEAR_PKG_NAME)
+        out.push_str("\n\n")
     }
+    let os_id: u64 = if m.format == "pe" {
+        3u64 // OS_WINDOWS_NT
+    } else if m.arch == image.MULTI_ARCH_X86_32 {
+        1u64 // OS_LINUX_I386
+    } else if m.arch == image.MULTI_ARCH_ARM64 {
+        6u64 // OS_LINUX_ARM64
+    } else {
+        0u64 // OS_LINUX_X64
+    }
+    let base_va: u64 = if m.sections.len() > 0u64 { m.sections[0u64].va } else { 0u64 }
+    for sec in m.sections {
+        if sec.va != 0u64 && (base_va == 0u64 || sec.va < base_va) {
+            base_va = sec.va
+        }
+    }
+    out.push_str("pub const FEAR_IMAGE_BASE: u64 = ")
+    core.push_hex_0x(mut out, base_va)
+    out.push_str("u64\n\n")
+
+    // Emit chunked helper functions for non-zero non-exec rodata/data sections (capped at 256 KiB).
+    let max_bytes: u64 = 262144u64
+    let chunk_limit: u64 = 512u64
+    let emitted_bytes: u64 = 0u64
+    let chunk_stmts: u64 = 0u64
+    let chunk_id: u64 = 0u64
+    let chunk_buf = std.bytes.Bytes.with_capacity(16384u64)
+
+    for sec in m.sections {
+        if sec.is_exec || sec.size == 0u64 || sec.va == 0u64 { continue }
+        if section_skip_for_init(sec.name) { continue }
+        if emitted_bytes >= max_bytes { break }
+        let want = if sec.size < (max_bytes - emitted_bytes) { sec.size } else { max_bytes - emitted_bytes }
+        let .Some(bs) = m.bytes_at(data, sec.va, want) else { continue }
+        let n = bs.len()
+        let off: u64 = 0u64
+        while off + 8u64 <= n && emitted_bytes < max_bytes {
+            let w = std.bytes.load_u64_le(bs, off)
+            if w != 0u64 {
+                if chunk_stmts >= chunk_limit {
+                    chunk_buf.push_str("}\n\n")
+                    chunk_id += 1u64
+                    chunk_stmts = 0u64
+                }
+                if chunk_stmts == 0u64 {
+                    chunk_buf.push_str("fn fear_init_m")
+                    chunk_buf.push_u64(chunk_id)
+                    chunk_buf.push_str("(mut mem: Mem) {\n")
+                }
+                chunk_buf.push_str("    mem.store_u64(")
+                core.push_hex_0x(mut chunk_buf, sec.va + off)
+                chunk_buf.push_str("u64, ")
+                core.push_hex_0x(mut chunk_buf, w)
+                chunk_buf.push_str("u64)\n")
+                chunk_stmts += 1u64
+                emitted_bytes += 8u64
+            }
+            off += 8u64
+        }
+        while off < n && emitted_bytes < max_bytes {
+            let b = bs[off]
+            if b != 0u8 {
+                if chunk_stmts >= chunk_limit {
+                    chunk_buf.push_str("}\n\n")
+                    chunk_id += 1u64
+                    chunk_stmts = 0u64
+                }
+                if chunk_stmts == 0u64 {
+                    chunk_buf.push_str("fn fear_init_m")
+                    chunk_buf.push_u64(chunk_id)
+                    chunk_buf.push_str("(mut mem: Mem) {\n")
+                }
+                chunk_buf.push_str("    mem.store_u8(")
+                core.push_hex_0x(mut chunk_buf, sec.va + off)
+                chunk_buf.push_str("u64, ")
+                core.push_hex_0x(mut chunk_buf, b.to_u64())
+                chunk_buf.push_str("u8)\n")
+                chunk_stmts += 1u64
+                emitted_bytes += 1u64
+            }
+            off += 1u64
+        }
+    }
+    let total_chunks: u64 = if chunk_stmts > 0u64 {
+        chunk_buf.push_str("}\n\n")
+        chunk_id + 1u64
+    } else {
+        0u64
+    }
+    if total_chunks > 0u64 {
+        out.push_bytes(chunk_buf.view_of())
+    }
+
+    out.push_str("pub fn fear_init_mem(mut mem: Mem) {\n    mem.set_os(")
+    out.push_u64(os_id)
+    out.push_str("u64)\n")
+    if m.is_be {
+        out.push_str("    mem.is_be = true\n")
+    }
+    for ci in 0u64..total_chunks {
+        out.push_str("    fear_init_m")
+        out.push_u64(ci)
+        out.push_str("(mut mem)\n")
+    }
+    out.push_str("}\n\n")
 }
 
 pub fn run_multiarch_cmd(args: CliArgs) -> i64 needs { std.sys.Fs, std.sys.Stdio } {
@@ -117,64 +365,57 @@ fn run_multiarch_inner(data: [u8], args: CliArgs) -> i64 needs { std.sys.Fs, std
         return 0i64
     }
 
+    let funcs = build_multi_func_table(m, data)
+
     if args.cmd == CMD_FUNCTIONS {
-        let out = std.bytes.Bytes.with_capacity(m.symbols.len() * 64u64 + 64u64)
+        let out = std.bytes.Bytes.with_capacity(funcs.len() * 64u64 + 64u64)
         out.push_str("address\tsize\tname\tdemangled\tsource\n")
-        for s in m.symbols {
-            if !s.is_func { continue }
-            let dm = image.demangle(s.name)
-            if args.has_filter_name && !s.name.contains(args.filter_name) && !dm.contains(args.filter_name) { continue }
+        for f in funcs {
+            if args.has_filter_name && !wb_contains_ci(f.raw_name, args.filter_name) && !wb_contains_ci(f.demangled, args.filter_name) { continue }
             out.push_str("0x")
-            out.push_hex(s.va, 0u64, std.enc.Case.Lower)
+            out.push_hex(f.va, 0u64, std.enc.Case.Lower)
             out.push_byte('\t')
-            out.push_u64(s.size)
+            out.push_u64(f.size)
             out.push_byte('\t')
-            out.push_str(s.name)
+            out.push_str(f.raw_name)
             out.push_byte('\t')
-            out.push_str(dm)
+            out.push_str(f.demangled)
             out.push_str("\tsymbol\n")
         }
         write_stdout(out.view_of())
         return 0i64
     }
 
+    if m.arch == image.MULTI_ARCH_RISCV32 {
+        std.sys.Stdio.eprintln("flex: ${args.file}: riscv32 disassembly/decompilation is not yet supported (only riscv64)")
+        return 2i64
+    }
+
     if args.cmd == CMD_DISASM {
         let va: u64 = 0u64
+        let code_va: u64 = 0u64
         let sz: u64 = 0u64
-        if find_multi_func(m, args) is .Some(idx) {
-            va = m.symbols[idx].va
-            sz = m.symbols[idx].size
+        if find_multi_func(funcs.view_of(), m.arch, args) is .Some(idx) {
+            va = funcs[idx].va
+            code_va = funcs[idx].code_va
+            sz = funcs[idx].size
         } else if args.has_address {
             va = args.address
+            code_va = multi_code_va(m.arch, va)
             sz = 256u64
         } else {
             std.sys.Stdio.eprintln("flex: ${args.file}: function not found")
             return 2i64
         }
-        let span = multi_func_len(m, va, sz)
-        let f_off: u64 = 0u64
-        let f_len: u64 = 0u64
-        let found_sec = false
-        for sec in m.sections {
-            if va >= sec.va && va < sec.va + sec.size {
-                let rel = va - sec.va
-                let avail = if sec.size > rel { sec.size - rel } else { 0u64 }
-                let abs_off = sec.file_off + rel
-                if abs_off < data.len() {
-                    let file_avail = data.len() - abs_off
-                    let take = if avail < file_avail { avail } else { file_avail }
-                    f_off = abs_off
-                    f_len = if take < span { take } else { span }
-                    found_sec = true
-                    break
-                }
-            }
-        }
-        if !found_sec || f_len == 0u64 {
+        let span = if sz > 0u64 { sz } else { multi_func_len(m, va, 0u64) }
+        let .Some(bs) = m.bytes_at(data, code_va, span) else {
             std.sys.Stdio.eprintln("flex: address not mapped")
             return 2i64
         }
-        let bs = data[f_off..(f_off + f_len)]
+        if bs.len() == 0u64 {
+            std.sys.Stdio.eprintln("flex: address not mapped")
+            return 2i64
+        }
         let out = std.bytes.Bytes.with_capacity(4096u64)
         if m.arch == image.MULTI_ARCH_ARM64 {
             let insns: Vec<arm64.ArmInsn> = []
@@ -205,38 +446,148 @@ fn run_multiarch_inner(data: [u8], args: CliArgs) -> i64 needs { std.sys.Fs, std
         return 0i64
     }
 
+    // Build architecture-specific symbol lookup table once (O(N), collision-free blood_names).
+    let arm64_syms: Vec<arm64.ArmSym> = []
+    let arm32_syms: Vec<arm32.Arm32Sym> = []
+    let rv_syms: Vec<riscv64.RvSym> = []
+    let mips_syms: Vec<mips.MipsSym> = []
+    let sparc_syms: Vec<sparc.SparcSym> = []
+    let x32_syms: Vec<x86_32.X32Sym> = []
+    if m.arch == image.MULTI_ARCH_ARM64 {
+        for x in funcs { arm64_syms.push(arm64.ArmSym { va: x.va, blood_name: x.blood_name.clone(), raw_name: x.raw_name.clone() }) }
+    } else if m.arch == image.MULTI_ARCH_ARM32 {
+        for x in funcs { arm32_syms.push(arm32.Arm32Sym { va: x.va, blood_name: x.blood_name.clone(), raw_name: x.raw_name.clone() }) }
+    } else if m.arch == image.MULTI_ARCH_RISCV64 {
+        for x in funcs { rv_syms.push(riscv64.RvSym { va: x.va, blood_name: x.blood_name.clone(), raw_name: x.raw_name.clone() }) }
+    } else if m.arch == image.MULTI_ARCH_MIPS32 || m.arch == image.MULTI_ARCH_MIPS64 {
+        for x in funcs { mips_syms.push(mips.MipsSym { va: x.va, blood_name: x.blood_name.clone(), raw_name: x.raw_name.clone() }) }
+    } else if m.arch == image.MULTI_ARCH_SPARC32 || m.arch == image.MULTI_ARCH_SPARC64 {
+        for x in funcs { sparc_syms.push(sparc.SparcSym { va: x.va, blood_name: x.blood_name.clone(), raw_name: x.raw_name.clone() }) }
+    } else if m.arch == image.MULTI_ARCH_X86_32 {
+        for x in funcs { x32_syms.push(x86_32.X32Sym { va: x.va, blood_name: x.blood_name.clone(), raw_name: x.raw_name.clone() }) }
+    }
+
     if args.cmd == CMD_DECOMPILE {
-        let .Some(idx) = find_multi_func(m, args) else {
+        let .Some(idx) = find_multi_func(funcs.view_of(), m.arch, args) else {
             std.sys.Stdio.eprintln("flex: ${args.file}: function not found")
             return 2i64
         }
         let out = std.bytes.Bytes.with_capacity(4096u64)
-        decompile_multi_one(m, data, idx, mut out)
+        decompile_multi_one_with_tables(
+            m, data, funcs.view_of(), idx, args.fear,
+            arm64_syms.view_of(), arm32_syms.view_of(), rv_syms.view_of(),
+            mips_syms.view_of(), sparc_syms.view_of(), x32_syms.view_of(),
+            mut out,
+        )
         write_stdout(out.view_of())
         return 0i64
     }
 
     if args.cmd == CMD_EXPORT {
-        let out = std.bytes.Bytes.with_capacity(m.symbols.len() * 2048u64 + 32768u64)
-        emit.write_fear_prelude(mut out)
-        out.push_str("\n// flex Fear Mode multi-arch export (")
-        out.push_str(image.multi_arch_name(m.arch))
-        out.push_str(")\n\n")
-        for i in 0u64..m.symbols.len() {
-            if m.symbols[i].is_func {
-                decompile_multi_one(m, data, i, mut out)
+        // Honor `--lang c` (default when `--fear` is not set) for ARM64 ELF/PE C export!
+        if m.arch == image.MULTI_ARCH_ARM64 && !args.fear {
+            let out = std.bytes.Bytes.with_capacity(funcs.len() * 1024u64 + 4096u64)
+            out.push_str("/* flex C output: ")
+            out.push_u64(funcs.len())
+            out.push_str(" functions of a ")
+            out.push_str(m.format)
+            out.push_str(" AArch64 image, in address order */\n#include \"fd_prelude.h\"\n\n")
+            for i in 0u64..funcs.len() {
+                decompile_multi_one_with_tables(
+                    m, data, funcs.view_of(), i, false,
+                    arm64_syms.view_of(), arm32_syms.view_of(), rv_syms.view_of(),
+                    mips_syms.view_of(), sparc_syms.view_of(), x32_syms.view_of(),
+                    mut out,
+                )
             }
+            try {
+                std.sys.Fs.write(args.out_path, std.bytes.Bytes.into_vec(move out))?
+                let pbuf = std.bytes.Bytes.with_capacity(4096u64)
+                emit.write_prelude_header(mut pbuf)
+                std.sys.Fs.write(prelude_path_for(args.out_path), std.bytes.Bytes.into_vec(move pbuf))?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("flex: failed to write ARM64 C export")
+                    return 1i64
+                }
+            }
+            return 0i64
         }
-        out.push_str("pub fn main() {}\n")
+
+        // Fear Mode Blood export (single-file or modular directory workspace).
         try {
             if args.single_file {
+                let out = std.bytes.Bytes.with_capacity(funcs.len() * 2048u64 + 32768u64)
+                emit.write_fear_prelude(mut out)
+                out.push_str("\n// flex Fear Mode multi-arch export (")
+                out.push_str(image.multi_arch_name(m.arch))
+                out.push_str(")\n\n")
+                emit_multi_fear_rodata(m, data, false, mut out)
+                for i in 0u64..funcs.len() {
+                    decompile_multi_one_with_tables(
+                        m, data, funcs.view_of(), i, true,
+                        arm64_syms.view_of(), arm32_syms.view_of(), rv_syms.view_of(),
+                        mips_syms.view_of(), sparc_syms.view_of(), x32_syms.view_of(),
+                        mut out,
+                    )
+                }
+                out.push_str("pub fn main() {}\n")
                 std.sys.Fs.write(args.out_path, std.bytes.Bytes.into_vec(move out))?
             } else {
                 std.sys.Fs.make_dir_all(args.out_path)?
                 let pbuf = std.bytes.Bytes.with_capacity(128u64)
                 emit_fear_package_manifest(FEAR_PKG_NAME, mut pbuf)
                 std.sys.Fs.write("${args.out_path}/package.blood", std.bytes.Bytes.into_vec(move pbuf))?
-                std.sys.Fs.write("${args.out_path}/main.blood", std.bytes.Bytes.into_vec(move out))?
+
+                let pre = std.bytes.Bytes.with_capacity(32768u64)
+                emit.write_fear_prelude(mut pre)
+                std.sys.Fs.write("${args.out_path}/fear_prelude.blood", std.bytes.Bytes.into_vec(move pre))?
+
+                let rbuf = std.bytes.Bytes.with_capacity(4096u64)
+                emit_multi_fear_rodata(m, data, true, mut rbuf)
+                std.sys.Fs.write("${args.out_path}/fear_rodata.blood", std.bytes.Bytes.into_vec(move rbuf))?
+
+                let per_mod: u64 = 25u64
+                let nf = funcs.len()
+                let nmods: u64 = if nf == 0u64 { 0u64 } else { (nf + per_mod - 1u64) / per_mod }
+                for mi in 0u64..nmods {
+                    let s0 = mi * per_mod
+                    let e0 = if s0 + per_mod < nf { s0 + per_mod } else { nf }
+                    let mbuf = std.bytes.Bytes.with_capacity((e0 - s0) * 1536u64 + 512u64)
+                    mbuf.push_str("namespace ")
+                    mbuf.push_str(FEAR_PKG_NAME)
+                    mbuf.push_str("\n\n// Module: ")
+                    push_module_name(mi.to_u32(), mut mbuf)
+                    mbuf.push_str(" | ")
+                    mbuf.push_u64(e0 - s0)
+                    mbuf.push_str(" functions | arch=")
+                    mbuf.push_str(image.multi_arch_name(m.arch))
+                    mbuf.push_str("\n\n")
+                    for fi in s0..e0 {
+                        decompile_multi_one_with_tables(
+                            m, data, funcs.view_of(), fi, true,
+                            arm64_syms.view_of(), arm32_syms.view_of(), rv_syms.view_of(),
+                            mips_syms.view_of(), sparc_syms.view_of(), x32_syms.view_of(),
+                            mut mbuf,
+                        )
+                    }
+                    let mfn = std.bytes.Bytes.with_capacity(32u64)
+                    push_module_filename(mi.to_u32(), mut mfn)
+                    let mname = mfn.to_str() ?? "mod_0000.blood"
+                    std.sys.Fs.write("${args.out_path}/${mname}", std.bytes.Bytes.into_vec(move mbuf))?
+                }
+
+                let main_buf = std.bytes.Bytes.with_capacity(512u64)
+                main_buf.push_str("namespace ")
+                main_buf.push_str(FEAR_PKG_NAME)
+                main_buf.push_str("\n\n// flex Fear Mode multi-arch workspace (")
+                main_buf.push_str(image.multi_arch_name(m.arch))
+                main_buf.push_str(")\n// Functions: ")
+                main_buf.push_u64(nf)
+                main_buf.push_str(" | Modules: ")
+                main_buf.push_u64(nmods)
+                main_buf.push_str("\n\npub fn main() {}\n")
+                std.sys.Fs.write("${args.out_path}/main.blood", std.bytes.Bytes.into_vec(move main_buf))?
             }
         } catch {
             std.sys.IoError { .. } => {
@@ -249,4 +600,108 @@ fn run_multiarch_inner(data: [u8], args: CliArgs) -> i64 needs { std.sys.Fs, std
 
     std.sys.Stdio.eprintln("flex: unsupported command for multi-arch binary")
     2i64
+}
+
+test "multiarch dedup thumb slicing large spans lang-c and big-endian init" {
+    // 1. Collision-free blood_name deduplication & > 8192 byte span preservation
+    let m_a64 = image.MultiImage {
+        valid: true,
+        format: "elf",
+        arch: image.MULTI_ARCH_ARM64,
+        is_64: true,
+        is_be: false,
+        entry: 0x401000u64,
+        sections: [
+            image.MultiSection { name: ".text", va: 0x401000u64, size: 0x8000u64, file_off: 0u64, is_exec: true },
+        ],
+        symbols: [
+            image.MultiSymbol { name: "dummy", va: 0x401000u64, size: 12000u64, is_func: true },
+            image.MultiSymbol { name: "dummy", va: 0x405000u64, size: 4u64, is_func: true },
+        ],
+    }
+    let code_a64: Vec<u8> = [0xc0u8, 0x03u8, 0x5fu8, 0xd6u8] // ret
+    let funcs_a64 = build_multi_func_table(m_a64, code_a64.view_of())
+    assert funcs_a64.len() == 2u64
+    assert funcs_a64[0u64].blood_name == "f_dummy"
+    assert funcs_a64[1u64].blood_name == "f_dummy_405000"
+    assert funcs_a64[0u64].size == 12000u64
+    assert multi_func_len(m_a64, 0x401000u64, 12000u64) == 12000u64
+
+    // 2. ARM64 ELF honors `--lang c` (want_fear = false) vs Fear Blood (want_fear = true)
+    let a64_syms: Vec<arm64.ArmSym> = [
+        arm64.ArmSym { va: 0x401000u64, blood_name: "f_dummy", raw_name: "dummy" },
+    ]
+    let e32: Vec<arm32.Arm32Sym> = []
+    let erv: Vec<riscv64.RvSym> = []
+    let emp: Vec<mips.MipsSym> = []
+    let esp: Vec<sparc.SparcSym> = []
+    let ex32: Vec<x86_32.X32Sym> = []
+    let c_out = std.bytes.Bytes.with_capacity(256u64)
+    decompile_multi_one_with_tables(
+        m_a64, code_a64.view_of(), funcs_a64.view_of(), 0u64, false,
+        a64_syms.view_of(), e32.view_of(), erv.view_of(), emp.view_of(), esp.view_of(), ex32.view_of(),
+        mut c_out,
+    )
+    let c_str = c_out.to_str() ?? ""
+    assert c_str.contains("uint64_t dummy(") && !c_str.contains("pub fn f_dummy")
+
+    let f_out = std.bytes.Bytes.with_capacity(256u64)
+    decompile_multi_one_with_tables(
+        m_a64, code_a64.view_of(), funcs_a64.view_of(), 0u64, true,
+        a64_syms.view_of(), e32.view_of(), erv.view_of(), emp.view_of(), esp.view_of(), ex32.view_of(),
+        mut f_out,
+    )
+    let f_str = f_out.to_str() ?? ""
+    assert f_str.contains("pub fn f_dummy(")
+
+    // 3. Thumb ELF symbol slicing (odd VA 0x1001 slices bytes at 0x1000, passes 0x1001 to arm32!)
+    // Thumb-1: movs r0, #42 (202a -> 2a 20); bx lr (4770 -> 70 47)
+    let thumb_bytes: Vec<u8> = [0x2au8, 0x20u8, 0x70u8, 0x47u8]
+    let m_thumb = image.MultiImage {
+        valid: true,
+        format: "elf",
+        arch: image.MULTI_ARCH_ARM32,
+        is_64: false,
+        is_be: false,
+        entry: 0x1001u64,
+        sections: [
+            image.MultiSection { name: ".text", va: 0x1000u64, size: 4u64, file_off: 0u64, is_exec: true },
+        ],
+        symbols: [
+            image.MultiSymbol { name: "thumb_fn", va: 0x1001u64, size: 4u64, is_func: true },
+        ],
+    }
+    let funcs_th = build_multi_func_table(m_thumb, thumb_bytes.view_of())
+    assert funcs_th.len() == 1u64 && funcs_th[0u64].va == 0x1001u64 && funcs_th[0u64].code_va == 0x1000u64
+    let ea64: Vec<arm64.ArmSym> = []
+    let th_syms: Vec<arm32.Arm32Sym> = [
+        arm32.Arm32Sym { va: 0x1001u64, blood_name: "f_thumb_fn", raw_name: "thumb_fn" },
+    ]
+    let th_out = std.bytes.Bytes.with_capacity(256u64)
+    decompile_multi_one_with_tables(
+        m_thumb, thumb_bytes.view_of(), funcs_th.view_of(), 0u64, true,
+        ea64.view_of(), th_syms.view_of(), erv.view_of(), emp.view_of(), esp.view_of(), ex32.view_of(),
+        mut th_out,
+    )
+    let th_str = th_out.to_str() ?? ""
+    assert th_str.contains("pub fn f_thumb_fn") && th_str.contains("0x2au64") && !th_str.contains("fear_unknown")
+
+    // 4. Big-endian MIPS Fear rodata sets `mem.is_be = true`
+    let m_be = image.MultiImage {
+        valid: true,
+        format: "elf",
+        arch: image.MULTI_ARCH_MIPS32,
+        is_64: false,
+        is_be: true,
+        entry: 0x400000u64,
+        sections: [
+            image.MultiSection { name: ".rodata", va: 0x401000u64, size: 4u64, file_off: 0u64, is_exec: false },
+        ],
+        symbols: [],
+    }
+    let ro_bytes: Vec<u8> = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+    let rbuf = std.bytes.Bytes.with_capacity(512u64)
+    emit_multi_fear_rodata(m_be, ro_bytes.view_of(), true, mut rbuf)
+    let rstr = rbuf.to_str() ?? ""
+    assert rstr.contains("mem.is_be = true") && rstr.contains("fear_init_mem")
 }

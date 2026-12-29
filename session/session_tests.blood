@@ -276,16 +276,30 @@ test "incremental_redecompile_under_5ms_and_determinism" {
 }
 
 test "fear_oracle_real_workspace_blood_check" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess } {
-        let ws = "/tmp/flex-oracle-test-ws"
-        let _ = try std.sys.Fs.make_dir_all(ws)
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        let nonce = std.sys.Clock.now()
+        let ws = "/tmp/flex-oracle-test-ws-${nonce}"
+        std.sys.Fs.make_dir_all(ws)?
+        defer {
+            let rm_cmd = std.sys.command("rm")
+            rm_cmd.args.push("-rf")
+            rm_cmd.args.push(ws.clone())
+            let _ = try std.sys.run_bytes(rm_cmd, 4096u64)
+        }
+        // Pre-seed a stale/corrupt fear_prelude.blood to verify write_workspace_files refreshes it!
+        std.sys.Fs.write("${ws}/fear_prelude.blood", std.bytes.of_str("namespace fear_out\n// stale prelude\n"))?
+
         let oracle = FearOracle.new(ws)
         oracle.add_or_update_module(0u32, "namespace fear_out\npub fn f_demo(mut mem: Mem, a0: u64) -> u64 {\n    let _ = mem\n    a0\n}\n")
+        assert oracle.modules.len() == 1u64
+        assert oracle.modules[0u64].func_ids.len() == 1u64
+
         let ok = oracle.run_blood_check()
         assert ok
         assert oracle.diags.len() == 0u64
 
         oracle.add_or_update_module(0u32, "namespace fear_out\npub fn f_demo(x: u64) -> u64 {\n    \"wrong\"\n}\n")
+        assert oracle.modules[0u64].func_ids.len() == 1u64
         let ok2 = oracle.run_blood_check()
         assert !ok2
         assert oracle.diags.len() > 0u64
@@ -741,4 +755,239 @@ test "session_ida_ghidra_ops_rebase_types_stroff_xrefs_flx" {
         s2.close()
         r_load?
     }
+}
+
+test "fear_wave_plan_caller_id_lt_callee_id_exact_waves" {
+    // Chain 0 -> 1 -> 2 (caller_id < callee_id): exact waves must be [2, 1, 0], num_waves == 3!
+    let cstart: Vec<u32> = [0u32, 1u32, 2u32, 2u32]
+    let cedges: Vec<u32> = [1u32, 2u32]
+    let plan = compute_fear_wave_plan(3u64, cstart.view_of(), cedges.view_of(), 32u32)
+    assert plan.num_sccs == 3u32
+    assert plan.num_waves == 3u32
+    assert plan.wave_of[0u64] == 2u32
+    assert plan.wave_of[1u64] == 1u32
+    assert plan.wave_of[2u64] == 0u32
+
+    // Longer chain with cycle at bottom: 0 -> 1 -> 2 -> 3, 3 -> 4, 4 -> 3 (SCC {3,4} at wave 0)
+    // Waves: 3,4 => 0; 2 => 1; 1 => 2; 0 => 3; num_waves == 4
+    let cstart2: Vec<u32> = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32]
+    let cedges2: Vec<u32> = [1u32, 2u32, 3u32, 4u32, 3u32]
+    let plan2 = compute_fear_wave_plan(5u64, cstart2.view_of(), cedges2.view_of(), 32u32)
+    assert plan2.num_sccs == 4u32
+    assert plan2.num_waves == 4u32
+    assert plan2.scc_of[3u64] == plan2.scc_of[4u64]
+    assert plan2.wave_of[3u64] == 0u32 && plan2.wave_of[4u64] == 0u32
+    assert plan2.wave_of[2u64] == 1u32
+    assert plan2.wave_of[1u64] == 2u32
+    assert plan2.wave_of[0u64] == 3u32
+
+    // FearOracle add_or_update_module preserves/populates func_ids cleanly (never falsely 0)
+    let oracle = FearOracle.new("")
+    oracle.build_plan(3u64, cstart.view_of(), cedges.view_of())
+    assert oracle.modules.len() == 1u64 && oracle.modules[0u64].func_ids.len() == 3u64
+    oracle.modules.clear()
+    oracle.add_or_update_module(0u32, "namespace fear_out\npub fn f_a() {}\npub fn f_b() {}\n")
+    assert oracle.modules.len() == 1u64 && oracle.modules[0u64].func_ids.len() == 2u64
+    oracle.add_or_update_module(0u32, "namespace fear_out\npub fn f_a() {}\npub fn f_b() {}\npub fn f_c() {}\n")
+    assert oracle.modules[0u64].func_ids.len() == 3u64
+}
+
+test "session_rebase_shifts_xrefs_comments_names_patches_and_read_bytes" {
+    // Raw binary: verify ALL session tables shift symmetrically upward & downward
+    let code: Vec<u8> = [
+        0x40u8, 0x05u8, 0x80u8, 0x52u8, // 0x1000: mov w0, #42
+        0xc0u8, 0x03u8, 0x5fu8, 0xd6u8, // 0x1004: ret
+    ]
+    let s = Session.open_raw(move code, ARCH_ARM64, true, false, 0x1000u64, 0x1000u64, "rb.bin")
+    s.rename_at(0x1000u64, "fn_alpha")
+    s.set_comment(0x1000u64, db.CMT_REGULAR, "reg cmt")
+    s.set_comment(0x1004u64, db.CMT_REPEATABLE, "rep cmt")
+    s.set_comment(0x1004u64, db.CMT_DECOMPILER, "dec cmt")
+    s.define_data(0x1004u64, 4u32)
+    s.set_op_repr(0x1000u64, 0u8, db.REPR_HEX)
+    s.set_op_repr(0x1004u64, 1u8, db.REPR_DEC)
+    let _ = s.patch_bytes(0x1000u64, [0x1fu8], "p0")
+    s.problems.push(ProblemItem { va: 0x1004u64, func_id: 0u32, kind: PROB_UNKNOWN_INSN, detail: "p" })
+    s.add_user_xref(0x1000u64, 0x1004u64, xrefs.XREF_CALL)
+
+    assert s.rebase_image(0x400000u64)
+    assert s.rebase_delta == 0x3ff000i64
+    assert s.display_name_at(0x400000u64) == "fn_alpha"
+    assert s.user_names.get_view(0x400000u64) is .Some(un) && un == "fn_alpha"
+    assert s.user_names.get_view(0x1000u64).is_none()
+    assert s.comments.get_view(0x400000u64) is .Some(c1) && c1 == "reg cmt"
+    assert s.repeatable_cmts.get_view(0x400004u64) is .Some(c2) && c2 == "rep cmt"
+    assert s.decompiler_cmts.get_view(0x400004u64) is .Some(c3) && c3 == "dec cmt"
+    assert s.items.get_view(0x400004u64) is .Some(it) && it.va == 0x400004u64
+    assert s.op_reprs.lookup(0x400000u64) is .Some(r0) && r0 == db.REPR_HEX
+    assert s.op_reprs.lookup(0x400004u64 ^ (1u64 << 56u64)) is .Some(r1) && r1 == db.REPR_DEC
+    assert s.problems[0u64].va == 0x400004u64
+    // Patched byte at 0x400000 and unpatched byte at 0x400004 via read_bytes
+    let rb_buf: Vec<u8> = []
+    s.read_bytes(0x400000u64, 8u64, mut rb_buf)
+    assert rb_buf.len() == 8u64 && rb_buf[0u64] == 0x1fu8 && rb_buf[4u64] == 0xc0u8
+    // Xrefs shifted & indexed
+    let xto: Vec<xrefs.XrefRec> = []
+    s.xrefs.xrefs_to(0x400004u64, mut xto)
+    assert xto.len() == 1u64 && xto[0u64].from_va == 0x400000u64
+    let xold: Vec<xrefs.XrefRec> = []
+    s.xrefs.xrefs_to(0x1004u64, mut xold)
+    assert xold.len() == 0u64
+
+    // Rebase back downward to 0x1000
+    assert s.rebase_image(0x1000u64)
+    assert s.rebase_delta == 0i64
+    assert s.comments.get_view(0x1000u64) is .Some(cb) && cb == "reg cmt"
+    assert s.read_byte(0x1000u64) is .Some(b0) && b0 == 0x1fu8
+    s.close()
+}
+
+test "session_rebase_native_image_read_bytes_and_decompile" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        // Native Mach-O binary (/bin/ls): verify read_bytes + decompile_func after rebase!
+        if (try std.sys.Fs.exists("/bin/ls")) is .Ok(true) {
+            let sn = Session.open_file("/bin/ls") catch { _ => { assert false; return } }
+            let orig_base = sn.image_base
+            let orig_f0 = sn.funcs[0u64].entry_va
+            let orig_bytes: Vec<u8> = []
+            sn.read_bytes(orig_f0, 16u64, mut orig_bytes)
+            assert orig_bytes.len() == 16u64
+
+            let high_base: u64 = 0xffff_f800_0000_0000u64
+            assert sn.rebase_image(high_base)
+            let new_f0 = sn.funcs[0u64].entry_va
+            assert new_f0 != orig_f0
+
+            let rebased_bytes: Vec<u8> = []
+            sn.read_bytes(new_f0, 16u64, mut rebased_bytes)
+            assert rebased_bytes.len() == 16u64
+            for i in 0u64..16u64 {
+                assert rebased_bytes[i] == orig_bytes[i]
+            }
+            // Old VA no longer maps to the rebased image
+            let stale_bytes: Vec<u8> = []
+            sn.read_bytes(orig_f0, 16u64, mut stale_bytes)
+            assert stale_bytes.len() == 0u64
+
+            // Decompilation at rebased VA succeeds seamlessly
+            assert sn.decompile_func(0u32) is .Some(fv_rb) && fv_rb.disasm_lines.len() > 0u64 && fv_rb.entry_va == new_f0
+
+            // Symmetric rebase back
+            assert sn.rebase_image(orig_base)
+            assert sn.rebase_delta == 0i64
+            sn.close()
+        }
+    }
+}
+
+test "session_search_immediate_big_endian_and_little_endian" {
+    // Big-endian MIPS32 buffer containing:
+    // +0x00: 0xDEADBEEF (4B BE)
+    // +0x04: 0x1234 (2B BE)
+    // +0x06: 0x0102030405060708 (8B BE)
+    // +0x0e: 0xAB (1B)
+    let be_bytes: Vec<u8> = [
+        0xdeu8, 0xadu8, 0xbeu8, 0xefu8,
+        0x12u8, 0x34u8,
+        0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8,
+        0xabu8, 0x00u8,
+    ]
+    let s_be = Session.open_raw(move be_bytes, ARCH_MIPS32, false, true, 0x8000u64, 0x8000u64, "be.bin")
+    assert s_be.is_be
+    let h4 = s_be.search_immediate(0xdeadbeefu64, 4u8, 8u64)
+    assert h4.len() == 1u64 && h4[0u64] == 0x8000u64
+    let h2 = s_be.search_immediate(0x1234u64, 2u8, 8u64)
+    assert h2.len() == 1u64 && h2[0u64] == 0x8004u64
+    let h8 = s_be.search_immediate(0x0102030405060708u64, 8u8, 8u64)
+    assert h8.len() == 1u64 && h8[0u64] == 0x8006u64
+    let h1 = s_be.search_immediate(0xabu64, 1u8, 8u64)
+    assert h1.len() == 1u64 && h1[0u64] == 0x800eu64
+    // Reversed LE value must NOT match in BE mode
+    let h_miss = s_be.search_immediate(0xefbeaddeu64, 4u8, 8u64)
+    assert h_miss.len() == 0u64
+    s_be.close()
+
+    // Little-endian contrast
+    let le_bytes: Vec<u8> = [0xefu8, 0xbeu8, 0xadu8, 0xdeu8]
+    let s_le = Session.open_raw(move le_bytes, ARCH_ARM64, true, false, 0x1000u64, 0x1000u64, "le.bin")
+    let h_le = s_le.search_immediate(0xdeadbeefu64, 4u8, 8u64)
+    assert h_le.len() == 1u64 && h_le[0u64] == 0x1000u64
+    s_le.close()
+}
+
+test "session_create_func_auto_bounds_and_create_func_with_end" {
+    // ARM64 raw binary layout starting at 0x1000:
+    // 0x1000..0x1008: entry stub (2 insns)
+    // 0x1008..0x1020: fn_early_ret (6 insns = 24 bytes: cmp x0,#0; b.eq 0x1018; mov w0,#1; ret; mov w0,#2; ret)
+    // 0x1020..0x1034: fn_retab (5 insns = 20 bytes: 4x nop + retab 0xd65f0fff)
+    // 0x1034..0x1044: fn_explicit (4 insns = 16 bytes)
+    let code: Vec<u8> = [
+        // 0x1000: mov w0, #0; ret
+        0x00u8, 0x00u8, 0x80u8, 0x52u8,
+        0xc0u8, 0x03u8, 0x5fu8, 0xd6u8,
+        // 0x1008: cmp x0, #0; b.eq +16 (0x1018); mov w0, #1; ret; mov w0, #2; ret
+        0x1fu8, 0x00u8, 0x00u8, 0xf1u8, // 0x1008
+        0x60u8, 0x00u8, 0x00u8, 0x54u8, // 0x100c: b.eq +12 -> 0x1018
+        0x20u8, 0x00u8, 0x80u8, 0x52u8, // 0x1010: mov w0, #1
+        0xc0u8, 0x03u8, 0x5fu8, 0xd6u8, // 0x1014: early ret
+        0x40u8, 0x00u8, 0x80u8, 0x52u8, // 0x1018: mov w0, #2
+        0xc0u8, 0x03u8, 0x5fu8, 0xd6u8, // 0x101c: final ret
+        // 0x1020: 4x nop + retab (20 bytes -> end 0x1034)
+        0x1fu8, 0x20u8, 0x03u8, 0xd5u8,
+        0x1fu8, 0x20u8, 0x03u8, 0xd5u8,
+        0x1fu8, 0x20u8, 0x03u8, 0xd5u8,
+        0x1fu8, 0x20u8, 0x03u8, 0xd5u8,
+        0xffu8, 0x0fu8, 0x5fu8, 0xd6u8, // 0x1030: retab
+        // 0x1034: 4x nop
+        0x1fu8, 0x20u8, 0x03u8, 0xd5u8,
+        0x1fu8, 0x20u8, 0x03u8, 0xd5u8,
+        0x1fu8, 0x20u8, 0x03u8, 0xd5u8,
+        0x1fu8, 0x20u8, 0x03u8, 0xd5u8,
+    ]
+    let s = Session.open_raw(move code, ARCH_ARM64, true, false, 0x1000u64, 0x1000u64, "bounds.bin")
+
+    // Auto-scan multi-block function with early return -> scans to 0x1020 (24 bytes, NOT 16!)
+    let fid1 = s.create_func(0x1008u64) ?? core.NONE
+    assert fid1 != core.NONE
+    assert s.funcs[fid1.to_u64()].end_va == 0x1020u64
+    assert s.funcs[fid1.to_u64()].size == 24u32
+
+    // Auto-scan PAC retab function -> scans to 0x1034 (20 bytes!)
+    let fid2 = s.create_func_with_end(0x1020u64, 0u64, "pac_helper") ?? core.NONE
+    assert fid2 != core.NONE
+    assert s.funcs[fid2.to_u64()].end_va == 0x1034u64
+    assert s.funcs[fid2.to_u64()].size == 20u32
+    assert s.display_name_at(0x1020u64) == "pac_helper"
+
+    // Explicit end_va + custom name
+    let fid3 = s.create_func_with_end(0x1034u64, 0x1044u64, "explicit_fn") ?? core.NONE
+    assert fid3 != core.NONE
+    assert s.funcs[fid3.to_u64()].end_va == 0x1044u64
+    assert s.funcs[fid3.to_u64()].size == 16u32
+    assert s.display_name_at(0x1034u64) == "explicit_fn"
+
+    // Unreadable VA falls back to 16 bytes
+    let fid_un = s.create_func(0x900000u64) ?? core.NONE
+    assert fid_un != core.NONE
+    assert s.funcs[fid_un.to_u64()].size == 16u32
+    s.close()
+}
+
+test "session_types_dedup_and_remove_zero_duplicates" {
+    let code: Vec<u8> = [0xc0u8, 0x03u8, 0x5fu8, 0xd6u8]
+    let s = Session.open_raw(move code, ARCH_ARM64, true, false, 0x1000u64, 0x1000u64, "ty.bin")
+    assert s.add_types_from_c("struct Msg { uint32_t id; uint64_t ts; }; enum State { S_INIT = 0 };") is .Ok(_)
+    let n_st0 = s.types.structs.len()
+    let n_en0 = s.types.enums.len()
+    // Re-adding updated definitions must not leave duplicates
+    assert s.add_types_from_c("struct Msg { uint32_t id; uint64_t ts; uint32_t flags; }; enum State { S_INIT = 0, S_RUN = 1 };") is .Ok(_)
+    assert s.types.structs.len() == n_st0
+    assert s.types.enums.len() == n_en0
+    // Removing deletes from both name_to_id and structs/enums vectors
+    assert s.types.remove_type_by_name("Msg")
+    assert s.types.find_by_name("Msg").is_none()
+    assert s.types.structs.len() == n_st0 - 1u64
+    assert s.types.remove_type_by_name("State")
+    assert s.types.enums.len() == n_en0 - 1u64
+    s.close()
 }

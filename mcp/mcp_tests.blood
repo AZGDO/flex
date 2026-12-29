@@ -374,5 +374,535 @@ test "mcp_fear_workspace_kernel_closure_and_exports_table" {
         let etbl = std.sys.Fs.read_text("${ws}/exports_table.blood")?
         assert etbl.contains("EXPORT_COUNT")
         assert etbl.contains("fear_export_dispatch")
+        assert etbl.contains("(mut mem, a0, a1, a2, a3, a4, a5)")
+    }
+}
+
+test "mcp_instructions_schema_and_address_polymorphism" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let st = McpServerState.new()
+        defer { st.close() }
+
+        // 1. Initialize instructions clearly document Fear Mode, MH_FILESET, and pagination
+        let init_r = handle_jsonrpc_line(mut st, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1.0\"}}}") ?? ""
+        let init_v = std.json.Value.parse(init_r)?
+        let instr = if init_v.get_view("result") is .Some(res) {
+            if res.get_view("instructions") is .Some(iv) { iv.as_str() ?? "" } else { "" }
+        } else { "" }
+        assert instr.contains("FEAR MODE")
+        assert instr.contains("flex_fear_workspace")
+        assert instr.contains("MH_FILESET")
+        assert instr.contains("max_chars")
+
+        // 2. Verify prop_any_va emits JSON Schema type: ["string", "integer"] and fear schema has new flags
+        let tl_r = handle_jsonrpc_line(mut st, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}") ?? ""
+        let tl_v = std.json.Value.parse(tl_r)?
+        let checked_rebase = false
+        let checked_fear = false
+        if tl_v.get_view("result") is .Some(res) {
+            if res.get_view("tools") is .Some(tools) {
+                for i in 0u64..tools.len() {
+                    if tools.at_view(i) is .Some(t) {
+                        let nm = if t.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+                        if nm == "flex_rebase" {
+                            if t.get_view("inputSchema") is .Some(sc) {
+                                if sc.get_view("properties") is .Some(ps) {
+                                    if ps.get_view("new_base") is .Some(nb) {
+                                        if nb.get_view("type") is .Some(tv) {
+                                            assert tv.is_array() && tv.len() == 2u64
+                                            checked_rebase = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if nm == "flex_fear_workspace" {
+                            if t.get_view("inputSchema") is .Some(sc) {
+                                if sc.get_view("properties") is .Some(ps) {
+                                    assert ps.get_view("native_x64") is .Some(_)
+                                    assert ps.get_view("export_prefix") is .Some(_)
+                                    assert ps.get_view("roots_file") is .Some(_)
+                                    assert ps.get_view("max_funcs") is .Some(_)
+                                    checked_fear = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert checked_rebase
+        assert checked_fear
+
+        // 3. Open ARM64 raw code: add x0, x0, #1; add x0, x0, #2; ret (12 bytes at 0x10000 = 65536)
+        // 0x91000400 (00 04 00 91), 0x91000800 (00 08 00 91), 0xd65f03c0 (c0 03 5f d6)
+        let (e0, _) = call_tool_json(mut st, 3i64, "flex_open_raw", "{\"arch\":\"arm64\",\"base_va\":65536,\"entry_va\":\"0x10000\",\"hex_bytes\":\"00 04 00 91 00 08 00 91 c0 03 5f d6\"}")?
+        assert !e0
+        let (er, _) = call_tool_json(mut st, 4i64, "flex_remap_function", "{\"target\":\"0x10000\",\"name\":\"plus_three\"}")?
+        assert !er
+
+        // Address polymorphism: hex string, decimal int, decimal string, symbol name all work
+        let (em1, m1) = call_tool_json(mut st, 5i64, "flex_read_memory", "{\"va\":\"0x10000\",\"len\":4}")?
+        let (em2, m2) = call_tool_json(mut st, 6i64, "flex_read_memory", "{\"va\":65536,\"len\":4}")?
+        let (em3, m3) = call_tool_json(mut st, 7i64, "flex_read_memory", "{\"va\":\"65536\",\"len\":4}")?
+        let (em4, m4) = call_tool_json(mut st, 8i64, "flex_read_memory", "{\"va\":\"plus_three\",\"len\":4}")?
+        assert !em1 && !em2 && !em3 && !em4
+        let h1 = if m1.get_view("hex") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let h2 = if m2.get_view("hex") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let h3 = if m3.get_view("hex") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let h4 = if m4.get_view("hex") is .Some(v) { v.as_str() ?? "" } else { "" }
+        assert h1 == "00 04 00 91" && h2 == h1 && h3 == h1 && h4 == h1
+
+        // Invalid symbol MUST return error (NEVER silently resolve to 0x0!)
+        let (ebad1, _) = call_tool_json(mut st, 9i64, "flex_rebase", "{\"new_base\":\"totally_unknown_symbol\"}")?
+        assert ebad1
+        let (ebad2, _) = call_tool_json(mut st, 10i64, "flex_edit_function_bounds", "{\"action\":\"set_end\",\"va\":\"plus_three\",\"end_va\":\"bogus_end\"}")?
+        assert ebad2
+        let (ebad3, _) = call_tool_json(mut st, 11i64, "flex_deobf", "{\"action\":\"decrypt_buf\",\"va\":\"bogus_buf\"}")?
+        assert ebad3
+
+        // flex_emu: symbol entry_va, invalid va error, AND run_until cleans up temporary breakpoint!
+        let (ee1, _) = call_tool_json(mut st, 12i64, "flex_emu", "{\"action\":\"init\",\"entry_va\":\"plus_three\",\"call_args\":[\"10\"]}")?
+        assert !ee1
+        let (ee_bad, _) = call_tool_json(mut st, 13i64, "flex_emu", "{\"action\":\"read_mem\",\"va\":\"bogus_sym\"}")?
+        assert ee_bad
+        let (ee_ru, ru_res) = call_tool_json(mut st, 14i64, "flex_emu", "{\"action\":\"run_until\",\"stop_va\":65540,\"max_steps\":50}")?
+        assert !ee_ru
+        assert ru_res.get_view("stop_reason") is .Some(sr) && (sr.as_str() ?? "") == "breakpoint"
+        // Now continue with `run` — temp breakpoint at 0x10004 was cleaned up, so it runs to return (10 + 1 + 2 = 13)!
+        let (ee_cont, cont_res) = call_tool_json(mut st, 15i64, "flex_emu", "{\"action\":\"run\",\"max_steps\":50}")?
+        assert !ee_cont
+        assert cont_res.get_view("stop_reason") is .Some(sr) && (sr.as_str() ?? "") == "returned"
+        assert cont_res.get_view("ret_val_dec") is .Some(rv) && (rv.as_u64() ?? 0u64) == 13u64
+    }
+}
+
+test "mcp_xrefs_function_body_bounds_batch_create_and_types_remove" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let st = McpServerState.new()
+        defer { st.close() }
+
+        // 32 bytes (8 ARM64 insns) at 0x10000:
+        // fn0: 0x10000..0x10010 (nop; add x0,x0,#1; add x0,x0,#2; ret)
+        // fn1: 0x10010..0x10018 (mov w0,#7; ret)
+        // fn2: 0x10018..0x10020 (mov w0,#9; ret)
+        let hex = "1f 20 03 d5 00 04 00 91 00 08 00 91 c0 03 5f d6 e0 00 80 52 c0 03 5f d6 20 01 80 52 c0 03 5f d6"
+        let (e0, _) = call_tool_json(mut st, 1i64, "flex_open_raw", "{\"arch\":\"arm64\",\"base_va\":\"0x10000\",\"entry_va\":\"0x10000\",\"hex_bytes\":\"${hex}\"}")?
+        assert !e0
+
+        // Resize fn0 explicitly and batch_create fn1 & fn2
+        let (e1, r1) = call_tool_json(mut st, 2i64, "flex_edit_function_bounds", "{\"action\":\"set_end\",\"va\":\"0x10000\",\"end_va\":\"0x10010\"}")?
+        assert !e1 && (r1.get_view("ok") is .Some(ov) && (ov.as_bool() ?? false))
+        assert r1.get_view("size") is .Some(sv) && (sv.as_u64() ?? 0u64) == 16u64
+
+        let (e2, r2) = call_tool_json(mut st, 3i64, "flex_edit_function_bounds", "{\"action\":\"batch_create\",\"functions\":[{\"va\":\"0x10010\",\"end_va\":\"0x10018\",\"name\":\"ret_seven\"},{\"va\":65560,\"name\":\"ret_nine\"}]}")?
+        assert !e2
+        assert r2.get_view("created") is .Some(cv) && (cv.as_u64() ?? 0u64) == 2u64
+        assert r2.get_view("total_funcs") is .Some(tf) && (tf.as_u64() ?? 0u64) >= 3u64
+
+        // Add xrefs inside fn0's body (at 0x10004 and 0x10008, NOT entry 0x10000!)
+        let (ex1, _) = call_tool_json(mut st, 4i64, "flex_xrefs", "{\"direction\":\"add\",\"path_from\":\"0x10004\",\"path_to\":\"ret_seven\",\"kind\":\"call\"}")?
+        let (ex2, _) = call_tool_json(mut st, 5i64, "flex_xrefs", "{\"direction\":\"add\",\"path_from\":\"0x10008\",\"path_to\":\"ret_nine\",\"kind\":\"call\"}")?
+        assert !ex1 && !ex2
+
+        // flex_xrefs(target="0x10000", direction="from", include_disasm=true) must return BOTH body xrefs with disasm!
+        let (ex3, xr3) = call_tool_json(mut st, 6i64, "flex_xrefs", "{\"target\":\"0x10000\",\"direction\":\"from\",\"include_disasm\":true}")?
+        assert !ex3
+        assert xr3.get_view("from_scope") is .Some(sc) && (sc.as_str() ?? "") == "function"
+        assert xr3.get_view("total_from") is .Some(tf) && (tf.as_u64() ?? 0u64) == 2u64
+        if xr3.get_view("xrefs_from") is .Some(arr) {
+            assert arr.len() == 2u64
+            if arr.at_view(0u64) is .Some(x0) {
+                assert x0.get_view("disasm") is .Some(dv) && (dv.as_str() ?? "").len() > 0u64
+            }
+        }
+
+        // Pagination on flex_xrefs
+        let (ex4, xr4) = call_tool_json(mut st, 7i64, "flex_xrefs", "{\"target\":\"0x10000\",\"direction\":\"from\",\"offset\":0,\"limit\":1}")?
+        assert !ex4
+        assert xr4.get_view("truncated") is .Some(tr) && (tr.as_bool() ?? false)
+        assert xr4.get_view("next_offset") is .Some(no) && (no.as_u64() ?? 0u64) == 1u64
+        assert xr4.get_view("xrefs_from") is .Some(arr) && arr.len() == 1u64
+
+        // flex_types: add_c without explicit `name` persists under parsed type name, deduplicates, and `remove` eliminates all copies!
+        let (et1, rt1) = call_tool_json(mut st, 8i64, "flex_types", "{\"action\":\"add_c\",\"c_src\":\"struct Widget { int id; uint64_t val; };\"}")?
+        assert !et1
+        assert rt1.get_view("registered_names") is .Some(rn) && rn.len() >= 1u64
+        let (et2, _) = call_tool_json(mut st, 9i64, "flex_types", "{\"action\":\"add_c\",\"c_src\":\"struct Widget { int id; uint64_t val; };\"}")?
+        assert !et2
+        let (et3, rt3) = call_tool_json(mut st, 10i64, "flex_types", "{\"action\":\"remove\",\"name\":\"Widget\"}")?
+        assert !et3
+        assert rt3.get_view("ok") is .Some(ov) && (ov.as_bool() ?? false)
+        assert rt3.get_view("removed_from_flxm") is .Some(rf) && (rf.as_bool() ?? false)
+        // Trigger sync and confirm Widget does not resurrect
+        let (et4, _) = call_tool_json(mut st, 11i64, "flex_edit_function_bounds", "{\"action\":\"toggle_noreturn\",\"va\":\"ret_nine\"}")?
+        assert !et4
+        let (et5, rt5) = call_tool_json(mut st, 12i64, "flex_types", "{\"action\":\"list\",\"name\":\"Widget\"}")?
+        assert !et5
+        assert rt5.get_view("structs") is .Some(sa) && sa.len() == 0u64
+    }
+}
+
+test "mcp_fear_workspace_kernel_mips_arm64_split_base_va_and_blood_check" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("flex-mcp-fear-kcheck-")?
+        defer { let _ = try tmp.close() }
+        let base = tmp.path()
+
+        // 1. MIPS32 kernel export: verify Vec.with_capacity is eliminated -> [u64; 32], needs { Hal } added,
+        //    exports_table uses 7-arg arity, artifacts emitted, AND `blood check` passes!
+        let st_m = McpServerState.new()
+        defer { st_m.close() }
+        // MIPS32 LE: addiu $v0, $zero, 42 (2a 00 02 24); jr $ra (08 00 e0 03); nop (00 00 00 00)
+        let (em0, _) = call_tool_json(mut st_m, 1i64, "flex_open_raw", "{\"arch\":\"mips32\",\"base_va\":\"0x10000\",\"entry_va\":\"0x10000\",\"is_be\":false,\"hex_bytes\":\"2a 00 02 24 08 00 e0 03 00 00 00 00\"}")?
+        assert !em0
+        let ws_m = "${base}/mips_kern"
+        let (em1, rm1) = call_tool_json(mut st_m, 2i64, "flex_fear_workspace", "{\"action\":\"export\",\"out_dir\":\"${ws_m}\",\"kernel_mode\":true,\"exports_table\":true,\"export_prefix\":\"kmips_\",\"base_va\":\"0x20000\"}")?
+        assert !em1
+        assert rm1.get_view("ok") is .Some(ov) && (ov.as_bool() ?? false)
+        assert rm1.get_view("base_va") is .Some(bv) && (bv.as_str() ?? "") == "0x20000"
+
+        // Verify all required artifacts exist
+        assert (try std.sys.Fs.exists("${ws_m}/fear_rodata.blood")) is .Ok(true)
+        assert (try std.sys.Fs.exists("${ws_m}/fear_types.blood")) is .Ok(true)
+        assert (try std.sys.Fs.exists("${ws_m}/fear_index.tsv")) is .Ok(true)
+        assert (try std.sys.Fs.exists("${ws_m}/exports_table.blood")) is .Ok(true)
+
+        let mod0 = std.sys.Fs.read_text("${ws_m}/mod_0000.blood")?
+        assert mod0.contains("needs { Hal }")
+        assert !mod0.contains("Vec.with_capacity")
+        assert mod0.contains("[u64; 32]")
+
+        let rodata = std.sys.Fs.read_text("${ws_m}/fear_rodata.blood")?
+        assert rodata.contains("0x20000u64")
+
+        let idx_tsv = std.sys.Fs.read_text("${ws_m}/fear_index.tsv")?
+        assert idx_tsv.contains("0x20000")
+
+        let etbl = std.sys.Fs.read_text("${ws_m}/exports_table.blood")?
+        assert etbl.contains("(mut mem, a0, a1, a2, a3, a4, a5)")
+        assert etbl.contains("0x20000u64")
+        assert etbl.contains("kmips_")
+
+        // Run real `blood check` via flex_fear_workspace(action="check")!
+        let (em_chk, rm_chk) = call_tool_json(mut st_m, 3i64, "flex_fear_workspace", "{\"action\":\"check\",\"out_dir\":\"${ws_m}\"}")?
+        assert !em_chk
+        assert rm_chk.get_view("ok") is .Some(ov) && (ov.as_bool() ?? false)
+
+        // 2. Verify budgeted SCC module splitting (30 functions, funcs_per_mod=10 -> 3 modules!)
+        let st_s = McpServerState.new()
+        defer { st_s.close() }
+        let hex_buf = std.bytes.Bytes.with_capacity(512u64)
+        for _ in 0u64..30u64 {
+            // mov w0, #1; ret (8 bytes per func)
+            hex_buf.push_str("20008052c0035fd6")
+        }
+        let hex_str = hex_buf.to_str() ?? ""
+        let (es0, _) = call_tool_json(mut st_s, 10i64, "flex_open_raw", "{\"arch\":\"arm64\",\"base_va\":\"0x10000\",\"entry_va\":\"0x10000\",\"hex_bytes\":\"${hex_str}\"}")?
+        assert !es0
+        let batch_buf = std.bytes.Bytes.with_capacity(1024u64)
+        batch_buf.push_str("{\"action\":\"batch_create\",\"functions\":[")
+        for i in 1u64..30u64 {
+            if i > 1u64 { batch_buf.push_byte(',') }
+            let fva = 0x10000u64 + i * 8u64
+            batch_buf.push_str("{\"va\":\"${format_hex_va(fva)}\",\"end_va\":\"${format_hex_va(fva + 8u64)}\",\"name\":\"fn_${i}\"}")
+        }
+        batch_buf.push_str("]}")
+        let (es1, _) = call_tool_json(mut st_s, 11i64, "flex_edit_function_bounds", batch_buf.to_str() ?? "{}")?
+        assert !es1
+        let ws_s = "${base}/arm64_split"
+        let (es2, rs2) = call_tool_json(mut st_s, 12i64, "flex_fear_workspace", "{\"action\":\"export\",\"out_dir\":\"${ws_s}\",\"kernel_mode\":true,\"exports_table\":true,\"funcs_per_mod\":10}")?
+        assert !es2
+        assert rs2.get_view("exported_funcs") is .Some(ef) && (ef.as_u64() ?? 0u64) == 30u64
+        assert rs2.get_view("modules") is .Some(mc) && (mc.as_u64() ?? 0u64) == 3u64
+        assert (try std.sys.Fs.exists("${ws_s}/mod_0000.blood")) is .Ok(true)
+        assert (try std.sys.Fs.exists("${ws_s}/mod_0001.blood")) is .Ok(true)
+        assert (try std.sys.Fs.exists("${ws_s}/mod_0002.blood")) is .Ok(true)
+        // Run real `blood check` on split 3-module ARM64 kernel workspace!
+        let (es_chk, rs_chk) = call_tool_json(mut st_s, 13i64, "flex_fear_workspace", "{\"action\":\"check\",\"out_dir\":\"${ws_s}\"}")?
+        assert !es_chk
+        assert rs_chk.get_view("ok") is .Some(ov) && (ov.as_bool() ?? false)
+    }
+}
+
+test "mcp_read_memory_be_disasm_info_pac_search_insn_and_pagination" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let st = McpServerState.new()
+        defer { st.close() }
+
+        // Big-endian SPARC32 bytes: 0x12345678, 0x3f800000 (1.0f BE)
+        let (e0, _) = call_tool_json(mut st, 1i64, "flex_open_raw", "{\"arch\":\"sparc32\",\"base_va\":\"0x10000\",\"entry_va\":\"0x10000\",\"is_be\":true,\"hex_bytes\":\"12 34 56 78 3f 80 00 00\"}")?
+        assert !e0
+        let (em_u32, rm_u32) = call_tool_json(mut st, 2i64, "flex_read_memory", "{\"va\":\"0x10000\",\"len\":8,\"format\":\"u32_array\"}")?
+        assert !em_u32
+        assert rm_u32.get_view("endian") is .Some(ev) && (ev.as_str() ?? "") == "big"
+        if rm_u32.get_view("values") is .Some(vals) {
+            assert vals.at_view(0u64) is .Some(v0) && (v0.as_u64() ?? 0u64) == 0x12345678u64
+            assert vals.at_view(1u64) is .Some(v1) && (v1.as_u64() ?? 0u64) == 0x3f800000u64
+        }
+        // Explicit endian="le" override
+        let (em_le, rm_le) = call_tool_json(mut st, 3i64, "flex_read_memory", "{\"va\":\"0x10000\",\"len\":4,\"format\":\"u32_array\",\"endian\":\"le\"}")?
+        assert !em_le
+        assert rm_le.get_view("endian") is .Some(ev) && (ev.as_str() ?? "") == "little"
+        if rm_le.get_view("values") is .Some(vals) {
+            assert vals.at_view(0u64) is .Some(v0) && (v0.as_u64() ?? 0u64) == 0x78563412u64
+        }
+        // u16_array big-endian
+        let (em_u16, rm_u16) = call_tool_json(mut st, 4i64, "flex_read_memory", "{\"va\":\"0x10000\",\"len\":4,\"format\":\"u16_array\"}")?
+        assert !em_u16
+        if rm_u16.get_view("values") is .Some(vals) {
+            assert vals.at_view(0u64) is .Some(v0) && (v0.as_u64() ?? 0u64) == 0x1234u64
+            assert vals.at_view(1u64) is .Some(v1) && (v1.as_u64() ?? 0u64) == 0x5678u64
+        }
+
+        // Open ARM64 session for disasm(len), info(convert_va + strip_pac), search(insn + xref_target), pagination
+        // 0x10000: bl +0x8 (0x94000002 -> 02 00 00 94); ret (c0 03 5f d6)
+        // 0x10008: add w0, w0, #1 (00 04 00 11); ret (c0 03 5f d6)
+        let (ea0, _) = call_tool_json(mut st, 5i64, "flex_open_raw", "{\"arch\":\"arm64\",\"base_va\":\"0x10000\",\"entry_va\":\"0x10000\",\"hex_bytes\":\"02 00 00 94 c0 03 5f d6 00 04 00 11 c0 03 5f d6\",\"session_id\":\"a64\"}")?
+        assert !ea0
+        let (ea1, _) = call_tool_json(mut st, 6i64, "flex_edit_function_bounds", "{\"action\":\"create\",\"va\":\"0x10008\",\"end_va\":\"0x10010\",\"name\":\"inc_one\"}")?
+        assert !ea1
+        let (ea2, _) = call_tool_json(mut st, 7i64, "flex_comment", "{\"action\":\"set\",\"va\":\"0x10000\",\"text\":\"calls helper\"}")?
+        assert !ea2
+
+        // flex_disasm with explicit `len` must preserve BOTH `target_sym` AND `comment`!
+        let (ed, rd) = call_tool_json(mut st, 8i64, "flex_disasm", "{\"target\":\"0x10000\",\"len\":8}")?
+        assert !ed
+        if rd.get_view("lines") is .Some(lns) {
+            assert lns.len() == 2u64
+            if lns.at_view(0u64) is .Some(l0) {
+                assert l0.get_view("target_sym") is .Some(ts) && (ts.as_str() ?? "") == "inc_one"
+                assert l0.get_view("comment") is .Some(cm) && (cm.as_str() ?? "") == "calls helper"
+            }
+        }
+
+        // flex_info coordinate conversion & ARM64e PAC stripping (user & kernel pointers)
+        let (ei1, ri1) = call_tool_json(mut st, 9i64, "flex_info", "{\"convert_va\":\"0x3a00000000010008\",\"strip_pac\":true}")?
+        assert !ei1
+        if ri1.get_view("converted") is .Some(cv) {
+            assert cv.get_view("va") is .Some(v) && (v.as_str() ?? "") == "0x10008"
+            assert cv.get_view("rva") is .Some(v) && (v.as_str() ?? "") == "0x8"
+            assert cv.get_view("func") is .Some(v) && (v.as_str() ?? "") == "inc_one"
+        }
+        assert strip_arm64_pac(0xb280_fe00_0700_4000u64) == 0xffff_fe00_0700_4000u64
+
+        // flex_search(kind="insn") finds mnemonic & symbol calls, and kind="xref_target" finds branch to inc_one!
+        let (es_ins, rs_ins) = call_tool_json(mut st, 10i64, "flex_search", "{\"kind\":\"insn\",\"query\":\"add|inc_one\"}")?
+        assert !es_ins
+        assert rs_ins.get_view("count") is .Some(cnt) && (cnt.as_u64() ?? 0u64) >= 2u64
+
+        let (es_xr, rs_xr) = call_tool_json(mut st, 11i64, "flex_search", "{\"kind\":\"xref_target\",\"target\":\"inc_one\"}")?
+        assert !es_xr
+        assert rs_xr.get_view("count") is .Some(cnt) && (cnt.as_u64() ?? 0u64) >= 1u64
+        if rs_xr.get_view("hits") is .Some(hs) {
+            if hs.at_view(0u64) is .Some(h0) {
+                assert h0.get_view("va") is .Some(v) && (v.as_str() ?? "") == "0x10000"
+                assert h0.get_view("disasm") is .Some(dv) && (dv.as_str() ?? "").len() > 0u64
+            }
+        }
+
+        // Exact hex word-boundary string annotation (0x4010 must NOT match 0x401000!) + UTF-8 safe truncation
+        let strs: Vec<session.StringItem> = [
+            session.StringItem { va: 0x4010u64, len: 5u32, text: "SHORT", is_wide: false },
+            session.StringItem { va: 0x4020u64, len: 80u32, text: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaéééé", is_wide: false },
+        ]
+        let ann1 = annotate_decompiled_code("x = 0x401000;\ny = 0x4010;\nz = 0x4020;\n", "", [], strs.view_of())
+        assert !ann1.contains("0x401000; // str:")
+        assert ann1.contains("0x4010; // str: \"SHORT\"")
+        assert ann1.contains("0x4020; // str: \"")
+
+        // Paginated & max_chars-bounded flex_batch_decompile
+        let (eb, rb) = call_tool_json(mut st, 12i64, "flex_batch_decompile", "{\"all\":true,\"offset\":0,\"limit\":1,\"max_chars\":80,\"compact\":true}")?
+        assert !eb
+        assert rb.get_view("total") is .Some(tv) && (tv.as_u64() ?? 0u64) >= 2u64
+        assert rb.get_view("count") is .Some(cv) && (cv.as_u64() ?? 0u64) == 1u64
+        assert rb.get_view("truncated") is .Some(tr) && (tr.as_bool() ?? false)
+        assert rb.get_view("next_offset") is .Some(no) && (no.as_u64() ?? 0u64) == 1u64
+    }
+}
+
+test "mcp_rebase_no_double_shift_annotations_and_patches" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("flex-mcp-noshift-")?
+        defer { let _ = try tmp.close() }
+        let base = tmp.path()
+
+        let src_path = "${base}/p.c"
+        let bin_path = "${base}/p_bin"
+        std.sys.Fs.write_atomic(src_path, std.bytes.of_str("int main(void) { return 7; }\n"))?
+        let cc_cmd = std.sys.command("cc")
+        cc_cmd.args.push("-O2")
+        cc_cmd.args.push("-o")
+        cc_cmd.args.push(bin_path.clone())
+        cc_cmd.args.push(src_path)
+        let cc_out = std.sys.run_bytes(cc_cmd, 65536u64)?
+        assert cc_out.status is .Code { code: 0u8 }
+
+        let st = McpServerState.new()
+        defer { st.close() }
+        let (e1, r1) = call_tool_json(mut st, 1i64, "flex_open", "{\"path\":\"${bin_path}\"}")?
+        assert !e1
+        let orig_base_s = if r1.get_view("session") is .Some(sv) {
+            if sv.get_view("image_base") is .Some(bv) { bv.as_str() ?? "0x0" } else { "0x0" }
+        } else { "0x0" }
+        let orig_entry_s = if r1.get_view("session") is .Some(sv) {
+            if sv.get_view("entry_va") is .Some(ev) { ev.as_str() ?? "0x0" } else { "0x0" }
+        } else { "0x0" }
+        let orig_base = parse_u64_str(orig_base_s) ?? 0u64
+        let orig_entry = parse_u64_str(orig_entry_s) ?? 0u64
+
+        // Attach comment + 4-byte NOP patch at orig_entry BEFORE rebase
+        let (ec, _) = call_tool_json(mut st, 2i64, "flex_comment", "{\"action\":\"set\",\"va\":\"${format_hex_va(orig_entry)}\",\"text\":\"entry_mark\"}")?
+        assert !ec
+        let (ep, rp) = call_tool_json(mut st, 3i64, "flex_patch_apply", "{\"va\":\"${format_hex_va(orig_entry)}\",\"kind\":\"nop\"}")?
+        assert !ep
+        let patched_hex = if rp.get_view("adapted_hex") is .Some(v) { v.as_str() ?? "" } else { "" }
+        assert patched_hex.len() > 0u64
+        let patched_len = if patched_hex.len() >= 11u64 { 4u64 } else { 1u64 }
+
+        // Rebase by +0x100000
+        let new_base = orig_base + 0x10_0000u64
+        let expected_entry = orig_entry + 0x10_0000u64
+        let (er, rr) = call_tool_json(mut st, 4i64, "flex_rebase", "{\"new_base\":\"${format_hex_va(new_base)}\"}")?
+        assert !er && (rr.get_view("ok") is .Some(ov) && (ov.as_bool() ?? false))
+        assert rr.get_view("rebase_delta") is .Some(dv) && (dv.as_i64() ?? 0i64) == 0x10_0000i64
+
+        // Verify comment sits at expected_entry (NO double shift!)
+        let (ecl, rcl) = call_tool_json(mut st, 5i64, "flex_comment", "{\"action\":\"list\"}")?
+        assert !ecl
+        let found_cmt = false
+        if rcl.get_view("comments") is .Some(arr) {
+            for ci in 0u64..arr.len() {
+                if arr.at_view(ci) is .Some(c) {
+                    if (c.get_view("text") is .Some(tv) && (tv.as_str() ?? "") == "entry_mark")
+                        && (c.get_view("va") is .Some(vv) && (vv.as_str() ?? "") == format_hex_va(expected_entry))
+                    {
+                        found_cmt = true
+                    }
+                }
+            }
+        }
+        assert found_cmt
+
+        // Verify patch sits at expected_entry and read_memory returns exact NOP bytes (NO double shift / NO double unshift!)
+        let (em, rm) = call_tool_json(mut st, 6i64, "flex_read_memory", "{\"va\":\"${format_hex_va(expected_entry)}\",\"len\":${patched_len}}")?
+        assert !em
+        assert rm.get_view("hex") is .Some(hv) && (hv.as_str() ?? "") == patched_hex
+    }
+}
+
+test "mcp_verify_code_blood_tests_and_darwin_arm64_printf_stack_args" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("flex-mcp-verify-b-")?
+        defer { let _ = try tmp.close() }
+        let base = tmp.path()
+
+        // 1. Compile native C binary printing stdout + argv[0] error on stderr when no args
+        let orig_c_path = "${base}/echo_orig.c"
+        let orig_bin = "${base}/echo_orig"
+        let orig_c = "#include <stdio.h>\nint main(int argc, char **argv) {\n  if (argc < 2) { fprintf(stderr, \"%s: missing arg\\n\", argv[0]); return 2; }\n  printf(\"hi:%s\\n\", argv[1]);\n  return 0;\n}\n"
+        std.sys.Fs.write_atomic(orig_c_path, std.bytes.of_str(orig_c))?
+        let cc = std.sys.command("cc")
+        cc.args.push("-O2")
+        cc.args.push("-o")
+        cc.args.push(orig_bin.clone())
+        cc.args.push(orig_c_path)
+        let cco = std.sys.run_bytes(cc, 65536u64)?
+        assert cco.status is .Code { code: 0u8 }
+
+        // 2. Build matching Blood 0.0.19 package
+        let bdir = "${base}/blood_rebuilt"
+        std.sys.Fs.make_dir_all(bdir)?
+        std.sys.Fs.write_atomic("${bdir}/package.blood", std.bytes.of_str("Package {\n    name: \"echo_b\"\n    version: \"0.1.0\"\n    entry: \"echo_b.main\"\n    caps: [.Env, .Stdio]\n}\n"))?
+        let bbuf = std.bytes.Bytes.with_capacity(512u64)
+        bbuf.push_str("namespace echo_b\n")
+        bbuf.push_str("pub fn main() -> u8 {\n")
+        bbuf.push_str("    provide { std.sys.Host } {\n")
+        bbuf.push_str("        let args = std.os.args()\n")
+        bbuf.push_str("        if args.len() < 1u64 {\n")
+        bbuf.push_str("            std.sys.Stdio.eprintln(\"reconstructed_blood_bin: missing arg\")\n")
+        bbuf.push_str("            return 2u8\n")
+        bbuf.push_str("        }\n")
+        bbuf.push_str("        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(\"hi:\"))\n")
+        bbuf.push_str("        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(args[0u64]))\n")
+        bbuf.push_str("        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(\"\\n\"))\n")
+        bbuf.push_str("        0u8\n")
+        bbuf.push_str("    }\n")
+        bbuf.push_str("}\n")
+        std.sys.Fs.write_atomic("${bdir}/main.blood", bbuf.view_of())?
+
+        let st = McpServerState.new()
+        defer { st.close() }
+        let (e1, _) = call_tool_json(mut st, 1i64, "flex_open", "{\"path\":\"${orig_bin}\"}")?
+        assert !e1
+
+        // Pass `tests` WITHOUT `run_diff` and WITHOUT `out_bin`: flex_verify_code MUST run `blood build` and pass BOTH cases (including argv[0] stderr normalization!)
+        let (ev, rv) = call_tool_json(mut st, 2i64, "flex_verify_code", "{\"lang\":\"blood\",\"source_path\":\"${bdir}\",\"tests\":[{\"args\":[\"world\"]},{\"args\":[]}]}")?
+        assert !ev
+        assert rv.get_view("compile_ok") is .Some(cv) && (cv.as_bool() ?? false)
+        assert rv.get_view("all_passed") is .Some(pv) && (pv.as_bool() ?? false)
+        assert rv.get_view("passed") is .Some(pc) && (pc.as_u64() ?? 0u64) == 2u64
+
+        // 2b. Verify foreign/raw session emits clean `foreign_binary` + `warning` on run_diff
+        let (ef0, _) = call_tool_json(mut st, 3i64, "flex_open_raw", "{\"arch\":\"riscv64\",\"base_va\":\"0x1000\",\"hex_bytes\":\"13 05 00 00 67 80 00 00\",\"session_id\":\"rv_raw\"}")?
+        assert !ef0
+        let (ef1, rf1) = call_tool_json(mut st, 4i64, "flex_verify_code", "{\"lang\":\"blood\",\"source_path\":\"${bdir}\",\"run_diff\":true,\"session_id\":\"rv_raw\"}")?
+        assert !ef1
+        assert rf1.get_view("foreign_binary") is .Some(fb) && (fb.as_bool() ?? false)
+        assert rf1.get_view("warning") is .Some(wv) && (wv.as_str() ?? "").len() > 0u64
+
+        // 3. Test Apple Darwin ARM64 variadic `_printf` stack args (`[sp+0]`, `[sp+8]`) directly in emu
+        let cpu = emu.EmuCpu.new(session.ARCH_ARM64)
+        let fmt_va = 0x500000u64
+        let msg_va = 0x500100u64
+        cpu.mem.load_bytes(fmt_va, b"val=%d msg=%s\n\x00", emu.PERM_R, "__TEXT")
+        cpu.mem.load_bytes(msg_va, b"ok\x00", emu.PERM_R, "__TEXT")
+        let printf_va = cpu.alloc_import_stub("_printf")
+        cpu.prepare_call(printf_va, [fmt_va])
+        // Put variadic args on Darwin ARM64 stack: [sp+0] = -42 (32-bit int with garbage upper 32 bits!), [sp+8] = msg_va
+        let sp = cpu.xregs[31] - 32u64
+        cpu.xregs[31] = sp
+        let neg42_dirty: u64 = 0xdead_beef_ffff_ffd6u64 // low 32 bits = -42i32
+        let _ = cpu.mem.write_u64(sp, neg42_dirty)
+        let _ = cpu.mem.write_u64(sp + 8u64, msg_va)
+        // Put bogus values in x1/x2 to prove Darwin ARM64 reads stack, NOT x1/x2!
+        cpu.xregs[1] = 999999u64
+        cpu.xregs[2] = 0u64
+        let sr = cpu.run(10u64)
+        assert sr is .Returned { .. }
+        assert cpu.trace.stdout_text() == "val=-42 msg=ok\n"
+    }
+}
+
+test "mcp_flirt_arm64_mask_and_verify_c_fd_prelude" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("flex-mcp-flirt-c-")?
+        defer { let _ = try tmp.close() }
+        let base = tmp.path()
+
+        let st = McpServerState.new()
+        defer { st.close() }
+
+        // ARM64 instruction containing byte 0xe8 (which x86 would wrongly wildcard as CALL rel32!):
+        // movz w8, #0x0007 -> 0x528000e8 (e8 00 80 52); ret (c0 03 5f d6)
+        let (e0, _) = call_tool_json(mut st, 1i64, "flex_open_raw", "{\"arch\":\"arm64\",\"base_va\":\"0x10000\",\"entry_va\":\"0x10000\",\"hex_bytes\":\"e8 00 80 52 c0 03 5f d6\"}")?
+        assert !e0
+        let (e1, r1) = call_tool_json(mut st, 2i64, "flex_flirt", "{\"action\":\"add_sig\",\"target\":\"0x10000\",\"name\":\"arm64_e8_fn\"}")?
+        assert !e1
+        assert r1.get_view("arch") is .Some(av) && (av.as_str() ?? "") == "AArch64"
+        // Verify the added signature did NOT wildcard bytes 1..4 via x86 E8 heuristic!
+        let fdb_len = st.slots[0u64].flirt_db.sigs.len()
+        assert fdb_len > 0u64
+        let last_sig = st.slots[0u64].flirt_db.sigs[fdb_len - 1u64]
+        assert last_sig.name == "arm64_e8_fn"
+        assert last_sig.mask[0u64] == 0xffu8 && last_sig.mask[1u64] == 0xffu8 && last_sig.mask[2u64] == 0xffu8 && last_sig.mask[3u64] == 0xffu8
+
+        // Verify flex_verify_code(lang="c") auto-finds/provides fd_prelude.h in an isolated temp dir!
+        let c_file = "${base}/uses_prelude.c"
+        let c_src = "#include \"fd_prelude.h\"\nint main(void) { return (int)rol32(1u, 0u) - 1; }\n"
+        std.sys.Fs.write_atomic(c_file, std.bytes.of_str(c_src))?
+        let (e2, r2) = call_tool_json(mut st, 3i64, "flex_verify_code", "{\"lang\":\"c\",\"source_path\":\"${c_file}\"}")?
+        assert !e2
+        assert r2.get_view("compile_ok") is .Some(cv) && (cv.as_bool() ?? false)
     }
 }

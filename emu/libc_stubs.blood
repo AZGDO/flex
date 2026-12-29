@@ -10,19 +10,28 @@ priv fn strip_leading_underscore(name: str) -> str {
     name.clone()
 }
 
-priv fn get_arg(cpu: EmuCpu, idx: u64) -> u64 {
+priv fn is_darwin_arm64(cpu: EmuCpu, raw_name: str) -> bool {
+    if cpu.arch != session.ARCH_ARM64 { return false }
+    if raw_name.starts_with("_") { return true }
+    for p in cpu.mem.pages {
+        if p.name.starts_with("__") { return true }
+    }
+    false
+}
+
+priv fn get_arg(mut cpu: EmuCpu, idx: u64) -> u64 {
     if cpu.arch == session.ARCH_ARM64 {
         if idx < 8u64 { return cpu.xregs[idx] }
-        return 0u64
+        return cpu.mem.read_u64(cpu.xregs[31] + (idx - 8u64) * 8u64) ?? 0u64
     }
     if cpu.arch == session.ARCH_X86_64 {
         let map: [u64; 6] = [7u64, 6u64, 2u64, 1u64, 8u64, 9u64]
         if idx < 6u64 { return cpu.xregs[map[idx]] }
-        return 0u64
+        return cpu.mem.read_u64(cpu.xregs[4] + 8u64 + (idx - 6u64) * 8u64) ?? 0u64
     }
     if cpu.arch == session.ARCH_RISCV64 {
         if idx < 8u64 { return cpu.xregs[10u64 + idx] }
-        return 0u64
+        return cpu.mem.read_u64(cpu.xregs[2] + (idx - 8u64) * 8u64) ?? 0u64
     }
     if cpu.arch == session.ARCH_SPARC32 || cpu.arch == session.ARCH_SPARC64 {
         if idx < 6u64 { return cpu.xregs[8u64 + idx] }
@@ -30,6 +39,15 @@ priv fn get_arg(cpu: EmuCpu, idx: u64) -> u64 {
     }
     if idx < 4u64 { return cpu.xregs[idx] }
     0u64
+}
+
+// Fetches the `va_idx`-th unnamed variadic (`...`) argument after `fixed_count` named args.
+// Apple Darwin ARM64 passes ALL variadic arguments on the stack at `[sp + va_idx * 8]`.
+priv fn get_variadic_arg(mut cpu: EmuCpu, raw_name: str, fixed_count: u64, va_idx: u64) -> u64 {
+    if is_darwin_arm64(cpu, raw_name) {
+        return cpu.mem.read_u64(cpu.xregs[31] + va_idx * 8u64) ?? 0u64
+    }
+    get_arg(mut cpu, fixed_count + va_idx)
 }
 
 priv fn finish_stub_call(mut cpu: EmuCpu, ret_val: u64) {
@@ -76,10 +94,10 @@ priv fn parse_c_int(s: str) -> i64 {
 @overflow(wrap)
 pub fn try_emulate_libc(mut cpu: EmuCpu, raw_name: str) -> bool {
     let nm = strip_leading_underscore(raw_name)
-    let a0 = get_arg(cpu, 0u64)
-    let a1 = get_arg(cpu, 1u64)
-    let a2 = get_arg(cpu, 2u64)
-    let a3 = get_arg(cpu, 3u64)
+    let a0 = get_arg(mut cpu, 0u64)
+    let a1 = get_arg(mut cpu, 1u64)
+    let a2 = get_arg(mut cpu, 2u64)
+    let a3 = get_arg(mut cpu, 3u64)
 
     if nm == "strlen" {
         let len: u64 = 0u64
@@ -222,30 +240,40 @@ pub fn try_emulate_libc(mut cpu: EmuCpu, raw_name: str) -> bool {
         let fmt_va = if nm == "snprintf" { a2 } else { a0 }
         let out_va = if nm == "snprintf" { a0 } else { 0u64 }
         let out_cap = if nm == "snprintf" { a1 } else { 0u64 }
-        let first_arg: u64 = if nm == "snprintf" { 3u64 } else { 1u64 }
+        let fixed_count: u64 = if nm == "snprintf" { 3u64 } else { 1u64 }
         let fmt_s = cpu.mem.read_cstring(fmt_va, 4096u64)
         let fb: [u8] = fmt_s
         let rendered = std.bytes.Bytes.with_capacity(fb.len() + 32u64)
         let i: u64 = 0u64
-        let ai = first_arg
+        let va_idx: u64 = 0u64
         while i < fb.len() {
             if fb[i] == 37u8 && i + 1u64 < fb.len() { // '%'
                 i += 1u64
                 if fb[i] == 37u8 { rendered.push_byte(37u8); i += 1u64; continue }
-                while i < fb.len() && (fb[i] == 48u8 || fb[i] == 45u8 || (fb[i] >= 49u8 && fb[i] <= 57u8) || fb[i] == 108u8 || fb[i] == 122u8) {
+                let is_long = false
+                while i < fb.len() && (fb[i] == 48u8 || fb[i] == 45u8 || fb[i] == 43u8 || fb[i] == 32u8 || fb[i] == 35u8 || fb[i] == 46u8 || (fb[i] >= 49u8 && fb[i] <= 57u8) || fb[i] == 108u8 || fb[i] == 122u8 || fb[i] == 104u8) {
+                    if fb[i] == 108u8 || fb[i] == 122u8 { is_long = true }
                     i += 1u64
                 }
                 if i >= fb.len() { break }
                 let spec = fb[i]
-                let v = get_arg(cpu, ai)
-                ai += 1u64
+                let v = get_variadic_arg(mut cpu, raw_name, fixed_count, va_idx)
+                va_idx += 1u64
                 if spec == 100u8 || spec == 105u8 { // %d, %i
-                    rendered.push_i64(std.u64.cast_signed(v))
+                    if is_long {
+                        rendered.push_i64(std.u64.cast_signed(v))
+                    } else {
+                        rendered.push_i64(std.u32.cast_signed((v & 0xffff_ffffu64).to_u32()).to_i64())
+                    }
                 } else if spec == 117u8 { // %u
-                    rendered.push_u64(v)
+                    rendered.push_u64(if is_long { v } else { v & 0xffff_ffffu64 })
                 } else if spec == 120u8 || spec == 88u8 || spec == 112u8 { // %x, %X, %p
-                    if spec == 112u8 { rendered.push_str("0x") }
-                    core.push_hex_u64(mut rendered, v)
+                    if spec == 112u8 {
+                        rendered.push_str("0x")
+                        core.push_hex_u64(mut rendered, v)
+                    } else {
+                        core.push_hex_u64(mut rendered, if is_long { v } else { v & 0xffff_ffffu64 })
+                    }
                 } else if spec == 115u8 { // %s
                     rendered.push_str(cpu.mem.read_cstring(v, 4096u64))
                 } else if spec == 99u8 { // %c

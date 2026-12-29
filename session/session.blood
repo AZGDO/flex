@@ -54,6 +54,7 @@ pub linear struct Session {
     pub is_be: bool,
     pub image_base: u64,
     pub entry_va: u64,
+    pub rebase_delta: i64,
 
     priv img: Option<image.Image>,
     pub multi: Option<image.MultiImage>,
@@ -102,6 +103,7 @@ pub fn Session.new() -> Session {
         is_be: false,
         image_base: 0u64,
         entry_va: 0u64,
+        rebase_delta: 0i64,
         img: .None,
         multi: .None,
         raw_img: .None,
@@ -165,6 +167,7 @@ fn populate_from_native_image(mut s: Session) needs { std.tasks.Tasks } {
     s.is_be = false
     s.image_base = ref_img.image_base()
     s.entry_va = ref_img.entry() ?? ref_img.image_base()
+    s.rebase_delta = 0i64
     s.progress.phase = PHASE_PARSE
     s.progress.progress_01 = 0.25
 
@@ -194,7 +197,8 @@ fn populate_from_native_image(mut s: Session) needs { std.tasks.Tasks } {
     }
     s.exports.clear()
     for exp in ref_img.exports() {
-        s.exports.push(SymbolItem { va: exp.va ?? 0u64, name: exp.name.clone(), library: "", is_export: true })
+        let fwd = match exp.forwarder { .Some(f) => f.clone(), .None => "" }
+        s.exports.push(SymbolItem { va: exp.va ?? 0u64, name: exp.name.clone(), library: fwd, is_export: true })
     }
 
     s.strings = extract_strings(ref_img.data(), s.segments.view_of(), 4u64, 16384u64)
@@ -345,6 +349,56 @@ fn populate_from_native_image(mut s: Session) needs { std.tasks.Tasks } {
                 })
             }
         }
+        for ep in ref_img.entry_points() {
+            if ep.va != 0u64 && !seen.contains(ep.va) {
+                let in_code = false
+                for seg in s.segments {
+                    if seg.seg_class == "CODE" && ep.va >= seg.start_va && ep.va < seg.end_va {
+                        in_code = true
+                        break
+                    }
+                }
+                if in_code {
+                    let _ = seen.insert(ep.va)
+                    let id = s.funcs.len().to_u32()
+                    let _ = s.va_to_func.insert(ep.va, id)
+                    let nm = if ep.kind is .Main { "entry" } else {
+                        let hb = std.bytes.Bytes.with_capacity(24u64)
+                        hb.push_str("entry_")
+                        core.push_hex_u64(mut hb, ep.va)
+                        hb.to_str() ?? "entry"
+                    }
+                    s.funcs.push(SessionFunc {
+                        id, entry_va: ep.va, end_va: ep.va, size: 0u32,
+                        insns: 0u32, name: nm.clone(), demangled: nm,
+                        source: discover.SRC_ENTRY_POINT, flags: 0u16, scc_id: id, wave: 0u32,
+                        proto_id: types.NONE_ID, is_user_named: false,
+                    })
+                }
+            }
+        }
+        // Stripped ARM64 / ARM64e fallback discovery (e.g. iOS sptm/txm firmware):
+        // scan executable code for PAC/BTI/STP prologues, pointer-slot targets, and recursive BL targets.
+        if s.funcs.len() <= 1u64 {
+            let disc = discover_stripped_arm64_image(ref_img)
+            for df in disc {
+                if !seen.contains(df.va) {
+                    let _ = seen.insert(df.va)
+                    let id = s.funcs.len().to_u32()
+                    let _ = s.va_to_func.insert(df.va, id)
+                    let hb = std.bytes.Bytes.with_capacity(24u64)
+                    hb.push_str("sub_")
+                    core.push_hex_u64(mut hb, df.va)
+                    let nm = hb.to_str() ?? "sub"
+                    s.funcs.push(SessionFunc {
+                        id, entry_va: df.va, end_va: df.va, size: 0u32,
+                        insns: 0u32, name: nm.clone(), demangled: nm,
+                        source: df.source, flags: 0u16, scc_id: id, wave: 0u32,
+                        proto_id: types.NONE_ID, is_user_named: false,
+                    })
+                }
+            }
+        }
         // Compute exact function sizes for AArch64 funcs whose symbol/hint had size==0
         // by bounding each function at the next sorted function start or enclosing CODE section end.
         let nf_a64 = s.funcs.len()
@@ -369,7 +423,7 @@ fn populate_from_native_image(mut s: Session) needs { std.tasks.Tasks } {
                     }
                     if next_va > va {
                         let span = next_va - va
-                        let capped = if span > 65536u64 { 65536u64 } else { span }
+                        let capped = if span > 262144u64 { 262144u64 } else { span }
                         s.funcs[fi].end_va = va + capped
                         s.funcs[fi].size = capped.to_u32()
                         s.funcs[fi].insns = (capped / 4u64).to_u32()
@@ -383,7 +437,7 @@ fn populate_from_native_image(mut s: Session) needs { std.tasks.Tasks } {
         let xr = xrefs.XrefIndex.empty()
         for fi in 0u64..nf_a64 {
             let f = s.funcs[fi]
-            let span: u64 = if f.size > 0u32 && f.size <= 65536u32 { f.size.to_u64() } else { 256u64 }
+            let span: u64 = if f.size > 0u32 && f.size <= 262144u32 { f.size.to_u64() } else { 256u64 }
             if ref_img.bytes_at(f.entry_va, span) is .Mapped(bbytes) {
                 scan_arm64_xrefs(ref_img, f.entry_va, bbytes, fi.to_u32(), s.va_to_func, mut xr)
             }
@@ -433,6 +487,7 @@ fn populate_from_multi(mut s: Session, move m: image.MultiImage) {
     s.is_be = m.is_be
     s.entry_va = m.entry
     s.image_base = if m.sections.len() > 0u64 { m.sections[0u64].va } else { 0u64 }
+    s.rebase_delta = 0i64
     s.segments.clear()
     for sec in m.sections {
         let perm: u8 = if sec.is_exec { 5u8 } else { 1u8 }
@@ -448,17 +503,110 @@ fn populate_from_multi(mut s: Session, move m: image.MultiImage) {
     }
     s.funcs.clear()
     s.va_to_func = core.U64Map.with_capacity(m.symbols.len() + 16u64)
+    let seen_m = Set.new<u64>()
     for sym in m.symbols {
-        if !sym.is_func { continue }
+        if !sym.is_func || seen_m.contains(sym.va) { continue }
+        let _ = seen_m.insert(sym.va)
         let id = s.funcs.len().to_u32()
         let _ = s.va_to_func.insert(sym.va, id)
+        if s.arch == ARCH_ARM32 && (sym.va & 1u64) != 0u64 {
+            let _ = s.va_to_func.insert(sym.va & 0xfffffffffffffffeu64, id)
+        }
         let dm = image.demangle(sym.name)
+        let base_va = if s.arch == ARCH_ARM32 { sym.va & 0xfffffffffffffffeu64 } else { sym.va }
         s.funcs.push(SessionFunc {
-            id, entry_va: sym.va, end_va: sym.va + sym.size, size: sym.size.to_u32(),
+            id, entry_va: sym.va, end_va: base_va + sym.size, size: sym.size.to_u32(),
             insns: 0u32, name: sym.name.clone(), demangled: dm,
             source: discover.SRC_SYMBOL, flags: 0u16, scc_id: id, wave: 0u32,
             proto_id: types.NONE_ID, is_user_named: false,
         })
+    }
+    // Stripped ARM64 ELF/PE fallback discovery when <= 1 function symbol exists.
+    if s.arch == ARCH_ARM64 && s.funcs.len() <= 1u64 {
+        let disc = discover_stripped_arm64_multi(m, s.multi_bytes.view_of())
+        for df in disc {
+            if !seen_m.contains(df.va) {
+                let _ = seen_m.insert(df.va)
+                let id = s.funcs.len().to_u32()
+                let _ = s.va_to_func.insert(df.va, id)
+                let hb = std.bytes.Bytes.with_capacity(24u64)
+                hb.push_str("sub_")
+                core.push_hex_u64(mut hb, df.va)
+                let nm = hb.to_str() ?? "sub"
+                s.funcs.push(SessionFunc {
+                    id, entry_va: df.va, end_va: df.va, size: 0u32,
+                    insns: 0u32, name: nm.clone(), demangled: nm,
+                    source: df.source, flags: 0u16, scc_id: id, wave: 0u32,
+                    proto_id: types.NONE_ID, is_user_named: false,
+                })
+            }
+        }
+    }
+    // Bound functions whose size == 0 at next sorted function start or enclosing CODE section end.
+    let nf_m = s.funcs.len()
+    if nf_m > 0u64 {
+        let starts: Vec<u64> = Vec.with_capacity(nf_m)
+        for f in s.funcs {
+            let cv = if s.arch == ARCH_ARM32 { f.entry_va & 0xfffffffffffffffeu64 } else { f.entry_va }
+            starts.push(cv)
+        }
+        std.slice.sort_unstable_by(mut starts.items.slice_mut(0u64, nf_m)) { a, b => a.cmp(b) }
+        for fi in 0u64..nf_m {
+            let va = if s.arch == ARCH_ARM32 { s.funcs[fi].entry_va & 0xfffffffffffffffeu64 } else { s.funcs[fi].entry_va }
+            if s.funcs[fi].size == 0u32 || s.funcs[fi].end_va <= va {
+                let sec_end = va + 4096u64
+                for seg in s.segments {
+                    if va >= seg.start_va && va < seg.end_va {
+                        sec_end = seg.end_va
+                        break
+                    }
+                }
+                let next_va = sec_end
+                let idx = std.slice.partition_point(starts.view_of()) { x => x <= va }
+                if idx < starts.len() && starts[idx] < next_va {
+                    next_va = starts[idx]
+                }
+                if next_va > va {
+                    let span = next_va - va
+                    let capped = if span > 262144u64 { 262144u64 } else { span }
+                    s.funcs[fi].end_va = va + capped
+                    s.funcs[fi].size = capped.to_u32()
+                }
+            }
+        }
+    }
+    // Scan multi-arch xrefs (calls, branches, PC-relative/hi-lo data refs) + SCC wave plan.
+    let xr_m = xrefs.XrefIndex.empty()
+    let mb_view = s.multi_bytes.view_of()
+    for fi in 0u64..nf_m {
+        let f = s.funcs[fi]
+        let span: u64 = if f.size > 0u32 && f.size <= 262144u32 { f.size.to_u64() } else { 512u64 }
+        let read_va = if s.arch == ARCH_ARM32 { f.entry_va & 0xfffffffffffffffeu64 } else { f.entry_va }
+        if m.bytes_at(mb_view, read_va, span) is .Some(bbytes) {
+            scan_multiarch_xrefs(s.arch, s.is_be, f.entry_va, bbytes, fi.to_u32(), s.va_to_func, mut xr_m)
+        }
+    }
+    xr_m.finalize(nf_m, s.va_to_func)
+    s.xrefs = move xr_m
+    s.progress.xrefs_count = s.xrefs.len().to_u32()
+    if nf_m > 0u64 {
+        let m_cstart: Vec<u32> = Vec.with_capacity(nf_m + 1u64)
+        let m_callees: Vec<u32> = []
+        let tmp_ce: Vec<u32> = []
+        for fi in 0u64..nf_m {
+            m_cstart.push(m_callees.len().to_u32())
+            tmp_ce.clear()
+            s.xrefs.callees_of(fi.to_u32(), mut tmp_ce)
+            for ce in tmp_ce { m_callees.push(ce) }
+        }
+        m_cstart.push(m_callees.len().to_u32())
+        s.fear.build_plan(nf_m, m_cstart.view_of(), m_callees.view_of())
+        for fi in 0u64..nf_m {
+            if fi < s.fear.plan.scc_of.len() {
+                s.funcs[fi].scc_id = s.fear.plan.scc_of[fi]
+                s.funcs[fi].wave = s.fear.plan.wave_of[fi]
+            }
+        }
     }
     s.strings = extract_strings(s.multi_bytes.view_of(), s.segments.view_of(), 4u64, 16384u64)
     s.types = types.TypeStore.new(if s.is_64 { 8u32 } else { 4u32 })
@@ -485,6 +633,7 @@ fn Session.with_image(path: str, move img: image.Image) -> Session {
         is_be: false,
         image_base: 0u64,
         entry_va: 0u64,
+        rebase_delta: 0i64,
         img: .Some(move img),
         multi: .None,
         raw_img: .None,
@@ -780,12 +929,40 @@ pub fn Session.open_raw(
     s
 }
 
+@overflow(wrap)
+fn wrap_add_u64(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+@overflow(wrap)
+fn wrap_sub_u64(a: u64, b: u64) -> u64 {
+    a - b
+}
+
+@overflow(wrap)
+fn wrap_add_i64(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+@overflow(wrap)
+fn shift_va_i64(va: u64, delta: i64) -> u64 {
+    va + delta.cast_unsigned()
+}
+
+@overflow(wrap)
+fn unshift_va_i64(va: u64, delta: i64) -> u64 {
+    va - delta.cast_unsigned()
+}
+
 // Reads a single byte overlaid with PatchOverlay (zero-copy over mmap).
+// Translates rebased VAs back to the immutable backing Image/MultiImage base.
+@overflow(wrap)
 pub fn Session.read_byte(s: Session, va: u64) -> Option<u8> {
+    let backing_va = if s.mode == MODE_RAW { va } else { unshift_va_i64(va, s.rebase_delta) }
     let base: Option<u8> = if s.img is .Some(img) {
-        img.read_u8(va)
+        img.read_u8(backing_va)
     } else if s.multi is .Some(m) {
-        match m.bytes_at(s.multi_bytes.view_of(), va, 1u64) {
+        match m.bytes_at(s.multi_bytes.view_of(), backing_va, 1u64) {
             .Some(bs) => if bs.len() > 0u64 { .Some(bs[0u64]) } else { .None }
             .None => .None
         }
@@ -803,11 +980,11 @@ pub fn Session.read_byte(s: Session, va: u64) -> Option<u8> {
 pub fn Session.va_to_file_offset(s: Session, va: u64) -> Option<u64> {
     if s.mode == MODE_NATIVE64 {
         if s.img is .Some(img) {
-            return img.va_to_file_offset(va)
+            return img.va_to_file_offset(unshift_va_i64(va, s.rebase_delta))
         }
     } else if s.mode == MODE_MULTIARCH {
         if s.multi is .Some(m) {
-            return m.va_to_file_offset(va)
+            return m.va_to_file_offset(unshift_va_i64(va, s.rebase_delta))
         }
     } else if s.mode == MODE_RAW {
         if s.raw_img is .Some(r) {
@@ -949,23 +1126,29 @@ fn build_multi_syms(s: Session) -> Vec<MultiSymLite> {
     if s.img is .Some(img) {
         for imp in img.imports() {
             if imp.name.len() == 0u64 { continue }
-            if imp.stub is .Some(sva) {
-                if sva != 0u64 && !seen.contains(sva) {
-                    let _ = seen.insert(sva)
+            if imp.stub is .Some(raw_sva) {
+                if raw_sva != 0u64 {
+                    let sva = shift_va_i64(raw_sva, s.rebase_delta)
+                    if !seen.contains(sva) {
+                        let _ = seen.insert(sva)
+                        out.push(MultiSymLite {
+                            va: sva,
+                            blood_name: sanitize_blood_name(imp.name, sva),
+                            raw_name: imp.name.clone(),
+                        })
+                    }
+                }
+            }
+            if imp.slot != 0u64 && imp.slot != image.NO_ADDR {
+                let slot_va = shift_va_i64(imp.slot, s.rebase_delta)
+                if !seen.contains(slot_va) {
+                    let _ = seen.insert(slot_va)
                     out.push(MultiSymLite {
-                        va: sva,
-                        blood_name: sanitize_blood_name(imp.name, sva),
+                        va: slot_va,
+                        blood_name: sanitize_blood_name(imp.name, slot_va),
                         raw_name: imp.name.clone(),
                     })
                 }
-            }
-            if imp.slot != 0u64 && imp.slot != image.NO_ADDR && !seen.contains(imp.slot) {
-                let _ = seen.insert(imp.slot)
-                out.push(MultiSymLite {
-                    va: imp.slot,
-                    blood_name: sanitize_blood_name(imp.name, imp.slot),
-                    raw_name: imp.name.clone(),
-                })
             }
         }
     }
@@ -1182,11 +1365,12 @@ pub fn Session.func_graph(s: Session, func_id: u32) -> core.FuncGraph {
         }
     }
     let f = s.funcs[fi]
-    let span: u64 = if f.size > 0u32 && f.size <= 8192u32 { f.size.to_u64() } else { 512u64 }
+    let span: u64 = if f.size > 0u32 && f.size <= 262144u32 { f.size.to_u64() } else { 512u64 }
+    let read_va = if s.arch == ARCH_ARM32 { f.entry_va & 0xfffffffffffffffeu64 } else { f.entry_va }
     let bytes: Vec<u8> = []
-    s.read_bytes(f.entry_va, span, mut bytes)
+    s.read_bytes(read_va, span, mut bytes)
     let lines = decode_multiarch_lines(s.arch, s.is_be, f.entry_va, bytes.view_of())
-    let (_, g) = split_lines_to_cfg(f.entry_va, lines.view_of())
+    let (_, g) = split_lines_to_cfg_arch(s.arch, f.entry_va, lines.view_of())
     g
 }
 
@@ -1306,11 +1490,12 @@ pub fn Session.decompile_func(mut s: Session, func_id: u32) -> Option<view FuncV
         fv.fear_text = f_out.to_str() ?? ""
     } else {
         // Unified multi-arch / AArch64 / Raw binary path
-        let span: u64 = if f.size > 0u32 && f.size <= 65536u32 { f.size.to_u64() } else { 512u64 }
+        let span: u64 = if f.size > 0u32 && f.size <= 262144u32 { f.size.to_u64() } else { 512u64 }
+        let read_va = if s.arch == ARCH_ARM32 { f.entry_va & 0xfffffffffffffffeu64 } else { f.entry_va }
         let bytes: Vec<u8> = []
-        s.read_bytes(f.entry_va, span, mut bytes)
+        s.read_bytes(read_va, span, mut bytes)
         let lines = decode_multiarch_lines(s.arch, s.is_be, f.entry_va, bytes.view_of())
-        let (blks, _) = split_lines_to_cfg(f.entry_va, lines.view_of())
+        let (blks, _) = split_lines_to_cfg_arch(s.arch, f.entry_va, lines.view_of())
         collect_line_problems(lines.view_of(), func_id, mut fv.problems)
         let msyms = build_multi_syms(s)
         let disp_name = s.display_name_at(f.entry_va)
@@ -1420,17 +1605,95 @@ pub fn Session.define_data(mut s: Session, va: u64, len: u32) { set_item_kind(mu
 pub fn Session.define_string(mut s: Session, va: u64) { set_item_kind(mut s, va, 0u32, db.ITEM_STR) }
 pub fn Session.undefine(mut s: Session, va: u64) { set_item_kind(mut s, va, 1u32, db.ITEM_UNK) }
 
-pub fn Session.create_func(mut s: Session, va: u64) -> Option<u32> {
+fn estimate_func_end(s: Session, va: u64) -> (u64, u32) {
+    let max_scan: u64 = 4096u64
+    let max_end: u64 = if va <= 0xffff_ffff_ffff_ffffu64 - max_scan { va + max_scan } else { 0xffff_ffff_ffff_ffffu64 }
+    for seg in s.segments {
+        if va >= seg.start_va && va < seg.end_va {
+            if seg.end_va < max_end {
+                max_end = seg.end_va
+            }
+            break
+        }
+    }
+    for f in s.funcs {
+        if f.entry_va > va && f.entry_va < max_end {
+            max_end = f.entry_va
+        }
+    }
+    if max_end <= va {
+        return (va + 16u64, 0u32)
+    }
+    let span = max_end - va
+    let bytes: Vec<u8> = []
+    s.read_bytes(va, span, mut bytes)
+    if bytes.len() == 0u64 {
+        return (va + 16u64, 0u32)
+    }
+    let lines = decode_multiarch_lines(s.arch, s.is_be, va, bytes.view_of())
+    let has_delay_slot = s.arch == ARCH_MIPS32 || s.arch == ARCH_MIPS64 || s.arch == ARCH_SPARC32 || s.arch == ARCH_SPARC64
+    let read_end = va + bytes.len()
+    let max_branch_target = va
+    let cnt: u32 = 0u32
+    for ln in lines {
+        cnt += 1u32
+        if (ln.flow == core.FLOW_JMP || ln.flow == core.FLOW_JCC) && ln.has_target && ln.target > va && ln.target < max_end {
+            if ln.target > max_branch_target {
+                max_branch_target = ln.target
+            }
+        }
+        let is_ret_insn = ln.flow == core.FLOW_RET
+        if !is_ret_insn && s.arch == ARCH_ARM64 && ln.va >= va {
+            let off = ln.va - va
+            if off + 4u64 <= bytes.len() {
+                let raw = std.bytes.load_u32_le(bytes.view_of(), off)
+                // AArch64 PAC returns: RETAA (0xd65f0bff) and RETAB (0xd65f0fff)
+                if raw == 0xd65f0bffu32 || raw == 0xd65f0fffu32 {
+                    is_ret_insn = true
+                }
+            }
+        }
+        if is_ret_insn {
+            let step = if ln.bytes_len > 0u8 { ln.bytes_len.to_u64() } else { 4u64 }
+            let after_ret = ln.va + step
+            if has_delay_slot && after_ret + 4u64 <= read_end {
+                after_ret += 4u64
+                cnt += 1u32
+            }
+            if after_ret > max_branch_target {
+                return (after_ret, cnt)
+            }
+        }
+    }
+    (read_end, lines.len().to_u32())
+}
+
+pub fn Session.create_func_with_end(mut s: Session, va: u64, end_va: u64, name: str) -> Option<u32> {
     let existing = s.va_to_func.get_or_none(va)
     if existing != core.NONE { return .Some(existing) }
     let id = s.funcs.len().to_u32()
-    let hb = std.bytes.Bytes.with_capacity(24u64)
-    hb.push_str("sub_")
-    core.push_hex_u64(mut hb, va)
-    let nm = hb.to_str() ?? "sub"
+    let (resolved_end, insn_cnt) = if end_va > va {
+        let fixed4 = s.arch == ARCH_ARM64 || s.arch == ARCH_ARM32 || s.arch == ARCH_MIPS32 || s.arch == ARCH_MIPS64 || s.arch == ARCH_SPARC32 || s.arch == ARCH_SPARC64
+        let ic = if fixed4 { ((end_va - va) / 4u64).to_u32() } else { 0u32 }
+        (end_va, ic)
+    } else {
+        estimate_func_end(s, va)
+    }
+    let sz = if resolved_end > va { (resolved_end - va).to_u32() } else { 16u32 }
+    let final_end = if resolved_end > va { resolved_end } else { va + 16u64 }
+    let nm = if name.len() > 0u64 {
+        s.user_names.insert(va, name.clone())
+        name.clone()
+    } else {
+        let hb = std.bytes.Bytes.with_capacity(24u64)
+        hb.push_str("sub_")
+        core.push_hex_u64(mut hb, va)
+        hb.to_str() ?? "sub"
+    }
+    let dm = image.demangle(nm)
     s.funcs.push(SessionFunc {
-        id, entry_va: va, end_va: va + 16u64, size: 16u32, insns: 0u32,
-        name: nm.clone(), demangled: nm, source: discover.SRC_USER, flags: 0u16,
+        id, entry_va: va, end_va: final_end, size: sz, insns: insn_cnt,
+        name: nm, demangled: dm, source: discover.SRC_USER, flags: 0u16,
         scc_id: id, wave: 0u32, proto_id: types.NONE_ID, is_user_named: true,
     })
     let _ = s.va_to_func.insert(va, id)
@@ -1439,6 +1702,10 @@ pub fn Session.create_func(mut s: Session, va: u64) -> Option<u32> {
     s.rebuild_nav_band(512u64)
     s.data_rev += 1u64
     .Some(id)
+}
+
+pub fn Session.create_func(mut s: Session, va: u64) -> Option<u32> {
+    s.create_func_with_end(va, 0u64, "")
 }
 
 pub fn Session.set_func_end(mut s: Session, func_id: u32, end_va: u64) -> bool {
@@ -1468,8 +1735,7 @@ pub fn Session.split_func(mut s: Session, split_va: u64) -> Option<u32> {
             let _ = s.dirty_funcs.insert(parent_id)
         }
     }
-    let id = s.create_func(split_va)?
-    let _ = s.set_func_end(id, new_end)
+    let id = s.create_func_with_end(split_va, new_end, "")?
     .Some(id)
 }
 
@@ -1647,36 +1913,110 @@ pub fn Session.apply_patches_to_file(
     }
 }
 
-@overflow(wrap)
 pub fn Session.rebase_image(mut s: Session, new_base: u64) -> bool {
     if s.mode == MODE_NONE || new_base == s.image_base {
         return false
     }
-    let delta = new_base - s.image_base
+    let old_base = s.image_base
+    let delta_u = wrap_sub_u64(new_base, old_base)
+    let delta = delta_u.cast_signed()
+    s.rebase_delta = wrap_add_i64(s.rebase_delta, delta)
     s.image_base = new_base
-    s.entry_va = s.entry_va + delta
+    s.entry_va = wrap_add_u64(s.entry_va, delta_u)
     for i in 0u64..s.segments.len() {
-        s.segments[i].start_va = s.segments[i].start_va + delta
-        s.segments[i].end_va = s.segments[i].end_va + delta
+        s.segments[i].start_va = wrap_add_u64(s.segments[i].start_va, delta_u)
+        s.segments[i].end_va = wrap_add_u64(s.segments[i].end_va, delta_u)
     }
     s.va_to_func = core.U64Map.with_capacity(s.funcs.len() + 16u64)
     for i in 0u64..s.funcs.len() {
-        s.funcs[i].entry_va = s.funcs[i].entry_va + delta
-        s.funcs[i].end_va = s.funcs[i].end_va + delta
+        s.funcs[i].entry_va = wrap_add_u64(s.funcs[i].entry_va, delta_u)
+        s.funcs[i].end_va = wrap_add_u64(s.funcs[i].end_va, delta_u)
         let _ = s.va_to_func.insert(s.funcs[i].entry_va, s.funcs[i].id)
     }
     for i in 0u64..s.imports.len() {
-        s.imports[i].va = s.imports[i].va + delta
+        if s.imports[i].va != 0u64 || old_base == 0u64 {
+            s.imports[i].va = wrap_add_u64(s.imports[i].va, delta_u)
+        }
     }
     for i in 0u64..s.exports.len() {
-        s.exports[i].va = s.exports[i].va + delta
+        if s.exports[i].va != 0u64 || old_base == 0u64 {
+            s.exports[i].va = wrap_add_u64(s.exports[i].va, delta_u)
+        }
     }
     for i in 0u64..s.strings.len() {
-        s.strings[i].va = s.strings[i].va + delta
+        s.strings[i].va = wrap_add_u64(s.strings[i].va, delta_u)
     }
     for i in 0u64..s.bookmarks.len() {
-        s.bookmarks[i].va = s.bookmarks[i].va + delta
+        s.bookmarks[i].va = wrap_add_u64(s.bookmarks[i].va, delta_u)
     }
+    for i in 0u64..s.problems.len() {
+        s.problems[i].va = wrap_add_u64(s.problems[i].va, delta_u)
+    }
+
+    // Shift VA-keyed annotation maps, items, operand representations, and patch overlay.
+    let new_names = Map.new<u64, str>()
+    s.user_names.for_each({ va, nm =>
+        new_names.insert(shift_va_i64(va, delta), nm.clone())
+    })
+    s.user_names = move new_names
+
+    let new_cmts = Map.new<u64, str>()
+    s.comments.for_each({ va, txt =>
+        new_cmts.insert(shift_va_i64(va, delta), txt.clone())
+    })
+    s.comments = move new_cmts
+
+    let new_rep_cmts = Map.new<u64, str>()
+    s.repeatable_cmts.for_each({ va, txt =>
+        new_rep_cmts.insert(shift_va_i64(va, delta), txt.clone())
+    })
+    s.repeatable_cmts = move new_rep_cmts
+
+    let new_dec_cmts = Map.new<u64, str>()
+    s.decompiler_cmts.for_each({ va, txt =>
+        new_dec_cmts.insert(shift_va_i64(va, delta), txt.clone())
+    })
+    s.decompiler_cmts = move new_dec_cmts
+
+    let new_items = Map.new<u64, db.ItemRow>()
+    s.items.for_each({ va, it =>
+        let nva = shift_va_i64(va, delta)
+        new_items.insert(nva, db.ItemRow {
+            va: shift_va_i64(it.va, delta),
+            len: it.len,
+            kind: it.kind,
+            flags: it.flags,
+            op_repr: it.op_repr,
+        })
+    })
+    s.items = move new_items
+
+    let new_op_reprs = Map.new<u64, u8>()
+    let old_top = old_base & 0xff00_0000_0000_0000u64
+    s.op_reprs.for_each({ k, v =>
+        let op_byte = (k ^ old_top) & 0xff00_0000_0000_0000u64
+        let orig_va = k ^ op_byte
+        let shifted_va = shift_va_i64(orig_va, delta)
+        new_op_reprs.insert(shifted_va ^ op_byte, v)
+    })
+    s.op_reprs = move new_op_reprs
+
+    let new_patches = Map.new<u64, db.PatchByte>()
+    s.patches.patches.for_each({ va, pb =>
+        let nva = shift_va_i64(va, delta)
+        new_patches.insert(nva, db.PatchByte {
+            va: shift_va_i64(pb.va, delta),
+            orig: pb.orig,
+            patched: pb.patched,
+            note: pb.note.clone(),
+        })
+    })
+    s.patches.patches = move new_patches
+    s.patches.rev += 1u64
+
+    // Shift all xrefs and rebuild lookup indices.
+    s.xrefs.rebase(delta)
+
     if s.mode == MODE_RAW {
         let raw_opt = std.mem.replace(mut s.raw_img, .None)
         if raw_opt is .Some(r) {
@@ -1684,9 +2024,20 @@ pub fn Session.rebase_image(mut s: Session, new_base: u64) -> bool {
             s.raw_img = .Some(move r)
         }
     }
+    if s.prog is .Some(_) {
+        let prog_opt = std.mem.replace(mut s.prog, .None)
+        if prog_opt is .Some(p) {
+            p.image_base = wrap_add_u64(p.image_base, delta_u)
+            for i in 0u64..p.tables.len() {
+                p.tables[i].table_va = wrap_add_u64(p.tables[i].table_va, delta_u)
+            }
+            s.prog = .Some(move p)
+        }
+    }
     s.rebuild_name_pool()
     s.rebuild_nav_band(512u64)
     s.func_cache.clear()
+    s.dirty_funcs.clear()
     s.data_rev += 1u64
     true
 }
@@ -1749,7 +2100,7 @@ pub fn Session.export_all_c(mut s: Session, out_path: str) -> u64 needs { std.sy
     }
     let out = std.bytes.Bytes.with_capacity(4096u64)
     out.push_str("// Generated by flex decompiler\n// Binary: ${s.path}\n// Arch: ${arch_display_name(s.arch)}\n\n")
-    let limit = if s.funcs.len() < 4096u64 { s.funcs.len() } else { 4096u64 }
+    let limit = s.funcs.len()
     let count: u64 = 0u64
     for fi in 0u64..limit {
         let fid = fi.to_u32()
@@ -1782,7 +2133,7 @@ pub fn Session.export_fear_workspace(mut s: Session, out_dir: str) -> u64 needs 
         }
     }
     if !has_source {
-        let limit = if s.funcs.len() < 4096u64 { s.funcs.len() } else { 4096u64 }
+        let limit = s.funcs.len()
         let mod_bufs: Vec<std.bytes.Bytes> = []
         let num_mods = if s.fear.plan.mod_count > 0u32 { s.fear.plan.mod_count.to_u64() } else { 1u64 }
         for _ in 0u64..num_mods {
@@ -1947,7 +2298,8 @@ pub fn Session.search_immediate(s: Session, imm: u64, width: u8, max_hits: u64) 
     let bytes = if width <= 1u8 { 1u64 } else if width <= 2u8 { 2u64 } else if width <= 4u8 { 4u64 } else { 8u64 }
     for i in 0u64..bytes {
         if i > 0u64 { b.push_byte(' ') }
-        let byte = ((imm >> (i * 8u64)) & 0xffu64).to_u8()
+        let shift_idx = if s.is_be { (bytes - 1u64) - i } else { i }
+        let byte = ((imm >> (shift_idx * 8u64)) & 0xffu64).to_u8()
         core.push_hex_byte(mut b, byte)
     }
     s.search_bytes(b.to_str() ?? "", max_hits)

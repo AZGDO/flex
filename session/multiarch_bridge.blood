@@ -121,7 +121,8 @@ pub fn decode_multiarch_lines(arch: u8, is_be: bool, start_va: u64, bytes: [u8])
         for ins in insns {
             buf.clear()
             arm32.format_insn_into(ins, mut buf)
-            lines.push(make_disasm_line(ins.va, 4u8, ins.flow, ins.target, trim_disasm_text(buf)))
+            let ilen = if ins.len > 0u8 { ins.len } else { 4u8 }
+            lines.push(make_disasm_line(ins.va, ilen, ins.flow, ins.target, trim_disasm_text(buf)))
         }
     } else if arch == ARCH_RISCV64 {
         let insns: Vec<riscv64.RvInsn> = []
@@ -134,18 +135,26 @@ pub fn decode_multiarch_lines(arch: u8, is_be: bool, start_va: u64, bytes: [u8])
     } else if arch == ARCH_MIPS32 || arch == ARCH_MIPS64 {
         let insns: Vec<mips.MipsInsn> = []
         mips.decode_range(start_va, bytes, is_be, mut insns)
+        let prev_delay = false
         for ins in insns {
             buf.clear()
             mips.format_insn_into(ins, mut buf)
-            lines.push(make_disasm_line(ins.va, 4u8, ins.flow, ins.target, trim_disasm_text(buf)))
+            let ln = make_disasm_line(ins.va, 4u8, ins.flow, ins.target, trim_disasm_text(buf))
+            if prev_delay { ln.comment = "delay-slot" }
+            prev_delay = ins.has_delay_slot()
+            lines.push(move ln)
         }
     } else if arch == ARCH_SPARC32 || arch == ARCH_SPARC64 {
         let insns: Vec<sparc.SparcInsn> = []
         sparc.decode_range(start_va, bytes, is_be, mut insns)
+        let prev_delay = false
         for ins in insns {
             buf.clear()
             sparc.format_insn_into(ins, mut buf)
-            lines.push(make_disasm_line(ins.va, 4u8, ins.flow, ins.target, trim_disasm_text(buf)))
+            let ln = make_disasm_line(ins.va, 4u8, ins.flow, ins.target, trim_disasm_text(buf))
+            if prev_delay { ln.comment = "delay-slot" }
+            prev_delay = ins.has_delay_slot()
+            lines.push(move ln)
         }
     } else if arch == ARCH_X86_32 {
         let insns: Vec<x86_32.X86_32Insn> = []
@@ -178,9 +187,22 @@ fn is_block_terminator_flow(flow: u8) -> bool {
         || flow == core.FLOW_INVALID
 }
 
-// Splits linear `DisasmLine`s into basic blocks + builds an exact `core.FuncGraph`
-// using decoded `core.FLOW_*` edge kinds (uncond jmp has no fallthrough!).
-pub fn split_lines_to_cfg(entry_va: u64, lines: [DisasmLine]) -> (Vec<CfgBlockInfo>, core.FuncGraph) {
+fn is_delay_terminator_flow(flow: u8) -> bool {
+    flow == core.FLOW_JMP
+        || flow == core.FLOW_JCC
+        || flow == core.FLOW_RET
+        || flow == core.FLOW_IJMP
+}
+
+pub fn arch_has_delay_slot(arch: u8) -> bool {
+    arch == ARCH_MIPS32 || arch == ARCH_MIPS64 || arch == ARCH_SPARC32 || arch == ARCH_SPARC64
+}
+
+fn split_lines_to_cfg_inner(
+    entry_va: u64,
+    lines: [DisasmLine],
+    force_delay_slot: bool,
+) -> (Vec<CfgBlockInfo>, core.FuncGraph) {
     let fg = core.FuncGraph.new()
     fg.entry = entry_va
     let blocks: Vec<CfgBlockInfo> = []
@@ -198,8 +220,19 @@ pub fn split_lines_to_cfg(entry_va: u64, lines: [DisasmLine]) -> (Vec<CfgBlockIn
         if (ln.flow == core.FLOW_JMP || ln.flow == core.FLOW_JCC) && ln.has_target && ln.target >= min_va && ln.target < max_va {
             let _ = leaders.insert(ln.target)
         }
-        if is_block_terminator_flow(ln.flow) && i + 1u64 < lines.len() {
-            let _ = leaders.insert(lines[i + 1u64].va)
+        if is_block_terminator_flow(ln.flow) {
+            let has_ds = is_delay_terminator_flow(ln.flow)
+                && i + 1u64 < lines.len()
+                && (force_delay_slot || lines[i + 1u64].comment == "delay-slot")
+            if has_ds {
+                // MIPS / SPARC: delay-slot instruction (i + 1) executes with the branch
+                // and stays inside the same basic block; next block begins at i + 2.
+                if i + 2u64 < lines.len() {
+                    let _ = leaders.insert(lines[i + 2u64].va)
+                }
+            } else if i + 1u64 < lines.len() {
+                let _ = leaders.insert(lines[i + 1u64].va)
+            }
         }
     }
 
@@ -236,6 +269,12 @@ pub fn split_lines_to_cfg(entry_va: u64, lines: [DisasmLine]) -> (Vec<CfgBlockIn
         let b_lines_len = blocks[bi].lines.len()
         if b_lines_len == 0u64 { continue }
         let tail = blocks[bi].lines[b_lines_len - 1u64]
+        if b_lines_len >= 2u64 {
+            let prev = blocks[bi].lines[b_lines_len - 2u64]
+            if is_delay_terminator_flow(prev.flow) && (force_delay_slot || tail.comment == "delay-slot") {
+                tail = prev
+            }
+        }
         let e_start = fg.edges.len().to_u32()
         let end_kind = core.END_FALLTHROUGH
         let has_tgt = tail.has_target
@@ -296,6 +335,18 @@ pub fn split_lines_to_cfg(entry_va: u64, lines: [DisasmLine]) -> (Vec<CfgBlockIn
         })
     }
     (move blocks, move fg)
+}
+
+// Splits linear `DisasmLine`s into basic blocks + builds an exact `core.FuncGraph`
+// using decoded `core.FLOW_*` edge kinds (respecting MIPS/SPARC delay slots).
+pub fn split_lines_to_cfg(entry_va: u64, lines: [DisasmLine]) -> (Vec<CfgBlockInfo>, core.FuncGraph) {
+    split_lines_to_cfg_inner(entry_va, lines, false)
+}
+
+// Architecture-explicit variant guaranteeing MIPS/SPARC delay-slot preservation
+// even when `lines` were constructed outside `decode_multiarch_lines`.
+pub fn split_lines_to_cfg_arch(arch: u8, entry_va: u64, lines: [DisasmLine]) -> (Vec<CfgBlockInfo>, core.FuncGraph) {
+    split_lines_to_cfg_inner(entry_va, lines, arch_has_delay_slot(arch))
 }
 
 // Collects explicit problems (unknown/invalid instructions and indirect jumps) from lines.
@@ -413,6 +464,659 @@ pub fn scan_arm64_xrefs(
     }
 }
 
+// =========================================================================
+// Stripped AArch64 / ARM64e Function Discovery (prologue + pointer-slot + BL)
+// =========================================================================
+
+pub struct Arm64CodeChunk {
+    pub va: u64,
+    pub bytes: [u8],
+}
+
+@derive(Copy, Eq)
+pub struct DiscoveredArm64Func {
+    pub va: u64,
+    pub source: u8,
+}
+
+@overflow(wrap)
+fn a64_sext(val: u64, bits: u32) -> i64 {
+    let sh = 64u32 - bits
+    ((val << sh).cast_signed()) >> sh.to_i64()
+}
+
+fn a64_is_pac_or_bti(w: u32) -> bool {
+    w == 0xd503237fu32 // pacibsp
+        || w == 0xd503233fu32 // paciasp
+        || w == 0xd503245fu32 // bti c
+        || w == 0xd50324dfu32 // bti jc
+}
+
+fn a64_is_bti_call(w: u32) -> bool {
+    w == 0xd503245fu32 || w == 0xd50324dfu32
+}
+
+fn a64_is_stp_fp_lr_pre(w: u32) -> bool {
+    // stp x29, x30, [sp, #-imm]! (opc=10, V=0, mode=11 pre-index, L=0, neg imm7, rt2=30, rn=31, rt=29)
+    (w & 0xffe07fffu32) == 0xa9a07bfdu32
+}
+
+fn a64_is_stp_fp_lr_off(w: u32) -> bool {
+    // stp x29, x30, [sp, #imm] (signed offset)
+    (w & 0xffc07fffu32) == 0xa9007bfdu32
+}
+
+fn a64_is_sub_sp_imm(w: u32) -> bool {
+    // sub sp, sp, #imm (64-bit, rd=31, rn=31)
+    (w & 0xff8003ffu32) == 0xd10003ffu32
+}
+
+fn a64_is_stp_callee_pre(w: u32) -> bool {
+    if (w & 0xffe003e0u32) != 0xa9a003e0u32 { return false }
+    let rt = w & 0x1fu32
+    let rt2 = (w >> 10u32) & 0x1fu32
+    rt >= 19u32 && rt <= 30u32 && rt2 >= 19u32 && rt2 <= 30u32
+}
+
+fn a64_is_ret_word(w: u32) -> bool {
+    (w & 0xfffffc1fu32) == 0xd65f0000u32 // ret [xn]
+        || w == 0xd65f0bffu32 // retaa
+        || w == 0xd65f0fffu32 // retab
+}
+
+fn a64_is_boundary_word(w: u32) -> bool {
+    w == 0u32
+        || w == 0xd503201fu32 // nop
+        || a64_is_ret_word(w)
+        || (w & 0xfc000000u32) == 0x14000000u32 // b imm26
+        || (w & 0xffe0001fu32) == 0xd4200000u32 // brk #imm
+        || (w & 0xffff0000u32) == 0x00000000u32 // udf #imm
+}
+
+fn a64_is_valid_insn_word(w: u32) -> bool {
+    if w == 0u32 || w == 0xffffffffu32 { return false }
+    arm64.decode_one(0u64, w).op != arm64.OP_UNKNOWN
+}
+
+fn a64_read_word_in_chunks(chunks: [Arm64CodeChunk], va: u64) -> Option<u32> {
+    if (va & 3u64) != 0u64 { return .None }
+    for ch in chunks {
+        if va >= ch.va {
+            let off = va - ch.va
+            if off + 4u64 <= ch.bytes.len() {
+                return .Some(std.bytes.load_u32_le(ch.bytes, off))
+            }
+        }
+    }
+    .None
+}
+
+fn a64_find_chunk_idx(chunks: [Arm64CodeChunk], va: u64) -> u64 {
+    for i in 0u64..chunks.len() {
+        let ch = chunks[i]
+        if va >= ch.va && (va - ch.va) + 4u64 <= ch.bytes.len() {
+            return i
+        }
+    }
+    core.NONE.to_u64()
+}
+
+// Discovers AArch64 / ARM64e functions across raw executable chunks using:
+//   1. Explicit entry/seed VAs and relocated code pointer slots
+//   2. Prologue scan (`pacibsp`, `paciasp`, `bti c/jc`, `stp x29, x30, [sp, #-...]!`,
+//      and boundary-aligned `sub sp, sp, #...` + `stp x29, x30, [sp, #...]`)
+//   3. Recursive direct `BL` target worklist over reachable code
+// Returns deterministic VA-sorted `Vec<DiscoveredArm64Func>`.
+@overflow(wrap)
+pub fn discover_stripped_arm64_ranges(
+    chunks: [Arm64CodeChunk],
+    seeds: [u64],
+    ptr_seeds: [u64],
+) -> Vec<DiscoveredArm64Func> {
+    let out: Vec<DiscoveredArm64Func> = []
+    if chunks.len() == 0u64 { return out }
+    let seen = Set.new<u64>()
+
+    // Pass 1: Explicit entry seeds + code pointer slots
+    for va in seeds {
+        if (va & 3u64) == 0u64 && !seen.contains(va) {
+            if a64_read_word_in_chunks(chunks, va) is .Some(w) {
+                if w != 0u32 {
+                    let _ = seen.insert(va)
+                    out.push(DiscoveredArm64Func { va, source: discover.SRC_ENTRY_POINT })
+                }
+            }
+        }
+    }
+    for va in ptr_seeds {
+        if (va & 3u64) == 0u64 && !seen.contains(va) {
+            if a64_read_word_in_chunks(chunks, va) is .Some(w) {
+                if a64_is_valid_insn_word(w) {
+                    let _ = seen.insert(va)
+                    out.push(DiscoveredArm64Func { va, source: discover.SRC_POINTER })
+                }
+            }
+        }
+    }
+
+    // Pass 2: Strong ARM64/ARM64e prologue scan across all executable code chunks
+    for ch in chunks {
+        let bs = ch.bytes
+        let n = bs.len() & 0xfffffffffffffffcu64
+        let off: u64 = 0u64
+        while off + 4u64 <= n {
+            let w = std.bytes.load_u32_le(bs, off)
+            let prev = if off >= 4u64 { std.bytes.load_u32_le(bs, off - 4u64) } else { 0u32 }
+            let va = ch.va + off
+            let is_pro = false
+            if a64_is_bti_call(w) {
+                is_pro = true
+            } else if w == 0xd503237fu32 || w == 0xd503233fu32 {
+                // pacibsp / paciasp: do not double-split right after `bti c` / `bti jc`
+                if off == 0u64 || !a64_is_bti_call(prev) {
+                    is_pro = true
+                }
+            } else if a64_is_stp_fp_lr_pre(w) {
+                if off == 0u64 || !a64_is_pac_or_bti(prev) {
+                    is_pro = true
+                }
+            } else if (a64_is_sub_sp_imm(w) || a64_is_stp_callee_pre(w))
+                && (off == 0u64 || a64_is_boundary_word(prev))
+                && !a64_is_pac_or_bti(prev)
+            {
+                let look: u64 = 4u64
+                while look <= 40u64 && off + look + 4u64 <= n {
+                    let nw = std.bytes.load_u32_le(bs, off + look)
+                    if a64_is_stp_fp_lr_off(nw) {
+                        is_pro = true
+                        break
+                    }
+                    if a64_is_ret_word(nw) || nw == 0u32 { break }
+                    look += 4u64
+                }
+            }
+            if is_pro && !seen.contains(va) {
+                let _ = seen.insert(va)
+                out.push(DiscoveredArm64Func { va, source: discover.SRC_GAP_SCAN })
+            }
+            off += 4u64
+        }
+    }
+
+    // Pass 3: Recursive BL call-target discovery from all seeded & prologue functions
+    let work: Vec<u64> = Vec.with_capacity(out.len() + 64u64)
+    for f in out { work.push(f.va) }
+    if work.len() > 1u64 {
+        std.slice.sort_unstable_by(mut work.items.slice_mut(0u64, work.len())) { a, b => a.cmp(b) }
+    }
+    let wi: u64 = 0u64
+    let max_work: u64 = 250000u64
+    while wi < work.len() && wi < max_work {
+        let fva = work[wi]
+        wi += 1u64
+        let ci = a64_find_chunk_idx(chunks, fva)
+        if ci == core.NONE.to_u64() { continue }
+        let ch = chunks[ci]
+        let bs = ch.bytes
+        let base_off = fva - ch.va
+        let max_off = if base_off + 65536u64 < bs.len() { base_off + 65536u64 } else { bs.len() }
+        let max_br_va = fva
+        let off = base_off
+        while off + 4u64 <= max_off {
+            let va = ch.va + off
+            if off > base_off && seen.contains(va) { break }
+            let w = std.bytes.load_u32_le(bs, off)
+            if w == 0u32 { break }
+            let top6 = (w >> 26u32) & 0x3fu32
+            if top6 == 0x25u32 {
+                // BL imm26
+                let disp = a64_sext((w & 0x03ffffffu32).to_u64(), 26u32) << 2i64
+                let target = va + disp.cast_unsigned()
+                if (target & 3u64) == 0u64 && !seen.contains(target) {
+                    if a64_read_word_in_chunks(chunks, target) is .Some(tw) {
+                        if a64_is_valid_insn_word(tw) {
+                            let _ = seen.insert(target)
+                            out.push(DiscoveredArm64Func { va: target, source: discover.SRC_CALL_TARGET })
+                            work.push(target)
+                        }
+                    }
+                }
+            } else if top6 == 0x05u32 {
+                // B imm26
+                let disp = a64_sext((w & 0x03ffffffu32).to_u64(), 26u32) << 2i64
+                let target = va + disp.cast_unsigned()
+                if target > fva && target < fva + 65536u64 && target > max_br_va {
+                    max_br_va = target
+                }
+                if va >= max_br_va { break }
+            } else if (w & 0xff000010u32) == 0x54000000u32 {
+                // B.cond imm19
+                let disp = a64_sext(((w >> 5u32) & 0x7ffffu32).to_u64(), 19u32) << 2i64
+                let target = va + disp.cast_unsigned()
+                if target > fva && target < fva + 65536u64 && target > max_br_va {
+                    max_br_va = target
+                }
+            } else if (w & 0x7e000000u32) == 0x34000000u32 {
+                // CBZ / CBNZ imm19
+                let disp = a64_sext(((w >> 5u32) & 0x7ffffu32).to_u64(), 19u32) << 2i64
+                let target = va + disp.cast_unsigned()
+                if target > fva && target < fva + 65536u64 && target > max_br_va {
+                    max_br_va = target
+                }
+            } else if (w & 0x7e000000u32) == 0x36000000u32 {
+                // TBZ / TBNZ imm14
+                let disp = a64_sext(((w >> 5u32) & 0x3fffu32).to_u64(), 14u32) << 2i64
+                let target = va + disp.cast_unsigned()
+                if target > fva && target < fva + 65536u64 && target > max_br_va {
+                    max_br_va = target
+                }
+            } else if a64_is_ret_word(w) || (w & 0xffe0001fu32) == 0xd4200000u32 {
+                if va >= max_br_va { break }
+            }
+            off += 4u64
+        }
+    }
+
+    if out.len() > 1u64 {
+        std.slice.sort_unstable_by(mut out.items.slice_mut(0u64, out.len())) { a, b => a.va.cmp(b.va) }
+    }
+    out
+}
+
+pub fn discover_stripped_arm64_image(img: image.Image) -> Vec<DiscoveredArm64Func> {
+    let chunks: Vec<Arm64CodeChunk> = []
+    let secs = img.sections()
+    for sec in secs {
+        let is_stub = sec.name == "__stubs" || sec.name == "__auth_stubs" || sec.name == ".plt"
+        if sec.kind is .Code && !is_stub && sec.size >= 4u64 && sec.file_size >= 4u64 {
+            let take = if sec.file_size < sec.size { sec.file_size } else { sec.size }
+            if img.bytes_at(sec.va, take) is .Mapped(bs) {
+                chunks.push(Arm64CodeChunk { va: sec.va, bytes: bs })
+            }
+        }
+    }
+    if chunks.len() == 0u64 {
+        for er in img.executable_ranges() {
+            if er.bytes.len() >= 4u64 {
+                chunks.push(Arm64CodeChunk { va: er.va, bytes: er.bytes })
+            }
+        }
+    }
+    let seeds: Vec<u64> = []
+    for ep in img.entry_points() { seeds.push(ep.va) }
+    let ptrs: Vec<u64> = []
+    for ps in img.pointer_slots() { ptrs.push(ps.target) }
+    discover_stripped_arm64_ranges(chunks.view_of(), seeds.view_of(), ptrs.view_of())
+}
+
+pub fn discover_stripped_arm64_multi(m: image.MultiImage, data: [u8]) -> Vec<DiscoveredArm64Func> {
+    let chunks: Vec<Arm64CodeChunk> = []
+    for sec in m.sections {
+        if sec.is_exec && sec.name != ".plt" && sec.size >= 4u64 {
+            if m.bytes_at(data, sec.va, sec.size) is .Some(bs) {
+                if bs.len() >= 4u64 {
+                    chunks.push(Arm64CodeChunk { va: sec.va, bytes: bs })
+                }
+            }
+        }
+    }
+    let seeds: Vec<u64> = []
+    if m.entry != 0u64 { seeds.push(m.entry) }
+    let ptrs: Vec<u64> = []
+    discover_stripped_arm64_ranges(chunks.view_of(), seeds.view_of(), ptrs.view_of())
+}
+
+// =========================================================================
+// Unified Multi-Arch Xref Scanner (ARM64, ARM32/Thumb, RV64, MIPS, SPARC, x86-32)
+// =========================================================================
+
+@overflow(wrap)
+pub fn scan_multiarch_xrefs(
+    arch: u8,
+    is_be: bool,
+    entry_va: u64,
+    bytes: [u8],
+    func_id: u32,
+    func_va_to_id: core.U64Map,
+    mut idx: xrefs.XrefIndex,
+) {
+    if bytes.len() == 0u64 { return }
+    let code_va = if arch == ARCH_ARM32 { entry_va & 0xfffffffffffffffeu64 } else { entry_va }
+    let end_va = code_va + bytes.len()
+
+    if arch == ARCH_ARM64 {
+        let insns: Vec<arm64.ArmInsn> = []
+        arm64.decode_range(entry_va, bytes, mut insns)
+        let page_base: [u64; 32] = [0u64; 32]
+        let page_valid: [bool; 32] = [false; 32]
+        for ins in insns {
+            if ins.op == arm64.OP_BL && ins.target != 0u64 {
+                idx.add(xrefs.XrefRec {
+                    from_va: ins.va, to_va: ins.target, from_func: func_id,
+                    kind: xrefs.XREF_CALL, is_user: false,
+                })
+            } else if ins.op == arm64.OP_B && ins.target != 0u64 {
+                let is_tail = ins.target < entry_va || ins.target >= end_va || func_va_to_id.get_or_none(ins.target) != core.NONE
+                idx.add(xrefs.XrefRec {
+                    from_va: ins.va, to_va: ins.target, from_func: func_id,
+                    kind: if is_tail { xrefs.XREF_TAIL_CALL } else { xrefs.XREF_JUMP }, is_user: false,
+                })
+            } else if (ins.op == arm64.OP_B_COND || ins.op == arm64.OP_CBZ || ins.op == arm64.OP_CBNZ || ins.op == arm64.OP_TBZ || ins.op == arm64.OP_TBNZ) && ins.target != 0u64 {
+                idx.add(xrefs.XrefRec {
+                    from_va: ins.va, to_va: ins.target, from_func: func_id,
+                    kind: xrefs.XREF_COND_JUMP, is_user: false,
+                })
+            } else if ins.op == arm64.OP_ADRP && ins.rd < 31u8 {
+                page_base[ins.rd.to_u64()] = ins.target
+                page_valid[ins.rd.to_u64()] = true
+            } else if ins.op == arm64.OP_ADR && ins.target != 0u64 {
+                idx.add(xrefs.XrefRec {
+                    from_va: ins.va, to_va: ins.target, from_func: func_id,
+                    kind: xrefs.XREF_OFFSET, is_user: false,
+                })
+            } else if ins.op == arm64.OP_ADD_IMM && ins.rn < 31u8 && page_valid[ins.rn.to_u64()] {
+                let target = page_base[ins.rn.to_u64()] + ins.imm.cast_unsigned()
+                if target != 0u64 {
+                    idx.add(xrefs.XrefRec {
+                        from_va: ins.va, to_va: target, from_func: func_id,
+                        kind: xrefs.XREF_OFFSET, is_user: false,
+                    })
+                }
+                if ins.rd < 31u8 { page_valid[ins.rd.to_u64()] = false }
+            } else if ins.op == arm64.OP_LDR_IMM && ins.rn < 31u8 && page_valid[ins.rn.to_u64()] {
+                let target = page_base[ins.rn.to_u64()] + ins.imm.cast_unsigned()
+                if target != 0u64 {
+                    idx.add(xrefs.XrefRec {
+                        from_va: ins.va, to_va: target, from_func: func_id,
+                        kind: xrefs.XREF_DATA_READ, is_user: false,
+                    })
+                }
+            } else if ins.op == arm64.OP_STR_IMM && ins.rn < 31u8 && page_valid[ins.rn.to_u64()] {
+                let target = page_base[ins.rn.to_u64()] + ins.imm.cast_unsigned()
+                if target != 0u64 {
+                    idx.add(xrefs.XrefRec {
+                        from_va: ins.va, to_va: target, from_func: func_id,
+                        kind: xrefs.XREF_DATA_WRITE, is_user: false,
+                    })
+                }
+            } else if ins.op == arm64.OP_LDR_LIT && ins.target != 0u64 {
+                idx.add(xrefs.XrefRec {
+                    from_va: ins.va, to_va: ins.target, from_func: func_id,
+                    kind: xrefs.XREF_DATA_READ, is_user: false,
+                })
+            } else if ins.rd < 31u8 && (ins.op == arm64.OP_MOVZ || ins.op == arm64.OP_MOVN || ins.op == arm64.OP_ADD_REG || ins.op == arm64.OP_SUB_REG || ins.op == arm64.OP_SUB_IMM) {
+                page_valid[ins.rd.to_u64()] = false
+            }
+        }
+        return
+    }
+
+    if arch == ARCH_ARM32 {
+        let insns: Vec<arm32.Arm32Insn> = []
+        arm32.decode_range(entry_va, bytes, mut insns)
+        for ins in insns {
+            if ins.flow == core.FLOW_CALL && ins.target != 0u64 {
+                idx.add(xrefs.XrefRec {
+                    from_va: ins.va, to_va: ins.target, from_func: func_id,
+                    kind: xrefs.XREF_CALL, is_user: false,
+                })
+            } else if ins.flow == core.FLOW_JMP && ins.target != 0u64 {
+                let tclean = ins.target & 0xfffffffffffffffeu64
+                let is_tail = tclean < code_va || tclean >= end_va
+                    || func_va_to_id.get_or_none(ins.target) != core.NONE
+                    || func_va_to_id.get_or_none(tclean) != core.NONE
+                idx.add(xrefs.XrefRec {
+                    from_va: ins.va, to_va: ins.target, from_func: func_id,
+                    kind: if is_tail { xrefs.XREF_TAIL_CALL } else { xrefs.XREF_JUMP }, is_user: false,
+                })
+            } else if ins.flow == core.FLOW_JCC && ins.target != 0u64 {
+                idx.add(xrefs.XrefRec {
+                    from_va: ins.va, to_va: ins.target, from_func: func_id,
+                    kind: xrefs.XREF_COND_JUMP, is_user: false,
+                })
+            } else if (ins.op == arm32.OP_LDR || ins.op == arm32.OP_LDRB || ins.op == arm32.OP_LDRH || ins.op == arm32.OP_LDRSB || ins.op == arm32.OP_LDRSH) && ins.rn == 15u8 && ins.is_imm {
+                let pc_base = if ins.is_thumb { (ins.va + 4u64) & 0xfffffffffffffffcu64 } else { ins.va + 8u64 }
+                let target = pc_base + ins.imm.cast_unsigned()
+                if target != 0u64 {
+                    idx.add(xrefs.XrefRec {
+                        from_va: ins.va, to_va: target, from_func: func_id,
+                        kind: xrefs.XREF_DATA_READ, is_user: false,
+                    })
+                }
+            }
+        }
+        return
+    }
+
+    if arch == ARCH_RISCV64 {
+        let insns: Vec<riscv64.RvInsn> = []
+        riscv64.decode_range(entry_va, bytes, mut insns)
+        let auipc_base: [u64; 32] = [0u64; 32]
+        let auipc_valid: [bool; 32] = [false; 32]
+        for ins in insns {
+            if ins.op == riscv64.OP_AUIPC && ins.rd > 0u8 && ins.rd < 32u8 {
+                auipc_base[ins.rd.to_u64()] = ins.va + ins.imm.cast_unsigned()
+                auipc_valid[ins.rd.to_u64()] = true
+            } else if ins.flow == core.FLOW_CALL && ins.target != 0u64 {
+                idx.add(xrefs.XrefRec {
+                    from_va: ins.va, to_va: ins.target, from_func: func_id,
+                    kind: xrefs.XREF_CALL, is_user: false,
+                })
+            } else if ins.flow == core.FLOW_JMP && ins.target != 0u64 {
+                let is_tail = ins.target < code_va || ins.target >= end_va || func_va_to_id.get_or_none(ins.target) != core.NONE
+                idx.add(xrefs.XrefRec {
+                    from_va: ins.va, to_va: ins.target, from_func: func_id,
+                    kind: if is_tail { xrefs.XREF_TAIL_CALL } else { xrefs.XREF_JUMP }, is_user: false,
+                })
+            } else if ins.flow == core.FLOW_JCC && ins.target != 0u64 {
+                idx.add(xrefs.XrefRec {
+                    from_va: ins.va, to_va: ins.target, from_func: func_id,
+                    kind: xrefs.XREF_COND_JUMP, is_user: false,
+                })
+            } else if ins.op == riscv64.OP_JALR && ins.rs1 > 0u8 && ins.rs1 < 32u8 && auipc_valid[ins.rs1.to_u64()] {
+                let target = (auipc_base[ins.rs1.to_u64()] + ins.imm.cast_unsigned()) & 0xfffffffffffffffeu64
+                if target != 0u64 {
+                    let xk = if ins.rd != 0u8 { xrefs.XREF_CALL } else { xrefs.XREF_TAIL_CALL }
+                    idx.add(xrefs.XrefRec {
+                        from_va: ins.va, to_va: target, from_func: func_id,
+                        kind: xk, is_user: false,
+                    })
+                }
+            } else if ins.op == riscv64.OP_ADDI && ins.rs1 > 0u8 && ins.rs1 < 32u8 && auipc_valid[ins.rs1.to_u64()] {
+                let target = auipc_base[ins.rs1.to_u64()] + ins.imm.cast_unsigned()
+                if target != 0u64 {
+                    idx.add(xrefs.XrefRec {
+                        from_va: ins.va, to_va: target, from_func: func_id,
+                        kind: xrefs.XREF_OFFSET, is_user: false,
+                    })
+                }
+                if ins.rd > 0u8 && ins.rd < 32u8 { auipc_valid[ins.rd.to_u64()] = false }
+            } else if (ins.op == riscv64.OP_LB || ins.op == riscv64.OP_LH || ins.op == riscv64.OP_LW || ins.op == riscv64.OP_LD || ins.op == riscv64.OP_LBU || ins.op == riscv64.OP_LHU || ins.op == riscv64.OP_LWU)
+                && ins.rs1 > 0u8 && ins.rs1 < 32u8 && auipc_valid[ins.rs1.to_u64()]
+            {
+                let target = auipc_base[ins.rs1.to_u64()] + ins.imm.cast_unsigned()
+                if target != 0u64 {
+                    idx.add(xrefs.XrefRec {
+                        from_va: ins.va, to_va: target, from_func: func_id,
+                        kind: xrefs.XREF_DATA_READ, is_user: false,
+                    })
+                }
+                if ins.rd > 0u8 && ins.rd < 32u8 { auipc_valid[ins.rd.to_u64()] = false }
+            } else if (ins.op == riscv64.OP_SB || ins.op == riscv64.OP_SH || ins.op == riscv64.OP_SW || ins.op == riscv64.OP_SD)
+                && ins.rs1 > 0u8 && ins.rs1 < 32u8 && auipc_valid[ins.rs1.to_u64()]
+            {
+                let target = auipc_base[ins.rs1.to_u64()] + ins.imm.cast_unsigned()
+                if target != 0u64 {
+                    idx.add(xrefs.XrefRec {
+                        from_va: ins.va, to_va: target, from_func: func_id,
+                        kind: xrefs.XREF_DATA_WRITE, is_user: false,
+                    })
+                }
+            } else if ins.rd > 0u8 && ins.rd < 32u8 && ins.op != riscv64.OP_AUIPC {
+                auipc_valid[ins.rd.to_u64()] = false
+            }
+        }
+        return
+    }
+
+    if arch == ARCH_MIPS32 || arch == ARCH_MIPS64 {
+        let insns: Vec<mips.MipsInsn> = []
+        mips.decode_range(entry_va, bytes, is_be, mut insns)
+        let lui_base: [u64; 32] = [0u64; 32]
+        let lui_valid: [bool; 32] = [false; 32]
+        for ins in insns {
+            if ins.op == mips.OP_LUI && ins.rt > 0u8 && ins.rt < 32u8 {
+                lui_base[ins.rt.to_u64()] = (ins.imm.cast_unsigned() & 0xffffu64) << 16u64
+                lui_valid[ins.rt.to_u64()] = true
+            } else if ins.flow == core.FLOW_CALL && ins.target != 0u64 {
+                idx.add(xrefs.XrefRec {
+                    from_va: ins.va, to_va: ins.target, from_func: func_id,
+                    kind: xrefs.XREF_CALL, is_user: false,
+                })
+            } else if ins.flow == core.FLOW_JMP && ins.target != 0u64 {
+                let is_tail = ins.target < code_va || ins.target >= end_va || func_va_to_id.get_or_none(ins.target) != core.NONE
+                idx.add(xrefs.XrefRec {
+                    from_va: ins.va, to_va: ins.target, from_func: func_id,
+                    kind: if is_tail { xrefs.XREF_TAIL_CALL } else { xrefs.XREF_JUMP }, is_user: false,
+                })
+            } else if ins.flow == core.FLOW_JCC && ins.target != 0u64 {
+                idx.add(xrefs.XrefRec {
+                    from_va: ins.va, to_va: ins.target, from_func: func_id,
+                    kind: xrefs.XREF_COND_JUMP, is_user: false,
+                })
+            } else if (ins.op == mips.OP_ADDIU || ins.op == mips.OP_ADDI || ins.op == mips.OP_ORI)
+                && ins.rs > 0u8 && ins.rs < 32u8 && lui_valid[ins.rs.to_u64()]
+            {
+                let target = if ins.op == mips.OP_ORI {
+                    lui_base[ins.rs.to_u64()] | (ins.imm.cast_unsigned() & 0xffffu64)
+                } else {
+                    lui_base[ins.rs.to_u64()] + ins.imm.cast_unsigned()
+                }
+                if target != 0u64 {
+                    idx.add(xrefs.XrefRec {
+                        from_va: ins.va, to_va: target, from_func: func_id,
+                        kind: xrefs.XREF_OFFSET, is_user: false,
+                    })
+                }
+                if ins.rt > 0u8 && ins.rt < 32u8 { lui_valid[ins.rt.to_u64()] = false }
+            } else if (ins.op == mips.OP_LB || ins.op == mips.OP_LH || ins.op == mips.OP_LW || ins.op == mips.OP_LD || ins.op == mips.OP_LBU || ins.op == mips.OP_LHU)
+                && ins.rs > 0u8 && ins.rs < 32u8 && lui_valid[ins.rs.to_u64()]
+            {
+                let target = lui_base[ins.rs.to_u64()] + ins.imm.cast_unsigned()
+                if target != 0u64 {
+                    idx.add(xrefs.XrefRec {
+                        from_va: ins.va, to_va: target, from_func: func_id,
+                        kind: xrefs.XREF_DATA_READ, is_user: false,
+                    })
+                }
+                if ins.rt > 0u8 && ins.rt < 32u8 { lui_valid[ins.rt.to_u64()] = false }
+            } else if (ins.op == mips.OP_SB || ins.op == mips.OP_SH || ins.op == mips.OP_SW || ins.op == mips.OP_SD)
+                && ins.rs > 0u8 && ins.rs < 32u8 && lui_valid[ins.rs.to_u64()]
+            {
+                let target = lui_base[ins.rs.to_u64()] + ins.imm.cast_unsigned()
+                if target != 0u64 {
+                    idx.add(xrefs.XrefRec {
+                        from_va: ins.va, to_va: target, from_func: func_id,
+                        kind: xrefs.XREF_DATA_WRITE, is_user: false,
+                    })
+                }
+            }
+        }
+        return
+    }
+
+    if arch == ARCH_SPARC32 || arch == ARCH_SPARC64 {
+        let insns: Vec<sparc.SparcInsn> = []
+        sparc.decode_range(entry_va, bytes, is_be, mut insns)
+        let hi_base: [u64; 32] = [0u64; 32]
+        let hi_valid: [bool; 32] = [false; 32]
+        for ins in insns {
+            if ins.op == sparc.OP_SETHI && ins.rd > 0u8 && ins.rd < 32u8 {
+                hi_base[ins.rd.to_u64()] = ins.imm.cast_unsigned()
+                hi_valid[ins.rd.to_u64()] = true
+            } else if ins.flow == core.FLOW_CALL && ins.target != 0u64 {
+                idx.add(xrefs.XrefRec {
+                    from_va: ins.va, to_va: ins.target, from_func: func_id,
+                    kind: xrefs.XREF_CALL, is_user: false,
+                })
+            } else if ins.flow == core.FLOW_JMP && ins.target != 0u64 {
+                let is_tail = ins.target < code_va || ins.target >= end_va || func_va_to_id.get_or_none(ins.target) != core.NONE
+                idx.add(xrefs.XrefRec {
+                    from_va: ins.va, to_va: ins.target, from_func: func_id,
+                    kind: if is_tail { xrefs.XREF_TAIL_CALL } else { xrefs.XREF_JUMP }, is_user: false,
+                })
+            } else if ins.flow == core.FLOW_JCC && ins.target != 0u64 {
+                idx.add(xrefs.XrefRec {
+                    from_va: ins.va, to_va: ins.target, from_func: func_id,
+                    kind: xrefs.XREF_COND_JUMP, is_user: false,
+                })
+            } else if (ins.op == sparc.OP_OR || ins.op == sparc.OP_ADD)
+                && ins.has_imm && ins.rs1 > 0u8 && ins.rs1 < 32u8 && hi_valid[ins.rs1.to_u64()]
+            {
+                let target = if ins.op == sparc.OP_OR {
+                    hi_base[ins.rs1.to_u64()] | (ins.imm.cast_unsigned() & 0x1fffu64)
+                } else {
+                    hi_base[ins.rs1.to_u64()] + ins.imm.cast_unsigned()
+                }
+                if target != 0u64 {
+                    idx.add(xrefs.XrefRec {
+                        from_va: ins.va, to_va: target, from_func: func_id,
+                        kind: xrefs.XREF_OFFSET, is_user: false,
+                    })
+                }
+                if ins.rd > 0u8 && ins.rd < 32u8 { hi_valid[ins.rd.to_u64()] = false }
+            } else if (ins.op == sparc.OP_LDUW || ins.op == sparc.OP_LDUB || ins.op == sparc.OP_LDUH || ins.op == sparc.OP_LDX || ins.op == sparc.OP_LDSW)
+                && ins.has_imm && ins.rs1 > 0u8 && ins.rs1 < 32u8 && hi_valid[ins.rs1.to_u64()]
+            {
+                let target = hi_base[ins.rs1.to_u64()] + ins.imm.cast_unsigned()
+                if target != 0u64 {
+                    idx.add(xrefs.XrefRec {
+                        from_va: ins.va, to_va: target, from_func: func_id,
+                        kind: xrefs.XREF_DATA_READ, is_user: false,
+                    })
+                }
+                if ins.rd > 0u8 && ins.rd < 32u8 { hi_valid[ins.rd.to_u64()] = false }
+            } else if (ins.op == sparc.OP_STW || ins.op == sparc.OP_STB || ins.op == sparc.OP_STH || ins.op == sparc.OP_STX)
+                && ins.has_imm && ins.rs1 > 0u8 && ins.rs1 < 32u8 && hi_valid[ins.rs1.to_u64()]
+            {
+                let target = hi_base[ins.rs1.to_u64()] + ins.imm.cast_unsigned()
+                if target != 0u64 {
+                    idx.add(xrefs.XrefRec {
+                        from_va: ins.va, to_va: target, from_func: func_id,
+                        kind: xrefs.XREF_DATA_WRITE, is_user: false,
+                    })
+                }
+            }
+        }
+        return
+    }
+
+    if arch == ARCH_X86_32 {
+        let insns: Vec<x86_32.X86_32Insn> = []
+        x86_32.decode_range(entry_va, bytes, mut insns)
+        for ins in insns {
+            if ins.flow == core.FLOW_CALL && ins.target != 0u64 {
+                idx.add(xrefs.XrefRec {
+                    from_va: ins.va, to_va: ins.target, from_func: func_id,
+                    kind: xrefs.XREF_CALL, is_user: false,
+                })
+            } else if ins.flow == core.FLOW_JMP && ins.target != 0u64 {
+                let is_tail = ins.target < code_va || ins.target >= end_va || func_va_to_id.get_or_none(ins.target) != core.NONE
+                idx.add(xrefs.XrefRec {
+                    from_va: ins.va, to_va: ins.target, from_func: func_id,
+                    kind: if is_tail { xrefs.XREF_TAIL_CALL } else { xrefs.XREF_JUMP }, is_user: false,
+                })
+            } else if ins.flow == core.FLOW_JCC && ins.target != 0u64 {
+                idx.add(xrefs.XrefRec {
+                    from_va: ins.va, to_va: ins.target, from_func: func_id,
+                    kind: xrefs.XREF_COND_JUMP, is_user: false,
+                })
+            }
+        }
+        return
+    }
+}
+
 fn parse_embedded_hex_va(line: str) -> Option<u64> {
     if (try line.find("0x")) is .Ok(pos) {
         let start = pos + 2u64
@@ -511,7 +1215,7 @@ pub fn build_multiarch_decompile(
             asyms.push(arm32.Arm32Sym { va: s.va, blood_name: s.blood_name.clone(), raw_name: s.raw_name.clone() })
         }
         let _ = arm32.decompile_arm32_fear(entry_va, bn, name, name, bytes, asyms.view_of(), mut f_out)
-        c_out.push_str("// ARM32 C preview (Fear Mode structured lift available)\n")
+        c_out.push_str("// Note: Native C emitter is available for x86-64 and AArch64; showing ARM32 Fear Mode Blood lift below.\n")
         c_out.push_bytes(f_out.view_of())
     } else if arch == ARCH_RISCV64 {
         let rsyms: Vec<riscv64.RvSym> = []
@@ -519,7 +1223,7 @@ pub fn build_multiarch_decompile(
             rsyms.push(riscv64.RvSym { va: s.va, blood_name: s.blood_name.clone(), raw_name: s.raw_name.clone() })
         }
         let _ = riscv64.decompile_riscv64_fear(entry_va, bn, name, name, bytes, rsyms.view_of(), mut f_out)
-        c_out.push_str("// RISC-V 64 C preview (Fear Mode structured lift available)\n")
+        c_out.push_str("// Note: Native C emitter is available for x86-64 and AArch64; showing RISC-V 64 Fear Mode Blood lift below.\n")
         c_out.push_bytes(f_out.view_of())
     } else if arch == ARCH_MIPS32 || arch == ARCH_MIPS64 {
         let msyms: Vec<mips.MipsSym> = []
@@ -527,7 +1231,7 @@ pub fn build_multiarch_decompile(
             msyms.push(mips.MipsSym { va: s.va, blood_name: s.blood_name.clone(), raw_name: s.raw_name.clone() })
         }
         let _ = mips.decompile_mips_fear(entry_va, bn, name, name, bytes, is_be, msyms.view_of(), mut f_out)
-        c_out.push_str("// MIPS C preview (Fear Mode structured lift available)\n")
+        c_out.push_str("// Note: Native C emitter is available for x86-64 and AArch64; showing MIPS Fear Mode Blood lift below.\n")
         c_out.push_bytes(f_out.view_of())
     } else if arch == ARCH_SPARC32 || arch == ARCH_SPARC64 {
         let ssyms: Vec<sparc.SparcSym> = []
@@ -535,7 +1239,7 @@ pub fn build_multiarch_decompile(
             ssyms.push(sparc.SparcSym { va: s.va, blood_name: s.blood_name.clone(), raw_name: s.raw_name.clone() })
         }
         let _ = sparc.decompile_sparc_fear(entry_va, bn, name, name, bytes, arch == ARCH_SPARC64, is_be, ssyms.view_of(), mut f_out)
-        c_out.push_str("// SPARC C preview (Fear Mode structured lift available)\n")
+        c_out.push_str("// Note: Native C emitter is available for x86-64 and AArch64; showing SPARC Fear Mode Blood lift below.\n")
         c_out.push_bytes(f_out.view_of())
     } else if arch == ARCH_X86_32 {
         let xsyms: Vec<x86_32.X32Sym> = []
@@ -543,11 +1247,196 @@ pub fn build_multiarch_decompile(
             xsyms.push(x86_32.X32Sym { va: s.va, blood_name: s.blood_name.clone(), raw_name: s.raw_name.clone() })
         }
         let _ = x86_32.decompile_x86_32_fear(entry_va, bn, name, name, bytes, xsyms.view_of(), mut f_out)
-        c_out.push_str("// x86-32 C preview (Fear Mode structured lift available)\n")
+        c_out.push_str("// Note: Native C emitter is available for x86-64 and AArch64; showing x86-32 Fear Mode Blood lift below.\n")
         c_out.push_bytes(f_out.view_of())
     } else {
-        c_out.push_str("// Raw x86-64 disassembly view\n")
-        f_out.push_str("// Raw x86-64 Fear view\n")
+        // Raw x86-64: build CFG directly from decoded instructions and run full lift -> opt -> C & Fear Blood!
+        let lines = decode_multiarch_lines(ARCH_X86_64, false, entry_va, bytes)
+        let (_, fg) = split_lines_to_cfg(entry_va, lines.view_of())
+        let ins = core.Insn.invalid(0u64)
+        for bi in 0u64..fg.blocks.len() {
+            let blk = fg.blocks[bi]
+            let start_idx = fg.insns.len().to_u32()
+            if blk.start >= entry_va && blk.end > blk.start {
+                let rel_s = blk.start - entry_va
+                let rel_e = if blk.end - entry_va <= bytes.len() { blk.end - entry_va } else { bytes.len() }
+                if rel_s < rel_e {
+                    let bslice = bytes[rel_s..rel_e]
+                    let pos: u64 = 0u64
+                    while pos < bslice.len() {
+                        x86.decode_into(bslice, pos, blk.start + pos, mut ins)
+                        let ilen = ins.len.to_u64()
+                        fg.insns.push(ins)
+                        if ilen == 0u64 { break }
+                        pos += ilen
+                    }
+                }
+            }
+            let cnt = fg.insns.len().to_u32() - start_idx
+            fg.blocks[bi].insns = core.ListRef.new(start_idx, cnt)
+        }
+        let callees = lift.CalleeMap.new()
+        let lfunc = ir.Function.new()
+        let lscratch = lift.LiftScratch.new()
+        let _ = lift.lift_graph(fg, ir.ABI_SYSV, callees, mut lfunc, mut lscratch)
+        let oscratch = opt.OptScratch.new()
+        let _ = opt.optimize(mut lfunc, mut oscratch)
+        let nt = emit.NameTable.new()
+        nt.add_str(entry_va, emit.ADDR_CODE, cn)
+        for s in syms {
+            if s.va != entry_va && s.raw_name.len() > 0u64 {
+                nt.add_str(s.va, emit.ADDR_CODE, s.raw_name)
+            }
+        }
+        nt.finalize()
+        let ws = emit.PipelineScratch.new()
+        let cmap = emit.SourceMap.new()
+        let _ = emit.structure_and_emit_with_map(
+            lfunc, bytes.len(), nt, emit.EmitOptions.default(), mut c_out, mut ws, mut cmap,
+        )
+        let ws2 = emit.PipelineScratch.new()
+        let srefs: Vec<u64> = []
+        let fmap = emit.SourceMap.new()
+        let _ = emit.structure_and_emit_fear_with_map(
+            lfunc, bytes.len(), nt, std.bytes.of_str(bn).view_of(), std.bytes.of_str(name).view_of(),
+            fg.insns.len().to_u32(), emit.FearOptions.default(), mut f_out, mut ws2, mut srefs, mut fmap,
+        )
     }
     (c_out.to_str() ?? "", f_out.to_str() ?? "")
+}
+
+test "mips_and_sparc_delay_slot_cfg_preserves_delay_slot_in_branch_block" {
+    // MIPS32 BE:
+    //   0x6000: addiu $v0, $zero, 7    (24020007)
+    //   0x6004: beq   $v0, $zero, +8   (10400002 -> 0x6008 + 8 = 0x6010)
+    //   0x6008: nop                    (00000000) [delay slot of beq]
+    //   0x600c: addiu $v0, $v0, 1      (24420001)
+    //   0x6010: jr    $ra              (03e00008)
+    //   0x6014: nop                    (00000000) [delay slot of jr $ra]
+    let mips_code: Vec<u8> = [
+        0x24u8, 0x02u8, 0x00u8, 0x07u8,
+        0x10u8, 0x40u8, 0x00u8, 0x02u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x24u8, 0x42u8, 0x00u8, 0x01u8,
+        0x03u8, 0xe0u8, 0x00u8, 0x08u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let mlines = decode_multiarch_lines(ARCH_MIPS32, true, 0x6000u64, mips_code.view_of())
+    assert mlines.len() == 6u64
+    assert mlines[2u64].comment == "delay-slot"
+    assert mlines[5u64].comment == "delay-slot"
+    let (mblks, mfg) = split_lines_to_cfg(0x6000u64, mlines.view_of())
+    assert mblks.len() == 3u64
+    // Block 0 must contain [addiu, beq, nop] (3 insns, NOT split before delay-slot nop!)
+    assert mblks[0u64].lines.len() == 3u64
+    assert mblks[0u64].start_va == 0x6000u64 && mblks[0u64].end_va == 0x600cu64
+    assert mfg.blocks[0u64].end_kind == core.END_COND_JUMP
+    assert mblks[0u64].succs.len() == 2u64
+    // Block 2 must contain [jr $ra, nop] with END_RETURN
+    assert mblks[2u64].lines.len() == 2u64
+    assert mblks[2u64].start_va == 0x6010u64 && mblks[2u64].end_va == 0x6018u64
+    assert mfg.blocks[2u64].end_kind == core.END_RETURN
+    assert mblks[2u64].succs.len() == 0u64
+
+    // SPARC64 BE:
+    //   0x7000: be  +12 (0x700c)       (02800003)
+    //   0x7004: nop                    (01000000) [delay slot]
+    //   0x7008: add %o0, 1, %o0        (90022001)
+    //   0x700c: retl                   (81c3e008)
+    //   0x7010: nop                    (01000000) [delay slot]
+    let sparc_code: Vec<u8> = [
+        0x02u8, 0x80u8, 0x00u8, 0x03u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x90u8, 0x02u8, 0x20u8, 0x01u8,
+        0x81u8, 0xc3u8, 0xe0u8, 0x08u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let slines = decode_multiarch_lines(ARCH_SPARC64, true, 0x7000u64, sparc_code.view_of())
+    let (sblks, sfg) = split_lines_to_cfg_arch(ARCH_SPARC64, 0x7000u64, slines.view_of())
+    assert sblks.len() == 3u64
+    assert sblks[0u64].lines.len() == 2u64 && sfg.blocks[0u64].end_kind == core.END_COND_JUMP
+    assert sblks[2u64].lines.len() == 2u64 && sfg.blocks[2u64].end_kind == core.END_RETURN
+}
+
+test "stripped_arm64_discovery_prologues_bti_bl_and_pointers" {
+    // Build synthetic stripped ARM64 code chunk @ 0x10000:
+    //   0x10000: pacibsp; bl 0x10020; retab
+    //   0x1000c: bti c; pacibsp; ret
+    //   0x10018: stp x29, x30, [sp, #-16]!; ret
+    //   0x10020: add x0, x0, #1; ret         (leaf function — ONLY reachable via BL!)
+    //   0x10028: mov x0, #42; ret            (callback — ONLY reachable via pointer slot!)
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_u32_le(0xd503237fu32) // 0x10000: pacibsp
+    b.push_u32_le(0x94000007u32) // 0x10004: bl +0x1c -> 0x10020
+    b.push_u32_le(0xd65f0fffu32) // 0x10008: retab
+    b.push_u32_le(0xd503245fu32) // 0x1000c: bti c
+    b.push_u32_le(0xd503237fu32) // 0x10010: pacibsp (must NOT split from bti c!)
+    b.push_u32_le(0xd65f03c0u32) // 0x10014: ret
+    b.push_u32_le(0xa9bf7bfdu32) // 0x10018: stp x29, x30, [sp, #-16]!
+    b.push_u32_le(0xd65f03c0u32) // 0x1001c: ret
+    b.push_u32_le(0x91000400u32) // 0x10020: add x0, x0, #1
+    b.push_u32_le(0xd65f03c0u32) // 0x10024: ret
+    b.push_u32_le(0xd2800540u32) // 0x10028: mov x0, #42
+    b.push_u32_le(0xd65f03c0u32) // 0x1002c: ret
+
+    let chunks: Vec<Arm64CodeChunk> = [Arm64CodeChunk { va: 0x10000u64, bytes: b.view_of() }]
+    let seeds: Vec<u64> = []
+    let ptrs: Vec<u64> = [0x10028u64]
+    let found = discover_stripped_arm64_ranges(chunks.view_of(), seeds.view_of(), ptrs.view_of())
+    assert found.len() == 5u64
+    assert found[0u64].va == 0x10000u64
+    assert found[1u64].va == 0x1000cu64
+    assert found[2u64].va == 0x10018u64
+    assert found[3u64].va == 0x10020u64 && found[3u64].source == discover.SRC_CALL_TARGET
+    assert found[4u64].va == 0x10028u64 && found[4u64].source == discover.SRC_POINTER
+}
+
+test "multiarch_xref_scanning_arm32_rv64_mips_sparc_x86_32" {
+    let fva = core.U64Map.with_capacity(16u64)
+    let _ = fva.insert(0x2000u64, 1u32)
+
+    // ARM32: bl +0x100 (0x1000 -> 0x1108)
+    let xr_a32 = xrefs.XrefIndex.empty()
+    let a32: Vec<u8> = [0x40u8, 0x00u8, 0x00u8, 0xebu8] // bl +0x100 (+8 PC = 0x1108)
+    scan_multiarch_xrefs(ARCH_ARM32, false, 0x1000u64, a32.view_of(), 0u32, fva, mut xr_a32)
+    assert xr_a32.len() == 1u64 && xr_a32.recs[0u64].kind == xrefs.XREF_CALL && xr_a32.recs[0u64].to_va == 0x1108u64
+
+    // RISC-V 64: jal ra, +0x100 (0x5000 -> 0x5100)
+    let xr_rv = xrefs.XrefIndex.empty()
+    let rv: Vec<u8> = [0xefu8, 0x00u8, 0x00u8, 0x10u8] // jal x1, +0x100
+    scan_multiarch_xrefs(ARCH_RISCV64, false, 0x5000u64, rv.view_of(), 0u32, fva, mut xr_rv)
+    assert xr_rv.len() == 1u64 && xr_rv.recs[0u64].kind == xrefs.XREF_CALL && xr_rv.recs[0u64].to_va == 0x5100u64
+
+    // MIPS32 BE: jal 0x00401000 (0x0c100400)
+    let xr_mp = xrefs.XrefIndex.empty()
+    let mp: Vec<u8> = [0x0cu8, 0x10u8, 0x04u8, 0x00u8]
+    scan_multiarch_xrefs(ARCH_MIPS32, true, 0x00400000u64, mp.view_of(), 0u32, fva, mut xr_mp)
+    assert xr_mp.len() == 1u64 && xr_mp.recs[0u64].kind == xrefs.XREF_CALL && xr_mp.recs[0u64].to_va == 0x00401000u64
+
+    // SPARC64 BE: call +0x100 (0x40000040 -> 0x7100)
+    let xr_sp = xrefs.XrefIndex.empty()
+    let sp: Vec<u8> = [0x40u8, 0x00u8, 0x00u8, 0x40u8]
+    scan_multiarch_xrefs(ARCH_SPARC64, true, 0x7000u64, sp.view_of(), 0u32, fva, mut xr_sp)
+    assert xr_sp.len() == 1u64 && xr_sp.recs[0u64].kind == xrefs.XREF_CALL && xr_sp.recs[0u64].to_va == 0x7100u64
+
+    // x86-32: call +0x100 (e8 00 01 00 00 -> 0x4105)
+    let xr_x32 = xrefs.XrefIndex.empty()
+    let x32: Vec<u8> = [0xe8u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8]
+    scan_multiarch_xrefs(ARCH_X86_32, false, 0x4000u64, x32.view_of(), 0u32, fva, mut xr_x32)
+    assert xr_x32.len() == 1u64 && xr_x32.recs[0u64].kind == xrefs.XREF_CALL && xr_x32.recs[0u64].to_va == 0x4105u64
+}
+
+test "raw_x86_64_decompile_and_non_c_labels" {
+    // Raw x86-64: mov eax, edi; add eax, 5; ret
+    let x64: Vec<u8> = [0x89u8, 0xf8u8, 0x83u8, 0xc0u8, 0x05u8, 0xc3u8]
+    let syms: Vec<MultiSymLite> = []
+    let (c_txt, f_txt) = build_multiarch_decompile(ARCH_X86_64, false, 0x1000u64, "add5", x64.view_of(), syms.view_of())
+    assert c_txt.contains("add5") && !c_txt.contains("Raw x86-64 disassembly view")
+    assert f_txt.contains("pub fn f_add5")
+
+    // MIPS label must NOT claim "MIPS C preview"
+    let mp: Vec<u8> = [0x03u8, 0xe0u8, 0x00u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    let (mc, mf) = build_multiarch_decompile(ARCH_MIPS32, true, 0x6000u64, "ret_fn", mp.view_of(), syms.view_of())
+    assert !mc.contains("MIPS C preview") && mc.contains("Fear Mode Blood lift")
+    assert mf.contains("pub fn f_ret_fn")
 }

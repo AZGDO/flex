@@ -274,15 +274,41 @@ pub fn tool_flirt(mut st: McpServerState, args: std.json.Value, mut w: std.json.
     if action == "add_sig" {
         let .Some(fid) = resolve_slot_func_id(st.slots[idx], args) else { return .Err("unresolved target function") }
         let f = st.slots[idx].sess.funcs[fid.to_u64()]
+        let arch = st.slots[idx].sess.arch
         let nm = opt_str(args, "name", st.slots[idx].sess.display_name_at(f.entry_va))
         let lib = opt_str(args, "library", "user")
         let buf: Vec<u8> = []
         st.slots[idx].read_bytes_rebased(f.entry_va, 128u64, mut buf)
         let fg = st.slots[idx].sess.func_graph(fid)
         let cfg_h = sig.CfgSig.from_func_graph(fg).compute_hash()
-        let mask_arr = sig.infer_x86_mask(buf.view_of())
         let mask_v: Vec<u8> = []
-        for m in mask_arr { mask_v.push(m) }
+        if arch == session.ARCH_X86_64 || arch == session.ARCH_X86_32 {
+            let mask_arr = sig.infer_x86_mask(buf.view_of())
+            for m in mask_arr { mask_v.push(m) }
+        } else {
+            let lim = if buf.len() < 32u64 { buf.len() } else { 32u64 }
+            for _ in 0u64..lim { mask_v.push(0xffu8) }
+            while mask_v.len() < 32u64 { mask_v.push(0u8) }
+            // ARM64: wildcard PC-relative branch (`B`/`BL`) and `ADR`/`ADRP` immediate fields only.
+            if arch == session.ARCH_ARM64 {
+                let off: u64 = 0u64
+                while off + 4u64 <= lim {
+                    let insn = std.bytes.load_u32_le(buf.view_of(), off)
+                    if (insn & 0x7c00_0000u32) == 0x1400_0000u32 { // B / BL (imm26 in bits 25:0)
+                        mask_v[off] = 0x00u8
+                        mask_v[off + 1u64] = 0x00u8
+                        mask_v[off + 2u64] = 0x00u8
+                        mask_v[off + 3u64] = 0xfcu8
+                    } else if (insn & 0x1f00_0000u32) == 0x1000_0000u32 { // ADR / ADRP
+                        mask_v[off] = 0x1fu8
+                        mask_v[off + 1u64] = 0x00u8
+                        mask_v[off + 2u64] = 0x00u8
+                        mask_v[off + 3u64] = 0x9fu8
+                    }
+                    off += 4u64
+                }
+            }
+        }
         let fsig = sig.generate_signature_lib(nm.clone(), lib.clone(), buf.view_of(), mask_v.view_of(), cfg_h)
         let sid = st.slots[idx].flirt_db.add(move fsig)
         w.begin_object()
@@ -290,6 +316,7 @@ pub fn tool_flirt(mut st: McpServerState, args: std.json.Value, mut w: std.json.
         w.field_u64("sig_id", sid.to_u64())
         w.field_str("name", nm)
         w.field_str("library", lib)
+        w.field_str("arch", session.arch_display_name(arch))
         w.end_object()
         return .Ok(())
     }
@@ -416,10 +443,10 @@ pub fn tool_dbg(mut st: McpServerState, args: std.json.Value, mut w: std.json.Wr
     if action == "launch" {
         let host = opt_str(args, "host", "127.0.0.1")
         let port = opt_u64(args, "port", 12345u64).to_u16()
-        let is_a64 = st.slots[idx].sess.arch == session.ARCH_ARM64
-        let backend = opt_str(args, "backend", if is_a64 { "lldb-server" } else { "gdbserver" })
-        let darch = if is_a64 { dbg.ARCH_AARCH64 } else { dbg.ARCH_X86_64 }
-        let cfg = dbg.LocalServerCfg { backend, host, port, arch: darch }
+        let req_backend = opt_str(args, "backend", "auto")
+        let backend = if req_backend == "auto" { dbg.detect_local_backend() } else { req_backend }
+        let (darch, arch_name, native_rsp) = dbg_arch_for_session(st.slots[idx].sess.arch)
+        let cfg = dbg.LocalServerCfg { backend: backend.clone(), host, port, arch: darch }
         let targs: Vec<str> = []
         if args.get_view("args") is .Some(arr) {
             for i in 0u64..arr.len() {
@@ -429,12 +456,28 @@ pub fn tool_dbg(mut st: McpServerState, args: std.json.Value, mut w: std.json.Wr
             }
         }
         let target_path = st.slots[idx].sess.path.clone()
-        let ld = dbg.launch_and_connect(cfg, target_path, targs.view_of()) catch { _ => return .Err("failed to launch local debugger server") }
+        let ld = dbg.launch_and_connect(cfg, target_path, targs.view_of()) catch {
+            e => {
+                let msg = match e {
+                    .Io { msg } => msg
+                    _ => "debug server launch failed"
+                }
+                let hint = if dbg.is_debugserver_backend(backend) {
+                    " — on macOS, ensure developer mode is enabled via `sudo DevToolsSecurity -enable` and the target binary is ad-hoc signed with get-task-allow"
+                } else {
+                    ""
+                }
+                return .Err("failed to launch local debugger server (${backend}): ${msg}${hint}")
+            }
+        }
         let old = std.mem.replace(mut st.slots[idx].dbg_local, .Some(move ld))
         match old { .Some(o) => o.stop(), .None => {} }
         w.begin_object()
         w.field_bool("ok", true)
         w.field_str("mode", "local")
+        w.field_str("backend", backend)
+        w.field_str("arch", arch_name)
+        w.field_bool("rsp_layout_native", native_rsp)
         w.end_object()
         return .Ok(())
     }
@@ -444,16 +487,32 @@ pub fn tool_dbg(mut st: McpServerState, args: std.json.Value, mut w: std.json.Wr
         if pid == 0u32 { return .Err("missing 'pid'") }
         let host = opt_str(args, "host", "127.0.0.1")
         let port = opt_u64(args, "port", 12346u64).to_u16()
-        let is_a64 = st.slots[idx].sess.arch == session.ARCH_ARM64
-        let backend = opt_str(args, "backend", if is_a64 { "lldb-server" } else { "gdbserver" })
-        let darch = if is_a64 { dbg.ARCH_AARCH64 } else { dbg.ARCH_X86_64 }
-        let cfg = dbg.LocalServerCfg { backend, host, port, arch: darch }
-        let ld = dbg.attach_pid_and_connect(cfg, pid) catch { _ => return .Err("failed to attach to PID ${pid}") }
+        let req_backend = opt_str(args, "backend", "auto")
+        let backend = if req_backend == "auto" { dbg.detect_local_backend() } else { req_backend }
+        let (darch, arch_name, native_rsp) = dbg_arch_for_session(st.slots[idx].sess.arch)
+        let cfg = dbg.LocalServerCfg { backend: backend.clone(), host, port, arch: darch }
+        let ld = dbg.attach_pid_and_connect(cfg, pid) catch {
+            e => {
+                let msg = match e {
+                    .Io { msg } => msg
+                    _ => "attach failed"
+                }
+                let hint = if dbg.is_debugserver_backend(backend) {
+                    " — on macOS, ensure developer mode is enabled via `sudo DevToolsSecurity -enable` and the target process allows task_for_pid"
+                } else {
+                    ""
+                }
+                return .Err("failed to attach to PID ${pid} (${backend}): ${msg}${hint}")
+            }
+        }
         let old = std.mem.replace(mut st.slots[idx].dbg_local, .Some(move ld))
         match old { .Some(o) => o.stop(), .None => {} }
         w.begin_object()
         w.field_bool("ok", true)
         w.field_u64("attached_pid", pid.to_u64())
+        w.field_str("backend", backend)
+        w.field_str("arch", arch_name)
+        w.field_bool("rsp_layout_native", native_rsp)
         w.end_object()
         return .Ok(())
     }
@@ -461,7 +520,7 @@ pub fn tool_dbg(mut st: McpServerState, args: std.json.Value, mut w: std.json.Wr
     if action == "connect" {
         let host = opt_str(args, "host", "127.0.0.1")
         let port = opt_u64(args, "port", 1234u64).to_u16()
-        let darch = if st.slots[idx].sess.arch == session.ARCH_ARM64 { dbg.ARCH_AARCH64 } else { dbg.ARCH_X86_64 }
+        let (darch, arch_name, native_rsp) = dbg_arch_for_session(st.slots[idx].sess.arch)
         let c = dbg.TcpGdbClient.connect(host.clone(), port, darch) catch { _ => return .Err("failed to connect GDB RSP ${host}:${port}") }
         let _ = (try c.handshake()).ok()
         let old = std.mem.replace(mut st.slots[idx].dbg_tcp, .Some(move c))
@@ -469,6 +528,8 @@ pub fn tool_dbg(mut st: McpServerState, args: std.json.Value, mut w: std.json.Wr
         w.begin_object()
         w.field_bool("ok", true)
         w.field_str("endpoint", "${host}:${port}")
+        w.field_str("arch", arch_name)
+        w.field_bool("rsp_layout_native", native_rsp)
         w.end_object()
         return .Ok(())
     }
@@ -537,7 +598,7 @@ pub fn tool_dbg(mut st: McpServerState, args: std.json.Value, mut w: std.json.Wr
     }
 
     if action == "read_mem" {
-        let va = opt_u64(args, "va", 0u64)
+        let va = resolve_arg_va_required(st.slots[idx], args, "va")?
         let len = opt_u64(args, "len", 64u64)
         let bytes = if is_local {
             let ld_opt = std.mem.replace(mut st.slots[idx].dbg_local, .None)
@@ -561,7 +622,7 @@ pub fn tool_dbg(mut st: McpServerState, args: std.json.Value, mut w: std.json.Wr
     }
 
     if action == "write_mem" {
-        let va = opt_u64(args, "va", 0u64)
+        let va = resolve_arg_va_required(st.slots[idx], args, "va")?
         let bs = parse_hex_bytes_flex(opt_str(args, "hex_bytes", ""))?
         if is_local {
             let ld_opt = std.mem.replace(mut st.slots[idx].dbg_local, .None)
@@ -584,7 +645,7 @@ pub fn tool_dbg(mut st: McpServerState, args: std.json.Value, mut w: std.json.Wr
     }
 
     if action == "bp_set" || action == "bp_clear" {
-        let va = opt_u64(args, "va", 0u64)
+        let va = resolve_arg_va_required(st.slots[idx], args, "va")?
         let bp_kind = opt_u64(args, "bp_kind", 0u64).to_u8()
         let len = opt_u64(args, "len", 4u64)
         let is_set = action == "bp_set"
@@ -630,7 +691,7 @@ pub fn tool_dbg(mut st: McpServerState, args: std.json.Value, mut w: std.json.Wr
     if action == "snapshot_elf" || action == "snapshot_flx" {
         let out_path = opt_str(args, "out_path", "")
         if out_path.len() == 0u64 { return .Err("missing 'out_path'") }
-        let va = opt_u64(args, "va", st.slots[idx].sess.entry_va)
+        let va = resolve_arg_va_opt(st.slots[idx], args, "va", st.slots[idx].sess.entry_va)?
         let len = opt_u64(args, "len", 4096u64)
         let bytes = if is_local {
             let ld_opt = std.mem.replace(mut st.slots[idx].dbg_local, .None)
@@ -645,7 +706,7 @@ pub fn tool_dbg(mut st: McpServerState, args: std.json.Value, mut w: std.json.Wr
             put_tcp_dbg(mut st.slots[idx], move tc)
             match r { .Ok(v) => v, .Err(_) => return .Err("snapshot read_memory failed") }
         }
-        let darch = if st.slots[idx].sess.arch == session.ARCH_ARM64 { dbg.ARCH_AARCH64 } else { dbg.ARCH_X86_64 }
+        let (darch, _, _) = dbg_arch_for_session(st.slots[idx].sess.arch)
         let snap = dbg.MemorySnapshot.new(darch, va)
         snap.add_region(va, dbg.PERM_R | dbg.PERM_X, ".text", bytes.view_of())
         let written = if action == "snapshot_elf" {

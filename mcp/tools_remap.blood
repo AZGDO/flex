@@ -179,6 +179,153 @@ pub fn tool_remap_symbol(mut st: McpServerState, args: std.json.Value, mut w: st
     .Ok(())
 }
 
+priv fn is_c_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn is_c_ident_char(b: u8) -> bool {
+    is_c_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+// Extracts top-level C type names (`struct X`, `union X`, `enum X`, `typedef ... X;`)
+// verified against `store.find_by_name` so `.flxm` persists types by their real parsed name.
+priv fn extract_parsed_c_type_names(c_src: str, store: types.TypeStore) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    let bs = std.bytes.of_str(c_src)
+    let n = bs.len()
+    let i: u64 = 0u64
+    let depth: i32 = 0i32
+    let last_top_ident = ""
+    let expect_tag = false
+
+    while i < n {
+        let b = bs[i]
+        // Skip line comments
+        if b == 47u8 && i + 1u64 < n && bs[i + 1u64] == 47u8 {
+            i += 2u64
+            while i < n && bs[i] != 10u8 { i += 1u64 }
+            continue
+        }
+        // Skip block comments
+        if b == 47u8 && i + 1u64 < n && bs[i + 1u64] == 42u8 {
+            i += 2u64
+            while i + 1u64 < n && !(bs[i] == 42u8 && bs[i + 1u64] == 47u8) { i += 1u64 }
+            i += 2u64
+            continue
+        }
+        if b == 123u8 { // '{'
+            depth += 1i32
+            expect_tag = false
+            i += 1u64
+            continue
+        }
+        if b == 125u8 { // '}'
+            if depth > 0i32 { depth -= 1i32 }
+            expect_tag = false
+            i += 1u64
+            continue
+        }
+        if b == 59u8 && depth == 0i32 { // ';'
+            if last_top_ident.len() > 0u64 && !seen.contains(last_top_ident) {
+                if store.find_by_name(last_top_ident.clone()) is .Some(_) {
+                    let _ = seen.insert(last_top_ident.clone())
+                    out.push(last_top_ident.clone())
+                }
+            }
+            last_top_ident = ""
+            expect_tag = false
+            i += 1u64
+            continue
+        }
+        if depth == 0i32 && is_c_ident_start(b) {
+            let start = i
+            while i < n && is_c_ident_char(bs[i]) { i += 1u64 }
+            let tok = std.text.from_utf8_slice(bs[start..i]) ?? ""
+            if tok == "struct" || tok == "union" || tok == "enum" {
+                expect_tag = true
+            } else if expect_tag {
+                expect_tag = false
+                if tok.len() > 0u64 && !seen.contains(tok) && store.find_by_name(tok.clone()) is .Some(_) {
+                    let _ = seen.insert(tok.clone())
+                    out.push(tok.clone())
+                }
+                last_top_ident = tok
+            } else if tok != "typedef" && tok != "const" && tok != "volatile" && tok != "unsigned" && tok != "signed" && tok != "static" && tok != "extern" {
+                last_top_ident = tok
+            }
+            continue
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn persist_parsed_types_to_fmap(
+    mut sl: McpSessionSlot,
+    explicit_name: str,
+    c_decl: str,
+    blood_decl: str,
+    module_name: str,
+    notes: str,
+    prev_entry_len: u64,
+    fallback_kind: u8,
+    fallback_size: u32,
+    fallback_align: u32,
+) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let seen = Set.new<str>()
+    if explicit_name.len() > 0u64 {
+        let _ = seen.insert(explicit_name.clone())
+        names.push(explicit_name.clone())
+    }
+    for ei in prev_entry_len..sl.sess.types.entries.len() {
+        let nm = sl.sess.types.entries[ei].name.clone()
+        if nm.len() > 0u64 && !seen.contains(nm) {
+            let _ = seen.insert(nm.clone())
+            names.push(nm)
+        }
+    }
+    if c_decl.len() > 0u64 {
+        let parsed = extract_parsed_c_type_names(c_decl.clone(), sl.sess.types)
+        for nm in parsed {
+            if !seen.contains(nm) {
+                let _ = seen.insert(nm.clone())
+                names.push(nm.clone())
+            }
+        }
+    }
+    if names.len() == 0u64 {
+        names.push("custom_types_${sl.fmap.types.len()}")
+    }
+    for nm in names {
+        let tkind = fallback_kind
+        let tsize = fallback_size
+        let talign = fallback_align
+        if sl.sess.types.find_by_name(nm.clone()) is .Some(tid) {
+            let ti = tid.to_u64()
+            if ti < sl.sess.types.entries.len() {
+                tkind = sl.sess.types.entries[ti].kind
+                tsize = sl.sess.types.entries[ti].size
+                talign = sl.sess.types.entries[ti].align
+            }
+        }
+        let trec = db.TypeMapRec {
+            type_id: (sl.fmap.types.len() + 1u64).to_u32(),
+            kind: tkind,
+            size: tsize,
+            align: if talign == 0u32 { 4u32 } else { talign },
+            name: nm.clone(),
+            c_decl: c_decl.clone(),
+            blood_decl: blood_decl.clone(),
+            module: module_name.clone(),
+            notes: notes.clone(),
+        }
+        let _ = try sl.fmap.put_type(trec)
+    }
+    .Ok(move names)
+}
+
 pub fn tool_batch_remap(mut st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs } {
     let idx = st.resolve_idx_from_args(args)?
     let t0 = std.sys.Clock.now()
@@ -200,22 +347,23 @@ pub fn tool_batch_remap(mut st: McpServerState, args: std.json.Value, mut w: std
                 let tname = opt_str(to, "name", "")
                 let c_decl = opt_str(to, "c_decl", "")
                 let b_decl = opt_str(to, "blood_decl", "")
+                let prev_len = st.slots[idx].sess.types.entries.len()
                 if c_decl.len() > 0u64 {
                     let _ = st.slots[idx].sess.add_types_from_c(c_decl.clone())
                 }
-                let trec = db.TypeMapRec {
-                    type_id: (st.slots[idx].fmap.types.len() + 1u64).to_u32(),
-                    kind: opt_u64(to, "kind", 7u64).to_u8(),
-                    size: opt_u64(to, "size", 0u64).to_u32(),
-                    align: opt_u64(to, "align", 4u64).to_u32(),
-                    name: if tname.len() > 0u64 { tname } else { "type_${i}" },
+                let saved = persist_parsed_types_to_fmap(
+                    mut st.slots[idx],
+                    tname,
                     c_decl,
-                    blood_decl: b_decl,
-                    module: opt_str(to, "module", "types"),
-                    notes: opt_str(to, "notes", ""),
-                }
-                let _ = try st.slots[idx].fmap.put_type(trec)
-                types_ok += 1u64
+                    b_decl,
+                    opt_str(to, "module", "types"),
+                    opt_str(to, "notes", ""),
+                    prev_len,
+                    opt_u64(to, "kind", 7u64).to_u8(),
+                    opt_u64(to, "size", 0u64).to_u32(),
+                    opt_u64(to, "align", 4u64).to_u32(),
+                )?
+                types_ok += saved.len()
             }
         }
     }
@@ -296,20 +444,84 @@ pub fn tool_batch_remap(mut st: McpServerState, args: std.json.Value, mut w: std
 pub fn tool_edit_function_bounds(mut st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> {
     let idx = st.resolve_idx_from_args(args)?
     let action = opt_str(args, "action", "")
-    let raw_va = match args.get_view("va") {
-        .Some(v) => std.json.Value.parse(v.encode()) catch { _ => return .Err("invalid va") }
-        .None => return .Err("missing 'va'")
+
+    if action == "batch_create" {
+        let .Some(farr) = args.get_view("functions") else {
+            return .Err("missing 'functions' array for action='batch_create'")
+        }
+        let created_ids: Vec<u32> = []
+        let created_vas: Vec<u64> = []
+        let errs: Vec<str> = []
+        for i in 0u64..farr.len() {
+            if farr.at_view(i) is .Some(fv) {
+                let fo = std.json.Value.parse(fv.encode()) catch { _ => { errs.push("functions[${i}]: invalid object"); continue } }
+                let fva = match resolve_arg_va_required(st.slots[idx], fo, "va") {
+                    .Ok(v) => v
+                    .Err(e) => { errs.push("functions[${i}]: ${e}"); continue }
+                }
+                let feva = match resolve_arg_va_opt(st.slots[idx], fo, "end_va", 0u64) {
+                    .Ok(v) => v
+                    .Err(e) => { errs.push("functions[${i}]: ${e}"); continue }
+                }
+                let fname = opt_str(fo, "name", "")
+                match st.slots[idx].sess.create_func_with_end(fva, feva, fname) {
+                    .Some(fid) => {
+                        created_ids.push(fid)
+                        created_vas.push(fva)
+                    }
+                    .None => { errs.push("functions[${i}]: failed to create function at ${format_hex_va(fva)}") }
+                }
+            }
+        }
+        if created_ids.len() > 0u64 {
+            sync_session_and_flxm(mut st.slots[idx])
+        }
+        w.begin_object()
+        w.field_bool("ok", errs.len() == 0u64)
+        w.field_u64("created", created_ids.len())
+        w.field_u64("total_funcs", st.slots[idx].sess.funcs.len())
+        w.key("functions")
+        w.begin_array()
+        for ci in 0u64..created_ids.len() {
+            let fid = created_ids[ci]
+            if fid.to_u64() < st.slots[idx].sess.funcs.len() {
+                let f = st.slots[idx].sess.funcs[fid.to_u64()]
+                w.begin_object()
+                w.field_u64("func_id", fid.to_u64())
+                w.field_str("va", format_hex_va(f.entry_va))
+                w.field_str("end_va", format_hex_va(f.end_va))
+                w.field_u64("size", f.size.to_u64())
+                w.field_str("name", st.slots[idx].sess.display_name_at(f.entry_va))
+                w.end_object()
+            }
+        }
+        w.end_array()
+        if errs.len() > 0u64 {
+            w.key("errors")
+            w.begin_array()
+            for e in errs { w.str(e) }
+            w.end_array()
+        }
+        w.end_object()
+        return .Ok(())
     }
-    let .Some(va) = resolve_slot_va(st.slots[idx], raw_va) else { return .Err("unresolved va") }
+
+    let va = resolve_arg_va_required(st.slots[idx], args, "va")?
 
     w.begin_object()
     if action == "create" {
-        match st.slots[idx].sess.create_func(va) {
+        let eva = resolve_arg_va_opt(st.slots[idx], args, "end_va", 0u64)?
+        let fname = opt_str(args, "name", "")
+        match st.slots[idx].sess.create_func_with_end(va, eva, fname) {
             .Some(fid) => {
                 sync_session_and_flxm(mut st.slots[idx])
+                let f = st.slots[idx].sess.funcs[fid.to_u64()]
                 w.field_bool("ok", true)
                 w.field_u64("func_id", fid.to_u64())
-                w.field_str("va", format_hex_va(va))
+                w.field_str("va", format_hex_va(f.entry_va))
+                w.field_str("end_va", format_hex_va(f.end_va))
+                w.field_u64("size", f.size.to_u64())
+                w.field_str("name", st.slots[idx].sess.display_name_at(f.entry_va))
             }
             .None => { return .Err("failed to create function") }
         }
@@ -324,26 +536,53 @@ pub fn tool_edit_function_bounds(mut st: McpServerState, args: std.json.Value, m
             .None => { return .Err("failed to split function") }
         }
     } else if action == "merge" {
-        let raw_end = match args.get_view("end_va") {
-            .Some(v) => std.json.Value.parse(v.encode()) catch { _ => return .Err("invalid end_va") }
-            .None => return .Err("missing 'end_va' (second function VA to absorb)")
-        }
-        let .Some(eva) = resolve_slot_va(st.slots[idx], raw_end) else { return .Err("unresolved end_va") }
+        let eva = resolve_arg_va_required(st.slots[idx], args, "end_va")?
         let ok = st.slots[idx].sess.merge_func(va, eva)
+        if ok { sync_session_and_flxm(mut st.slots[idx]) }
         w.field_bool("ok", ok)
     } else if action == "set_end" {
         let fid = st.slots[idx].sess.find_func_containing(va)
         if fid == core.NONE { return .Err("no function at va") }
-        let eva = opt_u64(args, "end_va", 0u64)
+        let eva = resolve_arg_va_required(st.slots[idx], args, "end_va")?
         let ok = st.slots[idx].sess.set_func_end(fid, eva)
+        if ok { sync_session_and_flxm(mut st.slots[idx]) }
         w.field_bool("ok", ok)
+        if ok {
+            let f = st.slots[idx].sess.funcs[fid.to_u64()]
+            w.field_str("va", format_hex_va(f.entry_va))
+            w.field_str("end_va", format_hex_va(f.end_va))
+            w.field_u64("size", f.size.to_u64())
+        }
     } else if action == "delete" {
         let ok = st.slots[idx].sess.delete_func(va)
+        if ok {
+            if st.slots[idx].fmap.func_idx.get_or_none(va) != core.NONE {
+                let keep: Vec<db.FuncMapRec> = Vec.with_capacity(st.slots[idx].fmap.funcs.len())
+                let new_idx = core.U64Map.with_capacity(st.slots[idx].fmap.funcs.len() + 16u64)
+                let new_by_name = Map.new<str, u64>()
+                for fm in st.slots[idx].fmap.funcs {
+                    if fm.entry_va == va { continue }
+                    let ni = keep.len().to_u32()
+                    let _ = new_idx.insert(fm.entry_va, ni)
+                    if fm.mapped_name.len() > 0u64 {
+                        new_by_name.insert(fm.mapped_name.clone(), fm.entry_va)
+                    } else if fm.orig_name.len() > 0u64 {
+                        new_by_name.insert(fm.orig_name.clone(), fm.entry_va)
+                    }
+                    keep.push(db.FuncMapRec.clone_rec(fm))
+                }
+                st.slots[idx].fmap.funcs = move keep
+                st.slots[idx].fmap.func_idx = move new_idx
+                st.slots[idx].fmap.func_by_name = move new_by_name
+            }
+            sync_session_and_flxm(mut st.slots[idx])
+        }
         w.field_bool("ok", ok)
     } else if action == "toggle_noreturn" {
         let fid = st.slots[idx].sess.find_func_containing(va)
         if fid == core.NONE { return .Err("no function at va") }
         let nr = st.slots[idx].sess.toggle_noreturn(fid)
+        sync_session_and_flxm(mut st.slots[idx])
         w.field_bool("ok", true)
         w.field_bool("noreturn", nr)
     } else {
@@ -419,17 +658,29 @@ pub fn tool_types(mut st: McpServerState, args: std.json.Value, mut w: std.json.
         let cs_a = opt_str(args, "c_src", "")
         let c_src = if cs_a.len() > 0u64 { cs_a } else { opt_str(args, "c_decl", "") }
         if c_src.len() == 0u64 { return .Err("missing 'c_src' (or 'c_decl')") }
+        let prev_len = st.slots[idx].sess.types.entries.len()
         let n = st.slots[idx].sess.add_types_from_c(c_src.clone())?
-        let tname = opt_str(args, "name", "custom_types_${st.slots[idx].fmap.types.len()}")
+        let tname = opt_str(args, "name", "")
         let b_decl = opt_str(args, "blood_decl", "")
-        let _ = try st.slots[idx].fmap.put_type(db.TypeMapRec {
-            type_id: (st.slots[idx].fmap.types.len() + 1u64).to_u32(),
-            kind: types.TY_STRUCT, size: 0u32, align: 4u32,
-            name: tname, c_decl: c_src, blood_decl: b_decl, module: "types", notes: "",
-        })
+        let saved = persist_parsed_types_to_fmap(
+            mut st.slots[idx],
+            tname,
+            c_src,
+            b_decl,
+            opt_str(args, "module", "types"),
+            "",
+            prev_len,
+            types.TY_STRUCT,
+            0u32,
+            4u32,
+        )?
         w.begin_object()
         w.field_bool("ok", true)
         w.field_u64("decls_parsed", n.to_u64())
+        w.key("registered_names")
+        w.begin_array()
+        for nm in saved { w.str(nm) }
+        w.end_array()
         w.end_object()
         return .Ok(())
     }
@@ -464,10 +715,16 @@ pub fn tool_types(mut st: McpServerState, args: std.json.Value, mut w: std.json.
 
     if action == "remove" {
         let tname = opt_str(args, "name", "")
-        let ok = st.slots[idx].sess.types.remove_type_by_name(tname.clone())
-        let _ = try st.slots[idx].fmap.delete_type(tname)
+        if tname.len() == 0u64 { return .Err("missing 'name' for action='remove'") }
+        let removed = false
+        while st.slots[idx].sess.types.remove_type_by_name(tname.clone()) {
+            removed = true
+        }
+        let del_fmap = (try st.slots[idx].fmap.delete_type(tname.clone())).ok() ?? false
         w.begin_object()
-        w.field_bool("ok", ok)
+        w.field_bool("ok", removed || del_fmap)
+        w.field_bool("removed_from_session", removed)
+        w.field_bool("removed_from_flxm", del_fmap)
         w.end_object()
         return .Ok(())
     }
@@ -981,6 +1238,16 @@ pub fn tool_emit_project(mut st: McpServerState, args: std.json.Value, mut w: st
 }
 
 fn find_blood_executable() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        for dir in path_env.split(":") {
+            if dir.len() > 0u64 {
+                let cand = "${dir}/blood"
+                if (try std.sys.Fs.exists(cand)) is .Ok(true) {
+                    return cand
+                }
+            }
+        }
+    }
     if std.sys.Env.var("HOME") is .Some(home) {
         let cand = "${home}/.blood/bin/blood"
         if (try std.sys.Fs.exists(cand)) is .Ok(true) {
@@ -1088,12 +1355,290 @@ fn collect_fear_closure(s: session.Session, seeds: [u32]) -> Vec<u32> {
     queue
 }
 
+priv fn extract_emitted_pub_fn_name(src: str) -> Option<str> {
+    for raw_line in src.lines() {
+        let line = raw_line.trim()
+        if line.starts_with("pub fn ") {
+            let tail = line[7u64..line.len()]
+            let tb = std.bytes.of_str(tail)
+            let end: u64 = 0u64
+            while end < tb.len() && tb[end] != 40u8 && tb[end] != 32u8 { // '(' or ' '
+                end += 1u64
+            }
+            if end > 0u64 {
+                return (try std.text.from_utf8_slice(tb[0u64..end])).ok()
+            }
+        }
+    }
+    .None
+}
+
+priv fn rename_emitted_pub_fn(src: str, old_name: str, new_name: str) -> str {
+    if old_name == new_name || old_name.len() == 0u64 { return src.clone() }
+    let pat = "pub fn ${old_name}("
+    let repl = "pub fn ${new_name}("
+    let out = std.bytes.Bytes.with_capacity(src.len() + 32u64)
+    let replaced = false
+    for line in src.lines() {
+        if !replaced && line.starts_with(pat) {
+            out.push_str(repl)
+            out.push_str(line[pat.len()..line.len()])
+            replaced = true
+        } else {
+            out.push_str(line)
+        }
+        out.push_byte('\n')
+    }
+    out.to_str() ?? src
+}
+
+// Adapts emitted Fear Mode Blood source for freestanding / kernel mode:
+// 1. Ensures function signatures carry `needs { Hal }` (including ARM64/multiarch lifts).
+// 2. Replaces heap-backed `let <v> = Vec.with_capacity<u64>(<N>u64)` + push init loops
+//    with zero-alloc fixed-size `[u64; <N>] = [0u64; <N>]` arrays.
+priv fn adapt_fear_func_for_kernel(src: str, freestanding: bool, kernel_mode: bool) -> str {
+    if !freestanding && !kernel_mode {
+        return src.clone()
+    }
+    let lines_v: Vec<str> = []
+    for ln in src.lines() {
+        lines_v.push(ln.clone())
+    }
+    let out = std.bytes.Bytes.with_capacity(src.len() + 128u64)
+    let n = lines_v.len()
+    let i: u64 = 0u64
+    let vec_pat = " = Vec.with_capacity<u64>("
+    while i < n {
+        let line = lines_v[i]
+        let trimmed = line.trim()
+
+        // 1. Add `needs { Hal }` to `pub fn` / `fn` signatures missing it.
+        if (trimmed.starts_with("pub fn ") || trimmed.starts_with("fn "))
+            && trimmed.ends_with(") -> u64 {")
+            && !trimmed.contains("needs {")
+        {
+            let lb = std.bytes.of_str(line)
+            // Find trailing `{`
+            let cut = lb.len()
+            while cut > 0u64 && lb[cut - 1u64] != 123u8 { cut -= 1u64 }
+            if cut > 0u64 {
+                out.push_bytes(lb[0u64..(cut - 1u64)])
+                out.push_str("needs { Hal } {")
+            } else {
+                out.push_str(line)
+            }
+            out.push_byte('\n')
+            i += 1u64
+            continue
+        }
+
+        // 2. Replace `let <var> = Vec.with_capacity<u64>(<N>u64)` (+ push-zero loop) with `[u64; <N>]`.
+        if trimmed.starts_with("let ") && trimmed.contains(vec_pat) && trimmed.ends_with("u64)") {
+            let lb = std.bytes.of_str(line)
+            let indent_len: u64 = 0u64
+            while indent_len < lb.len() && (lb[indent_len] == 32u8 || lb[indent_len] == 9u8) {
+                indent_len += 1u64
+            }
+            let tb = std.bytes.of_str(trimmed)
+            // Find ` = Vec.with_capacity<u64>(` inside `trimmed`
+            let pat_b = std.bytes.of_str(vec_pat)
+            let pat_pos: u64 = 0u64
+            let found_pat = false
+            if tb.len() > pat_b.len() + 4u64 {
+                let lim = tb.len() - pat_b.len() + 1u64
+                for p in 4u64..lim {
+                    let ok = true
+                    for k in 0u64..pat_b.len() {
+                        if tb[p + k] != pat_b[k] { ok = false; break }
+                    }
+                    if ok { pat_pos = p; found_pat = true; break }
+                }
+            }
+            if found_pat {
+                let var_name = std.text.from_utf8_slice(tb[4u64..pat_pos]) ?? ""
+                let num_start = pat_pos + pat_b.len()
+                let num_end = tb.len() - 4u64 // strip "u64)"
+                let num_str = if num_end > num_start {
+                    std.text.from_utf8_slice(tb[num_start..num_end]) ?? ""
+                } else {
+                    ""
+                }
+                let next_is_init = i + 1u64 < n
+                    && lines_v[i + 1u64].contains("${var_name}.push(0u64)")
+                    && lines_v[i + 1u64].trim().starts_with("for ")
+                // Verify no dynamic `.push(` / `.pop(` exists on `var_name` later in the function
+                let dyn_push = false
+                let check_start = if next_is_init { i + 2u64 } else { i + 1u64 }
+                let push_needle = "${var_name}.push("
+                let pop_needle = "${var_name}.pop("
+                for k in check_start..n {
+                    if lines_v[k].contains(push_needle) || lines_v[k].contains(pop_needle) {
+                        dyn_push = true
+                        break
+                    }
+                }
+                if var_name.len() > 0u64 && num_str.len() > 0u64 && !dyn_push {
+                    out.push_bytes(lb[0u64..indent_len])
+                    out.push_str("let ${var_name}: [u64; ${num_str}] = [0u64; ${num_str}]\n")
+                    i = if next_is_init { i + 2u64 } else { i + 1u64 }
+                    continue
+                }
+            }
+        }
+
+        out.push_str(line)
+        out.push_byte('\n')
+        i += 1u64
+    }
+    out.to_str() ?? src
+}
+
+fn write_fear_rodata_local(
+    s: session.Session,
+    eff_base: u64,
+    out_dir: str,
+    freestanding: bool,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let max_end = eff_base
+    for seg in s.segments {
+        if seg.end_va > max_end { max_end = seg.end_va }
+    }
+    let img_size = if max_end > eff_base { max_end - eff_base } else { 0u64 }
+    let os_id: u64 = if s.format_name.contains("Mach-O") {
+        if s.arch == session.ARCH_ARM64 { 5u64 } else { 2u64 }
+    } else if s.format_name.starts_with("PE") {
+        3u64
+    } else {
+        if s.arch == session.ARCH_ARM64 { 6u64 } else { 0u64 }
+    }
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("namespace fear_out\n\n")
+    if freestanding {
+        out.push_str("// Freestanding image metadata (live memory accessed via Hal.flex_load_u*).\n")
+    } else {
+        out.push_str("// Image rodata metadata & memory initialization.\n")
+    }
+    out.push_str("pub const FEAR_RODATA_STRINGS: u64 = ${s.strings.len()}u64\n")
+    out.push_str("pub const FEAR_IMAGE_BASE: u64 = ")
+    core.push_hex_0x(mut out, eff_base)
+    out.push_str("u64\n")
+    out.push_str("pub const FEAR_IMAGE_SIZE: u64 = ")
+    core.push_hex_0x(mut out, img_size)
+    out.push_str("u64\n\n")
+    out.push_str("pub fn fear_init_mem(mut mem: Mem) {\n    mem.set_os(${os_id}u64)\n}\n")
+    std.sys.Fs.write("${out_dir}/fear_rodata.blood", std.bytes.Bytes.into_vec(move out)) catch {
+        _ => return .Err("failed to write fear_rodata.blood")
+    }
+    .Ok(())
+}
+
+fn write_fear_types_local(
+    s: session.Session,
+    emitted_fids: [u32],
+    emitted_names: [str],
+    out_dir: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("namespace fear_out\n\n")
+    out.push_str("// Recovered metadata index for Fear Mode refactoring.\n")
+    out.push_str("// Binary: ${s.path} | Arch: ${session.arch_display_name(s.arch)} | Functions: ${emitted_fids.len()}\n\n")
+
+    let dm_cnt: u64 = 0u64
+    for i in 0u64..emitted_fids.len() {
+        let fi = emitted_fids[i].to_u64()
+        if fi >= s.funcs.len() { continue }
+        let f = s.funcs[fi]
+        if f.demangled.len() > 0u64 && f.demangled != f.name {
+            if dm_cnt == 0u64 { out.push_str("// === Demangled Symbols ===\n") }
+            out.push_str("// ${emitted_names[i]} -> ${f.demangled}\n")
+            dm_cnt += 1u64
+        }
+    }
+    if dm_cnt > 0u64 { out.push_byte('\n') }
+
+    if s.types.structs.len() > 0u64 {
+        out.push_str("// === Recovered Structs/Unions ===\n")
+        for sd in s.types.structs {
+            let kw = if sd.is_union { "union" } else { "struct" }
+            out.push_str("// ${kw} ${sd.name} (size=${sd.size}, align=${sd.align})\n")
+            for fl in sd.fields {
+                out.push_str("//   +${fl.offset}: ${fl.name}: ${s.types.format_type(fl.type_id)}\n")
+            }
+        }
+        out.push_byte('\n')
+    }
+    if s.types.enums.len() > 0u64 {
+        out.push_str("// === Recovered Enums ===\n")
+        for ed in s.types.enums {
+            out.push_str("// enum ${ed.name} (size=${ed.size})\n")
+            for m in ed.members {
+                out.push_str("//   ${m.name} = ${m.value}\n")
+            }
+        }
+        out.push_byte('\n')
+    }
+    std.sys.Fs.write("${out_dir}/fear_types.blood", std.bytes.Bytes.into_vec(move out)) catch {
+        _ => return .Err("failed to write fear_types.blood")
+    }
+    .Ok(())
+}
+
+fn write_fear_index_tsv_local(
+    s: session.Session,
+    emitted_fids: [u32],
+    emitted_names: [str],
+    emitted_mods: [u32],
+    out_dir: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(emitted_fids.len() * 96u64 + 128u64)
+    out.push_str("wave\tscc\tmodule\tva\traw_name\tblood_name\tsize\tinsns\tcallers\tcallees\n")
+    let tmp_v: Vec<u32> = []
+    for i in 0u64..emitted_fids.len() {
+        let fid = emitted_fids[i]
+        let fi = fid.to_u64()
+        if fi >= s.funcs.len() { continue }
+        let f = s.funcs[fi]
+        tmp_v.clear()
+        s.xrefs.callers_of(fid, mut tmp_v)
+        let n_callers = tmp_v.len()
+        tmp_v.clear()
+        s.xrefs.callees_of(fid, mut tmp_v)
+        let n_callees = tmp_v.len()
+        let mname = session.format_mod_filename(emitted_mods[i])
+        out.push_u64(f.wave.to_u64())
+        out.push_byte(9u8)
+        out.push_u64(f.scc_id.to_u64())
+        out.push_byte(9u8)
+        out.push_str(mname)
+        out.push_byte(9u8)
+        core.push_hex_0x(mut out, f.entry_va)
+        out.push_byte(9u8)
+        out.push_str(s.display_name_at(f.entry_va))
+        out.push_byte(9u8)
+        out.push_str(emitted_names[i])
+        out.push_byte(9u8)
+        out.push_u64(f.size.to_u64())
+        out.push_byte(9u8)
+        out.push_u64(f.insns.to_u64())
+        out.push_byte(9u8)
+        out.push_u64(n_callers)
+        out.push_byte(9u8)
+        out.push_u64(n_callees)
+        out.push_byte(10u8)
+    }
+    std.sys.Fs.write("${out_dir}/fear_index.tsv", std.bytes.Bytes.into_vec(move out)) catch {
+        _ => return .Err("failed to write fear_index.tsv")
+    }
+    .Ok(())
+}
+
 fn write_fear_exports_table(
     s: session.Session,
     emitted_fids: [u32],
     emitted_names: [str],
     out_dir: str,
-    kernel_mode: bool,
+    freestanding: bool,
+    export_prefix: str,
 ) -> Result<u64, str> needs { std.sys.Fs } {
     let emitted_by_fid = Map.new<u32, str>()
     for i in 0u64..emitted_fids.len() {
@@ -1143,10 +1688,11 @@ fn write_fear_exports_table(
         }
     }
 
-    let out = std.bytes.Bytes.with_capacity(ent_vas.len() * 128u64 + 512u64)
+    let out = std.bytes.Bytes.with_capacity(ent_vas.len() * 144u64 + 512u64)
     out.push_str("namespace fear_out\n\n")
     out.push_str("// Generated export dispatch table (zero std.*, zero heap allocation).\n")
-    out.push_str("pub const EXPORT_COUNT: u64 = ${ent_vas.len()}u64\n\n")
+    out.push_str("pub const EXPORT_COUNT: u64 = ${ent_vas.len()}u64\n")
+    out.push_str("pub const EXPORT_PREFIX: str = \"${export_prefix}\"\n\n")
     for i in 0u64..ent_vas.len() {
         out.push_str("pub const EXP_VA_${ent_const[i]}: u64 = ")
         core.push_hex_0x(mut out, ent_vas[i])
@@ -1162,10 +1708,10 @@ fn write_fear_exports_table(
     out.push_str("        _ => 0u64\n")
     out.push_str("    }\n")
     out.push_str("}\n\n")
-    if kernel_mode {
-        out.push_str("pub fn fear_export_dispatch(va: u64, mut mem: Mem) -> bool needs { Hal } {\n")
+    if freestanding {
+        out.push_str("pub fn fear_export_dispatch(va: u64, mut mem: Mem, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 needs { Hal } {\n")
     } else {
-        out.push_str("pub fn fear_export_dispatch(va: u64, mut mem: Mem) -> bool {\n")
+        out.push_str("pub fn fear_export_dispatch(va: u64, mut mem: Mem, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {\n")
     }
     out.push_str("    match va {\n")
     let seen_va = Set.new<u64>()
@@ -1174,9 +1720,13 @@ fn write_fear_exports_table(
         let _ = seen_va.insert(ent_vas[i])
         out.push_str("        ")
         core.push_hex_0x(mut out, ent_vas[i])
-        out.push_str("u64 => { let _ = ${ent_syms[i]}(mut mem); true }\n")
+        out.push_str("u64 => ${ent_syms[i]}(mut mem, a0, a1, a2, a3, a4, a5)\n")
     }
-    out.push_str("        _ => false\n")
+    out.push_str("        _ => {\n")
+    out.push_str("            let _ = mem.os_kind\n")
+    out.push_str("            let _ = a0; let _ = a1; let _ = a2; let _ = a3; let _ = a4; let _ = a5\n")
+    out.push_str("            0u64\n")
+    out.push_str("        }\n")
     out.push_str("    }\n")
     out.push_str("}\n")
 
@@ -1192,37 +1742,39 @@ pub fn tool_fear_workspace(mut st: McpServerState, args: std.json.Value, mut w: 
 
     if action == "export" {
         if out_dir.len() == 0u64 { return .Err("missing 'out_dir' for Fear export") }
-        let kernel_mode = opt_bool(args, "kernel_mode", false)
+        let native_x64 = opt_bool(args, "native_x64", false)
+        let kernel_mode = opt_bool(args, "kernel_mode", false) || native_x64
         let freestanding = opt_bool(args, "freestanding", false) || kernel_mode
-        let exports_table = opt_bool(args, "exports_table", false)
+        let exports_table = opt_bool(args, "exports_table", false) || native_x64
+        let export_prefix = opt_str(args, "export_prefix", "flex_nt_")
         let export_closure = opt_bool(args, "export_closure", false)
+        let roots_file = opt_str(args, "roots_file", "")
+        let max_funcs = opt_u64(args, "max_funcs", opt_u64(args, "limit", 0u64))
+        let req_fpm = opt_u64(args, "funcs_per_mod", 25u64)
+        let funcs_per_mod = if req_fpm == 0u64 { 25u64 } else { req_fpm }
         let use_cli = opt_bool(args, "use_cli", false)
         let has_base_va = args.get_view("base_va") is .Some(_)
-        let eff_base = if has_base_va {
-            opt_u64(args, "base_va", st.slots[idx].sess.image_base)
-        } else {
-            st.slots[idx].sess.image_base
-        }
+        let eff_base = resolve_arg_va_opt(st.slots[idx], args, "base_va", st.slots[idx].sess.image_base)?
 
+        // Collect raw root strings from `roots` array and optional `roots_file`.
         let raw_roots: Vec<str> = []
-        let root_fids: Vec<u32> = []
-        let unresolved_roots: Vec<str> = []
         if args.get_view("roots") is .Some(rv) {
             for ri in 0u64..rv.len() {
                 if rv.at_view(ri) is .Some(item_v) {
                     let owned_v = std.json.Value.parse(item_v.encode()) catch { _ => continue }
-                    let rtxt = if owned_v.as_str() is .Some(rs) { rs.clone() } else { item_v.encode() }
-                    raw_roots.push(rtxt.clone())
-                    if resolve_slot_va(st.slots[idx], owned_v) is .Some(rva) {
-                        let fid = st.slots[idx].sess.find_func_containing(rva)
-                        if fid != core.NONE {
-                            root_fids.push(fid)
-                        } else {
-                            unresolved_roots.push(rtxt)
-                        }
-                    } else {
-                        unresolved_roots.push(rtxt)
-                    }
+                    let rtxt = if owned_v.as_str() is .Some(rs) { rs.trim() } else { item_v.encode() }
+                    if rtxt.len() > 0u64 { raw_roots.push(rtxt) }
+                }
+            }
+        }
+        if roots_file.len() > 0u64 && !use_cli {
+            let rftxt = std.sys.Fs.read_text(roots_file) catch { _ => return .Err("failed to read roots_file: ${roots_file}") }
+            for raw_line in rftxt.lines() {
+                let line = raw_line.trim()
+                if line.len() == 0u64 || line.starts_with("#") { continue }
+                for tok in line.split(",") {
+                    let tt = tok.trim()
+                    if tt.len() > 0u64 { raw_roots.push(tt) }
                 }
             }
         }
@@ -1236,10 +1788,19 @@ pub fn tool_fear_workspace(mut st: McpServerState, args: std.json.Value, mut w: 
             cmd.args.push("--fear")
             cmd.args.push("--out")
             cmd.args.push(out_dir.clone())
-            if kernel_mode { cmd.args.push("--kernel") }
+            if native_x64 { cmd.args.push("--native-x64") }
+            else if kernel_mode { cmd.args.push("--kernel") }
             if freestanding { cmd.args.push("--freestanding") }
             if exports_table { cmd.args.push("--exports-table") }
+            if export_prefix.len() > 0u64 && export_prefix != "flex_nt_" {
+                cmd.args.push("--export-prefix")
+                cmd.args.push(export_prefix.clone())
+            }
             if export_closure { cmd.args.push("--export-closure") }
+            if roots_file.len() > 0u64 {
+                cmd.args.push("--roots-file")
+                cmd.args.push(roots_file.clone())
+            }
             if raw_roots.len() > 0u64 {
                 let rbuf = std.bytes.Bytes.with_capacity(128u64)
                 for ri in 0u64..raw_roots.len() {
@@ -1270,7 +1831,9 @@ pub fn tool_fear_workspace(mut st: McpServerState, args: std.json.Value, mut w: 
             w.field_str("base_va", format_hex_va(eff_base))
             w.field_bool("kernel_mode", kernel_mode)
             w.field_bool("freestanding", freestanding)
+            w.field_bool("native_x64", native_x64)
             w.field_bool("exports_table", exports_table)
+            w.field_str("export_prefix", export_prefix)
             w.field_bool("export_closure", export_closure)
             w.field_u64("roots_requested", raw_roots.len())
             w.field_str("output", combined)
@@ -1278,22 +1841,44 @@ pub fn tool_fear_workspace(mut st: McpServerState, args: std.json.Value, mut w: 
             return .Ok(())
         }
 
-        // Standard default path when no specialized export flags are requested.
-        if !kernel_mode && !freestanding && !exports_table && !export_closure && raw_roots.len() == 0u64 {
-            let nmods = st.slots[idx].sess.export_fear_workspace(out_dir.clone()) catch { e => return .Err(e.message) }
-            w.begin_object()
-            w.field_bool("ok", true)
-            w.field_str("mode", "in_process")
-            w.field_str("workspace_dir", out_dir)
-            w.field_u64("modules", nmods)
-            w.field_str("base_va", format_hex_va(eff_base))
-            w.end_object()
-            return .Ok(())
+        // Honor explicit `base_va` by temporarily rebasing the session for export and restoring after.
+        let prev_base = st.slots[idx].sess.image_base
+        let temp_rebased = false
+        if has_base_va && eff_base != prev_base {
+            if st.slots[idx].sess.rebase_image(eff_base) {
+                let _ = rebase_slot_after_session(mut st.slots[idx], prev_base, eff_base)
+                temp_rebased = true
+            }
         }
 
-        // Specialized pure-Blood Fear export (kernel_mode / freestanding / closure / roots / exports_table).
+        // Resolve roots against active (possibly rebased) VAs, with fallback to old base delta.
+        let root_fids: Vec<u32> = []
+        let unresolved_roots: Vec<str> = []
+        for rtxt in raw_roots {
+            let rv_opt = (try std.json.Value.parse("\"${rtxt}\"")).ok()
+            let resolved_fid = core.NONE
+            if rv_opt is .Some(rv) {
+                if resolve_slot_va(st.slots[idx], rv) is .Some(rva) {
+                    resolved_fid = st.slots[idx].sess.find_func_containing(rva)
+                    if resolved_fid == core.NONE && temp_rebased {
+                        let shifted = wrap_add_u64(rva, wrap_sub_u64(eff_base, prev_base))
+                        resolved_fid = st.slots[idx].sess.find_func_containing(shifted)
+                    }
+                }
+            }
+            if resolved_fid != core.NONE {
+                root_fids.push(resolved_fid)
+            } else {
+                unresolved_roots.push(rtxt.clone())
+            }
+        }
+
         if raw_roots.len() > 0u64 && root_fids.len() == 0u64 {
-            return .Err("none of the requested 'roots' resolved to a function")
+            if temp_rebased {
+                let _ = st.slots[idx].sess.rebase_image(prev_base)
+                let _ = rebase_slot_after_session(mut st.slots[idx], eff_base, prev_base)
+            }
+            return .Err("none of the requested 'roots'/'roots_file' resolved to a function")
         }
 
         let selected_fids: Vec<u32> = []
@@ -1312,23 +1897,79 @@ pub fn tool_fear_workspace(mut st: McpServerState, args: std.json.Value, mut w: 
             }
             selected_fids = collect_fear_closure(st.slots[idx].sess, seeds.view_of())
         } else {
-            let lim = if st.slots[idx].sess.funcs.len() < 4096u64 { st.slots[idx].sess.funcs.len() } else { 4096u64 }
-            for fi in 0u64..lim {
+            // Export ALL non-merged functions (no silent 4096 cap!).
+            for fi in 0u64..st.slots[idx].sess.funcs.len() {
+                let f = st.slots[idx].sess.funcs[fi]
+                if (f.flags & 0x8000u16) != 0u16 { continue }
                 selected_fids.push(fi.to_u32())
             }
         }
 
-        std.sys.Fs.make_dir_all(out_dir) catch { _ => return .Err("failed to create Fear workspace dir: ${out_dir}") }
-
-        let pkg_src = if freestanding {
-            "Package {\n    name: \"fear_out\"\n    version: \"0.1.0\"\n    entry: \"fear_out.main\"\n}\n"
-        } else {
-            "Package {\n    name: \"fear_out\"\n    version: \"0.1.0\"\n    entry: \"fear_out.main\"\n}\n"
+        // Sort deterministically by (wave ASC, scc_id ASC, entry_va ASC) for SCC-local module splitting.
+        if selected_fids.len() > 1u64 {
+            std.slice.sort_by(mut selected_fids.items.slice_mut(0u64, selected_fids.len())) { a, b =>
+                let fa = st.slots[idx].sess.funcs[a.to_u64()]
+                let fb = st.slots[idx].sess.funcs[b.to_u64()]
+                match fa.wave.cmp(fb.wave) {
+                    .Equal => match fa.scc_id.cmp(fb.scc_id) {
+                        .Equal => fa.entry_va.cmp(fb.entry_va)
+                        o2 => o2
+                    }
+                    o1 => o1
+                }
+            }
         }
+        if max_funcs > 0u64 && selected_fids.len() > max_funcs {
+            selected_fids.truncate(max_funcs)
+        }
+
+        // Compute real SCC-aware budgeted module assignments (default 25 funcs/module).
+        let sel_n = selected_fids.len()
+        let mod_assign: Vec<u32> = Vec.with_capacity(sel_n)
+        let cur_mod: u32 = 0u32
+        let cur_fill: u64 = 0u64
+        let si: u64 = 0u64
+        while si < sel_n {
+            let scc = st.slots[idx].sess.funcs[selected_fids[si].to_u64()].scc_id
+            let sj = si + 1u64
+            while sj < sel_n && st.slots[idx].sess.funcs[selected_fids[sj].to_u64()].scc_id == scc {
+                sj += 1u64
+            }
+            let grp_len = sj - si
+            if cur_fill > 0u64 && cur_fill + grp_len > funcs_per_mod {
+                cur_mod += 1u32
+                cur_fill = 0u64
+            }
+            for k in si..sj {
+                if cur_fill >= funcs_per_mod {
+                    cur_mod += 1u32
+                    cur_fill = 0u64
+                }
+                mod_assign.push(cur_mod)
+                cur_fill += 1u64
+                let _ = k
+            }
+            si = sj
+        }
+        let num_mods: u64 = if sel_n == 0u64 { 1u64 } else { cur_mod.to_u64() + 1u64 }
+
+        std.sys.Fs.make_dir_all(out_dir) catch {
+            _ => {
+                if temp_rebased {
+                    let _ = st.slots[idx].sess.rebase_image(prev_base)
+                    let _ = rebase_slot_after_session(mut st.slots[idx], eff_base, prev_base)
+                }
+                return .Err("failed to create Fear workspace dir: ${out_dir}")
+            }
+        }
+
+        let pkg_src = "Package {\n    name: \"fear_out\"\n    version: \"0.1.0\"\n    entry: \"fear_out.main\"\n}\n"
         std.sys.Fs.write("${out_dir}/package.blood", std.bytes.of_str(pkg_src)) catch { _ => return .Err("failed to write package.blood") }
 
         let pbuf = std.bytes.Bytes.with_capacity(131072u64)
-        if freestanding {
+        if native_x64 {
+            emit.write_fear_prelude_native(mut pbuf)
+        } else if freestanding {
             emit.write_fear_prelude_kernel(mut pbuf)
         } else {
             emit.write_fear_prelude(mut pbuf)
@@ -1338,24 +1979,16 @@ pub fn tool_fear_workspace(mut st: McpServerState, args: std.json.Value, mut w: 
         let main_src = "namespace fear_out\npub fn main() {}\n"
         std.sys.Fs.write("${out_dir}/main.blood", std.bytes.of_str(main_src)) catch { _ => return .Err("failed to write main.blood") }
 
-        let num_mods = if st.slots[idx].sess.fear.plan.mod_count > 0u32 {
-            st.slots[idx].sess.fear.plan.mod_count.to_u64()
-        } else {
-            1u64
-        }
-        if export_closure || root_fids.len() > 0u64 {
-            num_mods = 1u64
-        }
         let mod_bufs: Vec<std.bytes.Bytes> = []
         let mod_used: Vec<bool> = []
         for _ in 0u64..num_mods {
-            let b = std.bytes.Bytes.with_capacity(512u64)
+            let b = std.bytes.Bytes.with_capacity(1024u64)
             b.push_str("namespace fear_out\n\n")
             mod_bufs.push(move b)
             mod_used.push(false)
         }
 
-        let use_native_kernel = kernel_mode
+        let use_native_kernel = (kernel_mode || native_x64)
             && st.slots[idx].sess.mode == session.MODE_NATIVE64
             && st.slots[idx].sess.arch == session.ARCH_X86_64
             && st.slots[idx].sess.prog is .Some(_)
@@ -1364,7 +1997,11 @@ pub fn tool_fear_workspace(mut st: McpServerState, args: std.json.Value, mut w: 
 
         let emitted_fids: Vec<u32> = []
         let emitted_names: Vec<str> = []
-        for fid in selected_fids {
+        let emitted_mods: Vec<u32> = []
+        let used_fn_names = Set.new<str>()
+
+        for si2 in 0u64..sel_n {
+            let fid = selected_fids[si2]
             let fi = fid.to_u64()
             if fi >= st.slots[idx].sess.funcs.len() { continue }
             let f = st.slots[idx].sess.funcs[fi]
@@ -1381,8 +2018,10 @@ pub fn tool_fear_workspace(mut st: McpServerState, args: std.json.Value, mut w: 
                 let _ = opt.optimize(mut lfunc, mut oscratch)
                 let fopts = emit.FearOptions.default()
                 fopts.kernel_mode = true
+                fopts.native_x64 = native_x64
                 fopts.names_presanitized = true
                 fopts.use_dispatch = false
+                fopts.image_base = eff_base
                 let f_out = std.bytes.Bytes.with_capacity(2048u64)
                 let ws2 = emit.PipelineScratch.new()
                 let refs: Vec<u64> = []
@@ -1397,17 +2036,26 @@ pub fn tool_fear_workspace(mut st: McpServerState, args: std.json.Value, mut w: 
                 emitted_src = fv.fear_text.clone()
             }
             if emitted_src.len() > 0u64 {
-                let mid: u64 = if num_mods > 1u64 && fi < st.slots[idx].sess.fear.plan.mod_of.len() {
-                    st.slots[idx].sess.fear.plan.mod_of[fi].to_u64()
-                } else {
-                    0u64
+                if freestanding || kernel_mode {
+                    emitted_src = adapt_fear_func_for_kernel(emitted_src, freestanding, kernel_mode)
                 }
-                let tm = if mid < mod_bufs.len() { mid } else { 0u64 }
-                mod_bufs[tm].push_str(emitted_src)
-                mod_bufs[tm].push_str("\n\n")
-                mod_used[tm] = true
+                let actual_name = extract_emitted_pub_fn_name(emitted_src) ?? bname.clone()
+                if used_fn_names.contains(actual_name) {
+                    let dedup_name = "${actual_name}_${format_hex_va(f.entry_va)}"
+                    let clean_dedup = sanitize_blood_ident_local(dedup_name, f.entry_va)
+                    emitted_src = rename_emitted_pub_fn(emitted_src, actual_name, clean_dedup.clone())
+                    actual_name = clean_dedup
+                }
+                let _ = used_fn_names.insert(actual_name.clone())
+
+                let tm = mod_assign[si2].to_u64()
+                let target_m = if tm < mod_bufs.len() { tm } else { 0u64 }
+                mod_bufs[target_m].push_str(emitted_src)
+                mod_bufs[target_m].push_str("\n\n")
+                mod_used[target_m] = true
                 emitted_fids.push(fid)
-                emitted_names.push(bname)
+                emitted_names.push(actual_name)
+                emitted_mods.push(target_m.to_u32())
             }
         }
 
@@ -1422,15 +2070,25 @@ pub fn tool_fear_workspace(mut st: McpServerState, args: std.json.Value, mut w: 
         }
         st.slots[idx].sess.fear.flush_dirty_modules() catch { _ => return .Err("failed to flush Fear module files") }
 
+        write_fear_rodata_local(st.slots[idx].sess, eff_base, out_dir.clone(), freestanding)?
+        write_fear_types_local(st.slots[idx].sess, emitted_fids.view_of(), emitted_names.view_of(), out_dir.clone())?
+        write_fear_index_tsv_local(st.slots[idx].sess, emitted_fids.view_of(), emitted_names.view_of(), emitted_mods.view_of(), out_dir.clone())?
+
         let export_entries: u64 = 0u64
         if exports_table {
             export_entries = write_fear_exports_table(
                 st.slots[idx].sess,
                 emitted_fids.view_of(),
                 emitted_names.view_of(),
-                out_dir,
-                kernel_mode,
+                out_dir.clone(),
+                freestanding,
+                export_prefix.clone(),
             )?
+        }
+
+        if temp_rebased {
+            let _ = st.slots[idx].sess.rebase_image(prev_base)
+            let _ = rebase_slot_after_session(mut st.slots[idx], eff_base, prev_base)
         }
 
         w.begin_object()
@@ -1439,11 +2097,17 @@ pub fn tool_fear_workspace(mut st: McpServerState, args: std.json.Value, mut w: 
         w.field_str("workspace_dir", out_dir)
         w.field_u64("modules", st.slots[idx].sess.fear.modules.len())
         w.field_u64("exported_funcs", emitted_fids.len())
+        w.field_u64("funcs_per_mod", funcs_per_mod)
         w.field_str("base_va", format_hex_va(eff_base))
         w.field_bool("kernel_mode", kernel_mode)
         w.field_bool("freestanding", freestanding)
+        w.field_bool("native_x64", native_x64)
         w.field_bool("exports_table", exports_table)
+        w.field_str("export_prefix", export_prefix)
         w.field_bool("export_closure", export_closure)
+        w.field_str("rodata_file", "${out_dir}/fear_rodata.blood")
+        w.field_str("types_file", "${out_dir}/fear_types.blood")
+        w.field_str("index_file", "${out_dir}/fear_index.tsv")
         if exports_table {
             w.field_str("exports_table_file", "${out_dir}/exports_table.blood")
             w.field_u64("export_entries", export_entries)
@@ -1609,14 +2273,105 @@ fn run_binary_with_stdin(
     }
 }
 
+priv fn path_parent_dir(p: str) -> str {
+    let bs = std.bytes.of_str(p)
+    let i = bs.len()
+    while i > 0u64 {
+        i -= 1u64
+        if bs[i] == 47u8 {
+            return if i == 0u64 { "/" } else { std.text.from_utf8_slice(bs[0u64..i]) ?? "." }
+        }
+    }
+    "."
+}
+
+priv fn path_basename(p: str) -> str {
+    let bs = std.bytes.of_str(p)
+    let i = bs.len()
+    while i > 0u64 {
+        i -= 1u64
+        if bs[i] == 47u8 {
+            return std.text.from_utf8_slice(bs[(i + 1u64)..bs.len()]) ?? p
+        }
+    }
+    p.clone()
+}
+
+priv fn replace_substr_all(hay: str, needle: str, repl: str) -> str {
+    if needle.len() == 0u64 || needle == repl || !hay.contains(needle) {
+        return hay.clone()
+    }
+    let hb = std.bytes.of_str(hay)
+    let nb = std.bytes.of_str(needle)
+    let hl = hb.len()
+    let nl = nb.len()
+    let out = std.bytes.Bytes.with_capacity(hl + 32u64)
+    let i: u64 = 0u64
+    while i < hl {
+        let eq = false
+        if i + nl <= hl {
+            eq = true
+            for j in 0u64..nl {
+                if hb[i + j] != nb[j] { eq = false; break }
+            }
+        }
+        if eq {
+            out.push_str(repl)
+            i += nl
+        } else {
+            out.push_byte(hb[i])
+            i += 1u64
+        }
+    }
+    out.to_str() ?? hay
+}
+
+priv fn normalize_argv0_text(txt: str, bin_path: str) -> str {
+    let cur = replace_substr_all(txt, bin_path, "<ARGV0>")
+    let bname = path_basename(bin_path)
+    if bname.len() >= 2u64 && bname != bin_path {
+        cur = replace_substr_all(cur, "${bname}:", "<ARGV0>:")
+        cur = replace_substr_all(cur, "usage: ${bname}", "usage: <ARGV0>")
+        cur = replace_substr_all(cur, "Usage: ${bname}", "Usage: <ARGV0>")
+    }
+    cur
+}
+
+priv fn check_foreign_binary(s: session.Session) -> Option<str> needs { std.sys.Fs } {
+    let aname = session.arch_display_name(s.arch)
+    if s.mode == session.MODE_RAW {
+        return .Some("loaded session is a raw binary blob (${aname}), not a host-executable image — differential execution against original binary is not possible")
+    }
+    let is_macos = (try std.sys.Fs.exists("/System/Library/CoreServices/SystemVersion.plist")) is .Ok(true)
+    let is_linux = !is_macos && ((try std.sys.Fs.exists("/proc/self/exe")) is .Ok(true))
+    if is_macos {
+        if !s.format_name.contains("Mach-O") {
+            return .Some("loaded binary (${s.format_name}, ${aname}) is foreign to macOS host and cannot be executed natively for differential testing")
+        }
+        if s.arch != session.ARCH_ARM64 && s.arch != session.ARCH_X86_64 {
+            return .Some("loaded binary arch (${aname}) is foreign to macOS 64-bit host")
+        }
+    } else if is_linux {
+        if !s.format_name.starts_with("ELF") {
+            return .Some("loaded binary (${s.format_name}, ${aname}) is foreign to Linux host and cannot be executed natively for differential testing")
+        }
+    }
+    .None
+}
+
 pub fn tool_verify_code(st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let lang = opt_str(args, "lang", "c")
     let src_path = opt_str(args, "source_path", "")
     if src_path.len() == 0u64 { return .Err("missing 'source_path'") }
     let out_bin = opt_str(args, "out_bin", "")
     let run_diff = opt_bool(args, "run_diff", false)
+    let normalize_argv0 = opt_bool(args, "normalize_argv0", true)
     let stdin_text = opt_str(args, "stdin_text", "")
     let timeout_ms = opt_u64(args, "timeout_ms", 5000u64)
+    let has_tests = match args.get_view("tests") {
+        .Some(tarr) => tarr.len() > 0u64
+        .None => false
+    }
 
     let extra_flags: Vec<str> = []
     if args.get_view("extra_flags") is .Some(ef) {
@@ -1642,27 +2397,51 @@ pub fn tool_verify_code(st: McpServerState, args: std.json.Value, mut w: std.jso
 
     if lang == "c" {
         let bin = if out_bin.len() > 0u64 { out_bin.clone() } else { "${src_path}.out" }
-        let cmd = std.sys.command("cc")
-        cmd.args.push("-O2")
-        cmd.args.push("-Wall")
-        cmd.args.push("-Wextra")
-        for fl in extra_flags { cmd.args.push(fl.clone()) }
-        // Support directory with multiple .c files OR single .c file
         let is_dir = match (try std.sys.Fs.stat(src_path)) {
             .Ok(si) => si.kind is .Dir
             .Err(_) => false
         }
+        let emit_dir = if is_dir { src_path.clone() } else { path_parent_dir(src_path) }
+        let cmd = std.sys.command("cc")
+        cmd.args.push("-O2")
+        cmd.args.push("-Wall")
+        cmd.args.push("-Wextra")
+        cmd.args.push("-I")
+        cmd.args.push(emit_dir.clone())
+        let has_local_prelude = (try std.sys.Fs.exists("${emit_dir}/fd_prelude.h")) is .Ok(true)
+        let has_repo_prelude = (try std.sys.Fs.exists("./emit/fd_prelude.h")) is .Ok(true)
+        if !has_local_prelude && has_repo_prelude {
+            cmd.args.push("-I")
+            cmd.args.push("./emit")
+        }
+        // Detect `#include "fd_prelude.h"` and materialize header if missing from both emit_dir & ./emit
+        let needs_prelude = false
         if is_dir {
             bin = if out_bin.len() > 0u64 { out_bin.clone() } else { "${src_path}/reconstructed_bin" }
             let entries = std.sys.Fs.list(src_path) catch { _ => return .Err("failed to list C source dir: ${src_path}") }
             for ent in entries {
                 if ent.name.ends_with(".c") {
-                    cmd.args.push("${src_path}/${ent.name}")
+                    let fp = "${src_path}/${ent.name}"
+                    if !has_local_prelude && !has_repo_prelude && !needs_prelude {
+                        let txt = std.sys.Fs.read_text(fp) catch { _ => "" }
+                        if txt.contains("fd_prelude.h") { needs_prelude = true }
+                    }
+                    cmd.args.push(fp)
                 }
             }
         } else {
+            if !has_local_prelude && !has_repo_prelude {
+                let txt = std.sys.Fs.read_text(src_path) catch { _ => "" }
+                if txt.contains("fd_prelude.h") { needs_prelude = true }
+            }
             cmd.args.push(src_path.clone())
         }
+        if needs_prelude {
+            let pbuf = std.bytes.Bytes.with_capacity(65536u64)
+            emit.write_prelude_header(mut pbuf)
+            let _ = try std.sys.Fs.write("${emit_dir}/fd_prelude.h", std.bytes.Bytes.into_vec(move pbuf))
+        }
+        for fl in extra_flags { cmd.args.push(fl.clone()) }
         cmd.args.push("-o")
         cmd.args.push(bin.clone())
         let bo = std.sys.run_bytes(cmd, 262144u64) catch { _ => return .Err("failed to run C compiler `cc`") }
@@ -1673,13 +2452,18 @@ pub fn tool_verify_code(st: McpServerState, args: std.json.Value, mut w: std.jso
         compiled_bin = bin
     } else if lang == "blood" {
         let blood_bin = find_blood_executable()
+        let need_build = run_diff || has_tests || out_bin.len() > 0u64
         let bin = if out_bin.len() > 0u64 { out_bin.clone() } else { "${src_path}/reconstructed_blood_bin" }
         let cmd = std.sys.command(blood_bin)
-        if run_diff || out_bin.len() > 0u64 {
+        if need_build {
             cmd.args.push("build")
             cmd.args.push("--release")
             cmd.args.push("-o")
-            cmd.args.push(bin.clone())
+            if out_bin.len() > 0u64 {
+                cmd.args.push(out_bin.clone())
+            } else {
+                cmd.args.push("reconstructed_blood_bin")
+            }
         } else {
             cmd.args.push("check")
         }
@@ -1690,7 +2474,7 @@ pub fn tool_verify_code(st: McpServerState, args: std.json.Value, mut w: std.jso
         let so = std.text.from_utf8_slice(bo.stdout.view_of()) ?? ""
         let se = std.text.from_utf8_slice(bo.stderr.view_of()) ?? ""
         compile_out = "${so}\n${se}".trim()
-        compiled_bin = bin
+        compiled_bin = if need_build { bin } else { "" }
     } else {
         return .Err("unsupported lang '${lang}' (expected c|blood)")
     }
@@ -1700,12 +2484,16 @@ pub fn tool_verify_code(st: McpServerState, args: std.json.Value, mut w: std.jso
     w.field_bool("compile_ok", compile_ok)
     w.field_u64("compile_ms", compile_ms)
     w.field_str("compiler_output", compile_out)
-    if compile_ok { w.field_str("binary_path", compiled_bin) }
+    if compile_ok && compiled_bin.len() > 0u64 { w.field_str("binary_path", compiled_bin) }
 
-    let has_tests = args.get_view("tests") is .Some(_)
     if (run_diff || has_tests) && compile_ok {
         let idx = st.resolve_idx_from_args(args)?
         let orig_path = st.slots[idx].sess.path.clone()
+        let foreign_warn = check_foreign_binary(st.slots[idx].sess)
+        if foreign_warn is .Some(wmsg) {
+            w.field_bool("foreign_binary", true)
+            w.field_str("warning", wmsg)
+        }
         if has_tests {
             if args.get_view("tests") is .Some(tarr) {
                 let all_passed = true
@@ -1727,9 +2515,13 @@ pub fn tool_verify_code(st: McpServerState, args: std.json.Value, mut w: std.jso
                         let t_in = if t_in_a.len() > 0u64 { t_in_a } else { opt_str(to, "stdin_text", "") }
                         let r_orig = run_binary_with_stdin(orig_path, t_args.view_of(), t_in, timeout_ms)
                         let r_new = run_binary_with_stdin(compiled_bin, t_args.view_of(), t_in, timeout_ms)
+                        let cmp_o_out = if normalize_argv0 { normalize_argv0_text(r_orig.stdout, orig_path) } else { r_orig.stdout.clone() }
+                        let cmp_n_out = if normalize_argv0 { normalize_argv0_text(r_new.stdout, compiled_bin) } else { r_new.stdout.clone() }
+                        let cmp_o_err = if normalize_argv0 { normalize_argv0_text(r_orig.stderr, orig_path) } else { r_orig.stderr.clone() }
+                        let cmp_n_err = if normalize_argv0 { normalize_argv0_text(r_new.stderr, compiled_bin) } else { r_new.stderr.clone() }
                         let eq_exit = r_orig.exit_code == r_new.exit_code
-                        let eq_out = r_orig.stdout == r_new.stdout
-                        let eq_err = r_orig.stderr == r_new.stderr
+                        let eq_out = cmp_o_out == cmp_n_out
+                        let eq_err = cmp_o_err == cmp_n_err
                         let ok_case = r_orig.ok && r_new.ok && eq_exit && eq_out && eq_err
                         if ok_case { passed_cnt += 1u64 } else { all_passed = false }
                         w.begin_object()
@@ -1739,6 +2531,8 @@ pub fn tool_verify_code(st: McpServerState, args: std.json.Value, mut w: std.jso
                         w.field_bool("stdout_match", eq_out)
                         w.field_bool("stderr_match", eq_err)
                         if !ok_case {
+                            if !r_orig.ok && r_orig.err_msg.len() > 0u64 { w.field_str("orig_error", r_orig.err_msg) }
+                            if !r_new.ok && r_new.err_msg.len() > 0u64 { w.field_str("new_error", r_new.err_msg) }
                             w.field_i64("orig_exit", r_orig.exit_code)
                             w.field_i64("new_exit", r_new.exit_code)
                             w.field_str("orig_stdout", r_orig.stdout)
@@ -1757,18 +2551,24 @@ pub fn tool_verify_code(st: McpServerState, args: std.json.Value, mut w: std.jso
         } else {
             let r_orig = run_binary_with_stdin(orig_path, run_args.view_of(), stdin_text, timeout_ms)
             let r_new = run_binary_with_stdin(compiled_bin, run_args.view_of(), stdin_text, timeout_ms)
+            let cmp_o_out = if normalize_argv0 { normalize_argv0_text(r_orig.stdout, orig_path) } else { r_orig.stdout.clone() }
+            let cmp_n_out = if normalize_argv0 { normalize_argv0_text(r_new.stdout, compiled_bin) } else { r_new.stdout.clone() }
+            let cmp_o_err = if normalize_argv0 { normalize_argv0_text(r_orig.stderr, orig_path) } else { r_orig.stderr.clone() }
+            let cmp_n_err = if normalize_argv0 { normalize_argv0_text(r_new.stderr, compiled_bin) } else { r_new.stderr.clone() }
             let eq_exit = r_orig.exit_code == r_new.exit_code
-            let eq_out = r_orig.stdout == r_new.stdout
-            let eq_err = r_orig.stderr == r_new.stderr
+            let eq_out = cmp_o_out == cmp_n_out
+            let eq_err = cmp_o_err == cmp_n_err
             w.key("differential")
             w.begin_object()
             w.field_bool("exact_match", r_orig.ok && r_new.ok && eq_exit && eq_out && eq_err)
             w.field_bool("exit_code_match", eq_exit)
             w.field_bool("stdout_match", eq_out)
             w.field_bool("stderr_match", eq_err)
+            w.field_bool("normalize_argv0", normalize_argv0)
             w.key("original")
             w.begin_object()
             w.field_bool("ran", r_orig.ok)
+            if !r_orig.ok && r_orig.err_msg.len() > 0u64 { w.field_str("error", r_orig.err_msg) }
             w.field_i64("exit_code", r_orig.exit_code)
             w.field_u64("elapsed_ms", r_orig.elapsed_ms)
             w.field_str("stdout", r_orig.stdout)
@@ -1777,6 +2577,7 @@ pub fn tool_verify_code(st: McpServerState, args: std.json.Value, mut w: std.jso
             w.key("reconstructed")
             w.begin_object()
             w.field_bool("ran", r_new.ok)
+            if !r_new.ok && r_new.err_msg.len() > 0u64 { w.field_str("error", r_new.err_msg) }
             w.field_i64("exit_code", r_new.exit_code)
             w.field_u64("elapsed_ms", r_new.elapsed_ms)
             w.field_str("stdout", r_new.stdout)

@@ -16,6 +16,7 @@ pub fn write_session_overview(sl: McpSessionSlot, mut w: std.json.Writer) needs 
     w.field_str("endian", if s.is_be { "big" } else { "little" })
     w.field_str("image_base", format_hex_va(s.image_base))
     w.field_str("entry_va", format_hex_va(s.entry_va))
+    w.field_i64("rebase_delta", s.rebase_delta)
     w.field_str("flxm_path", sl.fmap.path)
     w.field_str("flx_path", s.flx_path)
     w.key("counts")
@@ -91,8 +92,30 @@ pub fn tool_open_raw(mut st: McpServerState, args: std.json.Value, mut w: std.js
     let .Some((arch, is_64)) = parse_arch_name(arch_s) else {
         return .Err("unsupported arch '${arch_s}' (expected x86_64|arm64|x86_32|arm32|riscv64|mips32|mips64|sparc32|sparc64)")
     }
-    let base_va = opt_u64(args, "base_va", 0u64)
-    let entry_va = opt_u64(args, "entry_va", base_va)
+    let base_va: u64 = match args.get_view("base_va") {
+        .Some(v) => {
+            let ov = std.json.Value.parse(v.encode()) catch { _ => return .Err("invalid 'base_va'") }
+            match parse_u64_val(ov) {
+                .Some(n) => n
+                .None => return .Err("invalid 'base_va' (${ov.encode()}) — expected hex or integer")
+            }
+        }
+        .None => return .Err("missing required 'base_va'")
+    }
+    let entry_va: u64 = match args.get_view("entry_va") {
+        .Some(v) => {
+            if v.is_null() {
+                base_va
+            } else {
+                let ov = std.json.Value.parse(v.encode()) catch { _ => return .Err("invalid 'entry_va'") }
+                match parse_u64_val(ov) {
+                    .Some(n) => n
+                    .None => return .Err("invalid 'entry_va' (${ov.encode()}) — expected hex or integer")
+                }
+            }
+        }
+        .None => base_va
+    }
     let default_be = (arch == session.ARCH_SPARC32 || arch == session.ARCH_SPARC64) && to_lower(arch_s.trim()) != "sparcel"
     let is_be = opt_bool(args, "is_be", default_be)
     let path = opt_str(args, "path", "")
@@ -176,16 +199,194 @@ pub fn tool_sessions(mut st: McpServerState, args: std.json.Value, mut w: std.js
     .Ok(())
 }
 
+@overflow(wrap)
+priv fn write_converted_coord(
+    s: session.Session,
+    mode: str,
+    input_va: u64,
+    had_pac_strip: bool,
+    eff_va: u64,
+    explicit_fo: Option<u64>,
+    mut w: std.json.Writer,
+) {
+    w.key("converted")
+    w.begin_object()
+    w.field_str("mode", mode)
+    if had_pac_strip {
+        w.field_str("input_va", format_hex_va(input_va))
+        w.field_str("stripped_va", format_hex_va(eff_va))
+    }
+    w.field_str("va", format_hex_va(eff_va))
+    w.field_str("rva", format_hex_va(eff_va - s.image_base))
+    let fo_opt: Option<u64> = match explicit_fo {
+        .Some(fo) => .Some(fo)
+        .None => s.va_to_file_offset(eff_va)
+    }
+    match fo_opt {
+        .Some(fo) => w.field_str("file_off", format_hex_va(fo))
+        .None => {
+            w.key("file_off")
+            w.null()
+        }
+    }
+    for seg in s.segments {
+        if eff_va >= seg.start_va && eff_va < seg.end_va {
+            w.field_str("segment", seg.name)
+            w.field_str("segment_perm", perm_to_rwx(seg.perm))
+            break
+        }
+    }
+    let fid = s.find_func_containing(eff_va)
+    if fid != core.NONE && fid.to_u64() < s.funcs.len() {
+        let f = s.funcs[fid.to_u64()]
+        w.field_str("func", s.display_name_at(f.entry_va))
+        w.field_str("func_va", format_hex_va(f.entry_va))
+        w.field_u64("func_offset", eff_va - f.entry_va)
+    }
+    w.end_object()
+}
+
+@overflow(wrap)
 pub fn tool_info(st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> needs { std.sys.Fs } {
     let idx = st.resolve_idx_from_args(args)?
-    write_session_overview(st.slots[idx], mut w)
+    let sl = st.slots[idx]
+    let s = sl.sess
+    let st_db = sl.fmap.stats()
+
+    // Pre-validate optional coordinate-conversion arguments before emitting JSON.
+    let conv_va = resolve_arg_va_some(sl, args, "convert_va")?
+    let conv_rva = resolve_arg_va_some(sl, args, "convert_rva")?
+    let conv_fo = resolve_arg_va_some(sl, args, "convert_file_off")?
+    let strip_pac = opt_bool(args, "strip_pac", false)
+    let all_fileset = opt_bool(args, "all_fileset", false)
+    let fileset_lim = opt_u64(args, "fileset_limit", 64u64)
+
+    w.begin_object()
+    w.field_str("session_id", sl.id)
+    w.field_str("path", s.path)
+    w.field_str("format", s.format_name)
+    w.field_str("arch", session.arch_display_name(s.arch))
+    w.field_u64("bits", if s.is_64 { 64u64 } else { 32u64 })
+    w.field_str("endian", if s.is_be { "big" } else { "little" })
+    w.field_str("image_base", format_hex_va(s.image_base))
+    w.field_str("entry_va", format_hex_va(s.entry_va))
+    w.field_i64("rebase_delta", s.rebase_delta)
+    w.field_str("flxm_path", sl.fmap.path)
+    w.field_str("flx_path", s.flx_path)
+    w.key("counts")
+    w.begin_object()
+    w.field_u64("functions", s.funcs.len())
+    w.field_u64("segments", s.segments.len())
+    w.field_u64("imports", s.imports.len())
+    w.field_u64("exports", s.exports.len())
+    w.field_u64("strings", s.strings.len())
+    w.field_u64("xrefs", s.xrefs.len())
+    w.field_u64("types", s.types.len())
+    w.field_u64("problems", s.problems.len())
+    w.field_u64("patches", s.patches.len())
+    w.field_u64("waves", s.fear.plan.num_waves.to_u64())
+    w.field_u64("sccs", s.fear.plan.num_sccs.to_u64())
+    w.end_object()
+    w.key("mapping")
+    w.begin_object()
+    w.field_u64("total", st_db.func_count)
+    w.field_u64("unmapped", st_db.unmapped)
+    w.field_u64("in_progress", st_db.in_progress)
+    w.field_u64("analyzed", st_db.analyzed)
+    w.field_u64("mapped", st_db.mapped)
+    w.field_u64("verified", st_db.verified)
+    let done = st_db.mapped + st_db.verified
+    let pct = if st_db.func_count > 0u64 { (done * 100u64) / st_db.func_count } else { 0u64 }
+    w.field_u64("coverage_pct", pct)
+    w.field_u64("mapped_symbols", st_db.sym_count)
+    w.field_u64("mapped_types", st_db.type_count)
+    w.field_u64("mapped_vars", st_db.var_count)
+    w.end_object()
+
+    // Format-specific deep binary metadata (Mach-O MH_FILESET kernelcache entries, PE32+ .pdata/SEH/DVRT)
+    let is_macho = s.format_name.contains("Mach-O")
+    let is_pe = s.format_name.starts_with("PE")
+    if s.mode != session.MODE_RAW && s.path.len() > 0u64 && (is_macho || is_pe) {
+        if (try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(s.path))) is .Ok(map) {
+            let data = map.view_of()
+            if is_macho {
+                let fentries = image.macho_extract_fileset_entries(data)
+                w.field_u64("fileset_entry_count", fentries.len())
+                if fentries.len() > 0u64 {
+                    let take = if all_fileset || fileset_lim == 0u64 || fentries.len() <= fileset_lim {
+                        fentries.len()
+                    } else {
+                        fileset_lim
+                    }
+                    w.field_bool("fileset_truncated", take < fentries.len())
+                    w.key("fileset_entries")
+                    w.begin_array()
+                    for fi in 0u64..take {
+                        let fe = fentries[fi]
+                        w.begin_object()
+                        w.field_str("entry_id", fe.entry_id)
+                        w.field_str("vmaddr", format_hex_va(fe.vmaddr))
+                        w.field_str("fileoff", format_hex_va(fe.fileoff))
+                        w.end_object()
+                    }
+                    w.end_array()
+                }
+            }
+            if is_pe {
+                let pdata = image.pe_pdata_entry_ranges(data)
+                let dvrt = image.pe_dvrt_reloc_rvas(data)
+                let dvrt_va = image.pe_dvrt_va_reloc_rvas(data)
+                let cf_h = image.pe_guard_cf_helper_rvas(data)
+                let cf_d = image.pe_guard_cf_dispatch_rvas(data)
+                w.key("pe_summary")
+                w.begin_object()
+                w.field_u64("pdata_entries", pdata.len())
+                w.field_u64("dvrt_relocs", dvrt.len())
+                w.field_u64("dvrt_va_relocs", dvrt_va.len())
+                w.field_u64("guard_cf_helpers", cf_h.len())
+                w.field_u64("guard_cf_dispatch", cf_d.len())
+                w.end_object()
+            }
+            try { map.close()? } catch { _ => {} }
+        }
+    }
+
+    // Optional coordinate-conversion & ARM64e PAC-stripping helper
+    if conv_va is .Some(raw_va) {
+        let eff_va = if strip_pac { strip_arm64_pac(raw_va) } else { raw_va }
+        write_converted_coord(s, "va", raw_va, strip_pac, eff_va, .None, mut w)
+    } else if conv_rva is .Some(rva) {
+        let eff_va = s.image_base + rva
+        write_converted_coord(s, "rva", eff_va, false, eff_va, .None, mut w)
+    } else if conv_fo is .Some(fo) {
+        let found_va: Option<u64> = .None
+        for seg in s.segments {
+            if seg.file_size > 0u64 && fo >= seg.file_off && fo < seg.file_off + seg.file_size {
+                found_va = .Some(seg.start_va + (fo - seg.file_off))
+                break
+            }
+        }
+        match found_va {
+            .Some(eff_va) => write_converted_coord(s, "file_off", eff_va, false, eff_va, .Some(fo), mut w)
+            .None => {
+                w.key("converted")
+                w.begin_object()
+                w.field_str("mode", "file_off")
+                w.field_bool("found", false)
+                w.field_str("file_off", format_hex_va(fo))
+                w.end_object()
+            }
+        }
+    }
+
+    w.end_object()
     .Ok(())
 }
 
 @overflow(wrap)
 pub fn tool_rebase(mut st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> {
     let idx = st.resolve_idx_from_args(args)?
-    let new_base = opt_u64(args, "new_base", 0u64)
+    let new_base = resolve_arg_va_required(st.slots[idx], args, "new_base")?
     let old_base = st.slots[idx].sess.image_base
     let ok = st.slots[idx].sess.rebase_image(new_base)
     let actual_base = st.slots[idx].sess.image_base
@@ -203,6 +404,7 @@ pub fn tool_rebase(mut st: McpServerState, args: std.json.Value, mut w: std.json
     w.field_str("image_base", format_hex_va(actual_base))
     w.field_str("entry_va", format_hex_va(st.slots[idx].sess.entry_va))
     w.field_str("delta", format_hex_va(delta))
+    w.field_i64("rebase_delta", st.slots[idx].sess.rebase_delta)
     w.field_u64("xrefs_rebased", xrefs_rebased)
     w.end_object()
     .Ok(())
@@ -227,17 +429,7 @@ pub fn tool_list_functions(st: McpServerState, args: std.json.Value, mut w: std.
     let nf = s.funcs.len()
 
     let matched: Vec<u32> = []
-    let callers_cnt: Vec<u32> = Vec.with_capacity(nf)
-    let callees_cnt: Vec<u32> = Vec.with_capacity(nf)
-    let tmp_v: Vec<u32> = []
     for fi in 0u64..nf {
-        tmp_v.clear()
-        s.xrefs.callers_of(fi.to_u32(), mut tmp_v)
-        callers_cnt.push(tmp_v.len().to_u32())
-        tmp_v.clear()
-        s.xrefs.callees_of(fi.to_u32(), mut tmp_v)
-        callees_cnt.push(tmp_v.len().to_u32())
-
         let f = s.funcs[fi]
         if (f.flags & 0x8000u16) != 0u16 { continue } // merged/removed
         if has_wave && f.wave != want_wave { continue }
@@ -256,6 +448,17 @@ pub fn tool_list_functions(st: McpServerState, args: std.json.Value, mut w: std.
         matched.push(fi.to_u32())
     }
 
+    // Only compute caller counts upfront when `sort == "callers"` (and only for matched functions).
+    let callers_by_fid = Map.new<u32, u32>()
+    let tmp_v: Vec<u32> = []
+    if sort_mode == "callers" && matched.len() > 1u64 {
+        for fid in matched {
+            tmp_v.clear()
+            s.xrefs.callers_of(fid, mut tmp_v)
+            callers_by_fid.insert(fid, tmp_v.len().to_u32())
+        }
+    }
+
     if matched.len() > 1u64 {
         if sort_mode == "wave" {
             std.slice.sort_by(mut matched.items.slice_mut(0u64, matched.len())) { a, b =>
@@ -272,7 +475,9 @@ pub fn tool_list_functions(st: McpServerState, args: std.json.Value, mut w: std.
             }
         } else if sort_mode == "callers" {
             std.slice.sort_by(mut matched.items.slice_mut(0u64, matched.len())) { a, b =>
-                callers_cnt[b.to_u64()].cmp(callers_cnt[a.to_u64()])
+                let ca = callers_by_fid.lookup(a) ?? 0u32
+                let cb = callers_by_fid.lookup(b) ?? 0u32
+                cb.cmp(ca)
             }
         } else if sort_mode == "name" {
             std.slice.sort_by(mut matched.items.slice_mut(0u64, matched.len())) { a, b =>
@@ -296,9 +501,20 @@ pub fn tool_list_functions(st: McpServerState, args: std.json.Value, mut w: std.
     w.key("functions")
     w.begin_array()
     for i in start..end {
-        let fi = matched[i].to_u64()
+        let fid_u32 = matched[i]
+        let fi = fid_u32.to_u64()
         let f = s.funcs[fi]
         let dname = s.display_name_at(f.entry_va)
+        let n_callers: u64 = if callers_by_fid.lookup(fid_u32) is .Some(c) {
+            c.to_u64()
+        } else {
+            tmp_v.clear()
+            s.xrefs.callers_of(fid_u32, mut tmp_v)
+            tmp_v.len()
+        }
+        tmp_v.clear()
+        s.xrefs.callees_of(fid_u32, mut tmp_v)
+        let n_callees = tmp_v.len()
         w.begin_object()
         w.field_u64("id", f.id.to_u64())
         w.field_str("va", format_hex_va(f.entry_va))
@@ -308,8 +524,8 @@ pub fn tool_list_functions(st: McpServerState, args: std.json.Value, mut w: std.
         w.field_str("name", dname)
         w.field_u64("wave", f.wave.to_u64())
         w.field_u64("scc_id", f.scc_id.to_u64())
-        w.field_u64("callers", callers_cnt[fi].to_u64())
-        w.field_u64("callees", callees_cnt[fi].to_u64())
+        w.field_u64("callers", n_callers)
+        w.field_u64("callees", n_callees)
         if fmap.get_func_by_va(f.entry_va) is .Some(fm) {
             w.field_str("status", db.flxm_status_name(fm.status))
             if fm.module.len() > 0u64 { w.field_str("module", fm.module) }
@@ -472,18 +688,43 @@ pub fn tool_list_problems(st: McpServerState, args: std.json.Value, mut w: std.j
     .Ok(())
 }
 
+priv fn disasm_one_line(s: session.Session, va: u64) -> str {
+    let fixed4 = s.arch == session.ARCH_ARM64
+        || s.arch == session.ARCH_ARM32
+        || s.arch == session.ARCH_MIPS32
+        || s.arch == session.ARCH_MIPS64
+        || s.arch == session.ARCH_SPARC32
+        || s.arch == session.ARCH_SPARC64
+    let read_n: u64 = if fixed4 { 4u64 } else { 16u64 }
+    let ibuf: Vec<u8> = []
+    s.read_bytes(va, read_n, mut ibuf)
+    if ibuf.len() == 0u64 { return "" }
+    let lines = session.decode_multiarch_lines(s.arch, s.is_be, va, ibuf.view_of())
+    if lines.len() > 0u64 { lines[0u64].text.clone() } else { "" }
+}
+
+priv fn is_fixed4_arch(arch: u8) -> bool {
+    arch == session.ARCH_ARM64
+        || arch == session.ARCH_ARM32
+        || arch == session.ARCH_MIPS32
+        || arch == session.ARCH_MIPS64
+        || arch == session.ARCH_SPARC32
+        || arch == session.ARCH_SPARC64
+}
+
 pub fn tool_search(st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> {
     let idx = st.resolve_idx_from_args(args)?
     let kind = opt_str(args, "kind", "")
     let query = opt_str(args, "query", "")
-    let limit = opt_u64(args, "limit", 64u64)
+    let req_limit = opt_u64(args, "limit", 64u64)
+    let limit = if req_limit == 0u64 { 64u64 } else if req_limit > 2000u64 { 2000u64 } else { req_limit }
     let s = st.slots[idx].sess
 
-    w.begin_object()
-    w.field_str("kind", kind)
     if kind == "bytes" {
         if query.len() == 0u64 { return .Err("missing 'query' hex byte pattern") }
         let hits = s.search_bytes(query, limit)
+        w.begin_object()
+        w.field_str("kind", kind)
         w.field_u64("count", hits.len())
         w.key("hits")
         w.begin_array()
@@ -497,10 +738,16 @@ pub fn tool_search(st: McpServerState, args: std.json.Value, mut w: std.json.Wri
             w.end_object()
         }
         w.end_array()
-    } else if kind == "immediate" {
-        let val = opt_u64(args, "value", 0u64)
+        w.end_object()
+        return .Ok(())
+    }
+    if kind == "immediate" {
+        let val = resolve_arg_va_required(st.slots[idx], args, "value")?
         let width = opt_u64(args, "width", 4u64).to_u8()
         let hits = s.search_immediate(val, width, limit)
+        w.begin_object()
+        w.field_str("kind", kind)
+        w.field_str("value", format_hex_va(val))
         w.field_u64("count", hits.len())
         w.key("hits")
         w.begin_array()
@@ -514,26 +761,35 @@ pub fn tool_search(st: McpServerState, args: std.json.Value, mut w: std.json.Wri
             w.end_object()
         }
         w.end_array()
-    } else if kind == "text" {
+        w.end_object()
+        return .Ok(())
+    }
+    if kind == "text" {
         let hits = s.search_text(query, limit)
+        let str_map = build_string_va_map(s.strings.view_of())
+        w.begin_object()
+        w.field_str("kind", kind)
         w.field_u64("count", hits.len())
         w.key("hits")
         w.begin_array()
         for va in hits {
             w.begin_object()
             w.field_str("va", format_hex_va(va))
-            for item in s.strings {
-                if item.va == va {
-                    w.field_str("text", item.text)
-                    break
-                }
+            let sidx = str_map.get_or_none(va)
+            if sidx != core.NONE && sidx.to_u64() < s.strings.len() {
+                w.field_str("text", s.strings[sidx.to_u64()].text)
             }
             w.end_object()
         }
         w.end_array()
-    } else if kind == "symbols" {
+        w.end_object()
+        return .Ok(())
+    }
+    if kind == "symbols" {
         let fids: Vec<u32> = []
         s.fuzzy_search_funcs(query, limit, mut fids)
+        w.begin_object()
+        w.field_str("kind", kind)
         w.field_u64("count", fids.len())
         w.key("hits")
         w.begin_array()
@@ -549,11 +805,228 @@ pub fn tool_search(st: McpServerState, args: std.json.Value, mut w: std.json.Wri
             }
         }
         w.end_array()
-    } else {
-        return .Err("invalid search kind '${kind}' (expected bytes|immediate|text|symbols)")
+        w.end_object()
+        return .Ok(())
     }
-    w.end_object()
-    .Ok(())
+    if kind == "mnemonic" || kind == "insn" {
+        if query.trim().len() == 0u64 { return .Err("missing 'query' pattern for kind='${kind}'") }
+        let seg_filter = opt_str(args, "segment", "")
+        let fixed4 = is_fixed4_arch(s.arch)
+        let has_exec_seg = false
+        for seg in s.segments {
+            if (seg.perm & 4u8) != 0u8 || seg.seg_class == "CODE" {
+                has_exec_seg = true
+                break
+            }
+        }
+        let hit_vas: Vec<u64> = []
+        let hit_fvas: Vec<u64> = []
+        let hit_fnames: Vec<str> = []
+        let hit_disasms: Vec<str> = []
+        let hit_targets: Vec<u64> = []
+        let hit_tsym: Vec<str> = []
+        let buf: Vec<u8> = []
+        let chunk_sz: u64 = 65536u64
+
+        for seg in s.segments {
+            if hit_vas.len() >= limit { break }
+            if has_exec_seg && s.mode != session.MODE_RAW && (seg.perm & 4u8) == 0u8 && seg.seg_class != "CODE" {
+                continue
+            }
+            if seg_filter.len() > 0u64 && !contains_ci(seg.name, seg_filter) {
+                continue
+            }
+            let cur_va = seg.start_va
+            while cur_va < seg.end_va && hit_vas.len() < limit {
+                let rem = seg.end_va - cur_va
+                let want = if fixed4 {
+                    if rem < chunk_sz { rem } else { chunk_sz }
+                } else {
+                    if rem < chunk_sz + 16u64 { rem } else { chunk_sz + 16u64 }
+                }
+                let stop_at = if rem < chunk_sz { seg.end_va } else { cur_va + chunk_sz }
+                s.read_bytes(cur_va, want, mut buf)
+                if buf.len() == 0u64 {
+                    cur_va = stop_at
+                    continue
+                }
+                let lines = session.decode_multiarch_lines(s.arch, s.is_be, cur_va, buf.view_of())
+                let next_va = stop_at
+                for ln in lines {
+                    if ln.va >= stop_at { break }
+                    let step = if ln.bytes_len > 0u8 { ln.bytes_len.to_u64() } else { 1u64 }
+                    next_va = ln.va + step
+                    let tsym = ""
+                    if ln.has_target {
+                        let cand_sym = s.display_name_at(ln.target)
+                        if !cand_sym.starts_with("sub_") || s.va_to_func.get_or_none(ln.target) != core.NONE {
+                            tsym = cand_sym
+                        }
+                    }
+                    let matched = match_pattern_ci(ln.text, query)
+                        || (tsym.len() > 0u64 && match_pattern_ci(tsym, query))
+                    if matched {
+                        let fid = s.find_func_containing(ln.va)
+                        let (fva, fnm) = if fid != core.NONE && fid.to_u64() < s.funcs.len() {
+                            let f = s.funcs[fid.to_u64()]
+                            (f.entry_va, s.display_name_at(f.entry_va))
+                        } else {
+                            (0u64, "")
+                        }
+                        hit_vas.push(ln.va)
+                        hit_fvas.push(fva)
+                        hit_fnames.push(fnm)
+                        hit_disasms.push(ln.text.clone())
+                        hit_targets.push(if ln.has_target { ln.target } else { 0u64 })
+                        hit_tsym.push(tsym)
+                        if hit_vas.len() >= limit { break }
+                    }
+                }
+                cur_va = if next_va > cur_va { next_va } else { stop_at }
+            }
+        }
+
+        w.begin_object()
+        w.field_str("kind", kind)
+        w.field_str("query", query)
+        w.field_u64("count", hit_vas.len())
+        w.key("hits")
+        w.begin_array()
+        for hi in 0u64..hit_vas.len() {
+            w.begin_object()
+            w.field_str("va", format_hex_va(hit_vas[hi]))
+            if hit_fvas[hi] != 0u64 {
+                w.field_str("func_va", format_hex_va(hit_fvas[hi]))
+                w.field_str("func_name", hit_fnames[hi])
+            }
+            w.field_str("disasm", hit_disasms[hi])
+            if hit_targets[hi] != 0u64 {
+                w.field_str("target", format_hex_va(hit_targets[hi]))
+                if hit_tsym[hi].len() > 0u64 {
+                    w.field_str("target_sym", hit_tsym[hi])
+                }
+            }
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return .Ok(())
+    }
+    if kind == "xref_target" {
+        let target_va = if args.get_view("target") is .Some(_) {
+            resolve_arg_va_required(st.slots[idx], args, "target")?
+        } else if args.get_view("value") is .Some(_) {
+            resolve_arg_va_required(st.slots[idx], args, "value")?
+        } else if args.get_view("query") is .Some(_) {
+            resolve_arg_va_required(st.slots[idx], args, "query")?
+        } else {
+            return .Err("missing 'target' (or 'value'/'query') for kind='xref_target'")
+        }
+        let xbuf: Vec<xrefs.XrefRec> = []
+        s.xrefs.xrefs_to(target_va, mut xbuf)
+        let seen_from = Set.new<u64>()
+        let h_va: Vec<u64> = []
+        let h_kind: Vec<str> = []
+        let h_fva: Vec<u64> = []
+        let h_fnm: Vec<str> = []
+        let h_dis: Vec<str> = []
+
+        for xr in xbuf {
+            if h_va.len() >= limit { break }
+            if seen_from.contains(xr.from_va) { continue }
+            let _ = seen_from.insert(xr.from_va)
+            let fid = if xr.from_func != core.NONE { xr.from_func } else { s.find_func_containing(xr.from_va) }
+            let (fva, fnm) = if fid != core.NONE && fid.to_u64() < s.funcs.len() {
+                let f = s.funcs[fid.to_u64()]
+                (f.entry_va, s.display_name_at(f.entry_va))
+            } else {
+                (0u64, "")
+            }
+            h_va.push(xr.from_va)
+            h_kind.push(xrefs.xref_kind_name(xr.kind))
+            h_fva.push(fva)
+            h_fnm.push(fnm)
+            h_dis.push(disasm_one_line(s, xr.from_va))
+        }
+
+        // Also scan code segments for branch/call/RIP-rel references when xref index has none or scan_code is requested.
+        if h_va.len() == 0u64 || opt_bool(args, "scan_code", false) {
+            let fixed4 = is_fixed4_arch(s.arch)
+            let has_exec_seg = false
+            for seg in s.segments {
+                if (seg.perm & 4u8) != 0u8 || seg.seg_class == "CODE" { has_exec_seg = true; break }
+            }
+            let buf: Vec<u8> = []
+            let chunk_sz: u64 = 65536u64
+            for seg in s.segments {
+                if h_va.len() >= limit { break }
+                if has_exec_seg && s.mode != session.MODE_RAW && (seg.perm & 4u8) == 0u8 && seg.seg_class != "CODE" {
+                    continue
+                }
+                let cur_va = seg.start_va
+                while cur_va < seg.end_va && h_va.len() < limit {
+                    let rem = seg.end_va - cur_va
+                    let want = if fixed4 {
+                        if rem < chunk_sz { rem } else { chunk_sz }
+                    } else {
+                        if rem < chunk_sz + 16u64 { rem } else { chunk_sz + 16u64 }
+                    }
+                    let stop_at = if rem < chunk_sz { seg.end_va } else { cur_va + chunk_sz }
+                    s.read_bytes(cur_va, want, mut buf)
+                    if buf.len() == 0u64 { cur_va = stop_at; continue }
+                    let lines = session.decode_multiarch_lines(s.arch, s.is_be, cur_va, buf.view_of())
+                    let next_va = stop_at
+                    for ln in lines {
+                        if ln.va >= stop_at { break }
+                        let step = if ln.bytes_len > 0u8 { ln.bytes_len.to_u64() } else { 1u64 }
+                        next_va = ln.va + step
+                        if ln.has_target && ln.target == target_va && !seen_from.contains(ln.va) {
+                            let _ = seen_from.insert(ln.va)
+                            let fid = s.find_func_containing(ln.va)
+                            let (fva, fnm) = if fid != core.NONE && fid.to_u64() < s.funcs.len() {
+                                let f = s.funcs[fid.to_u64()]
+                                (f.entry_va, s.display_name_at(f.entry_va))
+                            } else {
+                                (0u64, "")
+                            }
+                            let kname = if ln.is_call { "call" } else if ln.is_branch { "jump" } else { "ref" }
+                            h_va.push(ln.va)
+                            h_kind.push(kname)
+                            h_fva.push(fva)
+                            h_fnm.push(fnm)
+                            h_dis.push(ln.text.clone())
+                            if h_va.len() >= limit { break }
+                        }
+                    }
+                    cur_va = if next_va > cur_va { next_va } else { stop_at }
+                }
+            }
+        }
+
+        w.begin_object()
+        w.field_str("kind", kind)
+        w.field_str("target_va", format_hex_va(target_va))
+        w.field_str("target_sym", s.display_name_at(target_va))
+        w.field_u64("count", h_va.len())
+        w.key("hits")
+        w.begin_array()
+        for hi in 0u64..h_va.len() {
+            w.begin_object()
+            w.field_str("va", format_hex_va(h_va[hi]))
+            w.field_str("target_va", format_hex_va(target_va))
+            w.field_str("kind", h_kind[hi])
+            if h_fva[hi] != 0u64 {
+                w.field_str("func_va", format_hex_va(h_fva[hi]))
+                w.field_str("func_name", h_fnm[hi])
+            }
+            w.field_str("disasm", h_dis[hi])
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return .Ok(())
+    }
+    .Err("invalid search kind '${kind}' (expected bytes|immediate|text|symbols|mnemonic|insn|xref_target)")
 }
 
 // ---- Group 3: Deep Function Inspection, Batch Decompile, Disasm, Memory, Xrefs ----
@@ -566,6 +1039,11 @@ fn write_func_inspection(
     inc_disasm: bool,
     inc_cfg: bool,
     inc_ir: bool,
+    max_chars: u64,
+    compact: bool,
+    disasm_offset: u64,
+    disasm_limit: u64,
+    str_map: core.U64Map,
     mut w: std.json.Writer,
 ) -> Result<(), str> {
     let fi = fid.to_u64()
@@ -629,73 +1107,111 @@ fn write_func_inspection(
     w.field_u64("scc_id", f.scc_id.to_u64())
     if proto_str.len() > 0u64 { w.field_str("proto", proto_str) }
 
-    // Callers & Callees
-    let callers: Vec<u32> = []
-    sl.sess.xrefs.callers_of(fid, mut callers)
-    w.key("callers")
-    w.begin_array()
-    for cid in callers {
-        if cid.to_u64() < sl.sess.funcs.len() {
-            let cf = sl.sess.funcs[cid.to_u64()]
-            w.begin_object()
-            w.field_str("va", format_hex_va(cf.entry_va))
-            w.field_str("name", sl.sess.display_name_at(cf.entry_va))
-            w.end_object()
+    // Callers & Callees (omitted in compact mode unless non-empty or requested)
+    if !compact {
+        let callers: Vec<u32> = []
+        sl.sess.xrefs.callers_of(fid, mut callers)
+        w.key("callers")
+        w.begin_array()
+        for cid in callers {
+            if cid.to_u64() < sl.sess.funcs.len() {
+                let cf = sl.sess.funcs[cid.to_u64()]
+                w.begin_object()
+                w.field_str("va", format_hex_va(cf.entry_va))
+                w.field_str("name", sl.sess.display_name_at(cf.entry_va))
+                w.end_object()
+            }
         }
-    }
-    w.end_array()
+        w.end_array()
 
-    let callees: Vec<u32> = []
-    sl.sess.xrefs.callees_of(fid, mut callees)
-    w.key("callees")
-    w.begin_array()
-    for cid in callees {
-        if cid.to_u64() < sl.sess.funcs.len() {
-            let cf = sl.sess.funcs[cid.to_u64()]
-            w.begin_object()
-            w.field_str("va", format_hex_va(cf.entry_va))
-            w.field_str("name", sl.sess.display_name_at(cf.entry_va))
-            w.end_object()
+        let callees: Vec<u32> = []
+        sl.sess.xrefs.callees_of(fid, mut callees)
+        w.key("callees")
+        w.begin_array()
+        for cid in callees {
+            if cid.to_u64() < sl.sess.funcs.len() {
+                let cf = sl.sess.funcs[cid.to_u64()]
+                w.begin_object()
+                w.field_str("va", format_hex_va(cf.entry_va))
+                w.field_str("name", sl.sess.display_name_at(cf.entry_va))
+                w.end_object()
+            }
         }
-    }
-    w.end_array()
+        w.end_array()
 
-    // Strings & data xrefs originating from this function
-    w.key("strings_used")
-    w.begin_array()
-    let seen_str = Set.new<u64>()
-    for xr in sl.sess.xrefs.recs {
-        if xr.from_func == fid && (xr.kind == xrefs.XREF_STRING_REF || xr.kind == xrefs.XREF_OFFSET) {
-            if seen_str.contains(xr.to_va) { continue }
-            for item in sl.sess.strings {
-                if item.va == xr.to_va {
+        // Strings & data xrefs originating from this function (O(log X + k) range query + O(1) string lookup)
+        w.key("strings_used")
+        w.begin_array()
+        let fxrefs: Vec<xrefs.XrefRec> = []
+        if f.end_va > f.entry_va {
+            sl.sess.xrefs.xrefs_from_range(f.entry_va, f.end_va, mut fxrefs)
+        } else {
+            sl.sess.xrefs.xrefs_from(f.entry_va, mut fxrefs)
+        }
+        let seen_str = Set.new<u64>()
+        for xr in fxrefs {
+            if xr.kind == xrefs.XREF_STRING_REF || xr.kind == xrefs.XREF_OFFSET || xr.kind == xrefs.XREF_DATA_READ {
+                if seen_str.contains(xr.to_va) { continue }
+                let sidx = str_map.get_or_none(xr.to_va)
+                if sidx != core.NONE && sidx.to_u64() < sl.sess.strings.len() {
                     let _ = seen_str.insert(xr.to_va)
+                    let item = sl.sess.strings[sidx.to_u64()]
                     w.begin_object()
                     w.field_str("va", format_hex_va(item.va))
                     w.field_str("text", item.text)
                     w.end_object()
-                    break
                 }
             }
         }
+        w.end_array()
     }
-    w.end_array()
 
+    let any_truncated = false
     if inc_c {
-        let ann_c = annotate_decompiled_code(c_raw, proto_str, var_maps.view_of(), sl.sess.strings.view_of())
-        w.field_str("decompile_c", ann_c)
+        let ann_c = annotate_decompiled_code_indexed(c_raw, proto_str, var_maps.view_of(), sl.sess.strings.view_of(), str_map)
+        if max_chars > 0u64 && ann_c.len() > max_chars {
+            w.field_u64("decompile_c_total_chars", ann_c.len())
+            w.field_str("decompile_c", utf8_truncate(ann_c, max_chars))
+            any_truncated = true
+        } else {
+            w.field_str("decompile_c", ann_c)
+        }
     }
     if inc_fear {
-        let ann_f = annotate_decompiled_code(fear_raw, proto_str, var_maps.view_of(), sl.sess.strings.view_of())
-        w.field_str("decompile_fear", ann_f)
+        let ann_f = annotate_decompiled_code_indexed(fear_raw, proto_str, var_maps.view_of(), sl.sess.strings.view_of(), str_map)
+        if max_chars > 0u64 && ann_f.len() > max_chars {
+            w.field_u64("decompile_fear_total_chars", ann_f.len())
+            w.field_str("decompile_fear", utf8_truncate(ann_f, max_chars))
+            any_truncated = true
+        } else {
+            w.field_str("decompile_fear", ann_f)
+        }
     }
     if inc_ir {
-        w.field_str("ir", ir_raw)
+        if max_chars > 0u64 && ir_raw.len() > max_chars {
+            w.field_u64("ir_total_chars", ir_raw.len())
+            w.field_str("ir", utf8_truncate(ir_raw, max_chars))
+            any_truncated = true
+        } else {
+            w.field_str("ir", ir_raw)
+        }
     }
     if inc_disasm {
+        let d_total = dlines_copy.len()
+        let d_start = if disasm_offset < d_total { disasm_offset } else { d_total }
+        let d_end = if disasm_limit > 0u64 && d_start + disasm_limit < d_total { d_start + disasm_limit } else { d_total }
+        if d_start > 0u64 || d_end < d_total {
+            w.field_u64("disasm_total", d_total)
+            w.field_u64("disasm_offset", d_start)
+            if d_end < d_total {
+                w.field_u64("disasm_next_offset", d_end)
+                any_truncated = true
+            }
+        }
         w.key("disasm")
         w.begin_array()
-        for ln in dlines_copy {
+        for di in d_start..d_end {
+            let ln = dlines_copy[di]
             w.begin_object()
             w.field_str("va", format_hex_va(ln.va))
             w.field_str("text", ln.text)
@@ -740,32 +1256,37 @@ fn write_func_inspection(
         }
         w.end_array()
     }
-    // Remap state from .flxm
-    if sl.fmap.get_func_by_va(f.entry_va) is .Some(fm) {
-        w.key("remap")
-        w.begin_object()
-        w.field_str("status", db.flxm_status_name(fm.status))
-        w.field_str("lang", db.flxm_lang_name(fm.lang))
-        w.field_str("mapped_name", fm.mapped_name)
-        w.field_str("module", fm.module)
-        w.field_u64("confidence", fm.confidence.to_u64())
-        if fm.notes.len() > 0u64 { w.field_str("notes", fm.notes) }
-        if fm.clean_code.len() > 0u64 { w.field_str("clean_code", fm.clean_code) }
-        w.end_object()
+    if any_truncated {
+        w.field_bool("truncated", true)
     }
-    if var_maps.len() > 0u64 {
-        w.key("var_maps")
-        w.begin_array()
-        for vm in var_maps {
+    // Remap state from .flxm
+    if !compact {
+        if sl.fmap.get_func_by_va(f.entry_va) is .Some(fm) {
+            w.key("remap")
             w.begin_object()
-            w.field_str("orig_name", vm.orig_name)
-            w.field_str("new_name", vm.new_name)
-            w.field_str("var_type", vm.var_type)
-            w.field_str("slot_kind", db.flxm_slot_kind_name(vm.slot_kind))
-            w.field_i64("stack_off", vm.stack_off.to_i64())
+            w.field_str("status", db.flxm_status_name(fm.status))
+            w.field_str("lang", db.flxm_lang_name(fm.lang))
+            w.field_str("mapped_name", fm.mapped_name)
+            w.field_str("module", fm.module)
+            w.field_u64("confidence", fm.confidence.to_u64())
+            if fm.notes.len() > 0u64 { w.field_str("notes", fm.notes) }
+            if fm.clean_code.len() > 0u64 { w.field_str("clean_code", fm.clean_code) }
             w.end_object()
         }
-        w.end_array()
+        if var_maps.len() > 0u64 {
+            w.key("var_maps")
+            w.begin_array()
+            for vm in var_maps {
+                w.begin_object()
+                w.field_str("orig_name", vm.orig_name)
+                w.field_str("new_name", vm.new_name)
+                w.field_str("var_type", vm.var_type)
+                w.field_str("slot_kind", db.flxm_slot_kind_name(vm.slot_kind))
+                w.field_i64("stack_off", vm.stack_off.to_i64())
+                w.end_object()
+            }
+            w.end_array()
+        }
     }
     w.end_object()
     .Ok(())
@@ -781,7 +1302,12 @@ pub fn tool_inspect_function(mut st: McpServerState, args: std.json.Value, mut w
     let inc_disasm = opt_bool(args, "include_disasm", false)
     let inc_cfg = opt_bool(args, "include_cfg", false)
     let inc_ir = opt_bool(args, "include_ir", false)
-    write_func_inspection(mut st.slots[idx], fid, inc_c, inc_fear, inc_disasm, inc_cfg, inc_ir, mut w)
+    let max_chars = opt_u64(args, "max_chars", 0u64)
+    let compact = opt_bool(args, "compact", false)
+    let dis_off = opt_u64(args, "offset", 0u64)
+    let dis_lim = opt_u64(args, "limit", 0u64)
+    let str_map = build_string_va_map(st.slots[idx].sess.strings.view_of())
+    write_func_inspection(mut st.slots[idx], fid, inc_c, inc_fear, inc_disasm, inc_cfg, inc_ir, max_chars, compact, dis_off, dis_lim, str_map, mut w)
 }
 
 pub fn tool_batch_decompile(mut st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> {
@@ -794,24 +1320,25 @@ pub fn tool_batch_decompile(mut st: McpServerState, args: std.json.Value, mut w:
     let all_flag = opt_bool(args, "all", false)
     let has_wave = args.get_view("wave") is .Some(_)
     let want_wave = opt_u64(args, "wave", 0u64).to_u32()
+    let offset = opt_u64(args, "offset", 0u64)
     let req_limit = opt_u64(args, "limit", 32u64)
-    let limit = if req_limit > 128u64 { 128u64 } else { req_limit }
+    let limit = if req_limit == 0u64 { 32u64 } else if req_limit > 128u64 { 128u64 } else { req_limit }
+    let max_chars = opt_u64(args, "max_chars", 0u64)
+    let compact = opt_bool(args, "compact", false)
 
-    let fids: Vec<u32> = []
+    let cand: Vec<u32> = []
     if args.get_view("targets") is .Some(tarr) {
         for ti in 0u64..tarr.len() {
-            if fids.len() >= limit { break }
             if tarr.at_view(ti) is .Some(tv) {
                 let owned_tv = std.json.Value.parse(tv.encode()) catch { _ => continue }
                 if resolve_slot_va(st.slots[idx], owned_tv) is .Some(va) {
                     let fid = st.slots[idx].sess.find_func_containing(va)
-                    if fid != core.NONE { fids.push(fid) }
+                    if fid != core.NONE { cand.push(fid) }
                 }
             }
         }
     } else if has_wave || all_flag {
         let nf = st.slots[idx].sess.funcs.len()
-        let cand: Vec<u32> = []
         for fi in 0u64..nf {
             let f = st.slots[idx].sess.funcs[fi]
             if (f.flags & 0x8000u16) != 0u16 { continue }
@@ -833,18 +1360,49 @@ pub fn tool_batch_decompile(mut st: McpServerState, args: std.json.Value, mut w:
                 }
             }
         }
-        let take = if cand.len() < limit { cand.len() } else { limit }
-        for i in 0u64..take { fids.push(cand[i]) }
     } else {
         return .Err("provide 'targets', 'wave', or 'all': true")
     }
 
+    let total = cand.len()
+    let start = if offset < total { offset } else { total }
+    let end = if start + limit < total { start + limit } else { total }
+    let str_map = build_string_va_map(st.slots[idx].sess.strings.view_of())
+
+    let rendered: Vec<str> = []
+    let acc_chars: u64 = 0u64
+    let hit_budget = false
+    for ci in start..end {
+        let fid = cand[ci]
+        let per_fn_cap = if max_chars > 0u64 && rendered.len() == 0u64 { max_chars } else { 0u64 }
+        let fw = std.json.Writer.with_capacity(512u64)
+        write_func_inspection(mut st.slots[idx], fid, inc_c, inc_fear, inc_disasm, false, false, per_fn_cap, compact, 0u64, 0u64, str_map, mut fw)?
+        let piece = fw.finish()
+        if max_chars > 0u64 && rendered.len() > 0u64 && acc_chars + piece.len() > max_chars {
+            hit_budget = true
+            break
+        }
+        acc_chars += piece.len()
+        rendered.push(piece)
+    }
+
+    let returned = rendered.len()
+    let more_left = start + returned < total
+    let truncated = hit_budget || more_left
+
     w.begin_object()
-    w.field_u64("count", fids.len())
+    w.field_u64("total", total)
+    w.field_u64("offset", start)
+    w.field_u64("count", returned)
+    w.field_bool("truncated", truncated)
+    if more_left {
+        w.field_u64("next_offset", start + returned)
+    }
+    w.field_u64("total_chars", acc_chars)
     w.key("functions")
     w.begin_array()
-    for fid in fids {
-        write_func_inspection(mut st.slots[idx], fid, inc_c, inc_fear, inc_disasm, false, false, mut w)?
+    for piece in rendered {
+        let _ = try w.raw(piece)
     }
     w.end_array()
     w.end_object()
@@ -899,13 +1457,7 @@ pub fn tool_disasm(mut st: McpServerState, args: std.json.Value, mut w: std.json
         }
     }
 
-    let raw_t = match args.get_view("target") {
-        .Some(v) => std.json.Value.parse(v.encode()) catch { _ => return .Err("invalid target") }
-        .None => return .Err("missing 'target'")
-    }
-    let .Some(va) = resolve_slot_va(st.slots[idx], raw_t) else {
-        return .Err("could not resolve target VA")
-    }
+    let va = resolve_arg_va_required(st.slots[idx], args, "target")?
     let bytes: Vec<u8> = []
     st.slots[idx].read_bytes_rebased(va, len, mut bytes)
     let lines = session.decode_multiarch_lines(st.slots[idx].sess.arch, st.slots[idx].sess.is_be, va, bytes.view_of())
@@ -920,7 +1472,23 @@ pub fn tool_disasm(mut st: McpServerState, args: std.json.Value, mut w: std.json
         w.field_str("va", format_hex_va(ln.va))
         w.field_u64("len", ln.bytes_len.to_u64())
         w.field_str("text", ln.text)
-        if ln.has_target { w.field_str("target", format_hex_va(ln.target)) }
+        if ln.has_target {
+            w.field_str("target", format_hex_va(ln.target))
+            let tsym = st.slots[idx].sess.display_name_at(ln.target)
+            if !tsym.starts_with("sub_") || st.slots[idx].sess.va_to_func.get_or_none(ln.target) != core.NONE {
+                w.field_str("target_sym", tsym)
+            }
+        }
+        let cmt = if ln.comment.len() > 0u64 {
+            ln.comment.clone()
+        } else if st.slots[idx].sess.comments.get_view(ln.va) is .Some(c) {
+            c.to_owned()
+        } else if st.slots[idx].sess.repeatable_cmts.get_view(ln.va) is .Some(r) {
+            r.to_owned()
+        } else {
+            ""
+        }
+        if cmt.len() > 0u64 { w.field_str("comment", cmt) }
         if st.slots[idx].sess.patches.is_patched(ln.va) { w.field_bool("patched", true) }
         w.end_object()
     }
@@ -931,24 +1499,27 @@ pub fn tool_disasm(mut st: McpServerState, args: std.json.Value, mut w: std.json
 
 pub fn tool_read_memory(st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> {
     let idx = st.resolve_idx_from_args(args)?
-    let raw_v = match args.get_view("va") {
-        .Some(v) => std.json.Value.parse(v.encode()) catch { _ => return .Err("invalid va") }
-        .None => return .Err("missing 'va'")
-    }
-    let .Some(va) = resolve_slot_va(st.slots[idx], raw_v) else {
-        return .Err("could not resolve 'va'")
-    }
+    let va = resolve_arg_va_required(st.slots[idx], args, "va")?
     let req_len = opt_u64(args, "len", 64u64)
     let len = if req_len > 65536u64 { 65536u64 } else { req_len }
     let fmt = opt_str(args, "format", "hex_ascii")
+    let endian_arg = to_lower(opt_str(args, "endian", ""))
     let buf: Vec<u8> = []
     st.slots[idx].read_bytes_rebased(va, len, mut buf)
     let s = st.slots[idx].sess
+    let use_be = if endian_arg == "be" || endian_arg == "big" {
+        true
+    } else if endian_arg == "le" || endian_arg == "little" {
+        false
+    } else {
+        s.is_be
+    }
 
     w.begin_object()
     w.field_str("va", format_hex_va(va))
     w.field_u64("bytes_read", buf.len())
     w.field_str("format", fmt)
+    w.field_str("endian", if use_be { "big" } else { "little" })
     w.field_str("hex", format_hex_bytes(buf.view_of(), true))
 
     if fmt == "hex_ascii" {
@@ -959,22 +1530,47 @@ pub fn tool_read_memory(st: McpServerState, args: std.json.Value, mut w: std.jso
             if buf[i] == 0u8 { end = i; break }
         }
         w.field_str("cstring", std.text.from_utf8_slice(buf.view_of()[0u64..end]) ?? format_ascii_preview(buf.view_of()[0u64..end]))
+    } else if fmt == "u8_array" {
+        w.key("values")
+        w.begin_array()
+        for b in buf { w.u64(b.to_u64()) }
+        w.end_array()
+    } else if fmt == "u16_array" || fmt == "i16_array" {
+        w.key("values")
+        w.begin_array()
+        let pos: u64 = 0u64
+        while pos + 2u64 <= buf.len() {
+            let v = read_u16_e(buf.view_of(), pos, use_be)
+            if fmt == "i16_array" {
+                let sv: i64 = if (v & 0x8000u16) != 0u16 { v.to_i64() - 65536i64 } else { v.to_i64() }
+                w.i64(sv)
+            } else {
+                w.u64(v.to_u64())
+            }
+            pos += 2u64
+        }
+        w.end_array()
     } else if fmt == "u32_array" || fmt == "i32_array" {
         w.key("values")
         w.begin_array()
         let pos: u64 = 0u64
         while pos + 4u64 <= buf.len() {
-            let v = std.bytes.load_u32_le(buf.view_of(), pos)
+            let v = read_u32_e(buf.view_of(), pos, use_be)
             if fmt == "i32_array" { w.i64(std.u32.cast_signed(v).to_i64()) } else { w.u64(v.to_u64()) }
             pos += 4u64
         }
         w.end_array()
-    } else if fmt == "u64_array" || fmt == "ptr_table" {
+    } else if fmt == "u64_array" || fmt == "i64_array" || fmt == "ptr_table" {
         w.key("values")
         w.begin_array()
+        let stride: u64 = if fmt == "ptr_table" && !s.is_64 { 4u64 } else { 8u64 }
         let pos: u64 = 0u64
-        while pos + 8u64 <= buf.len() {
-            let v = std.bytes.load_u64_le(buf.view_of(), pos)
+        while pos + stride <= buf.len() {
+            let v = if stride == 4u64 {
+                read_u32_e(buf.view_of(), pos, use_be).to_u64()
+            } else {
+                read_u64_e(buf.view_of(), pos, use_be)
+            }
             if fmt == "ptr_table" {
                 w.begin_object()
                 w.field_str("slot", format_hex_va(va + pos))
@@ -984,10 +1580,12 @@ pub fn tool_read_memory(st: McpServerState, args: std.json.Value, mut w: std.jso
                     w.field_str("symbol", nm)
                 }
                 w.end_object()
+            } else if fmt == "i64_array" {
+                w.i64(std.u64.cast_signed(v))
             } else {
                 w.str(format_hex_va(v))
             }
-            pos += 8u64
+            pos += stride
         }
         w.end_array()
     } else if fmt == "f32_array" {
@@ -995,7 +1593,7 @@ pub fn tool_read_memory(st: McpServerState, args: std.json.Value, mut w: std.jso
         w.begin_array()
         let pos: u64 = 0u64
         while pos + 4u64 <= buf.len() {
-            let bits = std.bytes.load_u32_le(buf.view_of(), pos)
+            let bits = read_u32_e(buf.view_of(), pos, use_be)
             w.f64(std.f32.from_bits(bits).to_f64())
             pos += 4u64
         }
@@ -1005,7 +1603,7 @@ pub fn tool_read_memory(st: McpServerState, args: std.json.Value, mut w: std.jso
         w.begin_array()
         let pos: u64 = 0u64
         while pos + 8u64 <= buf.len() {
-            let bits = std.bytes.load_u64_le(buf.view_of(), pos)
+            let bits = read_u64_e(buf.view_of(), pos, use_be)
             w.f64(std.f64.from_bits(bits))
             pos += 8u64
         }
@@ -1020,16 +1618,8 @@ pub fn tool_xrefs(mut st: McpServerState, args: std.json.Value, mut w: std.json.
     let dir = opt_str(args, "direction", "both")
 
     if dir == "add" {
-        let f_raw = match args.get_view("path_from") {
-            .Some(v) => std.json.Value.parse(v.encode()) catch { _ => return .Err("invalid path_from") }
-            .None => return .Err("missing 'path_from' for direction='add'")
-        }
-        let t_raw = match args.get_view("path_to") {
-            .Some(v) => std.json.Value.parse(v.encode()) catch { _ => return .Err("invalid path_to") }
-            .None => return .Err("missing 'path_to' for direction='add'")
-        }
-        let .Some(fva) = resolve_slot_va(st.slots[idx], f_raw) else { return .Err("unresolved path_from") }
-        let .Some(tva) = resolve_slot_va(st.slots[idx], t_raw) else { return .Err("unresolved path_to") }
+        let fva = resolve_arg_va_required(st.slots[idx], args, "path_from")?
+        let tva = resolve_arg_va_required(st.slots[idx], args, "path_to")?
         let kind = parse_xref_kind(opt_str(args, "kind", "read"))
         st.slots[idx].sess.add_user_xref(fva, tva, kind)
         let _ = try st.slots[idx].fmap.put_xref(xrefs.XrefRec { from_va: fva, to_va: tva, from_func: core.NONE, kind, is_user: true })
@@ -1043,16 +1633,8 @@ pub fn tool_xrefs(mut st: McpServerState, args: std.json.Value, mut w: std.json.
     }
 
     if dir == "call_path" {
-        let f_raw = match args.get_view("path_from") {
-            .Some(v) => std.json.Value.parse(v.encode()) catch { _ => return .Err("invalid path_from") }
-            .None => return .Err("missing 'path_from'")
-        }
-        let t_raw = match args.get_view("path_to") {
-            .Some(v) => std.json.Value.parse(v.encode()) catch { _ => return .Err("invalid path_to") }
-            .None => return .Err("missing 'path_to'")
-        }
-        let .Some(fva) = resolve_slot_va(st.slots[idx], f_raw) else { return .Err("unresolved path_from") }
-        let .Some(tva) = resolve_slot_va(st.slots[idx], t_raw) else { return .Err("unresolved path_to") }
+        let fva = resolve_arg_va_required(st.slots[idx], args, "path_from")?
+        let tva = resolve_arg_va_required(st.slots[idx], args, "path_to")?
         let f_id = st.slots[idx].sess.find_func_containing(fva)
         let t_id = st.slots[idx].sess.find_func_containing(tva)
         if f_id == core.NONE || t_id == core.NONE { return .Err("could not resolve function for call_path") }
@@ -1075,21 +1657,27 @@ pub fn tool_xrefs(mut st: McpServerState, args: std.json.Value, mut w: std.json.
         return .Ok(())
     }
 
-    let t_raw = match args.get_view("target") {
-        .Some(v) => std.json.Value.parse(v.encode()) catch { _ => return .Err("invalid target") }
-        .None => return .Err("missing 'target'")
-    }
-    let .Some(va) = resolve_slot_va(st.slots[idx], t_raw) else { return .Err("unresolved target") }
+    let va = resolve_arg_va_required(st.slots[idx], args, "target")?
+    let inc_disasm = opt_bool(args, "include_disasm", false)
+    let offset = opt_u64(args, "offset", 0u64)
+    let limit = opt_u64(args, "limit", 0u64)
     let s = st.slots[idx].sess
 
     w.begin_object()
     w.field_str("target_va", format_hex_va(va))
+    let any_trunc = false
     if dir == "to" || dir == "both" {
         let to_list: Vec<xrefs.XrefRec> = []
         s.xrefs.xrefs_to(va, mut to_list)
+        let tot = to_list.len()
+        let start = if offset < tot { offset } else { tot }
+        let end = if limit > 0u64 && start + limit < tot { start + limit } else { tot }
+        if end < tot { any_trunc = true }
+        w.field_u64("total_to", tot)
         w.key("xrefs_to")
         w.begin_array()
-        for xr in to_list {
+        for i in start..end {
+            let xr = to_list[i]
             w.begin_object()
             w.field_str("from_va", format_hex_va(xr.from_va))
             w.field_str("to_va", format_hex_va(xr.to_va))
@@ -1098,24 +1686,56 @@ pub fn tool_xrefs(mut st: McpServerState, args: std.json.Value, mut w: std.json.
                 let fva = s.funcs[xr.from_func.to_u64()].entry_va
                 w.field_str("from_func", s.display_name_at(fva))
             }
+            if inc_disasm {
+                w.field_str("disasm", disasm_one_line(s, xr.from_va))
+            }
             w.end_object()
         }
         w.end_array()
     }
     if dir == "from" || dir == "both" {
         let from_list: Vec<xrefs.XrefRec> = []
-        s.xrefs.xrefs_from(va, mut from_list)
+        let fid = s.va_to_func.get_or_none(va)
+        if fid != core.NONE && fid.to_u64() < s.funcs.len() {
+            let f = s.funcs[fid.to_u64()]
+            if f.end_va > f.entry_va {
+                s.xrefs.xrefs_from_range(f.entry_va, f.end_va, mut from_list)
+                w.field_str("from_scope", "function")
+                w.field_str("range_start", format_hex_va(f.entry_va))
+                w.field_str("range_end", format_hex_va(f.end_va))
+            } else {
+                s.xrefs.xrefs_from(va, mut from_list)
+            }
+        } else {
+            s.xrefs.xrefs_from(va, mut from_list)
+        }
+        let tot = from_list.len()
+        let start = if offset < tot { offset } else { tot }
+        let end = if limit > 0u64 && start + limit < tot { start + limit } else { tot }
+        if end < tot { any_trunc = true }
+        w.field_u64("total_from", tot)
         w.key("xrefs_from")
         w.begin_array()
-        for xr in from_list {
+        for i in start..end {
+            let xr = from_list[i]
             w.begin_object()
             w.field_str("from_va", format_hex_va(xr.from_va))
             w.field_str("to_va", format_hex_va(xr.to_va))
             w.field_str("kind", xrefs.xref_kind_name(xr.kind))
             w.field_str("target_sym", s.display_name_at(xr.to_va))
+            if inc_disasm {
+                w.field_str("disasm", disasm_one_line(s, xr.from_va))
+            }
             w.end_object()
         }
         w.end_array()
+    }
+    if offset > 0u64 || limit > 0u64 {
+        w.field_u64("offset", offset)
+        w.field_bool("truncated", any_trunc)
+        if any_trunc {
+            w.field_u64("next_offset", offset + limit)
+        }
     }
     w.end_object()
     .Ok(())

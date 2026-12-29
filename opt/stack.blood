@@ -101,6 +101,7 @@ pub struct StackScratch {
     pub vclass: Vec<u8>,
     pub vbase: Vec<u8>,
     pub voff: Vec<i64>,
+    pub v_via_param: Vec<bool>,
     pub accesses: Vec<StackAccess>,
     pub call_min_sp: i64,
     pub call_max_sp: i64,
@@ -116,6 +117,7 @@ pub struct StackScratch {
     pub dirty_slots: Vec<u32>,
     pub slot_map: core.U64Map,
     pub slot_uniform: Vec<bool>,
+    pub slot_via_param: Vec<bool>,
     pub slot_saved_ok: Vec<bool>,
     pub slot_saved_reg: Vec<u16>,
     pub slot_has_live_load: Vec<bool>,
@@ -128,6 +130,7 @@ pub fn StackScratch.new() -> StackScratch {
         vclass: Vec.new<u8>(),
         vbase: Vec.new<u8>(),
         voff: Vec.new<i64>(),
+        v_via_param: Vec.new<bool>(),
         accesses: Vec.new<StackAccess>(),
         call_min_sp: 0i64,
         call_max_sp: -0x7fff_ffff_ffff_ffffi64,
@@ -143,6 +146,7 @@ pub fn StackScratch.new() -> StackScratch {
         dirty_slots: Vec.new<u32>(),
         slot_map: core.U64Map.new(),
         slot_uniform: Vec.new<bool>(),
+        slot_via_param: Vec.new<bool>(),
         slot_saved_ok: Vec.new<bool>(),
         slot_saved_reg: Vec.new<u16>(),
         slot_has_live_load: Vec.new<bool>(),
@@ -173,12 +177,15 @@ fn classify_values(f: ir.Function, cfg: ir.Cfg, mut s: StackScratch) {
         for x in mut vb { x = 0u8 }
         let vo = s.voff.slice_mut(0u64, keep)
         for x in mut vo { x = 0i64 }
+        let vp = s.v_via_param.slice_mut(0u64, keep)
+        for x in mut vp { x = false }
     }
     if ni > cur_len {
         for _i in cur_len..ni {
             s.vclass.push(VCLASS_TOP)
             s.vbase.push(0u8)
             s.voff.push(0i64)
+            s.v_via_param.push(false)
         }
     }
     let sp_reg = ir.abi_sp_reg(f.abi_id)
@@ -186,9 +193,10 @@ fn classify_values(f: ir.Function, cfg: ir.Cfg, mut s: StackScratch) {
     for blk in cfg.rpo {
         if f.blk_params[blk.to_u64()] > 0u32 { has_params = true }
     }
-    let max_sweeps: u32 = if has_params { 4u32 } else { 1u32 }
-    for _sw in 0u32..max_sweeps {
+    let max_sweeps: u32 = if has_params { 16u32 } else { 1u32 }
+    for sw in 0u32..max_sweeps {
         let changed = false
+        let widen_params = has_params && sw + 2u32 == max_sweeps
         for blk in cfg.rpo {
             let ps = cfg.preds_view(blk)
             let pe = cfg.pred_edges_view(blk)
@@ -201,6 +209,7 @@ fn classify_values(f: ir.Function, cfg: ir.Cfg, mut s: StackScratch) {
                 let nc: u8 = VCLASS_NONE
                 let nb: u8 = 0u8
                 let no: i64 = 0i64
+                let nvp: bool = false
 
                 if op == ir.OP_ENTRY_REG && f.inst_c[ii] == sp_reg {
                     nc = VCLASS_FRAME
@@ -216,6 +225,9 @@ fn classify_values(f: ir.Function, cfg: ir.Cfg, mut s: StackScratch) {
                         let e = pe[j].to_u64()
                         if pk < f.edge_arg_len[e] {
                             let arg = f.pool[(f.edge_arg_start[e] + pk).to_u64()].to_u64()
+                            if arg == ii {
+                                continue
+                            }
                             if arg < ni {
                                 let ac = s.vclass[arg]
                                 let ab = s.vbase[arg]
@@ -241,14 +253,39 @@ fn classify_values(f: ir.Function, cfg: ir.Cfg, mut s: StackScratch) {
                     nc = if mc == VCLASS_TOP { VCLASS_NONE } else { mc }
                     nb = mb
                     no = mo
-                    if nc != s.vclass[ii] || nb != s.vbase[ii] || no != s.voff[ii] {
+                    if widen_params && nc >= VCLASS_FRAME && (nc != s.vclass[ii] || nb != s.vbase[ii] || no != s.voff[ii]) {
+                        nc = VCLASS_DERIVED
+                    }
+                    nvp = nc >= VCLASS_FRAME
+                    if nc != s.vclass[ii] || nb != s.vbase[ii] || no != s.voff[ii] || nvp != s.v_via_param[ii] {
                         s.vclass[ii] = nc
                         s.vbase[ii] = nb
                         s.voff[ii] = no
+                        s.v_via_param[ii] = nvp
                         changed = true
                     }
                     continue(next, pk + 1u32)
-                } else if f.inst_ty[ii] == 64u16 && ir.sub_lane(f.inst_sub[ii]) == ir.LANE_SCALAR {
+                } else if op == ir.OP_SELECT {
+                    let t = f.inst_b[ii].to_u64()
+                    let e = f.inst_c[ii].to_u64()
+                    let tc = if t < ni { s.vclass[t] } else { VCLASS_NONE }
+                    let ec = if e < ni { s.vclass[e] } else { VCLASS_NONE }
+                    if tc >= VCLASS_FRAME || ec >= VCLASS_FRAME {
+                        if tc == VCLASS_FRAME && ec == VCLASS_FRAME
+                            && s.vbase[t] == s.vbase[e] && s.voff[t] == s.voff[e]
+                        {
+                            nc = VCLASS_FRAME
+                            nb = s.vbase[t]
+                            no = s.voff[t]
+                            nvp = true
+                        } else {
+                            nc = VCLASS_DERIVED
+                            nvp = true
+                        }
+                    }
+                } else if f.inst_ty[ii] == 64u16 && ir.sub_lane(f.inst_sub[ii]) == ir.LANE_SCALAR
+                    && (op == ir.OP_ADD || op == ir.OP_SUB || op == ir.OP_AND)
+                {
                     let a = f.inst_a[ii]
                     let b = f.inst_b[ii]
                     if (op == ir.OP_ADD || op == ir.OP_SUB) && a.to_u64() < ni && b.to_u64() < ni {
@@ -261,6 +298,7 @@ fn classify_values(f: ir.Function, cfg: ir.Cfg, mut s: StackScratch) {
                             let off2 = if op == ir.OP_SUB { s.voff[a.to_u64()] - d } else { s.voff[a.to_u64()] + d }
                             if abs_i64(off2) <= MAX_STACK_OFF {
                                 nc = VCLASS_FRAME; nb = s.vbase[a.to_u64()]; no = off2
+                                nvp = s.v_via_param[a.to_u64()]
                             } else {
                                 nc = VCLASS_DERIVED
                             }
@@ -269,6 +307,7 @@ fn classify_values(f: ir.Function, cfg: ir.Cfg, mut s: StackScratch) {
                             let off2 = s.voff[b.to_u64()] + d
                             if abs_i64(off2) <= MAX_STACK_OFF {
                                 nc = VCLASS_FRAME; nb = s.vbase[b.to_u64()]; no = off2
+                                nvp = s.v_via_param[b.to_u64()]
                             } else {
                                 nc = VCLASS_DERIVED
                             }
@@ -284,6 +323,14 @@ fn classify_values(f: ir.Function, cfg: ir.Cfg, mut s: StackScratch) {
                             } else {
                                 nc = VCLASS_DERIVED
                             }
+                        } else if op == ir.OP_ADD && (bc == VCLASS_INDEXED || bc == VCLASS_BELOW) && a_const {
+                            let d = std.u64.cast_signed(f.const_u64(a))
+                            let off2 = s.voff[b.to_u64()] + d
+                            if abs_i64(off2) <= MAX_STACK_OFF {
+                                nc = bc; nb = s.vbase[b.to_u64()]; no = off2
+                            } else {
+                                nc = VCLASS_DERIVED
+                            }
                         } else if op == ir.OP_SUB && (ac == VCLASS_FRAME || ac == VCLASS_BELOW) && bc == VCLASS_NONE {
                             nc = VCLASS_BELOW; nb = s.vbase[a.to_u64()]; no = s.voff[a.to_u64()]
                         } else if ac >= VCLASS_FRAME || bc >= VCLASS_FRAME {
@@ -291,6 +338,7 @@ fn classify_values(f: ir.Function, cfg: ir.Cfg, mut s: StackScratch) {
                         }
                     } else if op == ir.OP_AND && a.to_u64() < ni && b.to_u64() < ni {
                         let ac = s.vclass[a.to_u64()]
+                        let bc = s.vclass[b.to_u64()]
                         if ac == VCLASS_FRAME || ac == VCLASS_BELOW {
                             if f.inst_op[b.to_u64()] == ir.OP_CONST {
                                 let m = std.u64.cast_signed(f.const_u64(b))
@@ -302,14 +350,61 @@ fn classify_values(f: ir.Function, cfg: ir.Cfg, mut s: StackScratch) {
                             } else {
                                 nc = VCLASS_DERIVED
                             }
+                        } else if bc == VCLASS_FRAME || bc == VCLASS_BELOW {
+                            if f.inst_op[a.to_u64()] == ir.OP_CONST {
+                                let m = std.u64.cast_signed(f.const_u64(a))
+                                if m < 0i64 {
+                                    nc = VCLASS_BELOW; nb = s.vbase[b.to_u64()]; no = s.voff[b.to_u64()]
+                                } else {
+                                    nc = VCLASS_DERIVED
+                                }
+                            } else {
+                                nc = VCLASS_DERIVED
+                            }
+                        } else if ac >= VCLASS_FRAME || bc >= VCLASS_FRAME {
+                            nc = VCLASS_DERIVED
+                        }
+                    }
+                } else if is_unary(op) || (op >= ir.OP_FSQRT && op <= ir.OP_FTOUI && op != ir.OP_FMULADD && op != ir.OP_FMIN && op != ir.OP_FMAX) {
+                    let a = f.inst_a[ii].to_u64()
+                    if a < ni && s.vclass[a] >= VCLASS_FRAME {
+                        nc = VCLASS_DERIVED
+                    }
+                } else if (is_binary(op) && op != ir.OP_ICMP && op != ir.OP_FCMP)
+                    || (op >= ir.OP_FADD && op <= ir.OP_FDIV) || op == ir.OP_FMIN || op == ir.OP_FMAX
+                {
+                    let a = f.inst_a[ii].to_u64()
+                    let b = f.inst_b[ii].to_u64()
+                    if (a < ni && s.vclass[a] >= VCLASS_FRAME) || (b < ni && s.vclass[b] >= VCLASS_FRAME) {
+                        nc = VCLASS_DERIVED
+                    }
+                } else if op == ir.OP_FMULADD {
+                    let a = f.inst_a[ii].to_u64()
+                    let b = f.inst_b[ii].to_u64()
+                    let c = f.inst_c[ii].to_u64()
+                    if (a < ni && s.vclass[a] >= VCLASS_FRAME)
+                        || (b < ni && s.vclass[b] >= VCLASS_FRAME)
+                        || (c < ni && s.vclass[c] >= VCLASS_FRAME)
+                    {
+                        nc = VCLASS_DERIVED
+                    }
+                } else if op == ir.OP_INTRINSIC {
+                    let ps = f.inst_a[ii].to_u64()
+                    let pn = f.inst_b[ii].to_u64()
+                    for j in ps..(ps + pn) {
+                        let u = f.pool[j].to_u64()
+                        if u < ni && s.vclass[u] >= VCLASS_FRAME {
+                            nc = VCLASS_DERIVED
+                            break
                         }
                     }
                 }
 
-                if nc != s.vclass[ii] || nb != s.vbase[ii] || no != s.voff[ii] {
+                if nc != s.vclass[ii] || nb != s.vbase[ii] || no != s.voff[ii] || nvp != s.v_via_param[ii] {
                     s.vclass[ii] = nc
                     s.vbase[ii] = nb
                     s.voff[ii] = no
+                    s.v_via_param[ii] = nvp
                     changed = true
                 }
                 continue(next, pk)
@@ -470,13 +565,31 @@ pub fn analyze_stack(mut f: ir.Function, cfg: ir.Cfg, dom: ir.DomTree, mut out: 
 
     // Single O(N) scan of loads, stores, calls, escapes, and return SP balance.
     for blk in cfg.rpo {
+        let pe = cfg.pred_edges_view(blk)
         let cur = f.blk_first[blk.to_u64()]
-        loop (id: u32 = cur) {
+        loop (id: u32 = cur, pk: u32 = 0u32) {
             if id == core.NONE { break () }
             let ii = id.to_u64()
             let next = f.inst_next[ii]
             let op = f.inst_op[ii]
-            if op == ir.OP_LOAD || op == ir.OP_STORE {
+            if op == ir.OP_PARAM {
+                if s.vclass[ii] >= VCLASS_INDEXED {
+                    out.escaped = true
+                    if s.vclass[ii] != VCLASS_BELOW {
+                        for j in 0u64..pe.len() {
+                            let e = pe[j].to_u64()
+                            if pk < f.edge_arg_len[e] {
+                                let arg_id = f.pool[(f.edge_arg_start[e] + pk).to_u64()]
+                                let arg = arg_id.to_u64()
+                                if arg < ni && s.vclass[arg] == VCLASS_FRAME && s.vbase[arg] == 0u8 && s.voff[arg] < 0i64 {
+                                    record_escaped_base(mut out.escaped_bases, s.voff[arg], arg_id)
+                                }
+                            }
+                        }
+                    }
+                }
+                continue(next, pk + 1u32)
+            } else if op == ir.OP_LOAD || op == ir.OP_STORE {
                 let is_store = op == ir.OP_STORE
                 let addr = f.inst_a[ii].to_u64()
                 if addr < ni {
@@ -611,24 +724,77 @@ pub fn analyze_stack(mut f: ir.Function, cfg: ir.Cfg, dom: ir.DomTree, mut out: 
                     out.balanced = false
                 }
             } else if op == ir.OP_SELECT {
-                let b_id = f.inst_b[ii]
-                let c_id = f.inst_c[ii]
-                let b = b_id.to_u64()
-                let c = c_id.to_u64()
-                if b < ni && s.vclass[b] >= VCLASS_FRAME {
+                if s.vclass[ii] >= VCLASS_INDEXED {
                     out.escaped = true
-                    if s.vclass[b] == VCLASS_FRAME && s.vbase[b] == 0u8 && s.voff[b] < 0i64 {
+                    let b_id = f.inst_b[ii]
+                    let c_id = f.inst_c[ii]
+                    let b = b_id.to_u64()
+                    let c = c_id.to_u64()
+                    if b < ni && s.vclass[b] == VCLASS_FRAME && s.vbase[b] == 0u8 && s.voff[b] < 0i64 {
                         record_escaped_base(mut out.escaped_bases, s.voff[b], b_id)
                     }
-                }
-                if c < ni && s.vclass[c] >= VCLASS_FRAME {
-                    out.escaped = true
-                    if s.vclass[c] == VCLASS_FRAME && s.vbase[c] == 0u8 && s.voff[c] < 0i64 {
+                    if c < ni && s.vclass[c] == VCLASS_FRAME && s.vbase[c] == 0u8 && s.voff[c] < 0i64 {
                         record_escaped_base(mut out.escaped_bases, s.voff[c], c_id)
                     }
                 }
+            } else if op == ir.OP_UNKNOWN {
+                let ps = f.inst_a[ii].to_u64()
+                let pn = f.inst_b[ii].to_u64()
+                let site_id = f.inst_c[ii].to_u64()
+                if site_id < f.site_reads.len() {
+                    let rref = f.site_reads[site_id]
+                    for k in 0u32..rref.len {
+                        let reg = f.site_reg_pool[(rref.start + k).to_u64()].to_u32()
+                        if reg != sp_reg && k.to_u64() < pn {
+                            let opv_id = f.pool[ps + k.to_u64()]
+                            let opv = opv_id.to_u64()
+                            if opv < ni && s.vclass[opv] >= VCLASS_FRAME {
+                                out.escaped = true
+                                if s.vclass[opv] == VCLASS_FRAME && s.vbase[opv] == 0u8 && s.voff[opv] < 0i64 {
+                                    record_escaped_base(mut out.escaped_bases, s.voff[opv], opv_id)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if op == ir.OP_INTRINSIC {
+                let ps = f.inst_a[ii].to_u64()
+                let pn = f.inst_b[ii].to_u64()
+                for k in 0u64..pn {
+                    let opv_id = f.pool[ps + k]
+                    let opv = opv_id.to_u64()
+                    if opv < ni && s.vclass[opv] >= VCLASS_FRAME {
+                        out.escaped = true
+                        if s.vclass[opv] >= VCLASS_INDEXED {
+                            s.has_unsafe_dynamic = true
+                        }
+                        if s.vclass[opv] == VCLASS_FRAME && s.vbase[opv] == 0u8 && s.voff[opv] < 0i64 {
+                            record_escaped_base(mut out.escaped_bases, s.voff[opv], opv_id)
+                        }
+                    }
+                }
+            } else if op == ir.OP_INDIRECT_JUMP {
+                let ps = f.inst_a[ii].to_u64()
+                let pn = f.inst_b[ii].to_u64()
+                let site_id = f.inst_c[ii].to_u64()
+                if site_id < f.site_reads.len() {
+                    let rref = f.site_reads[site_id]
+                    for k in 0u32..rref.len {
+                        let reg = f.site_reg_pool[(rref.start + k).to_u64()].to_u32()
+                        if reg != sp_reg && 1u64 + k.to_u64() < pn {
+                            let opv_id = f.pool[ps + 1u64 + k.to_u64()]
+                            let opv = opv_id.to_u64()
+                            if opv < ni && s.vclass[opv] >= VCLASS_FRAME {
+                                out.escaped = true
+                                if s.vclass[opv] == VCLASS_FRAME && s.vbase[opv] == 0u8 && s.voff[opv] < 0i64 {
+                                    record_escaped_base(mut out.escaped_bases, s.voff[opv], opv_id)
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            continue(next)
+            continue(next, pk)
         }
     }
 
@@ -675,8 +841,9 @@ pub fn analyze_stack(mut f: ir.Function, cfg: ir.Cfg, dom: ir.DomTree, mut out: 
     // Count exact SSA uses so dead `pop` loads (use_cnt == 0) cannot masquerade as live local reads.
     count_inst_uses(f, cfg, mut s.use_cnt)
 
-    // Single O(A) pass to compute uniform, live-load & saved-reg properties per slot!
+    // Single O(A) pass to compute uniform, via-param, live-load & saved-reg properties per slot!
     s.slot_uniform.clear()
+    s.slot_via_param.clear()
     s.slot_saved_ok.clear()
     s.slot_saved_reg.clear()
     s.slot_has_live_load.clear()
@@ -684,6 +851,7 @@ pub fn analyze_stack(mut f: ir.Function, cfg: ir.Cfg, dom: ir.DomTree, mut out: 
     s.slot_first_store.clear()
     for si in 0u64..nslots {
         s.slot_uniform.push(true)
+        s.slot_via_param.push(false)
         s.slot_saved_ok.push(out.slots[si].stores > 0u32)
         s.slot_saved_reg.push(0xffffu16)
         s.slot_has_live_load.push(false)
@@ -692,6 +860,10 @@ pub fn analyze_stack(mut f: ir.Function, cfg: ir.Cfg, dom: ir.DomTree, mut out: 
     }
     for a in s.accesses {
         let si = a.slot.to_u64()
+        let a_addr = f.inst_a[a.inst.to_u64()].to_u64()
+        if a_addr < ni && s.v_via_param[a_addr] {
+            s.slot_via_param[si] = true
+        }
         if !a.is_store {
             let ai = a.inst.to_u64()
             if ai < ni && s.use_cnt[ai] > 0u32 {
@@ -822,12 +994,14 @@ pub fn analyze_stack(mut f: ir.Function, cfg: ir.Cfg, dom: ir.DomTree, mut out: 
     }
 
     // Export sorted promoted scalar slots onto `ir.Function` for Fast-FEAR cross-block scalarization.
+    // Skip any slot accessed through an OP_PARAM/OP_SELECT frame pointer (`slot_via_param`), because
+    // Fast-FEAR Pillar 2 only rewrites direct `EntryReg(rsp) +/- const` accesses syntactically.
     if !out.escaped {
         for k in 0u64..nslots {
             let si = slot_order[k]
             let sl = out.slots[si]
             let sz = sl.hi - sl.lo
-            if sl.kind == SLOT_PROMOTED && sl.base == 0u8 && sl.lo < 0i64
+            if sl.kind == SLOT_PROMOTED && !s.slot_via_param[si] && sl.base == 0u8 && sl.lo < 0i64
                 && (sz == 1i64 || sz == 2i64 || sz == 4i64 || sz == 8i64)
             {
                 f.promoted_slots.push(ir.PromotedSlot { lo: sl.lo, size: sz.to_u8() })

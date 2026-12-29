@@ -1,0 +1,1114 @@
+namespace lift
+
+// Reachable ARM64 (AArch64 / ARM64e) CFG builder & 3-pattern jump-table recovery.
+//
+// Populates `Arm64Cfg`:
+// - `graph: core.FuncGraph` (blocks, edges, calls, jump tables — compatible with SsaState.build_preds)
+// - `insns: Vec<arm64.ArmInsn>` (retained decoded ARM64 instructions referenced by `blocks[i].insns`)
+// - `arm_tables: Vec<Arm64JumpTable>` (aligned 1:1 with `graph.tables`, carrying selector & dispatch info)
+//
+// Recovers all 3 ARM64 jump-table patterns:
+//   1. Relative offset tables: `adr/adrp+add base` + `ldr{sw,h,b,sh,sb,} off, [tbl, idx, ...]` + `add treg, base, off{, lsl #k}` + `br treg`
+//   2. Absolute 64-bit pointer tables: `adr/adrp+add tbl` + `ldr treg, [tbl, idx, lsl #3]` + `br treg`
+//   3. Fixed-stride / inline branch-stub tables: `adr/adrp+add base` + `add treg, base, idx, lsl #k` + `br treg`
+//
+// Reachability BFS starting at `entry_va` excludes inline jump-table data, literal pools,
+// and padding words so non-code data is never mis-decoded as instructions.
+
+pub const JT_KIND_OFFSET: u8 = 1u8
+pub const JT_KIND_PTR64: u8 = 2u8
+pub const JT_KIND_STRIDE: u8 = 3u8
+
+pub struct Arm64JumpTable {
+    pub br_idx: u64,
+    pub br_va: u64,
+    pub dispatch_ldr_va: u64, // 0 if none (e.g. fixed-stride stub table)
+    pub dispatch_add_va: u64, // 0 if none (e.g. direct 64-bit pointer table)
+    pub idx_reg: u8,
+    pub idx_sf: bool,
+    pub table_va: u64,        // 0 if fixed-stride stub table
+    pub table_end_va: u64,
+    pub base_va: u64,
+    pub default_va: u64,
+    pub bound_proven: bool,
+    pub entry: core.EntryEncoding,
+    pub targets: Vec<u64>,
+}
+
+pub struct Arm64Cfg {
+    pub graph: core.FuncGraph,
+    pub insns: Vec<arm64.ArmInsn>,
+    pub arm_tables: Vec<Arm64JumpTable>,
+    pub entry_va: u64,
+    pub end_va: u64,
+}
+
+pub fn Arm64Cfg.new() -> Arm64Cfg {
+    Arm64Cfg {
+        graph: core.FuncGraph.new(),
+        insns: Vec.new<arm64.ArmInsn>(),
+        arm_tables: Vec.new<Arm64JumpTable>(),
+        entry_va: 0u64,
+        end_va: 0u64,
+    }
+}
+
+pub fn Arm64Cfg.clear(mut c: Arm64Cfg) {
+    c.graph.clear()
+    c.insns.clear()
+    c.arm_tables.clear()
+    c.entry_va = 0u64
+    c.end_va = 0u64
+}
+
+// HLT #imm16: 1101 0100 010 imm16 00000
+pub fn is_arm64_hlt(raw: u32) -> bool {
+    (raw & 0xffe0_001fu32) == 0xd440_0000u32
+}
+
+// UDF #imm16: 0000 0000 0000 0000 imm16 (permanently undefined; emitted by __builtin_trap)
+pub fn is_arm64_udf(raw: u32) -> bool {
+    (raw & 0xffff_0000u32) == 0x0000_0000u32
+}
+
+pub fn is_arm64_trap(ins: arm64.ArmInsn) -> bool {
+    ins.op == arm64.OP_BRK
+        || (ins.op == arm64.OP_UNKNOWN && (is_arm64_hlt(ins.raw) || is_arm64_udf(ins.raw)))
+}
+
+// On AArch64, B.cond with cond == 14 (AL) or cond == 15 (NV) is unconditionally taken.
+pub fn is_arm64_uncond_b_cond(ins: arm64.ArmInsn) -> bool {
+    ins.op == arm64.OP_B_COND && (ins.cond == 14u8 || ins.cond == 15u8)
+}
+
+pub fn is_arm64_cond_branch(ins: arm64.ArmInsn) -> bool {
+    (ins.op == arm64.OP_B_COND && ins.cond < 14u8)
+        || ins.op == arm64.OP_CBZ
+        || ins.op == arm64.OP_CBNZ
+        || ins.op == arm64.OP_TBZ
+        || ins.op == arm64.OP_TBNZ
+}
+
+@overflow(wrap)
+fn a64_sext_u64(val: u64, bits: u32) -> i64 {
+    if bits >= 64u32 {
+        return std.u64.cast_signed(val)
+    }
+    let sh = (64u32 - bits).to_u64()
+    std.u64.cast_signed(val << sh) >> sh.to_i64()
+}
+
+@overflow(wrap)
+fn a64_is_noreturn_bl(ins: arm64.ArmInsn, callees: CalleeMap) -> bool {
+    if ins.op != arm64.OP_BL || ins.target == 0u64 { return false }
+    if callees.lookup(ins.target) is .Some(csum) {
+        return csum.known && csum.noreturn
+    }
+    false
+}
+
+@derive(Copy, Eq)
+struct BrDispatchMatch {
+    pub kind: u8,             // JT_KIND_OFFSET / JT_KIND_PTR64 / JT_KIND_STRIDE
+    pub br_idx: u64,
+    pub br_va: u64,
+    pub dispatch_ldr_va: u64,
+    pub dispatch_add_va: u64,
+    pub idx_reg: u8,
+    pub idx_sf: bool,
+    pub table_va: u64,
+    pub base_va: u64,
+    pub entry_size: u8,
+    pub entry_signed: bool,
+    pub shift: u8,
+    pub has_bound: bool,
+    pub bound_cnt: u64,
+    pub default_va: u64,
+}
+
+@overflow(wrap)
+fn jt_resolve_addr_back(insns: [arm64.ArmInsn], before_idx: u64, reg: u8, depth: u32) -> Option<u64> {
+    if reg >= 31u8 || depth > 5u32 { return .None }
+    let limit = if before_idx > 24u64 { before_idx - 24u64 } else { 0u64 }
+    let i = before_idx
+    while i > limit {
+        i = i - 1u64
+        let ins = insns[i]
+        if ins.op == arm64.OP_ADR && ins.rd == reg {
+            return .Some(ins.target)
+        }
+        if ins.op == arm64.OP_ADRP && ins.rd == reg {
+            return .Some(ins.target)
+        }
+        if ins.op == arm64.OP_ADD_IMM && !ins.set_flags && ins.rd == reg && ins.rn < 31u8 {
+            if jt_resolve_addr_back(insns, i, ins.rn, depth + 1u32) is .Some(base) {
+                return .Some(base + std.i64.cast_unsigned(ins.imm))
+            }
+            return .None
+        }
+        if ins.op == arm64.OP_SUB_IMM && !ins.set_flags && ins.rd == reg && ins.rn < 31u8 {
+            if jt_resolve_addr_back(insns, i, ins.rn, depth + 1u32) is .Some(base) {
+                return .Some(base - std.i64.cast_unsigned(ins.imm))
+            }
+            return .None
+        }
+        if ins.op == arm64.OP_ORR_REG && ins.rd == reg && ins.rn == 31u8 && ins.shift == 0u8 && ins.rm < 31u8 {
+            return jt_resolve_addr_back(insns, i, ins.rm, depth + 1u32)
+        }
+        // Any other write to `reg` stops resolution.
+        if ins.rd == reg && (
+            ins.op == arm64.OP_MOVZ || ins.op == arm64.OP_MOVN || ins.op == arm64.OP_MOVK
+            || ins.op == arm64.OP_LDR_IMM || ins.op == arm64.OP_LDR_REG || ins.op == arm64.OP_LDR_LIT
+            || ins.op == arm64.OP_LDP || ins.op == arm64.OP_ADD_REG || ins.op == arm64.OP_SUB_REG
+            || ins.op == arm64.OP_ADD_EXT || ins.op == arm64.OP_SUB_EXT
+            || ins.op == arm64.OP_BL || ins.op == arm64.OP_BLR
+        ) {
+            return .None
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+fn jt_resolve_const_back(insns: [arm64.ArmInsn], before_idx: u64, reg: u8) -> Option<u64> {
+    if reg >= 31u8 { return .None }
+    let limit = if before_idx > 10u64 { before_idx - 10u64 } else { 0u64 }
+    let i = before_idx
+    while i > limit {
+        i = i - 1u64
+        let ins = insns[i]
+        if ins.op == arm64.OP_MOVZ && ins.rd == reg {
+            let v = (std.i64.cast_unsigned(ins.imm) & 0xffffu64) << ins.shift.to_u64()
+            return .Some(v)
+        }
+        if ins.op == arm64.OP_ORR_IMM && ins.rd == reg && ins.rn == 31u8 {
+            return .Some(std.i64.cast_unsigned(ins.imm))
+        }
+        if ins.rd == reg && ins.op != arm64.OP_STR_IMM && ins.op != arm64.OP_STR_REG && ins.op != arm64.OP_STP {
+            return .None
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+fn jt_find_bound_back(insns: [arm64.ArmInsn], before_idx: u64, br_va: u64, start_reg: u8) -> (bool, u64, u64) {
+    // Returns (found, count, default_va).
+    let cur = start_reg
+    let limit = if before_idx > 20u64 { before_idx - 20u64 } else { 0u64 }
+    let i = before_idx
+    while i > limit {
+        i = i - 1u64
+        let ins = insns[i]
+        // Track alias through MOV / UXTW / UXTH / UXTB / Spectre-v1 CSEL.
+        if ins.op == arm64.OP_ORR_REG && ins.rd == cur && ins.rn == 31u8 && ins.shift == 0u8 && ins.rm < 31u8 {
+            cur = ins.rm
+            continue
+        }
+        if ins.op == arm64.OP_UBFM && ins.rd == cur && ins.shift == 0u8
+            && (ins.imm == 31i64 || ins.imm == 15i64 || ins.imm == 7i64) && ins.rn < 31u8
+        {
+            cur = ins.rn
+            continue
+        }
+        if ins.op == arm64.OP_CSEL && ins.rd == cur && ins.rn == cur && ins.rm == 31u8 {
+            continue
+        }
+        // Bitmask bound: `and w_cur, w_src, #(2^k - 1)` guarantees 0 <= cur <= mask.
+        if ins.op == arm64.OP_AND_IMM && !ins.set_flags && ins.rd == cur {
+            let m = std.i64.cast_unsigned(ins.imm)
+            if m >= 1u64 && m <= 2047u64 && (m & (m + 1u64)) == 0u64 {
+                return (true, m + 1u64, 0u64)
+            }
+        }
+        // Direct guard: `cmp cur, #N; b.{hi,hs,gt,ge} default` or `cmp cur, #N; b.{ls,lo} in_range`.
+        if ins.op == arm64.OP_B_COND {
+            let cc = ins.cond
+            let is_out_guard = cc == 8u8 || cc == 2u8 || cc == 12u8 || cc == 10u8
+            let is_in_guard = (cc == 9u8 || cc == 3u8) && ins.target > ins.va && ins.target <= br_va
+            if (is_out_guard || is_in_guard) && i > 0u64 {
+                let prev = insns[i - 1u64]
+                let bound_n: Option<u64> = if prev.op == arm64.OP_SUB_IMM && prev.set_flags
+                    && prev.rd == 31u8 && prev.rn == cur && prev.imm >= 0i64
+                {
+                    .Some(std.i64.cast_unsigned(prev.imm))
+                } else if prev.op == arm64.OP_SUB_REG && prev.set_flags
+                    && prev.rd == 31u8 && prev.rn == cur && prev.shift == 0u8 && prev.rm < 31u8
+                {
+                    jt_resolve_const_back(insns, i - 1u64, prev.rm)
+                } else {
+                    .None
+                }
+                if bound_n is .Some(n) {
+                    let inclusive = cc == 8u8 || cc == 12u8 || cc == 9u8
+                    let cnt = if inclusive { n + 1u64 } else { n }
+                    if cnt >= 2u64 && cnt <= 4096u64 {
+                        let def_va = if is_out_guard { ins.target } else { ins.va + 4u64 }
+                        return (true, cnt, def_va)
+                    }
+                }
+            }
+        }
+    }
+    (false, 0u64, 0u64)
+}
+
+@overflow(wrap)
+fn match_br_dispatch(insns: [arm64.ArmInsn], bi: u64) -> Option<BrDispatchMatch> {
+    let br_ins = insns[bi]
+    if br_ins.op != arm64.OP_BR || br_ins.rn >= 31u8 {
+        return .None
+    }
+    let treg = br_ins.rn
+    let add_lim = if bi > 8u64 { bi - 8u64 } else { 0u64 }
+    let ai = bi
+    while ai > add_lim {
+        ai = ai - 1u64
+        let ains = insns[ai]
+
+        // Pattern 1 (offset table) & Pattern 3 (fixed-stride branch-stub table):
+        // `add treg, base, off{, lsl/uxtw/sxtw #sh}`
+        if (ains.op == arm64.OP_ADD_REG || ains.op == arm64.OP_ADD_EXT) && ains.rd == treg && !ains.set_flags {
+            let off_sh: u64 = if ains.op == arm64.OP_ADD_REG {
+                if ains.shift_type == arm64.SHIFT_LSL { ains.shift.to_u64() } else { 99u64 }
+            } else {
+                ains.shift.to_u64()
+            }
+            if off_sh <= 4u64 {
+                let attempt: u32 = 0u32
+                while attempt < 2u32 {
+                    let base_reg = if attempt == 0u32 { ains.rn } else { ains.rm }
+                    let off_reg = if attempt == 0u32 { ains.rm } else { ains.rn }
+                    let eff_sh = if attempt == 0u32 { off_sh } else { 0u64 }
+                    if attempt == 1u32 && (off_sh != 0u64 || ains.op != arm64.OP_ADD_REG) {
+                        attempt = attempt + 1u32
+                        continue
+                    }
+                    if jt_resolve_addr_back(insns, ai, base_reg, 0u32) is .Some(base_va) {
+                        // Try Pattern 1: look back for `ldr{sw,h,b,sh,sb,} off_reg, [tbl_reg, idx_reg, ...]`
+                        let ldr_lim = if ai > 8u64 { ai - 8u64 } else { 0u64 }
+                        let li = ai
+                        while li > ldr_lim {
+                            li = li - 1u64
+                            let lins = insns[li]
+                            if lins.op == arm64.OP_LDR_REG && lins.rd == off_reg && lins.rn < 31u8 && lins.rm < 31u8 {
+                                if jt_resolve_addr_back(insns, li, lins.rn, 0u32) is .Some(table_va) {
+                                    let (has_b, b_cnt, def_va) = jt_find_bound_back(insns, li, br_ins.va, lins.rm)
+                                    let entry_signed = lins.is_signed
+                                        || (ains.op == arm64.OP_ADD_EXT && ains.cond >= 4u8 && ains.cond <= 6u8)
+                                    let idx_sf = lins.cond == 3u8 || lins.cond == 7u8
+                                    return .Some(BrDispatchMatch {
+                                        kind: JT_KIND_OFFSET,
+                                        br_idx: bi,
+                                        br_va: br_ins.va,
+                                        dispatch_ldr_va: lins.va,
+                                        dispatch_add_va: ains.va,
+                                        idx_reg: lins.rm,
+                                        idx_sf,
+                                        table_va,
+                                        base_va,
+                                        entry_size: lins.size,
+                                        entry_signed,
+                                        shift: eff_sh.to_u8(),
+                                        has_bound: has_b,
+                                        bound_cnt: b_cnt,
+                                        default_va: def_va,
+                                    })
+                                }
+                                break
+                            }
+                            if lins.rd == off_reg && lins.op != arm64.OP_STR_IMM && lins.op != arm64.OP_STR_REG && lins.op != arm64.OP_STP {
+                                break
+                            }
+                        }
+
+                        // Try Pattern 3: computed fixed-stride `adr base; add treg, base, idx, lsl #k; br treg`
+                        if attempt == 0u32 && off_reg < 31u8 {
+                            let stride_sh = eff_sh
+                            let stride_idx_reg = off_reg
+                            let stride_idx_sf = if ains.op == arm64.OP_ADD_EXT {
+                                ains.cond == 3u8 || ains.cond == 7u8
+                            } else {
+                                ains.sf
+                            }
+                            // Also recognize separate preceding `lsl off_reg, idx, #k` (`OP_UBFM`) feeding `add treg, base, off_reg`.
+                            if stride_sh == 0u64 {
+                                let slim = if ai > 4u64 { ai - 4u64 } else { 0u64 }
+                                let si = ai
+                                while si > slim {
+                                    si = si - 1u64
+                                    let sins = insns[si]
+                                    if sins.op == arm64.OP_UBFM && sins.rd == off_reg && sins.rn < 31u8 {
+                                        let w: u64 = if sins.sf { 64u64 } else { 32u64 }
+                                        let immr = sins.shift.to_u64()
+                                        let imms = std.i64.cast_unsigned(sins.imm)
+                                        if imms + 1u64 == immr && w > immr {
+                                            let ksh = w - immr
+                                            if ksh >= 2u64 && ksh <= 4u64 {
+                                                stride_sh = ksh
+                                                stride_idx_reg = sins.rn
+                                                stride_idx_sf = sins.sf
+                                            }
+                                        }
+                                        break
+                                    }
+                                    if sins.rd == off_reg { break }
+                                }
+                            }
+                            if stride_sh >= 2u64 && stride_sh <= 4u64 {
+                                let (has_b, b_cnt, def_va) = jt_find_bound_back(insns, ai, br_ins.va, stride_idx_reg)
+                                if has_b && b_cnt >= 2u64 && b_cnt <= 512u64 {
+                                    return .Some(BrDispatchMatch {
+                                        kind: JT_KIND_STRIDE,
+                                        br_idx: bi,
+                                        br_va: br_ins.va,
+                                        dispatch_ldr_va: 0u64,
+                                        dispatch_add_va: ains.va,
+                                        idx_reg: stride_idx_reg,
+                                        idx_sf: stride_idx_sf,
+                                        table_va: 0u64,
+                                        base_va,
+                                        entry_size: 4u8,
+                                        entry_signed: false,
+                                        shift: stride_sh.to_u8(),
+                                        has_bound: true,
+                                        bound_cnt: b_cnt,
+                                        default_va: def_va,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    attempt = attempt + 1u32
+                }
+            }
+            break
+        }
+
+        // Pattern 2: direct 64-bit pointer table `ldr treg, [tbl, idx, lsl #3]; br treg`.
+        if ains.op == arm64.OP_LDR_REG && ains.rd == treg && ains.size == 8u8 && ains.rn < 31u8 && ains.rm < 31u8 {
+            if jt_resolve_addr_back(insns, ai, ains.rn, 0u32) is .Some(table_va) {
+                let (has_b, b_cnt, def_va) = jt_find_bound_back(insns, ai, br_ins.va, ains.rm)
+                let idx_sf = ains.cond == 3u8 || ains.cond == 7u8
+                return .Some(BrDispatchMatch {
+                    kind: JT_KIND_PTR64,
+                    br_idx: bi,
+                    br_va: br_ins.va,
+                    dispatch_ldr_va: ains.va,
+                    dispatch_add_va: 0u64,
+                    idx_reg: ains.rm,
+                    idx_sf,
+                    table_va,
+                    base_va: 0u64,
+                    entry_size: 8u8,
+                    entry_signed: false,
+                    shift: 0u8,
+                    has_bound: has_b,
+                    bound_cnt: b_cnt,
+                    default_va: def_va,
+                })
+            }
+            break
+        }
+
+        if ains.rd == treg && ains.op != arm64.OP_STR_IMM && ains.op != arm64.OP_STR_REG && ains.op != arm64.OP_STP {
+            break
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+fn jt_read_entry_img(img: image.Image, va: u64, size: u8, is_signed: bool) -> Option<i64> {
+    if size == 1u8 {
+        if img.read_u8(va) is .Some(b) {
+            return .Some(if is_signed { a64_sext_u64(b.to_u64(), 8u32) } else { std.u64.cast_signed(b.to_u64()) })
+        }
+        return .None
+    }
+    if size == 2u8 {
+        if img.read_u16(va) is .Some(h) {
+            return .Some(if is_signed { a64_sext_u64(h.to_u64(), 16u32) } else { std.u64.cast_signed(h.to_u64()) })
+        }
+        return .None
+    }
+    if size == 4u8 {
+        if img.read_u32(va) is .Some(w) {
+            return .Some(if is_signed { a64_sext_u64(w.to_u64(), 32u32) } else { std.u64.cast_signed(w.to_u64()) })
+        }
+        return .None
+    }
+    if size == 8u8 {
+        if img.read_u64(va) is .Some(q) {
+            return .Some(std.u64.cast_signed(q))
+        }
+        return .None
+    }
+    .None
+}
+
+@overflow(wrap)
+fn jt_read_entry_bytes(entry_va: u64, bytes: [u8], va: u64, size: u8, is_signed: bool) -> Option<i64> {
+    let end_va = entry_va + bytes.len()
+    let sz_u64 = size.to_u64()
+    if sz_u64 == 0u64 || va < entry_va || va + sz_u64 > end_va {
+        return .None
+    }
+    let off = va - entry_va
+    if size == 1u8 {
+        let v = bytes[off].to_u64()
+        return .Some(if is_signed { a64_sext_u64(v, 8u32) } else { std.u64.cast_signed(v) })
+    }
+    if size == 2u8 {
+        let v = std.bytes.load_u16_le(bytes, off).to_u64()
+        return .Some(if is_signed { a64_sext_u64(v, 16u32) } else { std.u64.cast_signed(v) })
+    }
+    if size == 4u8 {
+        let v = std.bytes.load_u32_le(bytes, off).to_u64()
+        return .Some(if is_signed { a64_sext_u64(v, 32u32) } else { std.u64.cast_signed(v) })
+    }
+    if size == 8u8 {
+        let v = std.bytes.load_u64_le(bytes, off)
+        return .Some(std.u64.cast_signed(v))
+    }
+    .None
+}
+
+@overflow(wrap)
+fn build_stride_table(m: BrDispatchMatch, entry_va: u64, end_va: u64) -> Option<Arm64JumpTable> {
+    let stride = 1u64 << m.shift.to_u64()
+    let targets = Vec.new<u64>()
+    for k in 0u64..m.bound_cnt {
+        let tgt = m.base_va + k * stride
+        if (tgt & 3u64) != 0u64 || tgt < entry_va || tgt >= end_va {
+            return .None
+        }
+        targets.push(tgt)
+    }
+    if targets.len() < 2u64 { return .None }
+    .Some(Arm64JumpTable {
+        br_idx: m.br_idx,
+        br_va: m.br_va,
+        dispatch_ldr_va: 0u64,
+        dispatch_add_va: m.dispatch_add_va,
+        idx_reg: m.idx_reg,
+        idx_sf: m.idx_sf,
+        table_va: 0u64,
+        table_end_va: 0u64,
+        base_va: m.base_va,
+        default_va: m.default_va,
+        bound_proven: true,
+        entry: core.EntryEncoding { size: 4u8, signed: false, shift: m.shift, base: m.base_va },
+        targets,
+    })
+}
+
+@overflow(wrap)
+fn detect_jump_tables_img(img: image.Image, entry_va: u64, end_va: u64, insns: [arm64.ArmInsn]) -> Vec<Arm64JumpTable> {
+    let tables = Vec.new<Arm64JumpTable>()
+    let n = insns.len()
+    for bi in 0u64..n {
+        if insns[bi].op != arm64.OP_BR { continue }
+        if match_br_dispatch(insns, bi) is .Some(m) {
+            if m.kind == JT_KIND_STRIDE {
+                if build_stride_table(m, entry_va, end_va) is .Some(jt) {
+                    tables.push(jt)
+                }
+                continue
+            }
+            let esz = m.entry_size
+            let esz_u64 = esz.to_u64()
+            if esz_u64 == 0u64 { continue }
+            let inline = m.table_va >= entry_va && m.table_va < end_va
+            let targets = Vec.new<u64>()
+            let ok = false
+            if m.has_bound && m.bound_cnt >= 2u64 {
+                let t_end = m.table_va + m.bound_cnt * esz_u64
+                let all_valid = true
+                for k in 0u64..m.bound_cnt {
+                    let eva = m.table_va + k * esz_u64
+                    let tgt_opt: Option<u64> = if m.kind == JT_KIND_PTR64 {
+                        img.read_pointer(eva)
+                    } else {
+                        if jt_read_entry_img(img, eva, esz, m.entry_signed) is .Some(raw_off) {
+                            let scaled = std.i64.cast_unsigned(raw_off) << m.shift.to_u64()
+                            .Some(m.base_va + scaled)
+                        } else {
+                            .None
+                        }
+                    }
+                    if tgt_opt is .Some(tgt) {
+                        let in_tbl = inline && tgt >= m.table_va && tgt < t_end
+                        if (tgt & 3u64) != 0u64 || tgt < entry_va || tgt >= end_va || in_tbl {
+                            all_valid = false
+                            break
+                        }
+                        targets.push(tgt)
+                    } else {
+                        all_valid = false
+                        break
+                    }
+                }
+                ok = all_valid && targets.len() == m.bound_cnt
+            } else {
+                let cap: u64 = if inline {
+                    let avail = (end_va - m.table_va) / esz_u64
+                    if avail > 256u64 { 256u64 } else { avail }
+                } else {
+                    256u64
+                }
+                for k in 0u64..cap {
+                    let eva = m.table_va + k * esz_u64
+                    let tgt_opt: Option<u64> = if m.kind == JT_KIND_PTR64 {
+                        img.read_pointer(eva)
+                    } else {
+                        if jt_read_entry_img(img, eva, esz, m.entry_signed) is .Some(raw_off) {
+                            let scaled = std.i64.cast_unsigned(raw_off) << m.shift.to_u64()
+                            .Some(m.base_va + scaled)
+                        } else {
+                            .None
+                        }
+                    }
+                    if tgt_opt is .Some(tgt) {
+                        let cur_end = m.table_va + (k + 1u64) * esz_u64
+                        let in_tbl = inline && tgt >= m.table_va && tgt < cur_end
+                        if (tgt & 3u64) != 0u64 || tgt < entry_va || tgt >= end_va || in_tbl {
+                            break
+                        }
+                        targets.push(tgt)
+                    } else {
+                        break
+                    }
+                }
+                ok = targets.len() >= 2u64
+            }
+            if ok {
+                let t_end = m.table_va + targets.len() * esz_u64
+                let enc = if m.kind == JT_KIND_PTR64 {
+                    core.EntryEncoding.absolute(8u8)
+                } else {
+                    core.EntryEncoding { size: esz, signed: m.entry_signed, shift: m.shift, base: m.base_va }
+                }
+                tables.push(Arm64JumpTable {
+                    br_idx: m.br_idx,
+                    br_va: m.br_va,
+                    dispatch_ldr_va: m.dispatch_ldr_va,
+                    dispatch_add_va: m.dispatch_add_va,
+                    idx_reg: m.idx_reg,
+                    idx_sf: m.idx_sf,
+                    table_va: m.table_va,
+                    table_end_va: t_end,
+                    base_va: m.base_va,
+                    default_va: m.default_va,
+                    bound_proven: m.has_bound,
+                    entry: enc,
+                    targets,
+                })
+            }
+        }
+    }
+    tables
+}
+
+@overflow(wrap)
+fn detect_jump_tables_bytes(entry_va: u64, bytes: [u8], insns: [arm64.ArmInsn]) -> Vec<Arm64JumpTable> {
+    let tables = Vec.new<Arm64JumpTable>()
+    let end_va = entry_va + (bytes.len() & 0xffff_ffff_ffff_fffcu64)
+    let n = insns.len()
+    for bi in 0u64..n {
+        if insns[bi].op != arm64.OP_BR { continue }
+        if match_br_dispatch(insns, bi) is .Some(m) {
+            if m.kind == JT_KIND_STRIDE {
+                if build_stride_table(m, entry_va, end_va) is .Some(jt) {
+                    tables.push(jt)
+                }
+                continue
+            }
+            let esz = m.entry_size
+            let esz_u64 = esz.to_u64()
+            if esz_u64 == 0u64 || m.table_va < entry_va || m.table_va >= end_va { continue }
+            let max_avail = (end_va - m.table_va) / esz_u64
+            let targets = Vec.new<u64>()
+            let ok = false
+            if m.has_bound && m.bound_cnt >= 2u64 && m.bound_cnt <= max_avail {
+                let t_end = m.table_va + m.bound_cnt * esz_u64
+                let all_valid = true
+                for k in 0u64..m.bound_cnt {
+                    let eva = m.table_va + k * esz_u64
+                    if jt_read_entry_bytes(entry_va, bytes, eva, esz, m.entry_signed) is .Some(raw_off) {
+                        let tgt = if m.kind == JT_KIND_PTR64 {
+                            std.i64.cast_unsigned(raw_off)
+                        } else {
+                            m.base_va + (std.i64.cast_unsigned(raw_off) << m.shift.to_u64())
+                        }
+                        let in_tbl = tgt >= m.table_va && tgt < t_end
+                        if (tgt & 3u64) != 0u64 || tgt < entry_va || tgt >= end_va || in_tbl {
+                            all_valid = false
+                            break
+                        }
+                        targets.push(tgt)
+                    } else {
+                        all_valid = false
+                        break
+                    }
+                }
+                ok = all_valid && targets.len() == m.bound_cnt
+            } else if !m.has_bound && max_avail >= 2u64 {
+                let cap = if max_avail > 256u64 { 256u64 } else { max_avail }
+                for k in 0u64..cap {
+                    let eva = m.table_va + k * esz_u64
+                    if jt_read_entry_bytes(entry_va, bytes, eva, esz, m.entry_signed) is .Some(raw_off) {
+                        let tgt = if m.kind == JT_KIND_PTR64 {
+                            std.i64.cast_unsigned(raw_off)
+                        } else {
+                            m.base_va + (std.i64.cast_unsigned(raw_off) << m.shift.to_u64())
+                        }
+                        let cur_end = m.table_va + (k + 1u64) * esz_u64
+                        let in_tbl = tgt >= m.table_va && tgt < cur_end
+                        if (tgt & 3u64) != 0u64 || tgt < entry_va || tgt >= end_va || in_tbl {
+                            break
+                        }
+                        targets.push(tgt)
+                    } else {
+                        break
+                    }
+                }
+                ok = targets.len() >= 2u64
+            }
+            if ok {
+                let t_end = m.table_va + targets.len() * esz_u64
+                let enc = if m.kind == JT_KIND_PTR64 {
+                    core.EntryEncoding.absolute(8u8)
+                } else {
+                    core.EntryEncoding { size: esz, signed: m.entry_signed, shift: m.shift, base: m.base_va }
+                }
+                tables.push(Arm64JumpTable {
+                    br_idx: m.br_idx,
+                    br_va: m.br_va,
+                    dispatch_ldr_va: m.dispatch_ldr_va,
+                    dispatch_add_va: m.dispatch_add_va,
+                    idx_reg: m.idx_reg,
+                    idx_sf: m.idx_sf,
+                    table_va: m.table_va,
+                    table_end_va: t_end,
+                    base_va: m.base_va,
+                    default_va: m.default_va,
+                    bound_proven: m.has_bound,
+                    entry: enc,
+                    targets,
+                })
+            }
+        }
+    }
+    tables
+}
+
+fn find_jtable_by_br(tables: [Arm64JumpTable], br_va: u64) -> u32 {
+    for i in 0u64..tables.len() {
+        if tables[i].br_va == br_va {
+            return i.to_u32()
+        }
+    }
+    core.NONE
+}
+
+fn va_in_inline_table(va: u64, entry_va: u64, end_va: u64, tables: [Arm64JumpTable]) -> bool {
+    for i in 0u64..tables.len() {
+        let t = tables[i]
+        if t.table_va >= entry_va && t.table_va < end_va && va >= t.table_va && va < t.table_end_va {
+            return true
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+fn finalize_arm64_cfg(
+    entry_va: u64,
+    end_va: u64,
+    raw_insns: [arm64.ArmInsn],
+    move tables: Vec<Arm64JumpTable>,
+    callees: CalleeMap,
+    mut out: Arm64Cfg,
+) {
+    out.clear()
+    out.entry_va = entry_va
+    out.end_va = end_va
+    out.graph.entry = entry_va
+    let n = raw_insns.len()
+    if n == 0u64 { return }
+
+    // 1. Mark inline table bytes as non-code.
+    let in_table = core.BitSet.with_bits(n)
+    for ti in 0u64..tables.len() {
+        let t = tables[ti]
+        if t.table_va >= entry_va && t.table_va < end_va && t.table_end_va > t.table_va {
+            let s_idx = (t.table_va - entry_va) >> 2u64
+            let e_idx = ((t.table_end_va - entry_va) + 3u64) >> 2u64
+            let lim = if e_idx < n { e_idx } else { n }
+            for k in s_idx..lim {
+                in_table.set(k)
+            }
+        }
+    }
+
+    // 2. BFS reachability from entry_va (index 0) collecting block leaders & visited insns.
+    let leaders = core.BitSet.with_bits(n)
+    let visited = core.BitSet.with_bits(n)
+    let work = Vec.new<u64>()
+    if !in_table.has(0u64) {
+        leaders.set(0u64)
+        work.push(0u64)
+    }
+
+    let head: u64 = 0u64
+    while head < work.len() {
+        let si = work[head]
+        head = head + 1u64
+        if si >= n || visited.has(si) || in_table.has(si) { continue }
+        let i = si
+        while i < n {
+            if in_table.has(i) { break }
+            if i > si && leaders.has(i) { break }
+            if !visited.insert(i) { break }
+            let ins = raw_insns[i]
+
+            if ins.op == arm64.OP_RET || is_arm64_trap(ins) {
+                break
+            }
+            if ins.op == arm64.OP_B || is_arm64_uncond_b_cond(ins) {
+                if ins.target >= entry_va && ins.target < end_va && ((ins.target - entry_va) & 3u64) == 0u64 {
+                    let ti = (ins.target - entry_va) >> 2u64
+                    if ti < n && !in_table.has(ti) {
+                        leaders.set(ti)
+                        if !visited.has(ti) { work.push(ti) }
+                    }
+                }
+                break
+            }
+            if is_arm64_cond_branch(ins) {
+                if ins.target >= entry_va && ins.target < end_va && ((ins.target - entry_va) & 3u64) == 0u64 {
+                    let ti = (ins.target - entry_va) >> 2u64
+                    if ti < n && !in_table.has(ti) {
+                        leaders.set(ti)
+                        if !visited.has(ti) { work.push(ti) }
+                    }
+                }
+                let fi = i + 1u64
+                if fi < n && !in_table.has(fi) {
+                    leaders.set(fi)
+                    if !visited.has(fi) { work.push(fi) }
+                }
+                break
+            }
+            if ins.op == arm64.OP_BR {
+                let tid = find_jtable_by_br(tables.view_of(), ins.va)
+                if tid != core.NONE {
+                    let jt = tables[tid.to_u64()]
+                    for k in 0u64..jt.targets.len() {
+                        let tva = jt.targets[k]
+                        if tva >= entry_va && tva < end_va && ((tva - entry_va) & 3u64) == 0u64 {
+                            let ti = (tva - entry_va) >> 2u64
+                            if ti < n && !in_table.has(ti) {
+                                leaders.set(ti)
+                                if !visited.has(ti) { work.push(ti) }
+                            }
+                        }
+                    }
+                }
+                break
+            }
+            if ins.op == arm64.OP_BL && a64_is_noreturn_bl(ins, callees) {
+                break
+            }
+            i = i + 1u64
+        }
+    }
+
+    // 3. Populate graph.tables & arm_tables (only for reachable BR sites).
+    let raw_to_out_tbl = Vec.with_capacity<u32>(tables.len())
+    for ti in 0u64..tables.len() {
+        let br_idx = tables[ti].br_idx
+        if br_idx < n && visited.has(br_idx) {
+            let out_tid = out.arm_tables.len().to_u32()
+            raw_to_out_tbl.push(out_tid)
+            let jt = tables[ti]
+            let t_start = out.graph.table_targets.len().to_u32()
+            for k in 0u64..jt.targets.len() {
+                out.graph.table_targets.push(jt.targets[k])
+            }
+            let t_len = jt.targets.len().to_u32()
+            out.graph.tables.push(core.JumpTable {
+                table_va: jt.table_va,
+                entry: jt.entry,
+                load_va: if jt.dispatch_ldr_va != 0u64 { jt.dispatch_ldr_va } else { jt.dispatch_add_va },
+                bound_proven: jt.bound_proven,
+                targets: core.ListRef.new(t_start, t_len),
+            })
+            out.arm_tables.push(Arm64JumpTable {
+                br_idx: jt.br_idx,
+                br_va: jt.br_va,
+                dispatch_ldr_va: jt.dispatch_ldr_va,
+                dispatch_add_va: jt.dispatch_add_va,
+                idx_reg: jt.idx_reg,
+                idx_sf: jt.idx_sf,
+                table_va: jt.table_va,
+                table_end_va: jt.table_end_va,
+                base_va: jt.base_va,
+                default_va: jt.default_va,
+                bound_proven: jt.bound_proven,
+                entry: jt.entry,
+                targets: jt.targets.clone(),
+            })
+        } else {
+            raw_to_out_tbl.push(core.NONE)
+        }
+    }
+
+    // 4. Build sorted basic blocks over visited instructions.
+    // Record block start/end instruction indices first so VA -> block_id lookup is O(1).
+    let idx_to_blk = Vec.with_capacity<u32>(n)
+    for _k in 0u64..n { idx_to_blk.push(core.NONE) }
+    let blk_first_raw = Vec.new<u64>()
+    let blk_last_raw = Vec.new<u64>()
+
+    let ci: u64 = 0u64
+    while ci < n {
+        if !visited.has(ci) || !leaders.has(ci) {
+            ci = ci + 1u64
+            continue
+        }
+        let bid = blk_first_raw.len().to_u32()
+        idx_to_blk[ci] = bid
+        let j = ci
+        while j < n {
+            let ins = raw_insns[j]
+            let is_term = ins.op == arm64.OP_RET
+                || is_arm64_trap(ins)
+                || ins.op == arm64.OP_B
+                || is_arm64_uncond_b_cond(ins)
+                || is_arm64_cond_branch(ins)
+                || ins.op == arm64.OP_BR
+                || (ins.op == arm64.OP_BL && a64_is_noreturn_bl(ins, callees))
+            if is_term { break }
+            let nxt = j + 1u64
+            if nxt >= n || !visited.has(nxt) || leaders.has(nxt) { break }
+            j = nxt
+        }
+        blk_first_raw.push(ci)
+        blk_last_raw.push(j)
+        ci = j + 1u64
+    }
+
+    // 5. Materialize FgBlockData, FgEdge, CallSite, and out.insns.
+    let nb = blk_first_raw.len()
+    for bi in 0u64..nb {
+        let s_idx = blk_first_raw[bi]
+        let e_idx = blk_last_raw[bi]
+        let start_va = raw_insns[s_idx].va
+        let end_blk_va = raw_insns[e_idx].va + 4u64
+
+        let insn_start = out.insns.len().to_u32()
+        let call_start = out.graph.calls.len().to_u32()
+        for k in s_idx..(e_idx + 1u64) {
+            let ins = raw_insns[k]
+            out.insns.push(ins)
+            if ins.op == arm64.OP_BL {
+                let nr = a64_is_noreturn_bl(ins, callees)
+                out.graph.calls.push(core.CallSite {
+                    va: ins.va,
+                    target: ins.target,
+                    has_target: true,
+                    noreturn: nr,
+                })
+            } else if ins.op == arm64.OP_BLR {
+                out.graph.calls.push(core.CallSite {
+                    va: ins.va,
+                    target: 0u64,
+                    has_target: false,
+                    noreturn: false,
+                })
+            }
+        }
+        let insn_len = (e_idx - s_idx + 1u64).to_u32()
+        let last = raw_insns[e_idx]
+        let edge_start = out.graph.edges.len().to_u32()
+        let end_kind = core.END_FALLTHROUGH
+        let end_target = 0u64
+        let has_end_target = false
+
+        if last.op == arm64.OP_RET {
+            end_kind = core.END_RETURN
+        } else if is_arm64_trap(last) {
+            end_kind = core.END_TRAP
+        } else if last.op == arm64.OP_BL && a64_is_noreturn_bl(last, callees) {
+            end_kind = core.END_NORETURN_CALL
+            end_target = last.target
+            has_end_target = true
+        } else if last.op == arm64.OP_B || is_arm64_uncond_b_cond(last) {
+            let t_blk = if last.target >= entry_va && last.target < end_va && ((last.target - entry_va) & 3u64) == 0u64 {
+                let ti = (last.target - entry_va) >> 2u64
+                if ti < n { idx_to_blk[ti] } else { core.NONE }
+            } else {
+                core.NONE
+            }
+            if t_blk != core.NONE {
+                end_kind = core.END_JUMP
+                out.graph.edges.push(core.FgEdge { kind: core.EDGE_JUMP, case_index: 0u32, target: t_blk })
+            } else {
+                end_kind = core.END_TAIL_CALL
+                end_target = last.target
+                has_end_target = true
+                out.graph.calls.push(core.CallSite {
+                    va: last.va,
+                    target: last.target,
+                    has_target: true,
+                    noreturn: false,
+                })
+            }
+        } else if is_arm64_cond_branch(last) {
+            let t_blk = if last.target >= entry_va && last.target < end_va && ((last.target - entry_va) & 3u64) == 0u64 {
+                let ti = (last.target - entry_va) >> 2u64
+                if ti < n { idx_to_blk[ti] } else { core.NONE }
+            } else {
+                core.NONE
+            }
+            let f_blk = if e_idx + 1u64 < n { idx_to_blk[e_idx + 1u64] } else { core.NONE }
+            if t_blk != core.NONE && f_blk != core.NONE {
+                end_kind = core.END_COND_JUMP
+                out.graph.edges.push(core.FgEdge { kind: core.EDGE_COND_TAKEN, case_index: 0u32, target: t_blk })
+                out.graph.edges.push(core.FgEdge { kind: core.EDGE_COND_NOT_TAKEN, case_index: 0u32, target: f_blk })
+            } else if t_blk == core.NONE && f_blk != core.NONE {
+                end_kind = core.END_COND_TAIL_CALL
+                end_target = last.target
+                has_end_target = true
+                out.graph.edges.push(core.FgEdge { kind: core.EDGE_COND_NOT_TAKEN, case_index: 0u32, target: f_blk })
+                out.graph.calls.push(core.CallSite {
+                    va: last.va,
+                    target: last.target,
+                    has_target: true,
+                    noreturn: false,
+                })
+            } else if t_blk != core.NONE && f_blk == core.NONE {
+                end_kind = core.END_COND_FALL_OUT
+                end_target = end_blk_va
+                has_end_target = true
+                out.graph.edges.push(core.FgEdge { kind: core.EDGE_COND_TAKEN, case_index: 0u32, target: t_blk })
+            } else {
+                end_kind = core.END_COND_OUT
+                end_target = last.target
+                has_end_target = true
+                out.graph.calls.push(core.CallSite {
+                    va: last.va,
+                    target: last.target,
+                    has_target: true,
+                    noreturn: false,
+                })
+            }
+        } else if last.op == arm64.OP_BR {
+            let raw_tid = find_jtable_by_br(tables.view_of(), last.va)
+            let out_tid = if raw_tid != core.NONE { raw_to_out_tbl[raw_tid.to_u64()] } else { core.NONE }
+            if out_tid != core.NONE {
+                let jt = out.arm_tables[out_tid.to_u64()]
+                let all_resolved = jt.targets.len() > 0u64
+                for k in 0u64..jt.targets.len() {
+                    let tva = jt.targets[k]
+                    let tb = if tva >= entry_va && tva < end_va && ((tva - entry_va) & 3u64) == 0u64 {
+                        idx_to_blk[(tva - entry_va) >> 2u64]
+                    } else {
+                        core.NONE
+                    }
+                    if tb == core.NONE {
+                        all_resolved = false
+                        break
+                    }
+                }
+                if all_resolved {
+                    end_kind = core.END_SWITCH
+                    end_target = out_tid.to_u64()
+                    has_end_target = true
+                    for k in 0u64..jt.targets.len() {
+                        let tb = idx_to_blk[(jt.targets[k] - entry_va) >> 2u64]
+                        out.graph.edges.push(core.FgEdge {
+                            kind: core.EDGE_SWITCH_CASE,
+                            case_index: k.to_u32(),
+                            target: tb,
+                        })
+                    }
+                } else {
+                    end_kind = core.END_INDIRECT_JUMP
+                }
+            } else {
+                end_kind = core.END_INDIRECT_JUMP
+            }
+        } else {
+            let f_blk = if e_idx + 1u64 < n { idx_to_blk[e_idx + 1u64] } else { core.NONE }
+            if f_blk != core.NONE {
+                end_kind = core.END_FALLTHROUGH
+                out.graph.edges.push(core.FgEdge { kind: core.EDGE_FALLTHROUGH, case_index: 0u32, target: f_blk })
+            } else {
+                end_kind = core.END_FALL_OUT
+                end_target = end_blk_va
+                has_end_target = true
+            }
+        }
+
+        let edge_len = out.graph.edges.len().to_u32() - edge_start
+        let call_len = out.graph.calls.len().to_u32() - call_start
+        out.graph.blocks.push(core.FgBlockData {
+            start: start_va,
+            end: end_blk_va,
+            end_kind,
+            end_target,
+            has_end_target,
+            edges: core.ListRef.new(edge_start, edge_len),
+            calls: core.ListRef.new(call_start, call_len),
+            insns: core.ListRef.new(insn_start, insn_len),
+        })
+    }
+}
+
+/// Build a reachable ARM64 CFG from an `image.Image` over `[entry_va, end_va)`.
+/// Supports both inline jump tables (inside the function) and `.rodata`/`__TEXT,__const` tables.
+@overflow(wrap)
+pub fn build_arm64_cfg(
+    img: image.Image,
+    entry_va: u64,
+    end_va: u64,
+    callees: CalleeMap,
+    mut out: Arm64Cfg,
+) {
+    out.clear()
+    if end_va <= entry_va { return }
+    if img.bytes_from(entry_va) is .Some(tail) {
+        let req = end_va - entry_va
+        let avail = if tail.len() < req { tail.len() } else { req }
+        let aligned = avail & 0xffff_ffff_ffff_fffcu64
+        if aligned < 4u64 { return }
+        let func_bytes = tail[0u64..aligned]
+        let eff_end = entry_va + aligned
+        let raw_insns = Vec.with_capacity<arm64.ArmInsn>(aligned >> 2u64)
+        arm64.decode_range(entry_va, func_bytes, mut raw_insns)
+        let tables = detect_jump_tables_img(img, entry_va, eff_end, raw_insns.view_of())
+        finalize_arm64_cfg(entry_va, eff_end, raw_insns.view_of(), move tables, callees, mut out)
+    }
+}
+
+/// Build a reachable ARM64 CFG directly from raw little-endian instruction bytes.
+@overflow(wrap)
+pub fn build_arm64_cfg_bytes(
+    entry_va: u64,
+    bytes: [u8],
+    callees: CalleeMap,
+    mut out: Arm64Cfg,
+) {
+    out.clear()
+    let aligned = bytes.len() & 0xffff_ffff_ffff_fffcu64
+    if aligned < 4u64 { return }
+    let func_bytes = bytes[0u64..aligned]
+    let eff_end = entry_va + aligned
+    let raw_insns = Vec.with_capacity<arm64.ArmInsn>(aligned >> 2u64)
+    arm64.decode_range(entry_va, func_bytes, mut raw_insns)
+    let tables = detect_jump_tables_bytes(entry_va, func_bytes, raw_insns.view_of())
+    finalize_arm64_cfg(entry_va, eff_end, raw_insns.view_of(), move tables, callees, mut out)
+}

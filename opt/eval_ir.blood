@@ -1,0 +1,705 @@
+namespace opt
+
+// Tier-0 concrete SSA IR interpreter over `opt/eval.blood`.
+// Executes scalar (<= 64-bit) and key 128-bit SSA IR functions deterministically with a step
+// fuel budget and byte-overlay memory model for L8 Micro-Oracle self-checks and L2 differential tests.
+
+pub const EVAL_OK: u8 = 0u8
+pub const EVAL_FUEL: u8 = 1u8
+pub const EVAL_TRAP: u8 = 2u8
+pub const EVAL_CALL: u8 = 3u8
+pub const EVAL_UNSUPPORTED: u8 = 4u8
+pub const EVAL_MEM_FAULT: u8 = 5u8
+pub const EVAL_INVALID: u8 = 6u8
+
+pub struct EvalMemPage {
+    pub base_va: u64,
+    pub bytes: Vec<u8>,
+}
+
+pub fn EvalMemPage.new(base_va: u64, data: [u8]) -> EvalMemPage {
+    let v = Vec.with_capacity<u8>(data.len())
+    for b in data { v.push(b) }
+    EvalMemPage { base_va, bytes: v }
+}
+
+pub struct EvalIrInput {
+    pub regs: Vec<u64>,
+    pub regs_hi: Vec<u64>,
+    pub mem_pages: Vec<EvalMemPage>,
+    pub fuel: u32,
+    pub stack_base: u64,
+    pub stack_size: u64,
+}
+
+pub fn EvalIrInput.new(abi_id: u8) -> EvalIrInput {
+    let rc = ir.abi_reg_count(abi_id).to_u64()
+    let regs = Vec.with_capacity<u64>(rc)
+    let regs_hi = Vec.with_capacity<u64>(rc)
+    for _i in 0u64..rc {
+        regs.push(0u64)
+        regs_hi.push(0u64)
+    }
+    let stack_base: u64 = 0x7fff_0000u64
+    let stack_size: u64 = 4096u64
+    let sp = ir.abi_sp_reg(abi_id).to_u64()
+    if sp < rc {
+        regs[sp] = stack_base + stack_size - 64u64
+    }
+    EvalIrInput {
+        regs,
+        regs_hi,
+        mem_pages: Vec.new<EvalMemPage>(),
+        fuel: 10000u32,
+        stack_base,
+        stack_size,
+    }
+}
+
+pub fn EvalIrInput.set_reg(mut inp: EvalIrInput, reg: u32, val: u64) {
+    let ri = reg.to_u64()
+    while ri >= inp.regs.len() {
+        inp.regs.push(0u64)
+        inp.regs_hi.push(0u64)
+    }
+    inp.regs[ri] = val
+}
+
+pub fn EvalIrInput.set_reg128(mut inp: EvalIrInput, reg: u32, lo: u64, hi: u64) {
+    let ri = reg.to_u64()
+    while ri >= inp.regs.len() {
+        inp.regs.push(0u64)
+        inp.regs_hi.push(0u64)
+    }
+    inp.regs[ri] = lo
+    inp.regs_hi[ri] = hi
+}
+
+pub fn EvalIrInput.set_gp_arg(mut inp: EvalIrInput, abi_id: u8, idx: u32, val: u64) {
+    let reg = ir.abi_gp_arg_reg(abi_id, idx)
+    if reg != core.NONE {
+        inp.set_reg(reg, val)
+    }
+}
+
+pub fn EvalIrInput.add_mem(mut inp: EvalIrInput, base_va: u64, data: [u8]) {
+    inp.mem_pages.push(EvalMemPage.new(base_va, data))
+}
+
+pub struct EvalIrResult {
+    pub status: u8,
+    pub ret_val: u64,
+    pub ret_regs: Vec<(u16, u64)>,
+    pub steps: u32,
+    pub traced_blocks: Vec<u32>,
+    pub mem_writes: Vec<(u64, u8)>,
+}
+
+fn EvalIrResult.make(status: u8, steps: u32, move traced_blocks: Vec<u32>) -> EvalIrResult {
+    EvalIrResult {
+        status,
+        ret_val: 0u64,
+        ret_regs: Vec.new<(u16, u64)>(),
+        steps,
+        traced_blocks,
+        mem_writes: Vec.new<(u64, u8)>(),
+    }
+}
+
+@overflow(wrap)
+fn eval_mem_in_range(va: u64, base: u64, len: u64) -> bool {
+    len > 0u64 && va >= base && (va - base) < len
+}
+
+@overflow(wrap)
+fn eval_mem_read_u8(inp: EvalIrInput, overlay: core.U64Map, va: u64) -> Option<u8> {
+    let ov = overlay.get_or_none(va)
+    if ov != core.NONE {
+        return .Some((ov & 0xffu32).to_u8())
+    }
+    for p in inp.mem_pages {
+        let len = p.bytes.len()
+        if eval_mem_in_range(va, p.base_va, len) {
+            return .Some(p.bytes[va - p.base_va])
+        }
+    }
+    if eval_mem_in_range(va, inp.stack_base, inp.stack_size) {
+        return .Some(0u8)
+    }
+    .None
+}
+
+@overflow(wrap)
+fn eval_mem_can_write(inp: EvalIrInput, va: u64) -> bool {
+    if eval_mem_in_range(va, inp.stack_base, inp.stack_size) { return true }
+    for p in inp.mem_pages {
+        if eval_mem_in_range(va, p.base_va, p.bytes.len()) { return true }
+    }
+    false
+}
+
+@overflow(wrap)
+fn eval_mem_load(inp: EvalIrInput, overlay: core.U64Map, va: u64, nbytes: u64) -> Option<(u64, u64)> {
+    let lo: u64 = 0u64
+    let hi: u64 = 0u64
+    for i in 0u64..nbytes {
+        let b = match eval_mem_read_u8(inp, overlay, va + i) {
+            .Some(v) => v.to_u64(),
+            .None => return .None,
+        }
+        if i < 8u64 {
+            lo = lo | (b << (i * 8u64))
+        } else if i < 16u64 {
+            hi = hi | (b << ((i - 8u64) * 8u64))
+        }
+    }
+    .Some((lo, hi))
+}
+
+@overflow(wrap)
+fn eval_mem_store(inp: EvalIrInput, mut overlay: core.U64Map, mut write_addrs: Vec<u64>, va: u64, nbytes: u64, lo: u64, hi: u64) -> bool {
+    for i in 0u64..nbytes {
+        let addr = va + i
+        if !eval_mem_can_write(inp, addr) { return false }
+        let b: u64 = if i < 8u64 {
+            (lo >> (i * 8u64)) & 0xffu64
+        } else {
+            (hi >> ((i - 8u64) * 8u64)) & 0xffu64
+        }
+        let is_new = overlay.insert(addr, b.to_u32())
+        if is_new {
+            write_addrs.push(addr)
+        }
+    }
+    true
+}
+
+// Helper for 128-bit signed division/remainder by 64-bit sign-extended divisor.
+@overflow(wrap)
+fn eval_sdivrem128_by_64(n_hi: u64, n_lo: u64, d_hi: u64, d_lo: u64, is_rem: bool) -> Option<(u64, u64)> {
+    // Only handle denominators whose sign-extension fits in i64.
+    let d_neg = (d_hi >> 63u64) != 0u64
+    let expected_d_hi = if d_neg { 0xffff_ffff_ffff_ffffu64 } else { 0u64 }
+    if d_hi != expected_d_hi { return .None }
+    if d_lo == 0u64 { return .None }
+    let d_abs = if d_neg { 0u64 - d_lo } else { d_lo }
+    let n_neg = (n_hi >> 63u64) != 0u64
+    let n_abs = if n_neg {
+        u128_sub(u128_zero(), U128 { hi: n_hi, lo: n_lo })
+    } else {
+        U128 { hi: n_hi, lo: n_lo }
+    }
+    let (q_abs, r_abs) = u128_div_u64(n_abs, d_abs)
+    if is_rem {
+        let r_u128 = if n_neg && r_abs != 0u64 {
+            u128_sub(u128_zero(), u128_from_u64(r_abs))
+        } else {
+            u128_from_u64(r_abs)
+        }
+        return .Some((r_u128.lo, r_u128.hi))
+    }
+    let q_neg = n_neg != d_neg
+    // Check 128-bit signed overflow: INT128_MIN / -1.
+    if !q_neg && q_abs.hi == 0x8000_0000_0000_0000u64 && q_abs.lo == 0u64 {
+        return .None
+    }
+    let q_res = if q_neg {
+        u128_sub(u128_zero(), q_abs)
+    } else {
+        q_abs
+    }
+    .Some((q_res.lo, q_res.hi))
+}
+
+@overflow(wrap)
+fn eval_edge_transition(
+    f: ir.Function,
+    edge_id: u32,
+    mut vals: Vec<u64>,
+    mut vals_hi: Vec<u64>,
+    mut tmp_lo: Vec<u64>,
+    mut tmp_hi: Vec<u64>,
+) -> Option<u32> {
+    let ei = edge_id.to_u64()
+    if ei >= f.num_edges() { return .None }
+    let tgt = f.edge_target[ei]
+    if tgt.to_u64() >= f.num_blocks() { return .None }
+    let es = f.edge_arg_start[ei].to_u64()
+    let en = f.edge_arg_len[ei].to_u64()
+    tmp_lo.clear()
+    tmp_hi.clear()
+    for k in 0u64..en {
+        if es + k >= f.pool.len() { return .None }
+        let arg = f.pool[es + k].to_u64()
+        if arg >= vals.len() { return .None }
+        tmp_lo.push(vals[arg])
+        tmp_hi.push(vals_hi[arg])
+    }
+    let cur = f.blk_first[tgt.to_u64()]
+    let idx: u64 = 0u64
+    loop (id: u32 = cur) {
+        if id == core.NONE || idx >= en { break () }
+        let ii = id.to_u64()
+        if f.inst_op[ii] != ir.OP_PARAM { break () }
+        vals[ii] = tmp_lo[idx]
+        vals_hi[ii] = tmp_hi[idx]
+        idx = idx + 1u64
+        continue(f.inst_next[ii])
+    }
+    .Some(tgt)
+}
+
+@overflow(wrap)
+pub fn eval_function_ir(f: ir.Function, inp: EvalIrInput) -> EvalIrResult {
+    let traced = Vec.new<u32>()
+    if f.entry == core.NONE || f.num_blocks() == 0u64 || f.entry.to_u64() >= f.num_blocks() {
+        return EvalIrResult.make(EVAL_INVALID, 0u32, move traced)
+    }
+    let ni = f.num_insts()
+    let vals = Vec.with_capacity<u64>(ni)
+    let vals_hi = Vec.with_capacity<u64>(ni)
+    for _i in 0u64..ni {
+        vals.push(0u64)
+        vals_hi.push(0u64)
+    }
+    let overlay = core.U64Map.new()
+    let write_addrs = Vec.new<u64>()
+    let tmp_lo = Vec.new<u64>()
+    let tmp_hi = Vec.new<u64>()
+    let max_fuel = if inp.fuel == 0u32 { 10000u32 } else { inp.fuel }
+    let steps: u32 = 0u32
+    let cur_blk = f.entry
+
+    while true {
+        if cur_blk == core.NONE || cur_blk.to_u64() >= f.num_blocks() {
+            return EvalIrResult.make(EVAL_INVALID, steps, move traced)
+        }
+        traced.push(cur_blk)
+        let cur_inst = f.blk_first[cur_blk.to_u64()]
+        let jumped_to = core.NONE
+        loop (id: u32 = cur_inst) {
+            if id == core.NONE { break () }
+            if steps >= max_fuel {
+                return EvalIrResult.make(EVAL_FUEL, steps, move traced)
+            }
+            steps = steps + 1u32
+            let ii = id.to_u64()
+            let op = f.inst_op[ii]
+            let sub = f.inst_sub[ii]
+            let ty = f.inst_ty[ii]
+            let a = f.inst_a[ii]
+            let b = f.inst_b[ii]
+            let c = f.inst_c[ii]
+            let next = f.inst_next[ii]
+
+            if op == ir.OP_NOP || op == ir.OP_PARAM {
+                continue(next)
+            }
+            if op == ir.OP_CONST {
+                let v = f.const_u64(id)
+                vals[ii] = if ty <= 64u16 { v & width_mask(ty) } else { v }
+                vals_hi[ii] = 0u64
+                continue(next)
+            }
+            if op == ir.OP_CONST_WIDE {
+                let ci = c.to_u64()
+                if ci + 1u64 < f.wide_consts.len() {
+                    vals[ii] = f.wide_consts[ci]
+                    vals_hi[ii] = f.wide_consts[ci + 1u64]
+                } else {
+                    vals[ii] = 0u64
+                    vals_hi[ii] = 0u64
+                }
+                continue(next)
+            }
+            if op == ir.OP_UNDEF {
+                vals[ii] = 0u64
+                vals_hi[ii] = 0u64
+                continue(next)
+            }
+            if op == ir.OP_ENTRY_REG {
+                let ri = c.to_u64()
+                let lo = if ri < inp.regs.len() { inp.regs[ri] } else { 0u64 }
+                let hi = if ri < inp.regs_hi.len() { inp.regs_hi[ri] } else { 0u64 }
+                vals[ii] = if ty <= 64u16 { lo & width_mask(ty) } else { lo }
+                vals_hi[ii] = if ty > 64u16 { hi } else { 0u64 }
+                continue(next)
+            }
+            if op >= ir.OP_ADD && op <= ir.OP_SMAX && ir.sub_lane(sub) == ir.LANE_SCALAR {
+                if ty <= 64u16 {
+                    match eval_binary(op, vals[a.to_u64()], vals[b.to_u64()], ty) {
+                        .Some(v) => {
+                            vals[ii] = v
+                            vals_hi[ii] = 0u64
+                            continue(next)
+                        },
+                        .None => {
+                            if op == ir.OP_UDIV || op == ir.OP_UREM || op == ir.OP_SDIV || op == ir.OP_SREM {
+                                return EvalIrResult.make(EVAL_TRAP, steps, move traced)
+                            }
+                            return EvalIrResult.make(EVAL_UNSUPPORTED, steps, move traced)
+                        },
+                    }
+                } else if ty == 128u16 {
+                    let ai = a.to_u64()
+                    let bi = b.to_u64()
+                    if op == ir.OP_XOR {
+                        vals[ii] = vals[ai] ^ vals[bi]
+                        vals_hi[ii] = vals_hi[ai] ^ vals_hi[bi]
+                        continue(next)
+                    } else if op == ir.OP_AND {
+                        vals[ii] = vals[ai] & vals[bi]
+                        vals_hi[ii] = vals_hi[ai] & vals_hi[bi]
+                        continue(next)
+                    } else if op == ir.OP_OR {
+                        vals[ii] = vals[ai] | vals[bi]
+                        vals_hi[ii] = vals_hi[ai] | vals_hi[bi]
+                        continue(next)
+                    } else if (op == ir.OP_UDIV || op == ir.OP_UREM) && vals_hi[bi] == 0u64 {
+                        if vals[bi] == 0u64 { return EvalIrResult.make(EVAL_TRAP, steps, move traced) }
+                        let (q, r) = u128_div_u64(U128 { hi: vals_hi[ai], lo: vals[ai] }, vals[bi])
+                        if op == ir.OP_UDIV {
+                            vals[ii] = q.lo; vals_hi[ii] = q.hi
+                        } else {
+                            vals[ii] = r; vals_hi[ii] = 0u64
+                        }
+                        continue(next)
+                    } else if op == ir.OP_SDIV || op == ir.OP_SREM {
+                        match eval_sdivrem128_by_64(vals_hi[ai], vals[ai], vals_hi[bi], vals[bi], op == ir.OP_SREM) {
+                            .Some((rl, rh)) => {
+                                vals[ii] = rl; vals_hi[ii] = rh
+                                continue(next)
+                            },
+                            .None => return EvalIrResult.make(EVAL_TRAP, steps, move traced),
+                        }
+                    }
+                    return EvalIrResult.make(EVAL_UNSUPPORTED, steps, move traced)
+                }
+                return EvalIrResult.make(EVAL_UNSUPPORTED, steps, move traced)
+            }
+            if op >= ir.OP_NOT && op <= ir.OP_PARITY && ir.sub_lane(sub) == ir.LANE_SCALAR {
+                match eval_unary(op, vals[a.to_u64()], ty) {
+                    .Some(v) => { vals[ii] = v; vals_hi[ii] = 0u64; continue(next) },
+                    .None => return EvalIrResult.make(EVAL_UNSUPPORTED, steps, move traced),
+                }
+            }
+            if op == ir.OP_ADD_CARRY || op == ir.OP_ADD_OVERFLOW || op == ir.OP_SUB_BORROW || op == ir.OP_SUB_OVERFLOW {
+                let abits = f.inst_ty[a.to_u64()]
+                let va = vals[a.to_u64()]
+                let vb = vals[b.to_u64()]
+                let vc = vals[c.to_u64()]
+                let res: Option<bool> = if op == ir.OP_ADD_CARRY { eval_add_carry(va, vb, vc, abits) }
+                    else if op == ir.OP_ADD_OVERFLOW { eval_add_overflow(va, vb, vc, abits) }
+                    else if op == ir.OP_SUB_BORROW { eval_sub_borrow(va, vb, vc, abits) }
+                    else { eval_sub_overflow(va, vb, vc, abits) }
+                match res {
+                    .Some(flag) => { vals[ii] = if flag { 1u64 } else { 0u64 }; vals_hi[ii] = 0u64; continue(next) },
+                    .None => return EvalIrResult.make(EVAL_UNSUPPORTED, steps, move traced),
+                }
+            }
+            if op == ir.OP_ICMP && ir.sub_lane(sub) == ir.LANE_SCALAR {
+                let abits = f.inst_ty[a.to_u64()]
+                match eval_icmp(ir.sub_kind(sub), vals[a.to_u64()], vals[b.to_u64()], abits) {
+                    .Some(flag) => { vals[ii] = if flag { 1u64 } else { 0u64 }; vals_hi[ii] = 0u64; continue(next) },
+                    .None => return EvalIrResult.make(EVAL_UNSUPPORTED, steps, move traced),
+                }
+            }
+            if op == ir.OP_ZEXT || op == ir.OP_SEXT || op == ir.OP_TRUNC {
+                let ai = a.to_u64()
+                let sbits = f.inst_ty[ai]
+                if sbits <= 64u16 && ty <= 64u16 {
+                    match eval_cast(op, vals[ai], sbits, ty) {
+                        .Some(v) => { vals[ii] = v; vals_hi[ii] = 0u64; continue(next) },
+                        .None => return EvalIrResult.make(EVAL_UNSUPPORTED, steps, move traced),
+                    }
+                } else if ty == 128u16 && sbits <= 64u16 {
+                    if op == ir.OP_ZEXT {
+                        vals[ii] = vals[ai] & width_mask(sbits)
+                        vals_hi[ii] = 0u64
+                        continue(next)
+                    } else if op == ir.OP_SEXT {
+                        let se = sext_val(vals[ai], sbits)
+                        vals[ii] = se
+                        vals_hi[ii] = if (se >> 63u64) != 0u64 { 0xffff_ffff_ffff_ffffu64 } else { 0u64 }
+                        continue(next)
+                    }
+                } else if op == ir.OP_TRUNC && sbits == 128u16 && ty <= 64u16 {
+                    vals[ii] = vals[ai] & width_mask(ty)
+                    vals_hi[ii] = 0u64
+                    continue(next)
+                }
+                return EvalIrResult.make(EVAL_UNSUPPORTED, steps, move traced)
+            }
+            if op == ir.OP_EXTRACT {
+                let ai = a.to_u64()
+                let sbits = f.inst_ty[ai]
+                if sbits <= 64u16 && ty <= 64u16 {
+                    match eval_extract(vals[ai], c, ty) {
+                        .Some(v) => { vals[ii] = v; vals_hi[ii] = 0u64; continue(next) },
+                        .None => return EvalIrResult.make(EVAL_UNSUPPORTED, steps, move traced),
+                    }
+                } else if sbits == 128u16 && ty <= 64u16 {
+                    if c < 64u32 && c.to_u16() + ty <= 64u16 {
+                        vals[ii] = (vals[ai] >> c.to_u64()) & width_mask(ty)
+                        vals_hi[ii] = 0u64
+                        continue(next)
+                    } else if c >= 64u32 && (c - 64u32).to_u16() + ty <= 64u16 {
+                        vals[ii] = (vals_hi[ai] >> (c - 64u32).to_u64()) & width_mask(ty)
+                        vals_hi[ii] = 0u64
+                        continue(next)
+                    }
+                }
+                return EvalIrResult.make(EVAL_UNSUPPORTED, steps, move traced)
+            }
+            if op == ir.OP_INSERT {
+                let ai = a.to_u64()
+                let bi = b.to_u64()
+                let vbits = f.inst_ty[bi]
+                if ty <= 64u16 && vbits <= 64u16 {
+                    match eval_insert(vals[ai], vals[bi], c, ty, vbits) {
+                        .Some(v) => { vals[ii] = v; vals_hi[ii] = 0u64; continue(next) },
+                        .None => return EvalIrResult.make(EVAL_UNSUPPORTED, steps, move traced),
+                    }
+                } else if ty == 128u16 && vbits <= 64u16 {
+                    let lo = vals[ai]
+                    let hi = vals_hi[ai]
+                    if c < 64u32 && c.to_u16() + vbits <= 64u16 {
+                        match eval_insert(lo, vals[bi], c, 64u16, vbits) {
+                            .Some(nlo) => { vals[ii] = nlo; vals_hi[ii] = hi; continue(next) },
+                            .None => return EvalIrResult.make(EVAL_UNSUPPORTED, steps, move traced),
+                        }
+                    } else if c >= 64u32 && (c - 64u32).to_u16() + vbits <= 64u16 {
+                        match eval_insert(hi, vals[bi], c - 64u32, 64u16, vbits) {
+                            .Some(nhi) => { vals[ii] = lo; vals_hi[ii] = nhi; continue(next) },
+                            .None => return EvalIrResult.make(EVAL_UNSUPPORTED, steps, move traced),
+                        }
+                    }
+                }
+                return EvalIrResult.make(EVAL_UNSUPPORTED, steps, move traced)
+            }
+            if op == ir.OP_CONCAT {
+                let ai = a.to_u64()
+                let bi = b.to_u64()
+                let hb = f.inst_ty[ai]
+                let lb = f.inst_ty[bi]
+                if hb + lb <= 64u16 {
+                    match eval_concat(vals[ai], vals[bi], hb, lb) {
+                        .Some(v) => { vals[ii] = v; vals_hi[ii] = 0u64; continue(next) },
+                        .None => return EvalIrResult.make(EVAL_UNSUPPORTED, steps, move traced),
+                    }
+                } else if hb == 64u16 && lb == 64u16 {
+                    vals[ii] = vals[bi]
+                    vals_hi[ii] = vals[ai]
+                    continue(next)
+                }
+                return EvalIrResult.make(EVAL_UNSUPPORTED, steps, move traced)
+            }
+            if op == ir.OP_SELECT {
+                let take = (vals[a.to_u64()] & 1u64) != 0u64
+                let chosen = if take { b.to_u64() } else { c.to_u64() }
+                vals[ii] = vals[chosen]
+                vals_hi[ii] = vals_hi[chosen]
+                continue(next)
+            }
+            if op == ir.OP_LOAD {
+                let addr = vals[a.to_u64()]
+                let nb = (ty / 8u16).to_u64()
+                if nb == 0u64 || nb > 16u64 {
+                    return EvalIrResult.make(EVAL_UNSUPPORTED, steps, move traced)
+                }
+                match eval_mem_load(inp, overlay, addr, nb) {
+                    .Some((lo, hi)) => {
+                        vals[ii] = lo
+                        vals_hi[ii] = hi
+                        continue(next)
+                    },
+                    .None => return EvalIrResult.make(EVAL_MEM_FAULT, steps, move traced),
+                }
+            }
+            if op == ir.OP_STORE {
+                let addr = vals[a.to_u64()]
+                let bi = b.to_u64()
+                let nb = (f.inst_ty[bi] / 8u16).to_u64()
+                if nb == 0u64 || nb > 16u64 {
+                    return EvalIrResult.make(EVAL_UNSUPPORTED, steps, move traced)
+                }
+                if !eval_mem_store(inp, mut overlay, mut write_addrs, addr, nb, vals[bi], vals_hi[bi]) {
+                    return EvalIrResult.make(EVAL_MEM_FAULT, steps, move traced)
+                }
+                continue(next)
+            }
+            if op == ir.OP_INTRINSIC {
+                let ps = a.to_u64()
+                let pn = b.to_u64()
+                if c == ir.INTR_MEMSET && pn >= 3u64 {
+                    let dst = vals[f.pool[ps].to_u64()]
+                    let bv = (vals[f.pool[ps + 1u64].to_u64()] & 0xffu64).to_u32()
+                    let cnt = vals[f.pool[ps + 2u64].to_u64()]
+                    if cnt > 65536u64 { return EvalIrResult.make(EVAL_FUEL, steps, move traced) }
+                    for k in 0u64..cnt {
+                        if !eval_mem_can_write(inp, dst + k) {
+                            return EvalIrResult.make(EVAL_MEM_FAULT, steps, move traced)
+                        }
+                        if overlay.insert(dst + k, bv) { write_addrs.push(dst + k) }
+                    }
+                    continue(next)
+                } else if c == ir.INTR_MEMCPY && pn >= 3u64 {
+                    let dst = vals[f.pool[ps].to_u64()]
+                    let src = vals[f.pool[ps + 1u64].to_u64()]
+                    let cnt = vals[f.pool[ps + 2u64].to_u64()]
+                    if cnt > 65536u64 { return EvalIrResult.make(EVAL_FUEL, steps, move traced) }
+                    let buf = Vec.with_capacity<u8>(cnt)
+                    for k in 0u64..cnt {
+                        match eval_mem_read_u8(inp, overlay, src + k) {
+                            .Some(v) => buf.push(v),
+                            .None => return EvalIrResult.make(EVAL_MEM_FAULT, steps, move traced),
+                        }
+                    }
+                    for k in 0u64..cnt {
+                        if !eval_mem_can_write(inp, dst + k) {
+                            return EvalIrResult.make(EVAL_MEM_FAULT, steps, move traced)
+                        }
+                        if overlay.insert(dst + k, buf[k].to_u32()) { write_addrs.push(dst + k) }
+                    }
+                    continue(next)
+                } else if c == ir.INTR_VEC_UNPCKL && ir.sub_lane(sub) == ir.LANE_X32 && ty == 128u16 && pn >= 2u64 {
+                    let x_i = f.pool[ps].to_u64()
+                    let y_i = f.pool[ps + 1u64].to_u64()
+                    let x0 = vals[x_i] & 0xffff_ffffu64
+                    let x1 = (vals[x_i] >> 32u64) & 0xffff_ffffu64
+                    let y0 = vals[y_i] & 0xffff_ffffu64
+                    let y1 = (vals[y_i] >> 32u64) & 0xffff_ffffu64
+                    vals[ii] = x0 | (y0 << 32u64)
+                    vals_hi[ii] = x1 | (y1 << 32u64)
+                    continue(next)
+                } else if c == ir.INTR_VEC_ICMPGT && ir.sub_lane(sub) == ir.LANE_X32 && ty == 128u16 && pn >= 2u64 {
+                    let x_i = f.pool[ps].to_u64()
+                    let y_i = f.pool[ps + 1u64].to_u64()
+                    let x_lo = vals[x_i]; let x_hi = vals_hi[x_i]
+                    let y_lo = vals[y_i]; let y_hi = vals_hi[y_i]
+                    let m0: u64 = if sext_i64(x_lo & 0xffff_ffffu64, 32u16) > sext_i64(y_lo & 0xffff_ffffu64, 32u16) { 0xffff_ffffu64 } else { 0u64 }
+                    let m1: u64 = if sext_i64(x_lo >> 32u64, 32u16) > sext_i64(y_lo >> 32u64, 32u16) { 0xffff_ffffu64 } else { 0u64 }
+                    let m2: u64 = if sext_i64(x_hi & 0xffff_ffffu64, 32u16) > sext_i64(y_hi & 0xffff_ffffu64, 32u16) { 0xffff_ffffu64 } else { 0u64 }
+                    let m3: u64 = if sext_i64(x_hi >> 32u64, 32u16) > sext_i64(y_hi >> 32u64, 32u16) { 0xffff_ffffu64 } else { 0u64 }
+                    vals[ii] = m0 | (m1 << 32u64)
+                    vals_hi[ii] = m2 | (m3 << 32u64)
+                    continue(next)
+                } else if c == ir.INTR_VEC_XOR && ty == 128u16 && pn >= 2u64 {
+                    let x_i = f.pool[ps].to_u64()
+                    let y_i = f.pool[ps + 1u64].to_u64()
+                    vals[ii] = vals[x_i] ^ vals[y_i]
+                    vals_hi[ii] = vals_hi[x_i] ^ vals_hi[y_i]
+                    continue(next)
+                }
+                return EvalIrResult.make(EVAL_UNSUPPORTED, steps, move traced)
+            }
+            if op == ir.OP_TRAP_IF {
+                if (vals[a.to_u64()] & 1u64) != 0u64 {
+                    return EvalIrResult.make(EVAL_TRAP, steps, move traced)
+                }
+                continue(next)
+            }
+            if op == ir.OP_TRAP || op == ir.OP_UNREACHABLE {
+                return EvalIrResult.make(EVAL_TRAP, steps, move traced)
+            }
+            if op == ir.OP_CALL || op == ir.OP_TAIL_CALL {
+                return EvalIrResult.make(EVAL_CALL, steps, move traced)
+            }
+            if op == ir.OP_JUMP {
+                match eval_edge_transition(f, c, mut vals, mut vals_hi, mut tmp_lo, mut tmp_hi) {
+                    .Some(tgt) => { jumped_to = tgt; break () },
+                    .None => return EvalIrResult.make(EVAL_INVALID, steps, move traced),
+                }
+            }
+            if op == ir.OP_BRANCH {
+                let take = (vals[a.to_u64()] & 1u64) != 0u64
+                let eid = if take { b } else { b + 1u32 }
+                match eval_edge_transition(f, eid, mut vals, mut vals_hi, mut tmp_lo, mut tmp_hi) {
+                    .Some(tgt) => { jumped_to = tgt; break () },
+                    .None => return EvalIrResult.make(EVAL_INVALID, steps, move traced),
+                }
+            }
+            if op == ir.OP_SWITCH {
+                let sv = vals[a.to_u64()]
+                let e0 = b
+                let n = c
+                if n == 0u32 { return EvalIrResult.make(EVAL_INVALID, steps, move traced) }
+                let chosen = e0 + (n - 1u32)
+                for k in 0u32..(n - 1u32) {
+                    let e = e0 + k
+                    if e.to_u64() < f.num_edges() && f.edge_case[e.to_u64()] == sv {
+                        chosen = e
+                        break
+                    }
+                }
+                match eval_edge_transition(f, chosen, mut vals, mut vals_hi, mut tmp_lo, mut tmp_hi) {
+                    .Some(tgt) => { jumped_to = tgt; break () },
+                    .None => return EvalIrResult.make(EVAL_INVALID, steps, move traced),
+                }
+            }
+            if op == ir.OP_RETURN {
+                let ps = a.to_u64()
+                let pn = b.to_u64()
+                let sid = c.to_u64()
+                let ret_gp = ir.abi_ret_gp_reg(f.abi_id).to_u16()
+                let ret_val: u64 = 0u64
+                let found_gp = false
+                let ret_regs = Vec.new<(u16, u64)>()
+                if sid < f.site_reads.len() {
+                    let rref = f.site_reads[sid]
+                    for k in 0u32..rref.len {
+                        if k.to_u64() >= pn { break }
+                        let reg = f.site_reg_pool[(rref.start + k).to_u64()]
+                        let v_id = f.pool[ps + k.to_u64()].to_u64()
+                        let v = if v_id < vals.len() { vals[v_id] } else { 0u64 }
+                        ret_regs.push((reg, v))
+                        if reg == ret_gp {
+                            ret_val = v
+                            found_gp = true
+                        }
+                    }
+                }
+                if !found_gp && pn > 0u64 {
+                    let v0 = f.pool[ps].to_u64()
+                    if v0 < vals.len() { ret_val = vals[v0] }
+                }
+                // Deterministic ascending VA order for mem_writes.
+                let nw = write_addrs.len()
+                let gap = nw / 2u64
+                while gap > 0u64 {
+                    for i in gap..nw {
+                        let key = write_addrs[i]
+                        let j = i
+                        while j >= gap && write_addrs[j - gap] > key {
+                            write_addrs[j] = write_addrs[j - gap]
+                            j = j - gap
+                        }
+                        write_addrs[j] = key
+                    }
+                    gap = gap / 2u64
+                }
+                let mem_writes = Vec.with_capacity<(u64, u8)>(nw)
+                for wa in write_addrs {
+                    let bv = overlay.get_or_none(wa)
+                    if bv != core.NONE {
+                        mem_writes.push((wa, (bv & 0xffu32).to_u8()))
+                    }
+                }
+                return EvalIrResult {
+                    status: EVAL_OK,
+                    ret_val,
+                    ret_regs,
+                    steps,
+                    traced_blocks: traced,
+                    mem_writes,
+                }
+            }
+            return EvalIrResult.make(EVAL_UNSUPPORTED, steps, move traced)
+        }
+        if jumped_to == core.NONE {
+            return EvalIrResult.make(EVAL_INVALID, steps, move traced)
+        }
+        cur_blk = jumped_to
+    }
+    EvalIrResult.make(EVAL_INVALID, steps, move traced)
+}

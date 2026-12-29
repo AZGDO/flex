@@ -1,65 +1,232 @@
 namespace opt
 
-// O(nb + ne) jump-threading / empty-block elimination via path-compressed remap table.
-// Zero per-instruction allocation; replaces previous O(nb * ne) nested scan.
+// O(V + E + sum edge_args) jump-threading & pure-trampoline block elimination.
+// Handles both empty 0-param jump blocks AND parameter-forwarding trampolines whose
+// outgoing edge args are dominating values or direct OP_PARAMs of the trampoline block.
+
+fn mark_param_used(f: ir.Function, id: u32, mut ext_used: core.BitSet, ni: u64) {
+    let ii = id.to_u64()
+    if ii < ni && f.inst_op[ii] == ir.OP_PARAM {
+        ext_used.set(ii)
+    }
+}
 
 @overflow(wrap)
 pub fn thread_empty_blocks(mut f: ir.Function, mut cfg: ir.Cfg) -> u32 {
     let nb = f.num_blocks()
     if nb <= 1u64 { return 0u32 }
-    let remap = Vec.with_capacity<u32>(nb)
-    let any_empty = false
-    for bi in 0u64..nb {
-        let self_id = bi.to_u32()
-        let tgt = self_id
-        if f.blk_live[bi] && self_id != f.entry && f.blk_params[bi] == 0u32 {
-            let first = f.blk_first[bi]
-            let last = f.blk_last[bi]
-            if first != core.NONE && first == last && f.inst_op[last.to_u64()] == ir.OP_JUMP {
-                let je = f.inst_c[last.to_u64()].to_u64()
-                let jt = f.edge_target[je]
-                if jt != self_id && f.edge_arg_len[je] == 0u32 {
-                    tgt = jt
-                    any_empty = true
+    let ni = f.num_insts()
+    if cfg.rpo.len() == 0u64 {
+        cfg.compute(f)
+    }
+
+    let is_tramp = Vec.with_capacity<bool>(nb)
+    let tramp_edge = Vec.with_capacity<u32>(nb)
+    for _bi in 0u64..nb {
+        is_tramp.push(false)
+        tramp_edge.push(core.NONE)
+    }
+
+    // Track exact slot index of each OP_PARAM in trampoline blocks.
+    let param_slot = Vec.with_capacity<u32>(ni)
+    for _i in 0u64..ni { param_slot.push(core.NONE) }
+
+    let any_tramp = false
+    let any_param_tramp = false
+    for blk in cfg.rpo {
+        let bi = blk.to_u64()
+        if !f.blk_live[bi] || blk == f.entry { continue }
+        let first = f.blk_first[bi]
+        let last = f.blk_last[bi]
+        if first == core.NONE || last == core.NONE { continue }
+        if f.inst_op[last.to_u64()] != ir.OP_JUMP { continue }
+
+        // Block must consist solely of leading OP_PARAMs followed immediately by OP_JUMP.
+        let ok = true
+        let pk: u32 = 0u32
+        loop (id: u32 = first) {
+            if id == last { break () }
+            if id == core.NONE { ok = false; break () }
+            let ii = id.to_u64()
+            if f.inst_op[ii] != ir.OP_PARAM { ok = false; break () }
+            param_slot[ii] = pk
+            pk = pk + 1u32
+            continue(f.inst_next[ii])
+        }
+        if !ok || pk != f.blk_params[bi] { continue }
+
+        let je = f.inst_c[last.to_u64()]
+        if je.to_u64() >= f.num_edges() { continue }
+        let jt = f.edge_target[je.to_u64()]
+        if jt == blk || jt.to_u64() >= nb { continue }
+
+        // Verify all outgoing args are either direct OP_PARAMs of `blk` or defined outside `blk`.
+        let je_s = f.edge_arg_start[je.to_u64()].to_u64()
+        let je_n = f.edge_arg_len[je.to_u64()].to_u64()
+        let args_ok = true
+        for m in 0u64..je_n {
+            let ja = f.pool[je_s + m]
+            let ji = ja.to_u64()
+            if ji >= ni { args_ok = false; break }
+            if f.inst_block[ji] == blk && f.inst_op[ji] != ir.OP_PARAM {
+                args_ok = false
+                break
+            }
+        }
+        if !args_ok { continue }
+
+        is_tramp[bi] = true
+        tramp_edge[bi] = je
+        any_tramp = true
+        if pk > 0u32 { any_param_tramp = true }
+    }
+
+    if !any_tramp { return 0u32 }
+
+    // If any trampoline has OP_PARAMs, reject trampolines whose OP_PARAMs are referenced
+    // outside their own outgoing jump edge `je` (preserves strict SSA dominance!).
+    if any_param_tramp {
+        let ext_used = core.BitSet.with_bits(ni)
+        for blk in cfg.rpo {
+            let cur = f.blk_first[blk.to_u64()]
+            loop (id: u32 = cur) {
+                if id == core.NONE { break () }
+                let ii = id.to_u64()
+                let op = f.inst_op[ii]
+                if ir.is_variadic(op) {
+                    let s = f.inst_a[ii].to_u64()
+                    let n = f.inst_b[ii].to_u64()
+                    for j in s..(s + n) {
+                        mark_param_used(f, f.pool[j], mut ext_used, ni)
+                    }
+                } else if op == ir.OP_BRANCH || op == ir.OP_SWITCH || op == ir.OP_TRAP_IF
+                    || op == ir.OP_LOAD || op == ir.OP_CALL_DEF || op == ir.OP_EFFECT_DEF
+                    || op == ir.OP_RESULT || op == ir.OP_SET_REG
+                    || (op >= ir.OP_NOT && op <= ir.OP_PARITY)
+                    || op == ir.OP_ZEXT || op == ir.OP_SEXT || op == ir.OP_TRUNC
+                    || op == ir.OP_TRUNCSATU || op == ir.OP_TRUNCSATS || op == ir.OP_TRUNCSATSU
+                    || op == ir.OP_EXTRACT
+                    || op == ir.OP_FSQRT || op == ir.OP_FNEG || op == ir.OP_FABS
+                    || op == ir.OP_FROUND || op == ir.OP_FCONVERT || op == ir.OP_SITOF
+                    || op == ir.OP_UITOF || op == ir.OP_FTOSI || op == ir.OP_FTOUI {
+                    mark_param_used(f, f.inst_a[ii], mut ext_used, ni)
+                } else if op == ir.OP_STORE
+                    || (op >= ir.OP_ADD && op <= ir.OP_SUBSATS)
+                    || op == ir.OP_ICMP || op == ir.OP_FCMP
+                    || op == ir.OP_INSERT || op == ir.OP_CONCAT || op == ir.OP_SHUFFLE
+                    || (op >= ir.OP_FADD && op <= ir.OP_FDIV)
+                    || op == ir.OP_FMIN || op == ir.OP_FMAX {
+                    mark_param_used(f, f.inst_a[ii], mut ext_used, ni)
+                    mark_param_used(f, f.inst_b[ii], mut ext_used, ni)
+                } else if (op >= ir.OP_ADD_CARRY && op <= ir.OP_SUB_OVERFLOW)
+                    || op == ir.OP_SELECT || op == ir.OP_FMULADD {
+                    mark_param_used(f, f.inst_a[ii], mut ext_used, ni)
+                    mark_param_used(f, f.inst_b[ii], mut ext_used, ni)
+                    mark_param_used(f, f.inst_c[ii], mut ext_used, ni)
+                }
+                continue(f.inst_next[ii])
+            }
+            let er = f.term_edge_range(blk)
+            for k in 0u32..er.len {
+                let e = er.start + k
+                let es = f.edge_arg_start[e.to_u64()].to_u64()
+                let en = f.edge_arg_len[e.to_u64()].to_u64()
+                for j in es..(es + en) {
+                    let av = f.pool[j]
+                    let ai = av.to_u64()
+                    if ai < ni && f.inst_op[ai] == ir.OP_PARAM {
+                        let pblk = f.inst_block[ai]
+                        if pblk == core.NONE || pblk.to_u64() >= nb || tramp_edge[pblk.to_u64()] != e {
+                            ext_used.set(ai)
+                        }
+                    }
                 }
             }
         }
-        remap.push(tgt)
-    }
-    if !any_empty { return 0u32 }
-
-    // Chase remap chains with bounded steps (breaks self-cycles safely).
-    for bi in 0u64..nb {
-        let start = bi.to_u32()
-        let cur = remap[bi]
-        if cur != start {
-            loop (x: u32 = cur, steps: u32 = 0u32) {
-                if steps >= 16u32 { break () }
-                let nxt = remap[x.to_u64()]
-                if nxt == x || nxt == start {
-                    remap[bi] = x
+        for blk in cfg.rpo {
+            let bi = blk.to_u64()
+            if !is_tramp[bi] || f.blk_params[bi] == 0u32 { continue }
+            let cur = f.blk_first[bi]
+            let pk: u32 = 0u32
+            loop (id: u32 = cur) {
+                if id == core.NONE || pk >= f.blk_params[bi] { break () }
+                let ii = id.to_u64()
+                if f.inst_op[ii] != ir.OP_PARAM { break () }
+                if ext_used.has(ii) {
+                    is_tramp[bi] = false
                     break ()
                 }
-                continue(nxt, steps + 1u32)
+                pk = pk + 1u32
+                continue(f.inst_next[ii])
             }
         }
     }
 
-    // Single O(ne) pass to retarget all edges pointing to empty jump blocks.
+    // Break any pure-trampoline cycles so the trampoline subgraph is a strict DAG.
+    for bi in 0u64..nb {
+        if !is_tramp[bi] { continue }
+        let start = bi.to_u32()
+        let cur = f.edge_target[tramp_edge[bi].to_u64()]
+        let steps: u32 = 0u32
+        while cur.to_u64() < nb && is_tramp[cur.to_u64()] && steps < 32u32 {
+            if cur == start {
+                is_tramp[bi] = false
+                break
+            }
+            cur = f.edge_target[tramp_edge[cur.to_u64()].to_u64()]
+            steps = steps + 1u32
+        }
+        if steps >= 32u32 {
+            is_tramp[bi] = false
+        }
+    }
+
+    // Thread every outgoing edge from non-trampoline reachable blocks across the trampoline DAG.
     let threaded: u32 = 0u32
-    let ne = f.num_edges()
-    for e in 0u64..ne {
-        if f.edge_arg_len[e] == 0u32 {
-            let old = f.edge_target[e]
-            if old.to_u64() < nb {
-                let nw = remap[old.to_u64()]
-                if nw != old {
-                    f.edge_target[e] = nw
-                    threaded = threaded + 1u32
+    for src in cfg.rpo {
+        if is_tramp[src.to_u64()] { continue }
+        let er = f.term_edge_range(src)
+        for k in 0u32..er.len {
+            let e = (er.start + k).to_u64()
+            let hops: u32 = 0u32
+            while hops < 32u32 {
+                let old_tgt = f.edge_target[e]
+                if old_tgt.to_u64() >= nb || !is_tramp[old_tgt.to_u64()] { break }
+                let b = old_tgt
+                let bi = b.to_u64()
+                let je = tramp_edge[bi].to_u64()
+                let jt = f.edge_target[je]
+                let je_s = f.edge_arg_start[je].to_u64()
+                let je_n = f.edge_arg_len[je]
+                let pred_es = f.edge_arg_start[e].to_u64()
+                let pred_en = f.edge_arg_len[e]
+                if pred_en != f.blk_params[bi] { break }
+
+                if je_n == 0u32 {
+                    f.edge_target[e] = jt
+                    f.edge_arg_len[e] = 0u32
+                } else {
+                    let new_s = f.pool.len().to_u32()
+                    for m in 0u64..je_n.to_u64() {
+                        let ja = f.pool[je_s + m]
+                        let ji = ja.to_u64()
+                        if ji < ni && f.inst_block[ji] == b && f.inst_op[ji] == ir.OP_PARAM {
+                            let slot = param_slot[ji]
+                            f.pool.push(f.pool[pred_es + slot.to_u64()])
+                        } else {
+                            f.pool.push(ja)
+                        }
+                    }
+                    f.edge_target[e] = jt
+                    f.edge_arg_start[e] = new_s
+                    f.edge_arg_len[e] = je_n
                 }
+                threaded = threaded + 1u32
+                hops = hops + 1u32
             }
         }
     }
+
     if threaded > 0u32 {
         cfg.compute(f)
         for bi in 0u64..nb {

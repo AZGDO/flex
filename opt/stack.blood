@@ -46,8 +46,16 @@ pub struct StackAccess {
     pub slot: u32,
 }
 
+@derive(Copy, Eq)
+pub struct EscapedFrameObj {
+    pub lo: i64,          // offset relative to entry SP (negative)
+    pub hi: i64,          // exclusive upper offset bound
+    pub base_inst: u32,   // SSA instruction producing &frame[lo]
+}
+
 pub struct FrameInfo {
     pub slots: Vec<StackSlot>,
+    pub escaped_bases: Vec<EscapedFrameObj>,
     pub frame_size: u64,
     pub balanced: bool,
     pub dynamic: bool,
@@ -62,6 +70,7 @@ pub struct FrameInfo {
 pub fn FrameInfo.new() -> FrameInfo {
     FrameInfo {
         slots: Vec.new<StackSlot>(),
+        escaped_bases: Vec.new<EscapedFrameObj>(),
         frame_size: 0u64,
         balanced: true,
         dynamic: false,
@@ -76,6 +85,7 @@ pub fn FrameInfo.new() -> FrameInfo {
 
 pub fn FrameInfo.clear(mut fi: FrameInfo) {
     fi.slots.clear()
+    fi.escaped_bases.clear()
     fi.frame_size = 0u64
     fi.balanced = true
     fi.dynamic = false
@@ -163,7 +173,7 @@ fn classify_values(f: ir.Function, cfg: ir.Cfg, mut s: StackScratch) {
             s.voff.push(0i64)
         }
     }
-    let sp_reg = core.RREG_RSP
+    let sp_reg = ir.abi_sp_reg(f.abi_id)
     let has_params = false
     for blk in cfg.rpo {
         if f.blk_params[blk.to_u64()] > 0u32 { has_params = true }
@@ -341,12 +351,28 @@ fn find_or_add_slot_fast(
 }
 
 @overflow(wrap)
+fn record_escaped_base(mut bases: Vec<EscapedFrameObj>, lo: i64, base_inst: u32) {
+    if lo >= 0i64 { return }
+    for i in 0u64..bases.len() {
+        if bases[i].lo == lo {
+            if base_inst < bases[i].base_inst {
+                bases[i].base_inst = base_inst
+            }
+            return
+        }
+    }
+    bases.push(EscapedFrameObj { lo, hi: lo, base_inst })
+}
+
+@overflow(wrap)
 pub fn analyze_stack(mut f: ir.Function, cfg: ir.Cfg, dom: ir.DomTree, mut out: FrameInfo, mut s: StackScratch) {
     out.clear()
+    f.promoted_slots.clear()
     if f.entry == core.NONE || f.num_blocks() == 0u64 { return }
     let abi_id = f.abi_id
+    let sp_reg = ir.abi_sp_reg(abi_id)
     let shadow = ir.abi_shadow_space(abi_id).to_i64()
-    let rab: i64 = 8i64
+    let rab: i64 = ir.abi_ret_addr_bytes(abi_id).to_i64()
     let callee_saved = ir.abi_callee_saved_set(abi_id)
 
     classify_values(f, cfg, mut s)
@@ -424,6 +450,9 @@ pub fn analyze_stack(mut f: ir.Function, cfg: ir.Cfg, dom: ir.DomTree, mut out: 
                     } else if ac >= VCLASS_INDEXED {
                         out.dynamic = true
                         out.escaped = true
+                        if ac == VCLASS_INDEXED && s.vbase[addr] == 0u8 && s.voff[addr] < 0i64 {
+                            record_escaped_base(mut out.escaped_bases, s.voff[addr], f.inst_a[ii])
+                        }
                         if is_store {
                             s.has_unsafe_dynamic = true
                         }
@@ -432,6 +461,9 @@ pub fn analyze_stack(mut f: ir.Function, cfg: ir.Cfg, dom: ir.DomTree, mut out: 
                         let val = f.inst_b[ii].to_u64()
                         if val < ni && s.vclass[val] >= VCLASS_FRAME {
                             out.escaped = true
+                            if s.vclass[val] == VCLASS_FRAME && s.vbase[val] == 0u8 && s.voff[val] < 0i64 {
+                                record_escaped_base(mut out.escaped_bases, s.voff[val], f.inst_b[ii])
+                            }
                         }
                     }
                 }
@@ -445,9 +477,10 @@ pub fn analyze_stack(mut f: ir.Function, cfg: ir.Cfg, dom: ir.DomTree, mut out: 
                     for k in 0u32..rref.len {
                         let reg = f.site_reg_pool[(rref.start + k).to_u64()].to_u32()
                         if 1u64 + k.to_u64() < pn {
-                            let opv = f.pool[ps + 1u64 + k.to_u64()].to_u64()
+                            let opv_id = f.pool[ps + 1u64 + k.to_u64()]
+                            let opv = opv_id.to_u64()
                             if opv < ni && s.vclass[opv] >= VCLASS_FRAME {
-                                if reg == core.RREG_RSP {
+                                if reg == sp_reg {
                                     if s.vclass[opv] == VCLASS_FRAME && s.vbase[opv] == 0u8 {
                                         let sp_off = s.voff[opv]
                                         if sp_off < s.call_min_sp { s.call_min_sp = sp_off }
@@ -466,6 +499,9 @@ pub fn analyze_stack(mut f: ir.Function, cfg: ir.Cfg, dom: ir.DomTree, mut out: 
                                     }
                                 } else {
                                     out.escaped = true
+                                    if s.vclass[opv] == VCLASS_FRAME && s.vbase[opv] == 0u8 && s.voff[opv] < 0i64 {
+                                        record_escaped_base(mut out.escaped_bases, s.voff[opv], opv_id)
+                                    }
                                 }
                             }
                         }
@@ -480,7 +516,7 @@ pub fn analyze_stack(mut f: ir.Function, cfg: ir.Cfg, dom: ir.DomTree, mut out: 
                     let rref = f.site_reads[site_id]
                     for k in 0u32..rref.len {
                         let reg = f.site_reg_pool[(rref.start + k).to_u64()].to_u32()
-                        if reg == core.RREG_RSP && k.to_u64() < pn {
+                        if reg == sp_reg && k.to_u64() < pn {
                             found_sp = true
                             let opv = f.pool[ps + k.to_u64()].to_u64()
                             if opv >= ni || s.vclass[opv] != VCLASS_FRAME || s.vbase[opv] != 0u8 || s.voff[opv] < rab {
@@ -493,10 +529,21 @@ pub fn analyze_stack(mut f: ir.Function, cfg: ir.Cfg, dom: ir.DomTree, mut out: 
                     out.balanced = false
                 }
             } else if op == ir.OP_SELECT {
-                let b = f.inst_b[ii].to_u64()
-                let c = f.inst_c[ii].to_u64()
-                if (b < ni && s.vclass[b] >= VCLASS_FRAME) || (c < ni && s.vclass[c] >= VCLASS_FRAME) {
+                let b_id = f.inst_b[ii]
+                let c_id = f.inst_c[ii]
+                let b = b_id.to_u64()
+                let c = c_id.to_u64()
+                if b < ni && s.vclass[b] >= VCLASS_FRAME {
                     out.escaped = true
+                    if s.vclass[b] == VCLASS_FRAME && s.vbase[b] == 0u8 && s.voff[b] < 0i64 {
+                        record_escaped_base(mut out.escaped_bases, s.voff[b], b_id)
+                    }
+                }
+                if c < ni && s.vclass[c] >= VCLASS_FRAME {
+                    out.escaped = true
+                    if s.vclass[c] == VCLASS_FRAME && s.vbase[c] == 0u8 && s.voff[c] < 0i64 {
+                        record_escaped_base(mut out.escaped_bases, s.voff[c], c_id)
+                    }
                 }
             }
             continue(next)
@@ -507,6 +554,38 @@ pub fn analyze_stack(mut f: ir.Function, cfg: ir.Cfg, dom: ir.DomTree, mut out: 
         out.stack_bytes = (max_incoming - (rab + shadow)).to_u32()
     }
     out.frame_size = abs_i64(lowest).to_u64()
+
+    // Sort escaped_bases deterministically by lo ASC and compute non-overlapping [lo, hi) extents.
+    let ne_b = out.escaped_bases.len()
+    if ne_b > 1u64 {
+        let gap = ne_b / 2u64
+        while gap > 0u64 {
+            for i in gap..ne_b {
+                let key = out.escaped_bases[i]
+                let j = i
+                while j >= gap && out.escaped_bases[j - gap].lo > key.lo {
+                    out.escaped_bases[j] = out.escaped_bases[j - gap]
+                    j = j - gap
+                }
+                out.escaped_bases[j] = key
+            }
+            gap = gap / 2u64
+        }
+    }
+    for ei in 0u64..ne_b {
+        let lo_e = out.escaped_bases[ei].lo
+        let bound_hi = if ei + 1u64 < ne_b { out.escaped_bases[ei + 1u64].lo } else { 0i64 }
+        let max_hi = lo_e
+        for sl in out.slots {
+            if sl.base == 0u8 && sl.lo >= lo_e && sl.lo < bound_hi && sl.hi > max_hi {
+                max_hi = if sl.hi <= bound_hi { sl.hi } else { bound_hi }
+            }
+        }
+        if max_hi == lo_e {
+            max_hi = bound_hi
+        }
+        out.escaped_bases[ei].hi = max_hi
+    }
 
     let nslots = out.slots.len()
     if nslots == 0u64 { return }
@@ -537,10 +616,22 @@ pub fn analyze_stack(mut f: ir.Function, cfg: ir.Cfg, dom: ir.DomTree, mut out: 
             }
             if s.slot_saved_ok[si] {
                 let vi = f.inst_b[a.inst.to_u64()].to_u64()
-                if vi < ni && f.inst_op[vi] == ir.OP_ENTRY_REG {
-                    let r = f.inst_c[vi]
+                let entry_vi = vi
+                if entry_vi < ni && f.inst_op[entry_vi] == ir.OP_TRUNC && f.inst_ty[entry_vi] == 64u16 {
+                    let inner = f.inst_a[entry_vi].to_u64()
+                    if inner < ni && f.inst_op[inner] == ir.OP_ENTRY_REG {
+                        let ir_r = f.inst_c[inner]
+                        if ir.abi_callee_saved_bits(abi_id, ir_r) == 64u16 && ir.reg_bits_abi(abi_id, ir_r) == 128u16 {
+                            entry_vi = inner
+                        }
+                    }
+                }
+                if entry_vi < ni && f.inst_op[entry_vi] == ir.OP_ENTRY_REG {
+                    let r = f.inst_c[entry_vi]
                     let prev = s.slot_saved_reg[si]
-                    if callee_saved.has(r) && (prev == 0xffffu16 || prev.to_u32() == r) {
+                    let expected_bits = ir.abi_callee_saved_bits(abi_id, r)
+                    let store_bits = f.inst_ty[vi]
+                    if callee_saved.has(r) && store_bits == expected_bits && (prev == 0xffffu16 || prev.to_u32() == r) {
                         s.slot_saved_reg[si] = r.to_u16()
                     } else {
                         s.slot_saved_ok[si] = false
@@ -615,7 +706,7 @@ pub fn analyze_stack(mut f: ir.Function, cfg: ir.Cfg, dom: ir.DomTree, mut out: 
         let sz = sl.hi - sl.lo
         if sl.base != 0u8 {
             out.slots[si].kind = SLOT_MEM_ALIGNED
-        } else if sl.lo < rab && sl.hi > 0i64 {
+        } else if rab > 0i64 && sl.lo < rab && sl.hi > 0i64 {
             out.slots[si].kind = SLOT_MEM_RETADDR
         } else if sz <= 0i64 || (sz > 8i64 && sz != 16i64) {
             out.slots[si].kind = SLOT_MEM_SHAPE
@@ -625,16 +716,30 @@ pub fn analyze_stack(mut f: ir.Function, cfg: ir.Cfg, dom: ir.DomTree, mut out: 
             out.slots[si].kind = SLOT_MEM_ENTRY_LOOP
         } else if !s.slot_uniform[si] {
             out.slots[si].kind = SLOT_MEM_SHAPE
-        } else if s.slot_saved_ok[si] && s.slot_saved_reg[si] != 0xffffu16 && ir.reg_bits(s.slot_saved_reg[si].to_u32()).to_i64() == sz * 8i64 {
+        } else if s.slot_saved_ok[si] && s.slot_saved_reg[si] != 0xffffu16 && ir.abi_callee_saved_bits(abi_id, s.slot_saved_reg[si].to_u32()).to_i64() == sz * 8i64 {
             out.slots[si].kind = SLOT_SAVED
             out.slots[si].saved_reg = s.slot_saved_reg[si]
             out.saved_slots = out.saved_slots + 1u32
-        } else if has_calls && (s.has_unknown_call_sp || sl.lo < 0i64) {
+        } else if has_calls && (s.has_unknown_call_sp || sl.lo < s.call_min_sp + shadow || sl.loads == 0u32) {
             out.slots[si].kind = SLOT_MEM_BELOW_CALL
         } else if out.escaped {
             out.slots[si].kind = SLOT_MEM_ESCAPED
         } else {
             out.slots[si].kind = SLOT_PROMOTED
+        }
+    }
+
+    // Export sorted promoted scalar slots onto `ir.Function` for Fast-FEAR cross-block scalarization.
+    if !out.escaped {
+        for k in 0u64..nslots {
+            let si = slot_order[k]
+            let sl = out.slots[si]
+            let sz = sl.hi - sl.lo
+            if sl.kind == SLOT_PROMOTED && sl.base == 0u8 && sl.lo < 0i64
+                && (sz == 1i64 || sz == 2i64 || sz == 4i64 || sz == 8i64)
+            {
+                f.promoted_slots.push(ir.PromotedSlot { lo: sl.lo, size: sz.to_u8() })
+            }
         }
     }
 

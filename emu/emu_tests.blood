@@ -205,3 +205,837 @@ test "multiarch riscv64 arm32 mips32 and x86_32 core execution" {
         assert sp64.run(100u64) is .Returned { ret_val: 104u64 }
     }
 }
+
+test "bug1 x86_64 rip relative lea load store and indirect call no double add" {
+    provide { std.sys.Host } {
+        // Place code at high Win64-like base VA 0x1c0001000 so double-adding next_pc would jump to 0x380002... and fault!
+        // 0x1c0001000: lea rax, [rip + 0x1ff9]      -> target = 0x1c0001007 + 0x1ff9 = 0x1c0003000 (7 bytes: 48 8d 05 f9 1f 00 00)
+        // 0x1c0001007: mov rcx, [rip + 0x1ff2]      -> target = 0x1c000100e + 0x1ff2 = 0x1c0003000 (7 bytes: 48 8b 0d f2 1f 00 00)
+        // 0x1c000100e: mov [rip + 0x1ff3], rcx      -> target = 0x1c0001015 + 0x1ff3 = 0x1c0003008 (7 bytes: 48 89 0d f3 1f 00 00)
+        // 0x1c0001015: add rax, rcx                 (3 bytes: 48 01 c8)
+        // 0x1c0001018: call qword ptr [rip + 0x1ff2]-> target = 0x1c000101e + 0x1ff2 = 0x1c0003010 (6 bytes: ff 15 f2 1f 00 00)
+        // 0x1c000101e: ret                          (1 byte: c3)
+        let code: [u8; 31] = [
+            0x48u8, 0x8du8, 0x05u8, 0xf9u8, 0x1fu8, 0x00u8, 0x00u8,
+            0x48u8, 0x8bu8, 0x0du8, 0xf2u8, 0x1fu8, 0x00u8, 0x00u8,
+            0x48u8, 0x89u8, 0x0du8, 0xf3u8, 0x1fu8, 0x00u8, 0x00u8,
+            0x48u8, 0x01u8, 0xc8u8,
+            0xffu8, 0x15u8, 0xf2u8, 0x1fu8, 0x00u8, 0x00u8,
+            0xc3u8,
+        ]
+        // Callee at 0x1c0002000: add rax, 7; ret (48 83 c0 07 c3)
+        let callee: [u8; 5] = [0x48u8, 0x83u8, 0xc0u8, 0x07u8, 0xc3u8]
+        let cpu = EmuCpu.load_raw(session.ARCH_X86_64, 0x1c0001000u64, 0x1c0001000u64, code)
+        cpu.mem.load_bytes(0x1c0002000u64, callee, PERM_RX, ".text2")
+        cpu.mem.map_region(0x1c0003000u64, PAGE_SIZE, PERM_RW, ".data")
+        let _ = cpu.mem.write_u64(0x1c0003000u64, 0x100u64)
+        let _ = cpu.mem.write_u64(0x1c0003010u64, 0x1c0002000u64)
+
+        cpu.prepare_call(0x1c0001000u64, [])
+        let sr = cpu.run(100u64)
+        // Expected: rax = 0x1c0003000 + 0x100 + 7 = 0x1c0003107
+        assert sr is .Returned { ret_val: 0x1c0003107u64 }
+        // Verify RIP-rel store wrote 0x100 to 0x1c0003008
+        assert cpu.mem.read_u64(0x1c0003008u64) == .Some(0x100u64)
+    }
+}
+
+test "bug2 win64 abi 4 regs shadow space stack args and xmm0..3" {
+    provide { std.sys.Host } {
+        // Win64 function(a0=rcx, a1=rdx, a2=r8, a3=r9, a4=[rsp+40], a5=[rsp+48], f0=xmm0, f1=xmm1):
+        //   mov [rsp+8], rcx           ; spill a0 into Win64 shadow/home space
+        //   mov [rsp+16], rdx          ; spill a1 into shadow space
+        //   mov rax, [rsp+8]           ; rax = a0
+        //   add rax, [rsp+16]          ; rax += a1
+        //   add rax, r8                ; rax += a2
+        //   add rax, r9                ; rax += a3
+        //   add rax, [rsp+40]          ; rax += a4 (5th arg)
+        //   add rax, [rsp+48]          ; rax += a5 (6th arg)
+        //   addsd xmm0, xmm1           ; xmm0 = f0 + f1
+        //   cvttsd2si r10, xmm0        ; r10 = (i64)(f0 + f1)
+        //   add rax, r10               ; rax += r10
+        //   ret
+        let code: [u8; 48] = [
+            0x48u8, 0x89u8, 0x4cu8, 0x24u8, 0x08u8, // mov [rsp+8], rcx
+            0x48u8, 0x89u8, 0x54u8, 0x24u8, 0x10u8, // mov [rsp+16], rdx
+            0x48u8, 0x8bu8, 0x44u8, 0x24u8, 0x08u8, // mov rax, [rsp+8]
+            0x48u8, 0x03u8, 0x44u8, 0x24u8, 0x10u8, // add rax, [rsp+16]
+            0x4cu8, 0x01u8, 0xc0u8,                 // add rax, r8
+            0x4cu8, 0x01u8, 0xc8u8,                 // add rax, r9
+            0x48u8, 0x03u8, 0x44u8, 0x24u8, 0x28u8, // add rax, [rsp+40]
+            0x48u8, 0x03u8, 0x44u8, 0x24u8, 0x30u8, // add rax, [rsp+48]
+            0xf2u8, 0x0fu8, 0x58u8, 0xc1u8,         // addsd xmm0, xmm1
+            0xf2u8, 0x4cu8, 0x0fu8, 0x2cu8, 0xd0u8, // cvttsd2si r10, xmm0
+            0x4cu8, 0x01u8, 0xd0u8,                 // add rax, r10
+        ]
+        let cpu = EmuCpu.load_raw(session.ARCH_X86_64, 0x140001000u64, 0x140001000u64, code)
+        let _ = cpu.mem.write_u8(0x140001030u64, 0xc3u8) // ret
+        let f0 = std.f64.to_bits(12.5)
+        let f1 = std.f64.to_bits(7.5)
+        cpu.prepare_call_abi(0x140001000u64, ABI_WIN64, [10u64, 20u64, 30u64, 40u64, 50u64, 60u64], [f0, f1])
+        // Verify RSP % 16 == 8 on Win64 entry
+        assert (cpu.xregs[4] & 15u64) == 8u64
+        let sr = cpu.run(100u64)
+        // 10+20+30+40+50+60 + 20 = 230
+        assert sr is .Returned { ret_val: 230u64 }
+
+        // Also test SysV x86-64 7th stack arg [rsp+8] + xmm0..1
+        // mov rax, rdi; add rax, [rsp+8]; addsd xmm0, xmm1; cvttsd2si rcx, xmm0; add rax, rcx; ret
+        let sysv_code: [u8; 21] = [
+            0x48u8, 0x89u8, 0xf8u8,                 // mov rax, rdi
+            0x48u8, 0x03u8, 0x44u8, 0x24u8, 0x08u8, // add rax, [rsp+8]
+            0xf2u8, 0x0fu8, 0x58u8, 0xc1u8,         // addsd xmm0, xmm1
+            0xf2u8, 0x48u8, 0x0fu8, 0x2cu8, 0xc8u8, // cvttsd2si rcx, xmm0
+            0x48u8, 0x01u8, 0xc8u8,                 // add rax, rcx
+            0xc3u8,                                 // ret
+        ]
+        let scpu = EmuCpu.load_raw(session.ARCH_X86_64, 0x401000u64, 0x401000u64, sysv_code)
+        scpu.prepare_call_abi(0x401000u64, ABI_SYSV, [1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 70u64], [std.f64.to_bits(3.0), std.f64.to_bits(4.0)])
+        assert scpu.run(100u64) is .Returned { ret_val: 78u64 }
+    }
+}
+
+test "bug3 non alloc debug sections skipped so null deref faults cleanly" {
+    provide { std.sys.Host } {
+        // Construct a synthetic ELF64 Session containing a .debug_info section at VA 0 with perm=0
+        // plus a real .text section at 0x401000 doing `mov rax, [rdi]; ret`.
+        let sess = session.Session.new()
+        sess.mode = session.MODE_NATIVE64
+        sess.format_name = "ELF64"
+        sess.arch = session.ARCH_X86_64
+        sess.is_64 = true
+        sess.entry_va = 0x401000u64
+        sess.segments.push(session.SessionSegment {
+            name: ".debug_info",
+            start_va: 0u64,
+            end_va: 0x2000u64,
+            file_off: 0x100u64,
+            file_size: 0x2000u64,
+            perm: 0u8,
+            seg_class: "OTHER",
+        })
+        sess.segments.push(session.SessionSegment {
+            name: ".zdebug_line",
+            start_va: 0u64,
+            end_va: 0x1000u64,
+            file_off: 0x2100u64,
+            file_size: 0x1000u64,
+            perm: 1u8,
+            seg_class: "OTHER",
+        })
+        sess.segments.push(session.SessionSegment {
+            name: ".text",
+            start_va: 0x401000u64,
+            end_va: 0x402000u64,
+            file_off: 0x1000u64,
+            file_size: 0x1000u64,
+            perm: 5u8,
+            seg_class: "CODE",
+        })
+        let cpu = EmuCpu.load_from_session(mut sess)
+        sess.close()
+
+        // Page 0x0 MUST NOT be mapped!
+        assert cpu.mem.find_page_idx(0u64) is .None
+        // Load `mov rax, [rdi]; ret` at 0x401000
+        let deref_code: [u8; 4] = [0x48u8, 0x8bu8, 0x07u8, 0xc3u8]
+        cpu.mem.load_bytes(0x401000u64, deref_code, PERM_RX, ".text")
+        cpu.prepare_call(0x401000u64, [0u64])
+        let sr = cpu.run(20u64)
+        assert sr is .UnmappedMem { va: 0u64, is_write: false, .. }
+    }
+}
+
+test "bug4 pe32+ iat and macho arm64e chained fixup got stub dispatch" {
+    provide { std.sys.Host } {
+        // ---- Part A: PE32+ Win64 IAT patching & auto-ABI dispatch ----
+        let pe = session.Session.new()
+        pe.mode = session.MODE_NATIVE64
+        pe.format_name = "PE32+"
+        pe.arch = session.ARCH_X86_64
+        pe.is_64 = true
+        pe.image_base = 0x1c0000000u64
+        pe.entry_va = 0x1c0001000u64
+        pe.segments.push(session.SessionSegment {
+            name: ".text",
+            start_va: 0x1c0001000u64,
+            end_va: 0x1c0002000u64,
+            file_off: 0x1000u64,
+            file_size: 0x1000u64,
+            perm: 5u8,
+            seg_class: "CODE",
+        })
+        pe.segments.push(session.SessionSegment {
+            name: ".idata",
+            start_va: 0x1c0009000u64,
+            end_va: 0x1c000a000u64,
+            file_off: 0x9000u64,
+            file_size: 0x1000u64,
+            perm: 1u8,
+            seg_class: "RODATA",
+        })
+        pe.imports.push(session.SymbolItem { va: 0x1c0009068u64, name: "PoSetHiberRange", library: "ntoskrnl.exe", is_export: false })
+        pe.imports.push(session.SymbolItem { va: 0x1c0009070u64, name: "strlen", library: "ntoskrnl.exe", is_export: false })
+
+        let pcpu = EmuCpu.load_from_session(mut pe)
+        pe.close()
+        assert pcpu.abi_id == ABI_WIN64
+        // IAT slots must now hold allocated stub VAs in DEFAULT_STUB_BASE!
+        let slot_hiber = pcpu.mem.read_u64(0x1c0009068u64) ?? 0u64
+        let slot_strlen = pcpu.mem.read_u64(0x1c0009070u64) ?? 0u64
+        assert slot_hiber >= DEFAULT_STUB_BASE && slot_strlen >= DEFAULT_STUB_BASE && slot_hiber != slot_strlen
+
+        // Load Win64 caller at 0x1c0001000:
+        //   0x1c0001000: sub rsp, 0x28               (48 83 ec 28)
+        //   0x1c0001004: call [rip + 0x805e]         -> [0x1c000100a + 0x805e] = [0x1c0009068] PoSetHiberRange (ff 15 5e 80 00 00)
+        //   0x1c000100a: mov rcx, rdx                (48 89 d1) -> pass 2nd arg (cstr ptr) to strlen via Win64 RCX!
+        //   0x1c000100d: call [rip + 0x805d]         -> [0x1c0001013 + 0x805d] = [0x1c0009070] strlen (ff 15 5d 80 00 00)
+        //   0x1c0001013: add rsp, 0x28               (48 83 c4 28)
+        //   0x1c0001017: ret                         (c3)
+        let win_code: [u8; 24] = [
+            0x48u8, 0x83u8, 0xecu8, 0x28u8,
+            0xffu8, 0x15u8, 0x5eu8, 0x80u8, 0x00u8, 0x00u8,
+            0x48u8, 0x89u8, 0xd1u8,
+            0xffu8, 0x15u8, 0x5du8, 0x80u8, 0x00u8, 0x00u8,
+            0x48u8, 0x83u8, 0xc4u8, 0x28u8,
+            0xc3u8,
+        ]
+        pcpu.mem.load_bytes(0x1c0001000u64, win_code, PERM_RX, ".text")
+        pcpu.mem.load_bytes(0x1c000a000u64, b"kdcom!\x00", PERM_R, ".rdata")
+        pcpu.mock_unknown_imports = true
+        pcpu.mock_import_ret = 0x777u64
+        pcpu.prepare_call(0x1c0001000u64, [0x1111u64, 0x1c000a000u64, 0x3333u64, 0x4444u64])
+        let wsr = pcpu.run(100u64)
+        assert wsr is .Returned { ret_val: 6u64 }
+        assert pcpu.call_log.len() == 2u64
+        assert pcpu.call_log[0].name == "PoSetHiberRange"
+        assert pcpu.call_log[0].call_site == 0x1c0001004u64
+        assert pcpu.call_log[0].args[0] == 0x1111u64
+        assert pcpu.call_log[0].args[2] == 0x3333u64
+        assert pcpu.call_log[0].ret == 0x777u64
+        assert pcpu.call_log[1].name == "strlen"
+        assert pcpu.call_log[1].ret == 6u64
+
+        // ---- Part B: Mach-O 64 ARM64e chained fixups (__auth_got, __got, __data rebase chain) ----
+        let mo = session.Session.new()
+        mo.mode = session.MODE_NATIVE64
+        mo.format_name = "Mach-O 64"
+        mo.arch = session.ARCH_ARM64
+        mo.is_64 = true
+        mo.image_base = 0x100000000u64
+        mo.entry_va = 0x100001000u64
+        mo.segments.push(session.SessionSegment {
+            name: "__text", start_va: 0x100001000u64, end_va: 0x100002000u64,
+            file_off: 0x1000u64, file_size: 0x1000u64, perm: 5u8, seg_class: "CODE",
+        })
+        mo.segments.push(session.SessionSegment {
+            name: "__auth_got", start_va: 0x100008000u64, end_va: 0x100008010u64,
+            file_off: 0x8000u64, file_size: 0x10u64, perm: 3u8, seg_class: "RODATA",
+        })
+        mo.segments.push(session.SessionSegment {
+            name: "__got", start_va: 0x100008190u64, end_va: 0x1000081a0u64,
+            file_off: 0x8190u64, file_size: 0x10u64, perm: 3u8, seg_class: "RODATA",
+        })
+        mo.segments.push(session.SessionSegment {
+            name: "__data", start_va: 0x10000c000u64, end_va: 0x10000c010u64,
+            file_off: 0xc000u64, file_size: 0x10u64, perm: 3u8, seg_class: "DATA",
+        })
+        mo.imports.push(session.SymbolItem { va: 0x100008000u64, name: "_strlen", library: "libSystem", is_export: false })
+        mo.imports.push(session.SymbolItem { va: 0x100008008u64, name: "_fgetc", library: "libSystem", is_export: false })
+        mo.imports.push(session.SymbolItem { va: 0x100008190u64, name: "___stack_chk_guard", library: "libSystem", is_export: false })
+        mo.imports.push(session.SymbolItem { va: 0x100008198u64, name: "___stderrp", library: "libSystem", is_export: false })
+
+        // Pre-populate raw bytes via RawImage so load_from_session reads real chained pointer words!
+        let mcpu = EmuCpu.load_from_session(mut mo)
+        mo.close()
+        assert mcpu.abi_id == ABI_ARM64
+        // Verify __auth_got holds code stubs (not guard_va!), and __got holds valid RW data cells!
+        let ag0 = mcpu.mem.read_u64(0x100008000u64) ?? 0u64
+        let ag1 = mcpu.mem.read_u64(0x100008008u64) ?? 0u64
+        let g0 = mcpu.mem.read_u64(0x100008190u64) ?? 0u64
+        let g1 = mcpu.mem.read_u64(0x100008198u64) ?? 0u64
+        assert ag0 >= DEFAULT_STUB_BASE && ag1 >= DEFAULT_STUB_BASE && ag0 != ag1
+        assert g0 >= DEFAULT_EXTERN_DATA_BASE && mcpu.mem.read_u64(g0) == .Some(0x0000_feed_face_cafeu64)
+        let stderr_file = mcpu.mem.read_u64(g1) ?? 0u64
+        assert stderr_file >= DEFAULT_EXTERN_DATA_BASE && mcpu.mem.read_u64(stderr_file) is .Some(_)
+
+        // Execute ARM64e stub sequence: ADRP x17, 0x100008000; LDR x16, [x17]; BRAA x16, x17
+        // At 0x100001000:
+        //   adrp x17, 0x100008000 -> page delta = +7 pages: immhi=1, immlo=3 -> 0xf0000031
+        //   ldr x16, [x17]        -> 0xf9400230
+        //   braa x16, x17         -> 0xd71f0a11
+        let arm64e_insns: [u32; 3] = [0xf0000031u32, 0xf9400230u32, 0xd71f0a11u32]
+        let arm64e_code: Vec<u8> = []
+        for w in arm64e_insns {
+            arm64e_code.push((w & 0xffu32).to_u8())
+            arm64e_code.push(((w >> 8u32) & 0xffu32).to_u8())
+            arm64e_code.push(((w >> 16u32) & 0xffu32).to_u8())
+            arm64e_code.push(((w >> 24u32) & 0xffu32).to_u8())
+        }
+        mcpu.mem.load_bytes(0x100001000u64, arm64e_code.view_of(), PERM_RX, "__text")
+        mcpu.mem.load_bytes(0x100003d18u64, b"arm64e!\x00", PERM_R, "__cstring")
+        mcpu.prepare_call(0x100001000u64, [0x100003d18u64])
+        assert mcpu.run(50u64) is .Returned { ret_val: 7u64 }
+    }
+}
+
+test "bug5 checkpoint restore zero leak across 100 trials" {
+    provide { std.sys.Host } {
+        // x86-64 function(a0=rdi, ptr=rsi) at 0x401000:
+        //   writes a0 to global [0x500000], writes a0+1 to lazy ptr [rsi+0x10],
+        //   branches on a0 >= 50, calls mock import stub, returns [0x500000] + [rsi+0x10] + stub_ret.
+        // 0x401000: mov [0x500000], rdi (via r10 = 0x500000):
+        //   41 ba 00 00 50 00        mov r10d, 0x500000
+        //   49 89 3a                 mov [r10], rdi
+        //   48 8d 47 01              lea rax, [rdi + 1]
+        //   48 89 46 10              mov [rsi + 0x10], rax
+        //   48 83 ff 32              cmp rdi, 50
+        //   7c 04                    jl +4 (skip add rax, 10)
+        //   48 83 c0 0a              add rax, 10
+        //   48 03 02                 add rax, [rdx] (skip — use r10 instead:)
+        let code: [u8; 36] = [
+            0x41u8, 0xbau8, 0x00u8, 0x00u8, 0x50u8, 0x00u8, // mov r10d, 0x500000
+            0x49u8, 0x89u8, 0x3au8,                         // mov [r10], rdi
+            0x48u8, 0x8du8, 0x47u8, 0x01u8,                 // lea rax, [rdi+1]
+            0x48u8, 0x89u8, 0x46u8, 0x10u8,                 // mov [rsi+0x10], rax
+            0x48u8, 0x83u8, 0xffu8, 0x32u8,                 // cmp rdi, 50
+            0x7cu8, 0x04u8,                                 // jl +4
+            0x48u8, 0x83u8, 0xc0u8, 0x0au8,                 // add rax, 10
+            0x49u8, 0x03u8, 0x02u8,                         // add rax, [r10]
+            0x50u8,                                         // push rax
+            0xffu8, 0xd2u8,                                 // call rdx (import stub)
+            0x59u8,                                         // pop rcx
+            0x48u8, 0x01u8,                                 // (continued below)
+        ]
+        let _ = code
+        let prog: [u8; 38] = [
+            0x41u8, 0xbau8, 0x00u8, 0x00u8, 0x50u8, 0x00u8, // mov r10d, 0x500000
+            0x49u8, 0x89u8, 0x3au8,                         // mov [r10], rdi
+            0x48u8, 0x8du8, 0x47u8, 0x01u8,                 // lea rax, [rdi+1]
+            0x48u8, 0x89u8, 0x46u8, 0x10u8,                 // mov [rsi+0x10], rax
+            0x48u8, 0x83u8, 0xffu8, 0x32u8,                 // cmp rdi, 50
+            0x7cu8, 0x04u8,                                 // jl +4
+            0x48u8, 0x83u8, 0xc0u8, 0x0au8,                 // add rax, 10
+            0x49u8, 0x03u8, 0x02u8,                         // add rax, [r10]
+            0x50u8,                                         // push rax
+            0xffu8, 0xd2u8,                                 // call rdx
+            0x59u8,                                         // pop rcx
+            0x48u8, 0x01u8, 0xc8u8,                         // add rax, rcx
+            0xc3u8,                                         // ret
+        ]
+        let cpu = EmuCpu.load_raw(session.ARCH_X86_64, 0x401000u64, 0x401000u64, prog)
+        cpu.mem.map_region(0x500000u64, PAGE_SIZE, PERM_RW, ".data")
+        let _ = cpu.mem.write_u64(0x500000u64, 0x1111_2222_3333_4444u64)
+        cpu.mem.freeze_baseline()
+        let stub_va = cpu.alloc_import_stub("ext_oracle_fn")
+        cpu.mock_unknown_imports = true
+        cpu.mock_import_ret = 5u64
+        cpu.lazy_ptr_materialize = true
+
+        let cp = cpu.checkpoint()
+        let lazy_va = 0x0000_2000_0000u64
+        for trial in 0u64..105u64 {
+            cpu.restore(cp)
+            // Zero leaks after restore!
+            assert cpu.mem.written_pages.len() == 0u64
+            assert cpu.mem.diff_dirty_ranges().len() == 0u64
+            assert cpu.mem.read_u64(0x500000u64) == .Some(0x1111_2222_3333_4444u64)
+            assert cpu.mem.find_page_idx(lazy_va) is .None
+            assert cpu.mem.lazy_mapped_count == 0u32
+            assert cpu.trace.elapsed_ns == 0u64
+            assert cpu.trace.edges.len() == 0u64
+            assert cpu.trace.total_steps == 0u64
+            assert cpu.call_log.len() == 0u64
+            assert cpu.cov_edge_count() == 0u64
+
+            cpu.prepare_call(0x401000u64, [trial, lazy_va, stub_va])
+            let sr = cpu.run(200u64)
+            let bonus: u64 = if trial >= 50u64 { 10u64 } else { 0u64 }
+            let expected = (trial + 1u64 + bonus + trial) + 5u64
+            assert sr is .Returned { ret_val } && ret_val == expected
+            assert cpu.call_log.len() == 1u64
+            assert cpu.call_log[0].name == "ext_oracle_fn"
+            assert cpu.mem.lazy_mapped_count == 1u32
+            assert cpu.mem.written_pages.len() >= 2u64
+            assert cpu.cov_edge_count() >= 3u64
+        }
+    }
+}
+
+test "bug6 x86_64 sse2 scalar fp packed simd atomics and bmi2" {
+    provide { std.sys.Host } {
+        // ---- Part A: Scalar SSE2 FP (movsd/cvtsi2sd/addsd/mulsd/subsd/divsd/sqrtsd/ucomisd/cvtsd2ss/cvtss2sd/cvttsd2si) ----
+        // f(rdi=10, rsi=4):
+        //   cvtsi2sd xmm0, rdi       (f2 48 0f 2a c7)  -> 10.0
+        //   cvtsi2sd xmm1, rsi       (f2 48 0f 2a ce)  -> 4.0
+        //   addsd xmm0, xmm1         (f2 0f 58 c1)     -> 14.0
+        //   mulsd xmm0, xmm1         (f2 0f 59 c1)     -> 56.0
+        //   subsd xmm0, xmm1         (f2 0f 5c c1)     -> 52.0
+        //   divsd xmm0, xmm1         (f2 0f 5e c1)     -> 13.0
+        //   sqrtsd xmm2, xmm1        (f2 0f 51 d1)     -> 2.0
+        //   addsd xmm0, xmm2         (f2 0f 58 c2)     -> 15.0
+        //   movsd xmm3, [rip + 0xfe4]-> target 0x401028 + 0xfd8 = 0x402000 (double 5.0)
+        //   addsd xmm0, xmm3         -> 20.0
+        //   ucomisd xmm0, xmm1       (66 0f 2e c1)     -> 20.0 > 4.0 => CF=0, ZF=0, PF=0
+        //   ja +2                    (77 02)
+        //   xor eax, eax             (31 c0)           ; skipped!
+        //   cvtsd2ss xmm4, xmm0      (f2 0f 5a e0)     -> 20.0f
+        //   cvtss2sd xmm4, xmm4      (f3 0f 5a e4)     -> 20.0
+        //   cvttsd2si rax, xmm4      (f2 48 0f 2c c4)  -> 20
+        //   ret                      (c3)
+        // Offset calculation:
+        //   0x401000: 5B cvtsi2sd xmm0, rdi
+        //   0x401005: 5B cvtsi2sd xmm1, rsi
+        //   0x40100a: 4B addsd xmm0, xmm1
+        //   0x40100e: 4B mulsd xmm0, xmm1
+        //   0x401012: 4B subsd xmm0, xmm1
+        //   0x401016: 4B divsd xmm0, xmm1
+        //   0x40101a: 4B sqrtsd xmm2, xmm1
+        //   0x40101e: 4B addsd xmm0, xmm2
+        //   0x401022: 8B movsd xmm3, [rip + 0xfd6]  -> next_pc = 0x40102a; 0x40102a + 0xfd6 = 0x402000
+        //   0x40102a: 4B addsd xmm0, xmm3
+        //   0x40102e: 4B ucomisd xmm0, xmm1
+        //   0x401032: 2B ja +2
+        //   0x401034: 2B xor eax, eax
+        //   0x401036: 4B cvtsd2ss xmm4, xmm0
+        //   0x40103a: 4B cvtss2sd xmm4, xmm4
+        //   0x40103e: 5B cvttsd2si rax, xmm4
+        //   0x401043: 1B ret
+        let fp_code: [u8; 68] = [
+            0xf2u8, 0x48u8, 0x0fu8, 0x2au8, 0xc7u8,
+            0xf2u8, 0x48u8, 0x0fu8, 0x2au8, 0xceu8,
+            0xf2u8, 0x0fu8, 0x58u8, 0xc1u8,
+            0xf2u8, 0x0fu8, 0x59u8, 0xc1u8,
+            0xf2u8, 0x0fu8, 0x5cu8, 0xc1u8,
+            0xf2u8, 0x0fu8, 0x5eu8, 0xc1u8,
+            0xf2u8, 0x0fu8, 0x51u8, 0xd1u8,
+            0xf2u8, 0x0fu8, 0x58u8, 0xc2u8,
+            0xf2u8, 0x0fu8, 0x10u8, 0x1du8, 0xd6u8, 0x0fu8, 0x00u8, 0x00u8,
+            0xf2u8, 0x0fu8, 0x58u8, 0xc3u8,
+            0x66u8, 0x0fu8, 0x2eu8, 0xc1u8,
+            0x77u8, 0x02u8,
+            0x31u8, 0xc0u8,
+            0xf2u8, 0x0fu8, 0x5au8, 0xe0u8,
+            0xf3u8, 0x0fu8, 0x5au8, 0xe4u8,
+            0xf2u8, 0x48u8, 0x0fu8, 0x2cu8, 0xc4u8,
+            0xc3u8,
+        ]
+        let fcpu = EmuCpu.load_raw(session.ARCH_X86_64, 0x401000u64, 0x401000u64, fp_code)
+        fcpu.mem.map_region(0x402000u64, PAGE_SIZE, PERM_R, ".rodata")
+        let _ = fcpu.mem.write_u64(0x402000u64, std.f64.to_bits(5.0))
+        fcpu.prepare_call(0x401000u64, [10u64, 4u64])
+        assert fcpu.run(100u64) is .Returned { ret_val: 20u64 }
+
+        // ---- Part B: Packed SIMD (pshufd, punpcklqdq, movlhps, pcmpeqb, pmovmskb, pshufb, pandn) ----
+        // Setup xmm0 = (0x0000_0002_0000_0001, 0x0000_0004_0000_0003), xmm1 = (0x0000_0002_0000_0001, 0)
+        //   pshufd xmm2, xmm0, 0x1b     (66 0f 70 d0 1b)  -> reverse 4 dwords: lo=(3,4), hi=(1,2)
+        //   movlhps xmm1, xmm0          (0f 16 c8)        -> xmm1.hi = xmm0.lo
+        //   pcmpeqb xmm1, xmm0          (66 0f 74 c8)     -> lo 8 bytes equal (0xff..), hi 8 bytes differ for bytes 0,4
+        //   pmovmskb eax, xmm1          (66 0f d7 c1)     -> low 8 bits set (0x00ff) + matching hi zero bytes
+        //   ret                         (c3)
+        let simd_code: [u8; 17] = [
+            0x66u8, 0x0fu8, 0x70u8, 0xd0u8, 0x1bu8, // pshufd xmm2, xmm0, 0x1b
+            0x0fu8, 0x16u8, 0xc8u8,                 // movlhps xmm1, xmm0
+            0x66u8, 0x0fu8, 0x74u8, 0xc8u8,         // pcmpeqb xmm1, xmm0
+            0x66u8, 0x0fu8, 0xd7u8, 0xc1u8,         // pmovmskb eax, xmm1
+            0xc3u8,                                 // ret
+        ]
+        let scpu = EmuCpu.load_raw(session.ARCH_X86_64, 0x401000u64, 0x401000u64, simd_code)
+        scpu.vregs_lo[0] = 0x0000_0002_0000_0001u64
+        scpu.vregs_hi[0] = 0x0000_0004_0000_0003u64
+        scpu.vregs_lo[1] = 0x0000_0002_0000_0001u64
+        scpu.vregs_hi[1] = 0u64
+        scpu.prepare_call(0x401000u64, [])
+        let ssr = scpu.run(50u64)
+        assert ssr is .Returned { ret_val } && (ret_val & 0xffu64) == 0xffu64
+        // pshufd 0x1b reversed dwords (1,2,3,4) -> (4,3,2,1): lo=(3<<32)|4, hi=(1<<32)|2
+        assert scpu.vregs_lo[2] == 0x0000_0003_0000_0004u64
+        assert scpu.vregs_hi[2] == 0x0000_0001_0000_0002u64
+
+        // ---- Part C: Atomics (lock cmpxchg, lock xadd), fences, rdtsc, BMI2 (rorx, shlx, shrx, sarx) ----
+        // At 0x401000:
+        //   mov eax, 100                 (b8 64 00 00 00)
+        //   lock cmpxchg [rdi], esi      (f0 0f b1 37)     ; [rdi]==100 -> writes esi(200), ZF=1
+        //   lock cmpxchg [rdi], edx      (f0 0f b1 17)     ; [rdi]==200 != eax(100) -> eax=200, ZF=0
+        //   mov ecx, 50                  (b9 32 00 00 00)
+        //   lock xadd [rdi], ecx         (f0 0f c1 0f)     ; [rdi]=250, ecx=200
+        //   mfence; lfence; sfence       (0f ae f0 / 0f ae e8 / 0f ae f8)
+        //   rdtsc                        (0f 31)           ; eax=1000, edx=0
+        //   add eax, ecx                 (01 c8)           ; 1000 + 200 = 1200
+        //   rorx r8d, eax, 0             (c4 e3 7b f0 c0 00) -> r8d = 1200
+        //   mov r9d, 2                   (41 b9 02 00 00 00)
+        //   shlx eax, r8d, r9d           (c4 c2 31 f7 c0)  ; 1200 << 2 = 4800
+        //   shrx eax, eax, r9d           (c4 e2 33 f7 c0)  ; 4800 >> 2 = 1200
+        //   ret                          (c3)
+        let atom_code: [u8; 53] = [
+            0xb8u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8,
+            0xf0u8, 0x0fu8, 0xb1u8, 0x37u8,
+            0xf0u8, 0x0fu8, 0xb1u8, 0x17u8,
+            0xb9u8, 0x32u8, 0x00u8, 0x00u8, 0x00u8,
+            0xf0u8, 0x0fu8, 0xc1u8, 0x0fu8,
+            0x0fu8, 0xaeu8, 0xf0u8,
+            0x0fu8, 0xaeu8, 0xe8u8,
+            0x0fu8, 0xaeu8, 0xf8u8,
+            0x0fu8, 0x31u8,
+            0x01u8, 0xc8u8,
+            0xc4u8, 0x63u8, 0x7bu8, 0xf0u8, 0xc0u8, 0x00u8,
+            0x41u8, 0xb9u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8,
+            0xc4u8, 0xc2u8, 0x31u8, 0xf7u8, 0xc0u8,
+            0xc3u8,
+        ]
+        let acpu = EmuCpu.load_raw(session.ARCH_X86_64, 0x401000u64, 0x401000u64, atom_code)
+        acpu.mem.map_region(0x500000u64, PAGE_SIZE, PERM_RW, ".data")
+        let _ = acpu.mem.write_u32(0x500000u64, 100u32)
+        acpu.prepare_call(0x401000u64, [0x500000u64, 200u64, 999u64])
+        let asr = acpu.run(100u64)
+        // rdtsc(1000) + old_xadd(200) = 1200; rorx 0 = 1200; shlx 2 = 4800
+        assert asr is .Returned { ret_val: 4800u64 }
+        assert acpu.mem.read_u32(0x500000u64) == .Some(250u32)
+    }
+}
+
+test "micro oracle hooks mock unknown imports lazy ptr materialization and edge cov" {
+    provide { std.sys.Host } {
+        // Function at 0x401000:
+        //   mov rax, [rdi + 0x18]     (48 8b 47 18)  ; read from symbolic ptr
+        //   add rax, 42               (48 83 c0 2a)
+        //   mov [rdi + 0x20], rax     (48 89 47 20)  ; write back to symbolic ptr
+        //   ret                       (c3)
+        let code: [u8; 13] = [
+            0x48u8, 0x8bu8, 0x47u8, 0x18u8,
+            0x48u8, 0x83u8, 0xc0u8, 0x2au8,
+            0x48u8, 0x89u8, 0x47u8, 0x20u8,
+            0xc3u8,
+        ]
+        let cpu = EmuCpu.load_raw(session.ARCH_X86_64, 0x401000u64, 0x401000u64, code)
+        let sym_ptr = 0x0000_2000_0000u64
+
+        // Without lazy_ptr_materialize -> faults on unmapped sym_ptr
+        cpu.prepare_call(0x401000u64, [sym_ptr])
+        assert cpu.run(50u64) is .UnmappedMem { va: 0x0000_2000_0018u64, is_write: false, .. }
+
+        // With lazy_ptr_materialize = true -> auto-maps zeroed page cleanly!
+        cpu.lazy_ptr_materialize = true
+        let cp = cpu.checkpoint()
+        cpu.prepare_call(0x401000u64, [sym_ptr])
+        assert cpu.run(50u64) is .Returned { ret_val: 42u64 }
+        assert cpu.mem.read_u64(sym_ptr + 0x20u64) == .Some(42u64)
+        assert cpu.mem.lazy_mapped_count == 1u32
+
+        // Even with lazy_ptr_materialize = true, NULL / low-page deref MUST STILL FAULT!
+        cpu.restore(cp)
+        cpu.prepare_call(0x401000u64, [0u64])
+        assert cpu.run(50u64) is .UnmappedMem { va: 0x18u64, is_write: false, .. }
+
+        // Jumping to unmapped code address MUST STILL FAULT (no lazy exec)!
+        cpu.restore(cp)
+        cpu.prepare_call(0x0000_3000_0000u64, [])
+        assert cpu.run(10u64) is .UnmappedMem { va: 0x0000_3000_0000u64, is_write: false, .. }
+
+        // Deterministic seeded lazy pointer materialization:
+        cpu.restore(cp)
+        cpu.mem.lazy_ptr_seed = 0xdead_beef_1234u64
+        let cp2 = cpu.checkpoint()
+        cpu.prepare_call(0x401000u64, [sym_ptr])
+        let r1 = match cpu.run(50u64) { .Returned { ret_val } => ret_val, _ => 0u64 }
+        assert r1 != 42u64 // seeded non-zero!
+        cpu.restore(cp2)
+        cpu.prepare_call(0x401000u64, [sym_ptr])
+        let r2 = match cpu.run(50u64) { .Returned { ret_val } => ret_val, _ => 0u64 }
+        assert r1 == r2 // 100% deterministic across restore!
+
+        // Unknown import stop vs mock_unknown_imports + call_log
+        let stub = cpu.alloc_import_stub("HalReadPortUchar")
+        cpu.restore(cp)
+        cpu.mock_unknown_imports = false
+        cpu.prepare_call(stub, [0x3f8u64])
+        assert cpu.run(10u64) is .ImportCall { .. }
+        assert cpu.call_log.len() == 0u64
+
+        cpu.restore(cp)
+        cpu.mock_unknown_imports = true
+        cpu.mock_import_ret = 0xabu64
+        cpu.prepare_call(stub, [0x3f8u64])
+        assert cpu.run(10u64) is .Returned { ret_val: 0xabu64 }
+        assert cpu.call_log.len() == 1u64
+        assert cpu.call_log[0].name == "HalReadPortUchar"
+        assert cpu.call_log[0].args[0] == 0x3f8u64
+        assert cpu.call_log[0].ret == 0xabu64
+    }
+}
+
+priv fn write_u64_le_vec(mut v: Vec<u8>, off: u64, val: u64) {
+    for k in 0u64..8u64 {
+        v[off + k] = ((val >> (k * 8u64)) & 0xffu64).to_u8()
+    }
+}
+
+priv fn write_u32_le_vec(mut v: Vec<u8>, off: u64, val: u32) {
+    for k in 0u64..4u64 {
+        v[off + k] = ((val >> (k * 8u64).to_u32()) & 0xffu32).to_u8()
+    }
+}
+
+test "bug4 macho arm64e and arm64 chained fixups rebase chains and chkstk_darwin" {
+    provide { std.sys.Host } {
+        // ---- Part A: Mach-O ARM64e (real bzip2 chained-fixup layout) ----
+        // Backing image starting at 0x100000000, size 0xd000
+        let img = Vec.with_capacity<u8>(0xd000u64)
+        for _i in 0u64..0xd000u64 { img.push(0u8) }
+        // Mach-O 64 ARM64e header at 0x100000000
+        write_u32_le_vec(mut img, 0u64, 0xfeed_facfu32)
+        write_u32_le_vec(mut img, 4u64, 0x0100_000cu32) // CPU_TYPE_ARM64
+        write_u32_le_vec(mut img, 8u64, 0x8000_0002u32) // CPU_SUBTYPE_ARM64E
+        // __auth_stubs at 0x1000039c8 (16-byte ARM64e stub -> slot 0x100008000):
+        //   ADRP x17, +5 pages (0x100003000 -> 0x100008000): immlo=1, immhi=1 -> 0xb0000031
+        //   ADD  x17, x17, #0 -> 0x91000231
+        //   LDR  x16, [x17]   -> 0xf9400230
+        //   BRAA x16, x17     -> 0xd71f0a11
+        write_u32_le_vec(mut img, 0x39c8u64, 0xb000_0031u32)
+        write_u32_le_vec(mut img, 0x39ccu64, 0x9100_0231u32)
+        write_u32_le_vec(mut img, 0x39d0u64, 0xf940_0230u32)
+        write_u32_le_vec(mut img, 0x39d4u64, 0xd71f_0a11u32)
+        // __auth_got at 0x100008000: auth-bind ord 0 (_strlen, next=1), auth-bind ord 1 (_fgetc, next=0)
+        write_u64_le_vec(mut img, 0x8000u64, 0xc009_0000_0000_0000u64)
+        write_u64_le_vec(mut img, 0x8008u64, 0xc001_0000_0000_0001u64)
+        // __got at 0x100008190: unauth bind ord 2 (___stack_chk_guard, next=1), ord 3 (___stderrp, next=0)
+        write_u64_le_vec(mut img, 0x8190u64, 0x4008_0000_0000_0002u64)
+        write_u64_le_vec(mut img, 0x8198u64, 0x4000_0000_0000_0003u64)
+        // __data at 0x10000c000: 3-element ARM64e rebase chain (including terminal next==0!) + plain int
+        write_u64_le_vec(mut img, 0xc000u64, 0x0008_0000_0000_3d18u64) // next=1 -> +8
+        write_u64_le_vec(mut img, 0xc008u64, 0x0008_0000_0000_3d1du64) // next=1 -> +8
+        write_u64_le_vec(mut img, 0xc010u64, 0x0000_0000_0000_3d2du64) // next=0 (terminal!)
+        write_u64_le_vec(mut img, 0xc020u64, 0x0000_0003_0000_0002u64) // ordinary non-chained integer!
+
+        let s = session.Session.new()
+        s.mode = session.MODE_NATIVE64
+        s.format_name = "Mach-O 64"
+        s.arch = session.ARCH_ARM64
+        s.is_64 = true
+        s.image_base = 0x100000000u64
+        s.entry_va = 0x100001000u64
+        s.raw_img = .Some(session.RawImage.from_bytes(move img, session.ARCH_ARM64, true, false, 0x100000000u64, 0x100001000u64))
+        s.segments.push(session.SessionSegment { name: "__auth_stubs", start_va: 0x1000039c8u64, end_va: 0x1000039d8u64, file_off: 0x39c8u64, file_size: 0x10u64, perm: 5u8, seg_class: "CODE" })
+        s.segments.push(session.SessionSegment { name: "__auth_got", start_va: 0x100008000u64, end_va: 0x100008010u64, file_off: 0x8000u64, file_size: 0x10u64, perm: 3u8, seg_class: "RODATA" })
+        s.segments.push(session.SessionSegment { name: "__got", start_va: 0x100008190u64, end_va: 0x1000081a0u64, file_off: 0x8190u64, file_size: 0x10u64, perm: 3u8, seg_class: "RODATA" })
+        s.segments.push(session.SessionSegment { name: "__data", start_va: 0x10000c000u64, end_va: 0x10000c030u64, file_off: 0xc000u64, file_size: 0x30u64, perm: 3u8, seg_class: "DATA" })
+        // Note: ord 0 has stub in __auth_stubs; ord 1 is NOT in s.imports slot (only via chain!)
+        s.imports.push(session.SymbolItem { va: 0x1000039c8u64, name: "_strlen", library: "libSystem", is_export: false })
+        s.imports.push(session.SymbolItem { va: 0u64, name: "_fgetc", library: "libSystem", is_export: false })
+        s.imports.push(session.SymbolItem { va: 0u64, name: "___stack_chk_guard", library: "libSystem", is_export: false })
+        s.imports.push(session.SymbolItem { va: 0u64, name: "___stderrp", library: "libSystem", is_export: false })
+
+        let cpu = EmuCpu.load_from_session(mut s)
+        s.close()
+        // __auth_got[0] decoded from __auth_stubs -> points to 0x1000039c8!
+        assert cpu.mem.read_u64(0x100008000u64) == .Some(0x1000039c8u64)
+        // __auth_got[1] resolved via ARM64e auth-bind chain -> allocated stub for _fgetc!
+        let fgetc_va = cpu.mem.read_u64(0x100008008u64) ?? 0u64
+        assert fgetc_va >= DEFAULT_STUB_BASE
+        // __got[0] & __got[1] resolved via ARM64e unauth-bind chain -> valid RW data cells!
+        let guard_cell = cpu.mem.read_u64(0x100008190u64) ?? 0u64
+        assert guard_cell >= DEFAULT_EXTERN_DATA_BASE
+        assert cpu.mem.read_u64(guard_cell) == .Some(0x0000_feed_face_cafeu64)
+        let stderr_cell = cpu.mem.read_u64(0x100008198u64) ?? 0u64
+        assert stderr_cell >= DEFAULT_EXTERN_DATA_BASE
+        // __data rebase chain: ALL 3 entries (including terminal next==0!) resolved, plain int untouched!
+        assert cpu.mem.read_u64(0x10000c000u64) == .Some(0x100003d18u64)
+        assert cpu.mem.read_u64(0x10000c008u64) == .Some(0x100003d1du64)
+        assert cpu.mem.read_u64(0x10000c010u64) == .Some(0x100003d2du64)
+        assert cpu.mem.read_u64(0x10000c020u64) == .Some(0x0000_0003_0000_0002u64)
+
+        // ---- Part B: Mach-O ARM64 DYLD_CHAINED_PTR_64_OFFSET (real lz4 layout) + ___chkstk_darwin ----
+        let img2 = Vec.with_capacity<u8>(0x6000u64)
+        for _i in 0u64..0x6000u64 { img2.push(0u8) }
+        write_u32_le_vec(mut img2, 0u64, 0xfeed_facfu32)
+        write_u32_le_vec(mut img2, 4u64, 0x0100_000cu32)
+        write_u32_le_vec(mut img2, 8u64, 0u32) // standard ARM64 (not arm64e)
+        // __const at 0x100004000: DYLD_CHAINED_PTR_64_OFFSET rebase chain (stride 4, next=2 -> +8)
+        write_u64_le_vec(mut img2, 0x4000u64, 0x0010_0000_0000_2d0eu64)
+        write_u64_le_vec(mut img2, 0x4008u64, 0x0000_0000_0000_2d19u64) // terminal next==0!
+        // __got at 0x1000048f8: bind ord 0 (___chkstk_darwin, next=2), bind ord 1 (___stack_chk_guard, next=0)
+        write_u64_le_vec(mut img2, 0x48f8u64, 0x8010_0000_0000_0000u64)
+        write_u64_le_vec(mut img2, 0x4900u64, 0x8000_0000_0000_0001u64)
+
+        let s2 = session.Session.new()
+        s2.mode = session.MODE_NATIVE64
+        s2.format_name = "Mach-O 64"
+        s2.arch = session.ARCH_ARM64
+        s2.is_64 = true
+        s2.image_base = 0x100000000u64
+        s2.entry_va = 0x100001000u64
+        s2.raw_img = .Some(session.RawImage.from_bytes(move img2, session.ARCH_ARM64, true, false, 0x100000000u64, 0x100001000u64))
+        s2.segments.push(session.SessionSegment { name: "__const", start_va: 0x100004000u64, end_va: 0x100004010u64, file_off: 0x4000u64, file_size: 0x10u64, perm: 3u8, seg_class: "RODATA" })
+        s2.segments.push(session.SessionSegment { name: "__got", start_va: 0x1000048f8u64, end_va: 0x100004908u64, file_off: 0x48f8u64, file_size: 0x10u64, perm: 3u8, seg_class: "RODATA" })
+        s2.imports.push(session.SymbolItem { va: 0u64, name: "___chkstk_darwin", library: "libSystem", is_export: false })
+        s2.imports.push(session.SymbolItem { va: 0u64, name: "___stack_chk_guard", library: "libSystem", is_export: false })
+
+        let cpu2 = EmuCpu.load_from_session(mut s2)
+        s2.close()
+        assert cpu2.mem.read_u64(0x100004000u64) == .Some(0x100002d0eu64)
+        assert cpu2.mem.read_u64(0x100004008u64) == .Some(0x100002d19u64)
+        let chkstk_va = cpu2.mem.read_u64(0x1000048f8u64) ?? 0u64
+        assert chkstk_va >= DEFAULT_STUB_BASE
+        // Calling ___chkstk_darwin must preserve x0 and return cleanly!
+        cpu2.prepare_call(chkstk_va, [0x1234_5678u64])
+        assert cpu2.run(10u64) is .Returned { ret_val: 0x1234_5678u64 }
+    }
+}
+
+test "bug6 sse2 f32 nan ucomi packed unpacks pshufb bitops and diamond edge cov" {
+    provide { std.sys.Host } {
+        // ---- Part A: f32 scalar ops (cvtsi2ss, addss, mulss, subss, divss, sqrtss, ucomiss, cvttss2si, movss) ----
+        // f(rdi=9, rsi=3):
+        //   cvtsi2ss xmm0, edi    (f3 0f 2a c7) -> 9.0f
+        //   sqrtss xmm0, xmm0     (f3 0f 51 c0) -> 3.0f
+        //   cvtsi2ss xmm1, esi    (f3 0f 2a ce) -> 3.0f
+        //   addss xmm0, xmm1      (f3 0f 58 c1) -> 6.0f
+        //   mulss xmm0, xmm1      (f3 0f 59 c1) -> 18.0f
+        //   subss xmm0, xmm1      (f3 0f 5c c1) -> 15.0f
+        //   divss xmm0, xmm1      (f3 0f 5e c1) -> 5.0f
+        //   ucomiss xmm0, xmm1    (0f 2e c1)    -> 5.0f > 3.0f => ZF=0, CF=0, PF=0
+        //   movss xmm2, xmm0      (f3 0f 10 d0) ; preserves upper 96 bits of xmm2!
+        //   cvttss2si eax, xmm2   (f3 0f 2c c2) -> 5
+        //   ret                   (c3)
+        let f32_code: [u8; 40] = [
+            0xf3u8, 0x0fu8, 0x2au8, 0xc7u8,
+            0xf3u8, 0x0fu8, 0x51u8, 0xc0u8,
+            0xf3u8, 0x0fu8, 0x2au8, 0xceu8,
+            0xf3u8, 0x0fu8, 0x58u8, 0xc1u8,
+            0xf3u8, 0x0fu8, 0x59u8, 0xc1u8,
+            0xf3u8, 0x0fu8, 0x5cu8, 0xc1u8,
+            0xf3u8, 0x0fu8, 0x5eu8, 0xc1u8,
+            0x0fu8, 0x2eu8, 0xc1u8,
+            0xf3u8, 0x0fu8, 0x10u8, 0xd0u8,
+            0xf3u8, 0x0fu8, 0x2cu8, 0xc2u8,
+            0xc3u8,
+        ]
+        let cpu = EmuCpu.load_raw(session.ARCH_X86_64, 0x401000u64, 0x401000u64, f32_code)
+        cpu.vregs_lo[2] = 0xaaaa_bbbb_0000_0000u64
+        cpu.vregs_hi[2] = 0xcccc_dddd_eeee_ffffu64
+        cpu.prepare_call(0x401000u64, [9u64, 3u64])
+        assert cpu.run(50u64) is .Returned { ret_val: 5u64 }
+        // Verify reg-reg movss preserved bits 32..127 of xmm2!
+        assert (cpu.vregs_lo[2] >> 32u64) == 0xaaaa_bbbbu64
+        assert cpu.vregs_hi[2] == 0xcccc_dddd_eeee_ffffu64
+
+        // ---- Part B: ucomisd with NaN sets ZF=1, PF=1, CF=1 ----
+        // ucomisd xmm0, xmm1 (66 0f 2e c1); ret (c3)
+        let nan_code: [u8; 5] = [0x66u8, 0x0fu8, 0x2eu8, 0xc1u8, 0xc3u8]
+        let ncpu = EmuCpu.load_raw(session.ARCH_X86_64, 0x401000u64, 0x401000u64, nan_code)
+        ncpu.vregs_lo[0] = std.f64.to_bits(std.f64.NAN)
+        ncpu.vregs_lo[1] = std.f64.to_bits(1.0)
+        ncpu.prepare_call(0x401000u64, [])
+        assert ncpu.run(10u64) is .Returned { .. }
+        assert (ncpu.flags & (XF_ZF | XF_PF | XF_CF)) == (XF_ZF | XF_PF | XF_CF)
+
+        // ---- Part C: pshufb + punpcklbw + punpcklqdq + pandn + pcmpgtb + xorpd + movd + movq ----
+        //   pshufb xmm0, xmm1        (66 0f 38 00 c1)
+        //   punpcklbw xmm2, xmm3     (66 0f 60 d3)
+        //   punpcklqdq xmm4, xmm5    (66 0f 6c e5)
+        //   pandn xmm6, xmm7         (66 0f df f7)
+        //   movq rax, xmm0           (66 48 0f 7e c0)
+        //   ret                      (c3)
+        let p_code: [u8; 23] = [
+            0x66u8, 0x0fu8, 0x38u8, 0x00u8, 0xc1u8,
+            0x66u8, 0x0fu8, 0x60u8, 0xd3u8,
+            0x66u8, 0x0fu8, 0x6cu8, 0xe5u8,
+            0x66u8, 0x0fu8, 0xdfu8, 0xf7u8,
+            0x66u8, 0x48u8, 0x0fu8, 0x7eu8, 0xc0u8,
+            0xc3u8,
+        ]
+        let pcpu = EmuCpu.load_raw(session.ARCH_X86_64, 0x401000u64, 0x401000u64, p_code)
+        // xmm0 bytes = [0x10, 0x20, 0x30, 0x40, ...], xmm1 ctrl = [3, 2, 0x80(zero!), 0, ...]
+        pcpu.vregs_lo[0] = 0x8877_6655_4030_2010u64
+        pcpu.vregs_lo[1] = 0x8080_8080_0080_0203u64
+        pcpu.vregs_hi[1] = 0x8080_8080_8080_8080u64
+        pcpu.vregs_lo[2] = 0x0000_0000_0000_0301u64
+        pcpu.vregs_lo[3] = 0x0000_0000_0000_0402u64
+        pcpu.vregs_lo[4] = 0x1111_2222_3333_4444u64
+        pcpu.vregs_lo[5] = 0x5555_6666_7777_8888u64
+        pcpu.vregs_lo[6] = 0x00ff_00ff_00ff_00ffu64
+        pcpu.vregs_lo[7] = 0x1234_5678_9abc_def0u64
+        pcpu.prepare_call(0x401000u64, [])
+        // pshufb result lo = [0x40, 0x30, 0x00, 0x10, 0, 0, 0, 0] = 0x0000_0000_1000_3040
+        assert pcpu.run(50u64) is .Returned { ret_val: 0x0000_0000_1000_3040u64 }
+        // punpcklbw interleaved [0x01, 0x02, 0x03, 0x04, ...] = 0x0403_0201
+        assert (pcpu.vregs_lo[2] & 0xffff_ffffu64) == 0x0403_0201u64
+        // punpcklqdq: lo stays xmm4.lo, hi becomes xmm5.lo
+        assert pcpu.vregs_lo[4] == 0x1111_2222_3333_4444u64
+        assert pcpu.vregs_hi[4] == 0x5555_6666_7777_8888u64
+        // pandn: (~xmm6) & xmm7 = 0xff00_ff00_ff00_ff00 & 0x1234_5678_9abc_def0 = 0x1200_5600_9a00_de00
+        assert pcpu.vregs_lo[6] == 0x1200_5600_9a00_de00u64
+
+        // ---- Part D: Diamond CFG edge coverage uniqueness & restore reset ----
+        // cmp rdi, 10 (48 83 ff 0a); jl +7 (7c 07); mov eax, 1 (b8 01 00 00 00); ret (c3); mov eax, 2 (b8 02 00 00 00); ret (c3)
+        let dia: [u8; 18] = [
+            0x48u8, 0x83u8, 0xffu8, 0x0au8,
+            0x7cu8, 0x06u8,
+            0xb8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+            0xc3u8,
+            0xb8u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8,
+            0xc3u8,
+        ]
+        let dcpu = EmuCpu.load_raw(session.ARCH_X86_64, 0x401000u64, 0x401000u64, dia)
+        let dcp = dcpu.checkpoint()
+        dcpu.prepare_call(0x401000u64, [5u64])
+        assert dcpu.run(50u64) is .Returned { ret_val: 2u64 }
+        assert dcpu.cov_edge_count() == 3u64 // (0->entry), (jl->taken), (ret->sentinel)
+        let taken_edge = dcpu.cov_edges[1]
+
+        dcpu.restore(dcp)
+        assert dcpu.cov_edge_count() == 0u64
+        dcpu.prepare_call(0x401000u64, [20u64])
+        assert dcpu.run(50u64) is .Returned { ret_val: 1u64 }
+        assert dcpu.cov_edge_count() == 3u64
+        let fallthrough_edge = dcpu.cov_edges[1]
+        assert taken_edge != fallthrough_edge
+    }
+}
+
+test "arm64 lazy ptr materialization pac ops and edge cov reset" {
+    provide { std.sys.Host } {
+        // ARM64:
+        //   xpaci x0             (0xdac143e0) ; OP_PAC no-op
+        //   ldr x1, [x0, #0x10]  (0xf9400801) ; lazy read from symbolic ptr
+        //   add x1, x1, #7       (0x91001c21)
+        //   str x1, [x0, #0x18]  (0xf9000c01) ; lazy write to symbolic ptr
+        //   mov x0, x1           (0xaa0103e0)
+        //   retab                (0xd65f0fff) ; ARM64e PAC return
+        let insns: [u32; 6] = [
+            0xdac1_43e0u32,
+            0xf940_0801u32,
+            0x9100_1c21u32,
+            0xf900_0c01u32,
+            0xaa01_03e0u32,
+            0xd65f_0fffu32,
+        ]
+        let code: Vec<u8> = []
+        for w in insns {
+            code.push((w & 0xffu32).to_u8())
+            code.push(((w >> 8u32) & 0xffu32).to_u8())
+            code.push(((w >> 16u32) & 0xffu32).to_u8())
+            code.push(((w >> 24u32) & 0xffu32).to_u8())
+        }
+        let cpu = EmuCpu.load_raw(session.ARCH_ARM64, 0x10000u64, 0x10000u64, code.view_of())
+        cpu.lazy_ptr_materialize = true
+        let cp = cpu.checkpoint()
+        let sym = 0x0000_2000_0000u64
+
+        cpu.prepare_call(0x10000u64, [sym])
+        assert cpu.run(50u64) is .Returned { ret_val: 7u64 }
+        assert cpu.mem.read_u64(sym + 0x18u64) == .Some(7u64)
+        assert cpu.mem.lazy_mapped_count == 1u32
+        assert cpu.cov_edge_count() == 2u64 // (0->entry), (retab->sentinel)
+
+        // Restore unmaps lazy page and clears cov_edges cleanly!
+        cpu.restore(cp)
+        assert cpu.mem.find_page_idx(sym) is .None
+        assert cpu.mem.lazy_mapped_count == 0u32
+        assert cpu.cov_edge_count() == 0u64
+
+        // NULL deref STILL faults even with lazy_ptr_materialize = true!
+        cpu.prepare_call(0x10000u64, [0u64])
+        assert cpu.run(50u64) is .UnmappedMem { va: 0x10u64, is_write: false, .. }
+    }
+}

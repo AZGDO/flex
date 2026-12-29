@@ -1,7 +1,8 @@
 namespace xrefs
 
-// Code, data, jump-table, vtable/pointer, and string cross-reference engine
-// backed by `graph.CsrDiGraph` and O(log N) sorted VA indices.
+// Code, data, jump-table, vtable/pointer, string, wide-string, table-entry
+// cross-reference engine and per-callsite argument hint tracker, backed by
+// `graph.CsrDiGraph` and O(log N) sorted VA indices.
 
 pub const XREF_CALL: u8 = 0u8
 pub const XREF_TAIL_CALL: u8 = 1u8
@@ -13,6 +14,8 @@ pub const XREF_DATA_WRITE: u8 = 6u8
 pub const XREF_OFFSET: u8 = 7u8
 pub const XREF_POINTER_VTABLE: u8 = 8u8
 pub const XREF_STRING_REF: u8 = 9u8
+pub const XREF_WIDE_STRING_REF: u8 = 10u8
+pub const XREF_TABLE_ENTRY: u8 = 11u8
 
 pub fn xref_kind_name(k: u8) -> str {
     match k {
@@ -26,12 +29,59 @@ pub fn xref_kind_name(k: u8) -> str {
         7u8 => "offset"
         8u8 => "ptr/vtable"
         9u8 => "string"
+        10u8 => "wide-string"
+        11u8 => "table-entry"
         _ => "unknown"
     }
 }
 
 pub fn xref_is_code(k: u8) -> bool {
     k <= XREF_SWITCH
+}
+
+// Per-callsite argument hint kinds.
+pub const ARG_HINT_NONE: u8 = 0u8
+pub const ARG_HINT_CSTR: u8 = 1u8
+pub const ARG_HINT_WIDE_STR: u8 = 2u8
+pub const ARG_HINT_FMT_STR: u8 = 3u8
+pub const ARG_HINT_IMM: u8 = 4u8
+pub const ARG_HINT_POOL_TAG: u8 = 5u8
+pub const ARG_HINT_FN_PTR: u8 = 6u8
+
+pub fn arg_hint_kind_name(k: u8) -> str {
+    match k {
+        1u8 => "cstr"
+        2u8 => "wide_str"
+        3u8 => "fmt_str"
+        4u8 => "imm"
+        5u8 => "pool_tag"
+        6u8 => "fn_ptr"
+        _ => "none"
+    }
+}
+
+pub struct CallArgHint {
+    pub caller_va: u64,
+    pub call_va: u64,
+    pub callee_va: u64,
+    pub from_func: u32,
+    pub arg_slot: u8,
+    pub hint_kind: u8,
+    pub va_or_imm: u64,
+    pub text: str,
+}
+
+pub fn CallArgHint.clone_hint(h: CallArgHint) -> CallArgHint {
+    CallArgHint {
+        caller_va: h.caller_va,
+        call_va: h.call_va,
+        callee_va: h.callee_va,
+        from_func: h.from_func,
+        arg_slot: h.arg_slot,
+        hint_kind: h.hint_kind,
+        va_or_imm: h.va_or_imm,
+        text: h.text.clone(),
+    }
 }
 
 @derive(Copy, Eq)
@@ -50,6 +100,9 @@ pub struct XrefIndex {
     pub call_graph: Option<graph.CsrDiGraph<(), ()>>,
     pub rev_call_graph: Option<graph.CsrDiGraph<(), ()>>,
     pub num_funcs: u64,
+    pub arg_hints: Vec<CallArgHint>,
+    pub hints_by_caller: Vec<u32>,
+    pub hints_by_callee: Vec<u32>,
 }
 
 pub fn XrefIndex.empty() -> XrefIndex {
@@ -60,6 +113,9 @@ pub fn XrefIndex.empty() -> XrefIndex {
         call_graph: .None,
         rev_call_graph: .None,
         num_funcs: 0u64,
+        arg_hints: Vec.new<CallArgHint>(),
+        hints_by_caller: Vec.new<u32>(),
+        hints_by_callee: Vec.new<u32>(),
     }
 }
 
@@ -67,8 +123,16 @@ pub fn XrefIndex.len(idx: XrefIndex) -> u64 {
     idx.recs.len()
 }
 
+pub fn XrefIndex.arg_hints_len(idx: XrefIndex) -> u64 {
+    idx.arg_hints.len()
+}
+
 pub fn XrefIndex.add(mut idx: XrefIndex, rec: XrefRec) {
     idx.recs.push(rec)
+}
+
+pub fn XrefIndex.add_arg_hint(mut idx: XrefIndex, move hint: CallArgHint) {
+    idx.arg_hints.push(move hint)
 }
 
 pub fn XrefIndex.add_user_xref(mut idx: XrefIndex, from_va: u64, to_va: u64, from_func: u32, kind: u8) {
@@ -153,7 +217,87 @@ fn sort_indices(recs: [XrefRec], mut ids: Vec<u32>, by_to_key: bool) {
     }
 }
 
-// Rebuilds sorted `by_to` / `by_from` VA lookup indices and CSR call graphs.
+fn cmp_hint_by_caller(hints: [CallArgHint], a: u32, b: u32) -> Ordering {
+    let ha = hints[a.to_u64()]
+    let hb = hints[b.to_u64()]
+    if ha.caller_va < hb.caller_va { return .Less }
+    if ha.caller_va > hb.caller_va { return .Greater }
+    if ha.call_va < hb.call_va { return .Less }
+    if ha.call_va > hb.call_va { return .Greater }
+    if ha.arg_slot < hb.arg_slot { return .Less }
+    if ha.arg_slot > hb.arg_slot { return .Greater }
+    if ha.hint_kind < hb.hint_kind { return .Less }
+    if ha.hint_kind > hb.hint_kind { return .Greater }
+    .Equal
+}
+
+fn cmp_hint_by_callee(hints: [CallArgHint], a: u32, b: u32) -> Ordering {
+    let ha = hints[a.to_u64()]
+    let hb = hints[b.to_u64()]
+    if ha.callee_va < hb.callee_va { return .Less }
+    if ha.callee_va > hb.callee_va { return .Greater }
+    if ha.caller_va < hb.caller_va { return .Less }
+    if ha.caller_va > hb.caller_va { return .Greater }
+    if ha.call_va < hb.call_va { return .Less }
+    if ha.call_va > hb.call_va { return .Greater }
+    if ha.arg_slot < hb.arg_slot { return .Less }
+    if ha.arg_slot > hb.arg_slot { return .Greater }
+    .Equal
+}
+
+fn sort_hint_indices(hints: [CallArgHint], mut ids: Vec<u32>, by_callee: bool) {
+    let n = ids.len()
+    if n <= 1u64 { return }
+    let tmp = Vec.with_capacity<u32>(n)
+    for _ in 0u64..n { tmp.push(0u32) }
+    let width: u64 = 1u64
+    while width < n {
+        let i: u64 = 0u64
+        while i < n {
+            let mid = if i + width < n { i + width } else { n }
+            let end = if i + width * 2u64 < n { i + width * 2u64 } else { n }
+            let l = i
+            let r = mid
+            let k = i
+            while l < mid && r < end {
+                let ord = if by_callee {
+                    cmp_hint_by_callee(hints, ids[l], ids[r])
+                } else {
+                    cmp_hint_by_caller(hints, ids[l], ids[r])
+                }
+                if ord != .Greater {
+                    tmp[k] = ids[l]
+                    l += 1u64
+                } else {
+                    tmp[k] = ids[r]
+                    r += 1u64
+                }
+                k += 1u64
+            }
+            while l < mid { tmp[k] = ids[l]; l += 1u64; k += 1u64 }
+            while r < end { tmp[k] = ids[r]; r += 1u64; k += 1u64 }
+            i += width * 2u64
+        }
+        for j in 0u64..n { ids[j] = tmp[j] }
+        width = width << 1u64
+    }
+}
+
+fn rebuild_hint_indices(mut idx: XrefIndex) {
+    let nh = idx.arg_hints.len()
+    idx.hints_by_caller.clear()
+    idx.hints_by_callee.clear()
+    for i in 0u64..nh {
+        let id = i.to_u32()
+        idx.hints_by_caller.push(id)
+        idx.hints_by_callee.push(id)
+    }
+    let hv = idx.arg_hints.view_of()
+    sort_hint_indices(hv, mut idx.hints_by_caller, false)
+    sort_hint_indices(hv, mut idx.hints_by_callee, true)
+}
+
+// Rebuilds sorted `by_to` / `by_from` VA lookup indices, CallArgHint indices, and CSR call graphs.
 pub fn XrefIndex.finalize(mut idx: XrefIndex, num_funcs: u64, func_va_to_id: core.U64Map) {
     let n = idx.recs.len()
     idx.by_to.clear()
@@ -167,11 +311,13 @@ pub fn XrefIndex.finalize(mut idx: XrefIndex, num_funcs: u64, func_va_to_id: cor
     sort_indices(recs_v, mut idx.by_to, true)
     sort_indices(recs_v, mut idx.by_from, false)
 
+    rebuild_hint_indices(mut idx)
+
     idx.num_funcs = num_funcs
     if num_funcs > 0u64 {
         let call_edges: Vec<(graph.NodeId, graph.NodeId)> = []
         for r in idx.recs {
-            if (r.kind == XREF_CALL || r.kind == XREF_TAIL_CALL) && r.from_func != core.NONE {
+            if (r.kind == XREF_CALL || r.kind == XREF_TAIL_CALL || r.kind == XREF_TABLE_ENTRY) && r.from_func != core.NONE {
                 let to_fid = func_va_to_id.get_or_none(r.to_va)
                 if to_fid != core.NONE && r.from_func.to_u64() < num_funcs && to_fid.to_u64() < num_funcs {
                     call_edges.push((graph.NodeId.from_u32(r.from_func), graph.NodeId.from_u32(to_fid)))
@@ -261,7 +407,67 @@ pub fn XrefIndex.xrefs_from_range(idx: XrefIndex, start_va: u64, end_va: u64, mu
     }
 }
 
-// Shifts all xref source/target VAs by signed wrapping `delta` and rebuilds sorted lookup indices.
+// Fast O(log N) lookup of CallArgHint indices originating in function `caller_va`.
+pub fn XrefIndex.arg_hint_ids_by_caller(idx: XrefIndex, caller_va: u64, mut out: Vec<u32>) {
+    let n = idx.hints_by_caller.len()
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if idx.arg_hints[idx.hints_by_caller[mid].to_u64()].caller_va < caller_va {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let i = lo
+    while i < n {
+        let id = idx.hints_by_caller[i]
+        if idx.arg_hints[id.to_u64()].caller_va != caller_va { break }
+        out.push(id)
+        i += 1u64
+    }
+}
+
+// Fast O(log N) lookup of CallArgHint indices targeting `callee_va`.
+pub fn XrefIndex.arg_hint_ids_by_callee(idx: XrefIndex, callee_va: u64, mut out: Vec<u32>) {
+    let n = idx.hints_by_callee.len()
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if idx.arg_hints[idx.hints_by_callee[mid].to_u64()].callee_va < callee_va {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let i = lo
+    while i < n {
+        let id = idx.hints_by_callee[i]
+        if idx.arg_hints[id.to_u64()].callee_va != callee_va { break }
+        out.push(id)
+        i += 1u64
+    }
+}
+
+pub fn XrefIndex.arg_hints_by_caller(idx: XrefIndex, caller_va: u64, mut out: Vec<CallArgHint>) {
+    let ids: Vec<u32> = []
+    idx.arg_hint_ids_by_caller(caller_va, mut ids)
+    for id in ids {
+        out.push(idx.arg_hints[id.to_u64()].clone_hint())
+    }
+}
+
+pub fn XrefIndex.arg_hints_by_callee(idx: XrefIndex, callee_va: u64, mut out: Vec<CallArgHint>) {
+    let ids: Vec<u32> = []
+    idx.arg_hint_ids_by_callee(callee_va, mut ids)
+    for id in ids {
+        out.push(idx.arg_hints[id.to_u64()].clone_hint())
+    }
+}
+
+// Shifts all xref and argument-hint VAs by signed wrapping `delta` and rebuilds sorted lookup indices.
 @overflow(wrap)
 pub fn XrefIndex.rebase(mut idx: XrefIndex, delta: i64) {
     if delta == 0i64 { return }
@@ -270,6 +476,18 @@ pub fn XrefIndex.rebase(mut idx: XrefIndex, delta: i64) {
     for i in 0u64..n {
         idx.recs[i].from_va = idx.recs[i].from_va + d_u64
         idx.recs[i].to_va = idx.recs[i].to_va + d_u64
+    }
+    let nh = idx.arg_hints.len()
+    for i in 0u64..nh {
+        idx.arg_hints[i].caller_va = idx.arg_hints[i].caller_va + d_u64
+        idx.arg_hints[i].call_va = idx.arg_hints[i].call_va + d_u64
+        if idx.arg_hints[i].callee_va != 0u64 {
+            idx.arg_hints[i].callee_va = idx.arg_hints[i].callee_va + d_u64
+        }
+        let hk = idx.arg_hints[i].hint_kind
+        if hk == ARG_HINT_CSTR || hk == ARG_HINT_WIDE_STR || hk == ARG_HINT_FMT_STR || hk == ARG_HINT_FN_PTR {
+            idx.arg_hints[i].va_or_imm = idx.arg_hints[i].va_or_imm + d_u64
+        }
     }
     idx.by_to.clear()
     idx.by_from.clear()
@@ -281,6 +499,7 @@ pub fn XrefIndex.rebase(mut idx: XrefIndex, delta: i64) {
     let recs_v = idx.recs.view_of()
     sort_indices(recs_v, mut idx.by_to, true)
     sort_indices(recs_v, mut idx.by_from, false)
+    rebuild_hint_indices(mut idx)
 }
 
 pub fn XrefIndex.callers_of(idx: XrefIndex, func_id: u32, mut out: Vec<u32>) {
@@ -323,80 +542,1080 @@ pub fn XrefIndex.shortest_call_path(idx: XrefIndex, from_func: u32, to_func: u32
     res
 }
 
-fn looks_like_cstring(img: image.Image, va: u64) -> bool {
-    match img.bytes_at(va, 32u64) {
-        .Mapped(bs) => {
-            if bs.len() < 4u64 { return false }
-            let printable: u64 = 0u64
-            let saw_nul = false
-            for i in 0u64..bs.len() {
-                let b = bs[i]
-                if b == 0u8 {
-                    saw_nul = true
-                    break
-                }
-                if (b >= 32u8 && b < 127u8) || b == 9u8 || b == 10u8 || b == 13u8 {
-                    printable += 1u64
-                } else {
-                    return false
-                }
+// ---- Sorted VA Interval Helpers (O(log S) lookup, zero alloc) ----
+
+fn sort_va_ranges(mut ranges: Vec<(u64, u64)>) {
+    let n = ranges.len()
+    for i in 1u64..n {
+        let cur = ranges[i]
+        loop (j: u64 = i) {
+            if j == 0u64 || ranges[j - 1u64].0 <= cur.0 {
+                ranges[j] = cur
+                break ()
             }
-            printable >= 3u64 && (saw_nul || printable >= 8u64)
+            ranges[j] = ranges[j - 1u64]
+            continue(j - 1u64)
         }
-        _ => false
     }
 }
 
-@overflow(wrap)
-fn scan_block_rip_rel_refs(
+// Collects sorted file-backed non-code data ranges (.rodata/.rdata/.data/.data.rel.ro).
+pub fn collect_ro_data_ranges(img: image.Image) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let sc = img.section_count()
+    for i in 0u64..sc {
+        if img.section(i) is .Some(sec) {
+            if sec.file_size > 0u64 && (sec.kind is .ReadOnlyData || sec.kind is .Data) {
+                if sec.va != 0u64 {
+                    out.push((sec.va, sec.va + sec.file_size))
+                }
+            }
+        }
+    }
+    if out.len() == 0u64 {
+        for m in img.mappings() {
+            if m.perm.readable() && !m.perm.executable() && m.file_size > 0u64 {
+                out.push((m.va, m.va + m.file_size))
+            }
+        }
+    }
+    sort_va_ranges(mut out)
+    out
+}
+
+// Collects sorted mapped non-code data ranges including .bss.
+pub fn collect_all_data_ranges(img: image.Image) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let sc = img.section_count()
+    for i in 0u64..sc {
+        if img.section(i) is .Some(sec) {
+            if sec.size > 0u64 && (sec.kind is .ReadOnlyData || sec.kind is .Data || sec.kind is .Bss) {
+                if sec.va != 0u64 {
+                    out.push((sec.va, sec.va + sec.size))
+                }
+            }
+        }
+    }
+    if out.len() == 0u64 {
+        for m in img.mappings() {
+            if m.perm.readable() && !m.perm.executable() && m.mem_size > 0u64 {
+                out.push((m.va, m.va + m.mem_size))
+            }
+        }
+    }
+    sort_va_ranges(mut out)
+    out
+}
+
+pub fn va_in_ranges(ranges: [(u64, u64)], va: u64) -> bool {
+    let n = ranges.len()
+    if n == 0u64 { return false }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if ranges[mid].0 <= va {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 { return false }
+    va < ranges[lo - 1u64].1
+}
+
+// ---- String, Wide-String, UNICODE_STRING, Format-Specifier & Pool-Tag Classifiers ----
+
+fn is_printable_ascii_byte(b: u8) -> bool {
+    (b >= 32u8 && b < 127u8) || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn is_fmt_conv_char(b: u8) -> bool {
+    b == 'd' || b == 'i' || b == 'u' || b == 'o' || b == 'x' || b == 'X'
+        || b == 'f' || b == 'F' || b == 'e' || b == 'E' || b == 'g' || b == 'G'
+        || b == 'a' || b == 'A' || b == 'c' || b == 's' || b == 'p' || b == 'n'
+        || b == 'Z' || b == 'S' || b == 'T' || b == 'Q' || b == 'z' || b == 'r'
+}
+
+fn is_fmt_fp_char(b: u8) -> bool {
+    b == 'f' || b == 'F' || b == 'e' || b == 'E' || b == 'g' || b == 'G' || b == 'a' || b == 'A'
+}
+
+// Deterministic printf / DbgPrint / sqlite3 format-specifier counter: returns (int_args, fp_args).
+pub fn count_format_specifiers(s: view str) -> (u8, u8) {
+    let bs: [u8] = s
+    let n = bs.len()
+    let int_cnt: u8 = 0u8
+    let fp_cnt: u8 = 0u8
+    let i: u64 = 0u64
+    while i < n {
+        if bs[i] != '%' {
+            i += 1u64
+            continue
+        }
+        i += 1u64
+        if i >= n { break }
+        if bs[i] == '%' {
+            i += 1u64
+            continue
+        }
+        // Flags: - + space # 0
+        while i < n && (bs[i] == '-' || bs[i] == '+' || bs[i] == ' ' || bs[i] == '#' || bs[i] == '0') {
+            i += 1u64
+        }
+        // Width: digits or '*'
+        if i < n && bs[i] == '*' {
+            if int_cnt < 64u8 { int_cnt += 1u8 }
+            i += 1u64
+        } else {
+            while i < n && bs[i] >= '0' && bs[i] <= '9' { i += 1u64 }
+        }
+        // Precision: '.' + (digits or '*')
+        if i < n && bs[i] == '.' {
+            i += 1u64
+            if i < n && bs[i] == '*' {
+                if int_cnt < 64u8 { int_cnt += 1u8 }
+                i += 1u64
+            } else {
+                while i < n && bs[i] >= '0' && bs[i] <= '9' { i += 1u64 }
+            }
+        }
+        // Length modifiers: hh, h, ll, l, j, z, t, L, w, I64, I32
+        if i + 2u64 < n && bs[i] == 'I' && ((bs[i + 1u64] == '6' && bs[i + 2u64] == '4') || (bs[i + 1u64] == '3' && bs[i + 2u64] == '2')) {
+            i += 3u64
+        } else if i + 1u64 < n && ((bs[i] == 'h' && bs[i + 1u64] == 'h') || (bs[i] == 'l' && bs[i + 1u64] == 'l')) {
+            i += 2u64
+        } else if i < n && (bs[i] == 'h' || bs[i] == 'l' || bs[i] == 'j' || bs[i] == 't' || bs[i] == 'L' || bs[i] == 'w') {
+            i += 1u64
+        } else if i < n && bs[i] == 'z' {
+            // 'z' can be length modifier (e.g. %zu) OR SQLite %z conversion
+            if i + 1u64 < n && is_fmt_conv_char(bs[i + 1u64]) {
+                i += 1u64
+            }
+        }
+        if i < n && is_fmt_conv_char(bs[i]) {
+            if is_fmt_fp_char(bs[i]) {
+                if fp_cnt < 64u8 { fp_cnt += 1u8 }
+            } else {
+                if int_cnt < 64u8 { int_cnt += 1u8 }
+            }
+            i += 1u64
+        }
+    }
+    (int_cnt, fp_cnt)
+}
+
+pub fn has_format_specifier(s: view str) -> bool {
+    let (ic, fc) = count_format_specifiers(s)
+    ic > 0u8 || fc > 0u8
+}
+
+// Reads a printable ASCII NUL-terminated string at `va`.
+pub fn read_cstr_at(img: image.Image, va: u64, min_len: u64, max_len: u64) -> Option<str> {
+    let .Some(bs) = img.bytes_from(va) else { return .None }
+    let lim = if bs.len() < max_len + 1u64 { bs.len() } else { max_len + 1u64 }
+    if lim < 2u64 { return .None }
+    let len: u64 = 0u64
+    let saw_nul = false
+    while len < lim {
+        let b = bs[len]
+        if b == 0u8 {
+            saw_nul = true
+            break
+        }
+        if !is_printable_ascii_byte(b) { return .None }
+        len += 1u64
+    }
+    if len == 0u64 { return .None }
+    // Allow 2-byte printf specs like "%s" / "%d" even when min_len == 3.
+    let eff_min = if len == 2u64 && saw_nul && bs[0u64] == '%' && is_fmt_conv_char(bs[1u64]) {
+        2u64
+    } else {
+        min_len
+    }
+    if len < eff_min { return .None }
+    if !saw_nul && len < 8u64 { return .None }
+    match (try std.text.from_utf8_slice(bs[0u64..len])) {
+        .Ok(s) => .Some(move s)
+        .Err(_) => .None
+    }
+}
+
+// Reads a printable ASCII UTF-16LE wide string at `va`.
+pub fn read_utf16le_at(img: image.Image, va: u64, min_chars: u64, max_chars: u64) -> Option<str> {
+    let .Some(bs) = img.bytes_from(va) else { return .None }
+    let max_bytes = (max_chars + 1u64) * 2u64
+    let lim = if bs.len() < max_bytes { bs.len() } else { max_bytes }
+    if lim < min_chars * 2u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(if max_chars < 64u64 { max_chars } else { 64u64 })
+    let saw_nul = false
+    let pos: u64 = 0u64
+    while pos + 1u64 < lim {
+        let lo = bs[pos]
+        let hi = bs[pos + 1u64]
+        if lo == 0u8 && hi == 0u8 {
+            saw_nul = true
+            break
+        }
+        if hi != 0u8 || !is_printable_ascii_byte(lo) {
+            return .None
+        }
+        out.push_byte(lo)
+        pos += 2u64
+    }
+    let nc = out.len()
+    if nc < min_chars { return .None }
+    if !saw_nul && nc < max_chars { return .None }
+    match (try out.to_str()) {
+        .Ok(s) => .Some(move s)
+        .Err(_) => .None
+    }
+}
+
+// Reads a Windows 64-bit static `UNICODE_STRING` struct:
+// `{ u16 Length; u16 MaximumLength; u32 Pad; wchar_t *Buffer; }`.
+// Returns `.Some((buffer_va, decoded_text))` when valid.
+pub fn read_unicode_string_struct(
     img: image.Image,
+    va: u64,
+    ro_ranges: [(u64, u64)],
+) -> Option<(u64, str)> {
+    let .Some(len_b) = img.read_u16(va) else { return .None }
+    let .Some(max_b) = img.read_u16(va + 2u64) else { return .None }
+    let .Some(pad) = img.read_u32(va + 4u64) else { return .None }
+    if pad != 0u32 { return .None }
+    if len_b < 4u16 || len_b > 512u16 || (len_b & 1u16) != 0u16 { return .None }
+    if max_b < len_b || max_b > 1024u16 { return .None }
+    let .Some(buf_va) = img.read_pointer(va + 8u64) else { return .None }
+    if !va_in_ranges(ro_ranges, buf_va) { return .None }
+    let nchars = (len_b / 2u16).to_u64()
+    if nchars < 2u64 { return .None }
+    let .Some(bs) = img.bytes_from(buf_va) else { return .None }
+    if bs.len() < len_b.to_u64() { return .None }
+    let out = std.bytes.Bytes.with_capacity(nchars)
+    for k in 0u64..nchars {
+        let lo = bs[k * 2u64]
+        let hi = bs[k * 2u64 + 1u64]
+        if hi != 0u8 || !is_printable_ascii_byte(lo) { return .None }
+        out.push_byte(lo)
+    }
+    match (try out.to_str()) {
+        .Ok(txt) => .Some((buf_va, move txt))
+        .Err(_) => .None
+    }
+}
+
+fn looks_like_cstring(img: image.Image, va: u64) -> bool {
+    read_cstr_at(img, va, 3u64, 64u64).is_some()
+}
+
+// Validates whether a 32-bit immediate looks like a 4-char ASCII Windows Pool Tag (e.g. 'CIsc', 'Kd  ', 'Pool').
+pub fn looks_like_pool_tag(val: u32) -> Option<str> {
+    let b0 = (val & 0xffu32).to_u8()
+    let b1 = ((val >> 8u32) & 0xffu32).to_u8()
+    let b2 = ((val >> 16u32) & 0xffu32).to_u8()
+    let b3 = ((val >> 24u32) & 0xffu32).to_u8()
+    let bytes: [u8; 4] = [b0, b1, b2, b3]
+    if b0 == b1 && b1 == b2 && b2 == b3 { return .None }
+    let alpha: u32 = 0u32
+    let alnum: u32 = 0u32
+    for b in bytes {
+        if b < 32u8 || b >= 127u8 { return .None }
+        let is_up = b >= 'A' && b <= 'Z'
+        let is_lo = b >= 'a' && b <= 'z'
+        let is_dig = b >= '0' && b <= '9'
+        if is_up || is_lo {
+            alpha += 1u32
+            alnum += 1u32
+        } else if is_dig {
+            alnum += 1u32
+        } else if b != ' ' && b != '_' && b != '.' && b != '-' {
+            return .None
+        }
+    }
+    if alpha < 2u32 || alnum < 2u32 { return .None }
+    // Trim leading/trailing spaces
+    let s: u64 = 0u64
+    let e: u64 = 4u64
+    while s < e && bytes[s] == ' ' { s += 1u64 }
+    while e > s && bytes[e - 1u64] == ' ' { e -= 1u64 }
+    if e - s < 2u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(e - s)
+    for i in s..e { out.push_byte(bytes[i]) }
+    match (try out.to_str()) {
+        .Ok(res) => .Some(move res)
+        .Err(_) => .None
+    }
+}
+
+// ---- Lightweight Single-Block Evidence & CallArgHint Scanners ----
+
+fn x64_reg_to_arg_slot(reg: u8, is_win64: bool) -> u8 {
+    if is_win64 {
+        match reg {
+            1u8 => 0u8  // rcx
+            2u8 => 1u8  // rdx
+            8u8 => 2u8  // r8
+            9u8 => 3u8  // r9
+            _ => 255u8
+        }
+    } else {
+        match reg {
+            7u8 => 0u8  // rdi
+            6u8 => 1u8  // rsi
+            2u8 => 2u8  // rdx
+            1u8 => 3u8  // rcx
+            8u8 => 4u8  // r8
+            9u8 => 5u8  // r9
+            _ => 255u8
+        }
+    }
+}
+
+fn classify_and_record_target(
+    img: image.Image,
+    from_va: u64,
+    target: u64,
+    func_id: u32,
+    is_write: bool,
+    is_load_mem: bool,
+    ro_ranges: [(u64, u64)],
+    all_data_ranges: [(u64, u64)],
+    func_va_to_id: core.U64Map,
+    mut idx: XrefIndex,
+) -> (u8, u64) {
+    // Returns (hint_kind, hint_va_or_imm) for the destination register tracker.
+    if is_write {
+        if va_in_ranges(all_data_ranges, target) || img.mapping_at(target).is_some() {
+            idx.add(XrefRec { from_va, to_va: target, from_func: func_id, kind: XREF_DATA_WRITE, is_user: false })
+        }
+        return (ARG_HINT_NONE, 0u64)
+    }
+
+    if !is_load_mem && func_va_to_id.contains(target) {
+        idx.add(XrefRec { from_va, to_va: target, from_func: func_id, kind: XREF_OFFSET, is_user: false })
+        return (ARG_HINT_FN_PTR, target)
+    }
+
+    if va_in_ranges(ro_ranges, target) {
+        if !is_load_mem {
+            // 1. Check Windows static UNICODE_STRING struct first (16B aligned struct pointing to UTF-16LE buffer).
+            if read_unicode_string_struct(img, target, ro_ranges) is .Some((buf_va, utxt)) {
+                idx.add(XrefRec { from_va, to_va: target, from_func: func_id, kind: XREF_WIDE_STRING_REF, is_user: false })
+                if buf_va != target {
+                    idx.add(XrefRec { from_va, to_va: buf_va, from_func: func_id, kind: XREF_WIDE_STRING_REF, is_user: false })
+                }
+                let hk = if has_format_specifier(utxt) { ARG_HINT_FMT_STR } else { ARG_HINT_WIDE_STR }
+                return (hk, target)
+            }
+            // 2. Check printable ASCII C-string.
+            if read_cstr_at(img, target, 3u64, 180u64) is .Some(cs) {
+                idx.add(XrefRec { from_va, to_va: target, from_func: func_id, kind: XREF_STRING_REF, is_user: false })
+                let hk = if has_format_specifier(cs) { ARG_HINT_FMT_STR } else { ARG_HINT_CSTR }
+                return (hk, target)
+            }
+            // 3. Check UTF-16LE wide string literal.
+            if read_utf16le_at(img, target, 3u64, 128u64) is .Some(ws) {
+                idx.add(XrefRec { from_va, to_va: target, from_func: func_id, kind: XREF_WIDE_STRING_REF, is_user: false })
+                let hk = if has_format_specifier(ws) { ARG_HINT_FMT_STR } else { ARG_HINT_WIDE_STR }
+                return (hk, target)
+            }
+            idx.add(XrefRec { from_va, to_va: target, from_func: func_id, kind: XREF_OFFSET, is_user: false })
+            return (ARG_HINT_IMM, target)
+        } else {
+            idx.add(XrefRec { from_va, to_va: target, from_func: func_id, kind: XREF_DATA_READ, is_user: false })
+            // If reading a pointer stored in rodata/data, check whether it points to a string or function.
+            if img.read_pointer(target) is .Some(ptr) {
+                if func_va_to_id.contains(ptr) {
+                    return (ARG_HINT_FN_PTR, ptr)
+                }
+                if va_in_ranges(ro_ranges, ptr) {
+                    if read_cstr_at(img, ptr, 3u64, 180u64) is .Some(cs) {
+                        let hk = if has_format_specifier(cs) { ARG_HINT_FMT_STR } else { ARG_HINT_CSTR }
+                        return (hk, ptr)
+                    }
+                    if read_utf16le_at(img, ptr, 3u64, 128u64) is .Some(ws) {
+                        let hk = if has_format_specifier(ws) { ARG_HINT_FMT_STR } else { ARG_HINT_WIDE_STR }
+                        return (hk, ptr)
+                    }
+                }
+            }
+            return (ARG_HINT_NONE, 0u64)
+        }
+    }
+
+    if va_in_ranges(all_data_ranges, target) {
+        let kind = if is_load_mem { XREF_DATA_READ } else { XREF_OFFSET }
+        idx.add(XrefRec { from_va, to_va: target, from_func: func_id, kind, is_user: false })
+        return (if is_load_mem { ARG_HINT_NONE } else { ARG_HINT_IMM }, target)
+    }
+
+    // Fallback for mapped addresses outside classified sections (e.g. RIP-rel into GOT/custom seg).
+    if img.mapping_at(target).is_some() {
+        let kind = if is_load_mem {
+            XREF_DATA_READ
+        } else if looks_like_cstring(img, target) {
+            XREF_STRING_REF
+        } else {
+            XREF_OFFSET
+        }
+        idx.add(XrefRec { from_va, to_va: target, from_func: func_id, kind, is_user: false })
+    }
+    (ARG_HINT_NONE, 0u64)
+}
+
+fn materialize_hint_text(img: image.Image, ro_ranges: [(u64, u64)], kind: u8, val: u64) -> str {
+    if kind == ARG_HINT_CSTR {
+        return read_cstr_at(img, val, 2u64, 180u64) ?? ""
+    }
+    if kind == ARG_HINT_WIDE_STR {
+        if read_unicode_string_struct(img, val, ro_ranges) is .Some((_, utxt)) {
+            return utxt
+        }
+        return read_utf16le_at(img, val, 3u64, 128u64) ?? ""
+    }
+    if kind == ARG_HINT_FMT_STR {
+        if read_cstr_at(img, val, 2u64, 180u64) is .Some(cs) {
+            return cs
+        }
+        if read_unicode_string_struct(img, val, ro_ranges) is .Some((_, utxt)) {
+            return utxt
+        }
+        return read_utf16le_at(img, val, 3u64, 128u64) ?? ""
+    }
+    if kind == ARG_HINT_POOL_TAG {
+        return looks_like_pool_tag(val.to_u32()) ?? ""
+    }
+    ""
+}
+
+fn emit_tracked_call_hints(
+    img: image.Image,
+    ro_ranges: [(u64, u64)],
+    caller_va: u64,
+    call_va: u64,
+    callee_va: u64,
+    func_id: u32,
+    slot_kind: [u8; 8],
+    slot_val: [u64; 8],
+    mut idx: XrefIndex,
+) {
+    for s in 0u64..8u64 {
+        let hk = slot_kind[s]
+        if hk != ARG_HINT_NONE {
+            let v = slot_val[s]
+            let txt = materialize_hint_text(img, ro_ranges, hk, v)
+            idx.add_arg_hint(move CallArgHint {
+                caller_va,
+                call_va,
+                callee_va,
+                from_func: func_id,
+                arg_slot: s.to_u8(),
+                hint_kind: hk,
+                va_or_imm: v,
+                text: move txt,
+            })
+        }
+    }
+}
+
+fn track_imm_for_slot(
+    img: image.Image,
+    from_va: u64,
+    imm: u64,
+    func_id: u32,
+    ro_ranges: [(u64, u64)],
+    all_data_ranges: [(u64, u64)],
+    func_va_to_id: core.U64Map,
+    mut idx: XrefIndex,
+) -> (u8, u64) {
+    // 1. Check rodata/data string, wide string, UNICODE_STRING, table, or function pointer.
+    if func_va_to_id.contains(imm) {
+        idx.add(XrefRec { from_va, to_va: imm, from_func: func_id, kind: XREF_OFFSET, is_user: false })
+        return (ARG_HINT_FN_PTR, imm)
+    }
+    if va_in_ranges(ro_ranges, imm) {
+        return classify_and_record_target(
+            img, from_va, imm, func_id, false, false,
+            ro_ranges, all_data_ranges, func_va_to_id, mut idx,
+        )
+    }
+    if va_in_ranges(all_data_ranges, imm) {
+        idx.add(XrefRec { from_va, to_va: imm, from_func: func_id, kind: XREF_OFFSET, is_user: false })
+        return (ARG_HINT_IMM, imm)
+    }
+    // 2. Check 4-char ASCII Windows Pool Tag (only for non-mapped 32-bit constants).
+    if imm >= 0x2020_2020u64 && imm <= 0x7e7e_7e7eu64 {
+        if looks_like_pool_tag(imm.to_u32()).is_some() {
+            return (ARG_HINT_POOL_TAG, imm)
+        }
+    }
+    (ARG_HINT_IMM, imm)
+}
+
+// Complete single-block x86-64 evidence & call-argument scanner:
+// Captures REX & non-REX RIP-relative refs, non-PIE absolute imm32/movabs/push/SIB-disp32 refs,
+// ASCII strings, UTF-16LE wide strings, Windows static UNICODE_STRING structs, and CallArgHints.
+@overflow(wrap)
+pub fn scan_block_x64_evidence(
+    img: image.Image,
+    func_entry_va: u64,
     blk_va: u64,
     blk_bytes: [u8],
     func_id: u32,
+    ro_ranges: [(u64, u64)],
+    all_data_ranges: [(u64, u64)],
+    func_va_to_id: core.U64Map,
+    is_win64: bool,
     mut idx: XrefIndex,
 ) {
-    // Fast scan for x86-64 RIP-relative ModRM (mod=00, rm=101) in common LEA/MOV forms:
-    // REX (48/4C) + 8D/8B/89 + ModRM((x<<3)|5) + disp32.
     let n = blk_bytes.len()
+    let slot_kind: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let slot_val: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     let i: u64 = 0u64
-    while i + 7u64 <= n {
-        let p = blk_bytes[i]
-        if p == 0x48u8 || p == 0x4cu8 || p == 0x44u8 || p == 0x40u8 {
+
+    while i < n {
+        let b = blk_bytes[i]
+
+        // 1. REX-prefixed instructions (0x40..0x4F)
+        if b >= 0x40u8 && b <= 0x4fu8 && i + 1u64 < n {
+            let rex = b
+            let rex_w = (rex & 0x08u8) != 0u8
+            let rex_r = (rex & 0x04u8) != 0u8
+            let rex_b = (rex & 0x01u8) != 0u8
             let op = blk_bytes[i + 1u64]
-            if op == 0x8du8 || op == 0x8bu8 || op == 0x89u8 {
+
+            // 1a. movabs r64, imm64 (REX.W + B8..BF + imm64)
+            if rex_w && op >= 0xb8u8 && op <= 0xbfu8 && i + 10u64 <= n {
+                let imm64 = std.bytes.load_u64_le(blk_bytes, i + 2u64)
+                let reg_num = (op - 0xb8u8) | (if rex_b { 8u8 } else { 0u8 })
+                let (hk, hv) = track_imm_for_slot(
+                    img, blk_va + i, imm64, func_id,
+                    ro_ranges, all_data_ranges, func_va_to_id, mut idx,
+                )
+                let sl = x64_reg_to_arg_slot(reg_num, is_win64)
+                if sl < 8u8 {
+                    slot_kind[sl.to_u64()] = hk
+                    slot_val[sl.to_u64()] = hv
+                }
+                i += 10u64
+                continue
+            }
+
+            // 1b. mov r8d..r15d, imm32 (REX without W + B8..BF + imm32)
+            if !rex_w && op >= 0xb8u8 && op <= 0xbfu8 && i + 6u64 <= n {
+                let imm = std.bytes.load_u32_le(blk_bytes, i + 2u64).to_u64()
+                let reg_num = (op - 0xb8u8) | (if rex_b { 8u8 } else { 0u8 })
+                let (hk, hv) = track_imm_for_slot(
+                    img, blk_va + i, imm, func_id,
+                    ro_ranges, all_data_ranges, func_va_to_id, mut idx,
+                )
+                let sl = x64_reg_to_arg_slot(reg_num, is_win64)
+                if sl < 8u8 {
+                    slot_kind[sl.to_u64()] = hk
+                    slot_val[sl.to_u64()] = hv
+                }
+                i += 6u64
+                continue
+            }
+
+            // 1c. mov r64, sign-extended imm32 (REX + C7 C0..C7 + imm32)
+            if op == 0xc7u8 && i + 7u64 <= n {
                 let modrm = blk_bytes[i + 2u64]
-                if (modrm & 0xc7u8) == 0x05u8 {
+                if (modrm & 0xf8u8) == 0xc0u8 {
+                    let disp = std.bytes.load_u32_le(blk_bytes, i + 3u64)
+                    let simm = std.u32.cast_signed(disp).to_i64()
+                    let imm64 = std.i64.cast_unsigned(simm)
+                    let reg_num = (modrm & 0x07u8) | (if rex_b { 8u8 } else { 0u8 })
+                    let (hk, hv) = track_imm_for_slot(
+                        img, blk_va + i, imm64, func_id,
+                        ro_ranges, all_data_ranges, func_va_to_id, mut idx,
+                    )
+                    let sl = x64_reg_to_arg_slot(reg_num, is_win64)
+                    if sl < 8u8 {
+                        slot_kind[sl.to_u64()] = hk
+                        slot_val[sl.to_u64()] = hv
+                    }
+                    i += 7u64
+                    continue
+                }
+                // Stack arg store: REX + C7 44 24 disp8 imm32 (mov [rsp+disp8], imm32)
+                if i + 9u64 <= n && modrm == 0x44u8 && blk_bytes[i + 3u64] == 0x24u8 {
+                    let soff = blk_bytes[i + 4u64]
+                    let imm = std.bytes.load_u32_le(blk_bytes, i + 5u64).to_u64()
+                    let (hk, hv) = track_imm_for_slot(
+                        img, blk_va + i, imm, func_id,
+                        ro_ranges, all_data_ranges, func_va_to_id, mut idx,
+                    )
+                    if is_win64 && (soff == 0x20u8 || soff == 0x28u8 || soff == 0x30u8 || soff == 0x38u8) {
+                        let st_slot = 4u64 + ((soff - 0x20u8) >> 3u8).to_u64()
+                        slot_kind[st_slot] = hk
+                        slot_val[st_slot] = hv
+                    }
+                    i += 9u64
+                    continue
+                }
+            }
+
+            // 1d. REX + LEA/MOV/CMP (8D / 8B / 89 / 3B / 39)
+            if (op == 0x8du8 || op == 0x8bu8 || op == 0x89u8 || op == 0x3bu8 || op == 0x39u8) && i + 3u64 <= n {
+                let modrm = blk_bytes[i + 2u64]
+                // RIP-relative: mod=00 rm=101
+                if (modrm & 0xc7u8) == 0x05u8 && i + 7u64 <= n {
                     let disp = std.bytes.load_u32_le(blk_bytes, i + 3u64)
                     let sdisp = std.u32.cast_signed(disp).to_i64()
                     let target = blk_va + i + 7u64 + std.i64.cast_unsigned(sdisp)
-                    if img.mapping_at(target) is .Some(_) {
-                        let kind = if op == 0x89u8 {
-                            XREF_DATA_WRITE
-                        } else if op == 0x8du8 && looks_like_cstring(img, target) {
-                            XREF_STRING_REF
-                        } else if op == 0x8du8 {
-                            XREF_OFFSET
-                        } else {
-                            XREF_DATA_READ
+                    let is_write = op == 0x89u8
+                    let is_load_mem = op != 0x8du8
+                    let (hk, hv) = classify_and_record_target(
+                        img, blk_va + i, target, func_id, is_write, is_load_mem,
+                        ro_ranges, all_data_ranges, func_va_to_id, mut idx,
+                    )
+                    if op == 0x8du8 || op == 0x8bu8 {
+                        let reg_num = ((modrm >> 3u8) & 0x07u8) | (if rex_r { 8u8 } else { 0u8 })
+                        let sl = x64_reg_to_arg_slot(reg_num, is_win64)
+                        if sl < 8u8 {
+                            slot_kind[sl.to_u64()] = hk
+                            slot_val[sl.to_u64()] = hv
                         }
-                        idx.add(XrefRec {
-                            from_va: blk_va + i,
-                            to_va: target,
-                            from_func: func_id,
-                            kind,
-                            is_user: false,
-                        })
+                    }
+                    i += 7u64
+                    continue
+                }
+                // SIB absolute disp32: mod=00 rm=100, sib base=101 ([idx*scale + disp32] or [disp32])
+                if (modrm & 0xc7u8) == 0x04u8 && i + 8u64 <= n {
+                    let sib = blk_bytes[i + 3u64]
+                    if (sib & 0x07u8) == 0x05u8 {
+                        let disp = std.bytes.load_u32_le(blk_bytes, i + 4u64).to_u64()
+                        if disp >= 0x10000u64 && (va_in_ranges(all_data_ranges, disp) || func_va_to_id.contains(disp)) {
+                            let is_write = op == 0x89u8
+                            let is_load_mem = op != 0x8du8
+                            let (hk, hv) = classify_and_record_target(
+                                img, blk_va + i, disp, func_id, is_write, is_load_mem,
+                                ro_ranges, all_data_ranges, func_va_to_id, mut idx,
+                            )
+                            if op == 0x8du8 || op == 0x8bu8 {
+                                let reg_num = ((modrm >> 3u8) & 0x07u8) | (if rex_r { 8u8 } else { 0u8 })
+                                let sl = x64_reg_to_arg_slot(reg_num, is_win64)
+                                if sl < 8u8 {
+                                    slot_kind[sl.to_u64()] = hk
+                                    slot_val[sl.to_u64()] = hv
+                                }
+                            }
+                        }
+                        i += 8u64
+                        continue
+                    }
+                }
+                // mod=10 disp32: [reg + disp32] (e.g. non-PIE table indexing `mov rax, [rax + 0x404ba0]`)
+                if (modrm & 0xc0u8) == 0x80u8 {
+                    let has_sib = (modrm & 0x07u8) == 0x04u8
+                    let insn_len: u64 = if has_sib { 8u64 } else { 7u64 }
+                    if i + insn_len <= n {
+                        let disp_off: u64 = if has_sib { i + 4u64 } else { i + 3u64 }
+                        let disp = std.bytes.load_u32_le(blk_bytes, disp_off).to_u64()
+                        if disp >= 0x10000u64 && va_in_ranges(all_data_ranges, disp) {
+                            let is_write = op == 0x89u8
+                            let is_load_mem = op != 0x8du8
+                            let _ = classify_and_record_target(
+                                img, blk_va + i, disp, func_id, is_write, is_load_mem,
+                                ro_ranges, all_data_ranges, func_va_to_id, mut idx,
+                            )
+                        }
+                        i += insn_len
+                        continue
+                    }
+                }
+                // Register-to-register mov (mod=11): propagate/clear tracked arg slot
+                if (modrm & 0xc0u8) == 0xc0u8 && (op == 0x89u8 || op == 0x8bu8) {
+                    let r_reg = ((modrm >> 3u8) & 0x07u8) | (if rex_r { 8u8 } else { 0u8 })
+                    let m_reg = (modrm & 0x07u8) | (if rex_b { 8u8 } else { 0u8 })
+                    let src_reg = if op == 0x89u8 { r_reg } else { m_reg }
+                    let dst_reg = if op == 0x89u8 { m_reg } else { r_reg }
+                    let dst_sl = x64_reg_to_arg_slot(dst_reg, is_win64)
+                    if dst_sl < 8u8 {
+                        let src_sl = x64_reg_to_arg_slot(src_reg, is_win64)
+                        if src_sl < 8u8 {
+                            slot_kind[dst_sl.to_u64()] = slot_kind[src_sl.to_u64()]
+                            slot_val[dst_sl.to_u64()] = slot_val[src_sl.to_u64()]
+                        } else {
+                            slot_kind[dst_sl.to_u64()] = ARG_HINT_NONE
+                        }
+                    }
+                    i += 3u64
+                    continue
+                }
+            }
+
+            // 1e. REX + xor r, r (31 / 33 mod=11 same reg -> IMM 0)
+            if (op == 0x31u8 || op == 0x33u8) && i + 3u64 <= n {
+                let modrm = blk_bytes[i + 2u64]
+                if (modrm & 0xc0u8) == 0xc0u8 {
+                    let r_reg = ((modrm >> 3u8) & 0x07u8) | (if rex_r { 8u8 } else { 0u8 })
+                    let m_reg = (modrm & 0x07u8) | (if rex_b { 8u8 } else { 0u8 })
+                    if r_reg == m_reg {
+                        let sl = x64_reg_to_arg_slot(r_reg, is_win64)
+                        if sl < 8u8 {
+                            slot_kind[sl.to_u64()] = ARG_HINT_IMM
+                            slot_val[sl.to_u64()] = 0u64
+                        }
+                    }
+                    i += 3u64
+                    continue
+                }
+            }
+
+            // 1f. REX + 0F B6/B7 (movzx) RIP-rel
+            if op == 0x0fu8 && i + 8u64 <= n && (blk_bytes[i + 2u64] == 0xb6u8 || blk_bytes[i + 2u64] == 0xb7u8) {
+                let modrm = blk_bytes[i + 3u64]
+                if (modrm & 0xc7u8) == 0x05u8 {
+                    let disp = std.bytes.load_u32_le(blk_bytes, i + 4u64)
+                    let sdisp = std.u32.cast_signed(disp).to_i64()
+                    let target = blk_va + i + 8u64 + std.i64.cast_unsigned(sdisp)
+                    let _ = classify_and_record_target(
+                        img, blk_va + i, target, func_id, false, true,
+                        ro_ranges, all_data_ranges, func_va_to_id, mut idx,
+                    )
+                    i += 8u64
+                    continue
+                }
+            }
+
+            // 1g. REX + FF D0..D7 (indirect call r8..r15)
+            if op == 0xffu8 && i + 3u64 <= n {
+                let modrm = blk_bytes[i + 2u64]
+                if modrm >= 0xd0u8 && modrm <= 0xd7u8 {
+                    emit_tracked_call_hints(
+                        img, ro_ranges, func_entry_va, blk_va + i, 0u64,
+                        func_id, slot_kind, slot_val, mut idx,
+                    )
+                    for s in 0u64..8u64 { slot_kind[s] = ARG_HINT_NONE }
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+
+        // 2. Non-REX mov r32, imm32 (B8..BF + imm32) — CRITICAL for static non-PIE ELF string/data xrefs!
+        if b >= 0xb8u8 && b <= 0xbfu8 && i + 5u64 <= n {
+            let imm = std.bytes.load_u32_le(blk_bytes, i + 1u64).to_u64()
+            let reg_num = b - 0xb8u8
+            let (hk, hv) = track_imm_for_slot(
+                img, blk_va + i, imm, func_id,
+                ro_ranges, all_data_ranges, func_va_to_id, mut idx,
+            )
+            let sl = x64_reg_to_arg_slot(reg_num, is_win64)
+            if sl < 8u8 {
+                slot_kind[sl.to_u64()] = hk
+                slot_val[sl.to_u64()] = hv
+            }
+            i += 5u64
+            continue
+        }
+
+        // 3. Non-REX push imm32 (68 + imm32)
+        if b == 0x68u8 && i + 5u64 <= n {
+            let imm = std.bytes.load_u32_le(blk_bytes, i + 1u64).to_u64()
+            if imm >= 0x10000u64 {
+                let (hk, hv) = track_imm_for_slot(
+                    img, blk_va + i, imm, func_id,
+                    ro_ranges, all_data_ranges, func_va_to_id, mut idx,
+                )
+                if !is_win64 && hk != ARG_HINT_NONE {
+                    slot_kind[7u64] = slot_kind[6u64]
+                    slot_val[7u64] = slot_val[6u64]
+                    slot_kind[6u64] = hk
+                    slot_val[6u64] = hv
+                }
+            }
+            i += 5u64
+            continue
+        }
+
+        // 4. Non-REX LEA/MOV/CMP (8D / 8B / 89 / 3B / 39) — RIP-rel (mod=0 rm=5), SIB disp32, or reg-reg
+        if (b == 0x8du8 || b == 0x8bu8 || b == 0x89u8 || b == 0x3bu8 || b == 0x39u8) && i + 2u64 <= n {
+            let modrm = blk_bytes[i + 1u64]
+            // Non-REX RIP-relative (6 bytes)
+            if (modrm & 0xc7u8) == 0x05u8 && i + 6u64 <= n {
+                let disp = std.bytes.load_u32_le(blk_bytes, i + 2u64)
+                let sdisp = std.u32.cast_signed(disp).to_i64()
+                let target = blk_va + i + 6u64 + std.i64.cast_unsigned(sdisp)
+                let is_write = b == 0x89u8
+                let is_load_mem = b != 0x8du8
+                let (hk, hv) = classify_and_record_target(
+                    img, blk_va + i, target, func_id, is_write, is_load_mem,
+                    ro_ranges, all_data_ranges, func_va_to_id, mut idx,
+                )
+                if b == 0x8du8 || b == 0x8bu8 {
+                    let reg_num = (modrm >> 3u8) & 0x07u8
+                    let sl = x64_reg_to_arg_slot(reg_num, is_win64)
+                    if sl < 8u8 {
+                        slot_kind[sl.to_u64()] = hk
+                        slot_val[sl.to_u64()] = hv
+                    }
+                }
+                i += 6u64
+                continue
+            }
+            // Non-REX SIB absolute disp32: mod=00 rm=100, sib base=101 (7 bytes)
+            if (modrm & 0xc7u8) == 0x04u8 && i + 7u64 <= n {
+                let sib = blk_bytes[i + 2u64]
+                if (sib & 0x07u8) == 0x05u8 {
+                    let disp = std.bytes.load_u32_le(blk_bytes, i + 3u64).to_u64()
+                    if disp >= 0x10000u64 && (va_in_ranges(all_data_ranges, disp) || func_va_to_id.contains(disp)) {
+                        let is_write = b == 0x89u8
+                        let is_load_mem = b != 0x8du8
+                        let (hk, hv) = classify_and_record_target(
+                            img, blk_va + i, disp, func_id, is_write, is_load_mem,
+                            ro_ranges, all_data_ranges, func_va_to_id, mut idx,
+                        )
+                        if b == 0x8du8 || b == 0x8bu8 {
+                            let reg_num = (modrm >> 3u8) & 0x07u8
+                            let sl = x64_reg_to_arg_slot(reg_num, is_win64)
+                            if sl < 8u8 {
+                                slot_kind[sl.to_u64()] = hk
+                                slot_val[sl.to_u64()] = hv
+                            }
+                        }
                     }
                     i += 7u64
                     continue
                 }
             }
+            // Non-REX mod=10 disp32
+            if (modrm & 0xc0u8) == 0x80u8 {
+                let has_sib = (modrm & 0x07u8) == 0x04u8
+                let insn_len: u64 = if has_sib { 7u64 } else { 6u64 }
+                if i + insn_len <= n {
+                    let disp_off: u64 = if has_sib { i + 3u64 } else { i + 2u64 }
+                    let disp = std.bytes.load_u32_le(blk_bytes, disp_off).to_u64()
+                    if disp >= 0x10000u64 && va_in_ranges(all_data_ranges, disp) {
+                        let _ = classify_and_record_target(
+                            img, blk_va + i, disp, func_id, b == 0x89u8, b != 0x8du8,
+                            ro_ranges, all_data_ranges, func_va_to_id, mut idx,
+                        )
+                    }
+                    i += insn_len
+                    continue
+                }
+            }
+            // Non-REX reg-to-reg mov
+            if (modrm & 0xc0u8) == 0xc0u8 && (b == 0x89u8 || b == 0x8bu8) {
+                let r_reg = (modrm >> 3u8) & 0x07u8
+                let m_reg = modrm & 0x07u8
+                let src_reg = if b == 0x89u8 { r_reg } else { m_reg }
+                let dst_reg = if b == 0x89u8 { m_reg } else { r_reg }
+                let dst_sl = x64_reg_to_arg_slot(dst_reg, is_win64)
+                if dst_sl < 8u8 {
+                    let src_sl = x64_reg_to_arg_slot(src_reg, is_win64)
+                    if src_sl < 8u8 {
+                        slot_kind[dst_sl.to_u64()] = slot_kind[src_sl.to_u64()]
+                        slot_val[dst_sl.to_u64()] = slot_val[src_sl.to_u64()]
+                    } else {
+                        slot_kind[dst_sl.to_u64()] = ARG_HINT_NONE
+                    }
+                }
+                i += 2u64
+                continue
+            }
         }
+
+        // 5. Non-REX stack arg store: C7 44 24 disp8 imm32
+        if b == 0xc7u8 && i + 8u64 <= n && blk_bytes[i + 1u64] == 0x44u8 && blk_bytes[i + 2u64] == 0x24u8 {
+            let soff = blk_bytes[i + 3u64]
+            let imm = std.bytes.load_u32_le(blk_bytes, i + 4u64).to_u64()
+            let (hk, hv) = track_imm_for_slot(
+                img, blk_va + i, imm, func_id,
+                ro_ranges, all_data_ranges, func_va_to_id, mut idx,
+            )
+            if is_win64 && (soff == 0x20u8 || soff == 0x28u8 || soff == 0x30u8 || soff == 0x38u8) {
+                let st_slot = 4u64 + ((soff - 0x20u8) >> 3u8).to_u64()
+                slot_kind[st_slot] = hk
+                slot_val[st_slot] = hv
+            }
+            i += 8u64
+            continue
+        }
+
+        // 6. Non-REX xor r32, r32 (31 / 33 mod=11 same reg -> IMM 0)
+        if (b == 0x31u8 || b == 0x33u8) && i + 2u64 <= n {
+            let modrm = blk_bytes[i + 1u64]
+            if (modrm & 0xc0u8) == 0xc0u8 {
+                let r_reg = (modrm >> 3u8) & 0x07u8
+                let m_reg = modrm & 0x07u8
+                if r_reg == m_reg {
+                    let sl = x64_reg_to_arg_slot(r_reg, is_win64)
+                    if sl < 8u8 {
+                        slot_kind[sl.to_u64()] = ARG_HINT_IMM
+                        slot_val[sl.to_u64()] = 0u64
+                    }
+                }
+                i += 2u64
+                continue
+            }
+        }
+
+        // 7. Direct CALL (E8 rel32) or Tail JMP (E9 rel32) -> emit tracked CallArgHints
+        if (b == 0xe8u8 || b == 0xe9u8) && i + 5u64 <= n {
+            let rel = std.bytes.load_u32_le(blk_bytes, i + 1u64)
+            let srel = std.u32.cast_signed(rel).to_i64()
+            let tgt = blk_va + i + 5u64 + std.i64.cast_unsigned(srel)
+            let valid_tgt = func_va_to_id.contains(tgt) || img.import_by_stub(tgt).is_some()
+                || (b == 0xe8u8 && img.is_executable(tgt))
+            if valid_tgt {
+                emit_tracked_call_hints(
+                    img, ro_ranges, func_entry_va, blk_va + i, tgt,
+                    func_id, slot_kind, slot_val, mut idx,
+                )
+                if b == 0xe8u8 {
+                    for s in 0u64..8u64 { slot_kind[s] = ARG_HINT_NONE }
+                }
+                i += 5u64
+                continue
+            }
+        }
+
+        // 8. Indirect IAT CALL/JMP [rip+disp32] (FF 15 / FF 25) and CALL reg (FF D0..D7)
+        if b == 0xffu8 && i + 2u64 <= n {
+            let modrm = blk_bytes[i + 1u64]
+            if (modrm == 0x15u8 || modrm == 0x25u8) && i + 6u64 <= n {
+                let rel = std.bytes.load_u32_le(blk_bytes, i + 2u64)
+                let srel = std.u32.cast_signed(rel).to_i64()
+                let slot_va = blk_va + i + 6u64 + std.i64.cast_unsigned(srel)
+                if img.import_by_slot(slot_va).is_some() || va_in_ranges(all_data_ranges, slot_va) {
+                    emit_tracked_call_hints(
+                        img, ro_ranges, func_entry_va, blk_va + i, slot_va,
+                        func_id, slot_kind, slot_val, mut idx,
+                    )
+                    if modrm == 0x15u8 {
+                        for s in 0u64..8u64 { slot_kind[s] = ARG_HINT_NONE }
+                    }
+                    i += 6u64
+                    continue
+                }
+            } else if modrm >= 0xd0u8 && modrm <= 0xd7u8 {
+                emit_tracked_call_hints(
+                    img, ro_ranges, func_entry_va, blk_va + i, 0u64,
+                    func_id, slot_kind, slot_val, mut idx,
+                )
+                for s in 0u64..8u64 { slot_kind[s] = ARG_HINT_NONE }
+                i += 2u64
+                continue
+            }
+        }
+
         i += 1u64
     }
 }
 
-// Builds complete Code + Data + Switch + Pointer/Vtable + String XrefIndex.
+// Single-block ARM64 evidence & CallArgHint scanner (ADRP+ADD, ADR, MOVZ/MOVK, BL/B into x0..x7).
+@overflow(wrap)
+pub fn scan_block_arm64_evidence(
+    img: image.Image,
+    func_entry_va: u64,
+    blk_va: u64,
+    blk_bytes: [u8],
+    func_id: u32,
+    ro_ranges: [(u64, u64)],
+    all_data_ranges: [(u64, u64)],
+    func_va_to_id: core.U64Map,
+    mut idx: XrefIndex,
+) {
+    let n = blk_bytes.len() & (0xffff_ffff_ffff_fffcu64)
+    let page_base: [u64; 32] = [0u64; 32]
+    let page_valid: [bool; 32] = [false; 32]
+    let slot_kind: [u8; 8] = [0u8; 8]
+    let slot_val: [u64; 8] = [0u64; 8]
+    let off: u64 = 0u64
+
+    while off < n {
+        let w = std.bytes.load_u32_le(blk_bytes, off)
+        let iva = blk_va + off
+        let top6 = (w >> 26u32) & 0x3fu32
+
+        if (w & 0x9f00_0000u32) == 0x9000_0000u32 {
+            // ADRP Xd, page
+            let rd = (w & 0x1fu32).to_u64()
+            let imm_u = (((w >> 5u32) & 0x7ffffu32) << 2u32) | ((w >> 29u32) & 3u32)
+            let imm_s = if (imm_u & (1u32 << 20u32)) != 0u32 {
+                imm_u.to_i64() - (1i64 << 21i64)
+            } else {
+                imm_u.to_i64()
+            }
+            let page = (iva & 0xffff_ffff_ffff_f000u64) + std.i64.cast_unsigned(imm_s << 12i64)
+            page_base[rd] = page
+            page_valid[rd] = true
+        } else if (w & 0x9f00_0000u32) == 0x1000_0000u32 {
+            // ADR Xd, label
+            let rd = (w & 0x1fu32).to_u64()
+            let imm_u = (((w >> 5u32) & 0x7ffffu32) << 2u32) | ((w >> 29u32) & 3u32)
+            let imm_s = if (imm_u & (1u32 << 20u32)) != 0u32 {
+                imm_u.to_i64() - (1i64 << 21i64)
+            } else {
+                imm_u.to_i64()
+            }
+            let tva = iva + std.i64.cast_unsigned(imm_s)
+            let (hk, hv) = classify_and_record_target(
+                img, iva, tva, func_id, false, false,
+                ro_ranges, all_data_ranges, func_va_to_id, mut idx,
+            )
+            if rd < 8u64 {
+                slot_kind[rd] = hk
+                slot_val[rd] = hv
+            }
+            page_valid[rd] = false
+        } else if (w & 0xff80_0000u32) == 0x9100_0000u32 {
+            // ADD Xd, Xn, #imm12{, lsl #12}
+            let rd = (w & 0x1fu32).to_u64()
+            let rn = ((w >> 5u32) & 0x1fu32).to_u64()
+            let imm12 = ((w >> 10u32) & 0xfffu32).to_u64()
+            let sh = ((w >> 22u32) & 1u32) != 0u32
+            if page_valid[rn] {
+                let tva = page_base[rn] + (if sh { imm12 << 12u64 } else { imm12 })
+                let (hk, hv) = classify_and_record_target(
+                    img, iva, tva, func_id, false, false,
+                    ro_ranges, all_data_ranges, func_va_to_id, mut idx,
+                )
+                if rd < 8u64 {
+                    slot_kind[rd] = hk
+                    slot_val[rd] = hv
+                }
+            }
+            if rd != rn { page_valid[rd] = false }
+        } else if (w & 0x7f80_0000u32) == 0x5280_0000u32 {
+            // MOVZ Wd/Xd, #imm16, lsl #(hw*16)
+            let rd = (w & 0x1fu32).to_u64()
+            let hw = ((w >> 21u32) & 3u32).to_u64()
+            let imm16 = ((w >> 5u32) & 0xffffu32).to_u64()
+            if rd < 8u64 {
+                slot_kind[rd] = ARG_HINT_IMM
+                slot_val[rd] = imm16 << (hw * 16u64)
+            }
+            page_valid[rd] = false
+        } else if top6 == 0x25u32 || top6 == 0x05u32 {
+            // BL / B imm26
+            let imm26 = w & 0x03ff_ffffu32
+            let simm = if (imm26 & (1u32 << 25u32)) != 0u32 {
+                imm26.to_i64() - (1i64 << 26i64)
+            } else {
+                imm26.to_i64()
+            }
+            let tgt = iva + std.i64.cast_unsigned(simm << 2i64)
+            if func_va_to_id.contains(tgt) || img.import_by_stub(tgt).is_some() || (top6 == 0x25u32 && img.is_executable(tgt)) {
+                emit_tracked_call_hints(
+                    img, ro_ranges, func_entry_va, iva, tgt,
+                    func_id, slot_kind, slot_val, mut idx,
+                )
+            }
+            if top6 == 0x25u32 {
+                for s in 0u64..8u64 { slot_kind[s] = ARG_HINT_NONE }
+            }
+        }
+        off += 4u64
+    }
+}
+
+// Builds complete Code + Data + Switch + Pointer/Vtable + String + WideString + CallArgHint XrefIndex.
 pub fn build_xrefs(img: image.Image, prog: discover.Program) -> XrefIndex {
     let idx = XrefIndex.empty()
     let base = prog.image_base
@@ -407,8 +1626,16 @@ pub fn build_xrefs(img: image.Image, prog: discover.Program) -> XrefIndex {
         let _ = func_va_to_id.insert(va, fi.to_u32())
     }
 
+    let ro_ranges = collect_ro_data_ranges(img)
+    let all_data_ranges = collect_all_data_ranges(img)
+    let ro_v = ro_ranges.view_of()
+    let all_v = all_data_ranges.view_of()
+    let is_win64 = img.abi() is .Win64
+
     for fi in 0u64..nf {
         let fid = fi.to_u32()
+        let frec = prog.funcs[fi]
+        let func_entry_va = base + frec.entry.to_u64()
         let (cs, ce) = prog.func_calls_range(fi)
         for ci in cs..ce {
             let site = prog.calls[ci]
@@ -425,7 +1652,6 @@ pub fn build_xrefs(img: image.Image, prog: discover.Program) -> XrefIndex {
         }
 
         let (ts, te) = prog.func_tables_range(fi)
-        let frec = prog.funcs[fi]
         let (bs, be) = prog.func_blocks_range(fi)
         for bi in bs..be {
             let blk = prog.blocks[bi]
@@ -482,9 +1708,19 @@ pub fn build_xrefs(img: image.Image, prog: discover.Program) -> XrefIndex {
                     }
                 }
             }
-            if img.arch() is .X86_64 && bend > bva {
+            if bend > bva {
                 if img.bytes_at(bva, bend - bva) is .Mapped(bbytes) {
-                    scan_block_rip_rel_refs(img, bva, bbytes, fid, mut idx)
+                    if img.arch() is .X86_64 {
+                        scan_block_x64_evidence(
+                            img, func_entry_va, bva, bbytes, fid,
+                            ro_v, all_v, func_va_to_id, is_win64, mut idx,
+                        )
+                    } else if img.arch() is .Aarch64 {
+                        scan_block_arm64_evidence(
+                            img, func_entry_va, bva, bbytes, fid,
+                            ro_v, all_v, func_va_to_id, mut idx,
+                        )
+                    }
                 }
             }
         }

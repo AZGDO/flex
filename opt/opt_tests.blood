@@ -792,3 +792,507 @@ test "summary propagates double return across passthrough call with site_ret_reg
     assert summary.ret_float
     assert summary.ret_bits == 64u16
 }
+
+test "worklist DCE compacts dead params and dead phi cycles preserving SSA" {
+    // Entry -> Loop(p_live, p_dead_cycle) -> Exit(p_live)
+    // p_dead_cycle is updated on back-edge `p_dead_cycle + 1` but never reaches return.
+    let f = ir.Function.new()
+    f.abi_id = ir.ABI_SYSV
+    let b0 = f.add_block(0x1000u64)
+    let bl = f.add_block(0x1010u64)
+    let bx = f.add_block(0x1020u64)
+
+    let rdi = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RDI, 0x1000u64)
+    let rsi = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSI, 0x1000u64)
+    let rsp = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x1000u64)
+    let c0 = f.push_const(b0, ir.TY_I64, 0u64, 0x1004u64)
+    let c1 = f.push_const(b0, ir.TY_I64, 1u64, 0x1004u64)
+
+    // add_param prepends, so add p_dead first then p_live -> linked order: [p_live (slot 0), p_dead (slot 1)]
+    let p_dead = f.add_param(bl, ir.TY_I64, 0x1010u64)
+    let p_live = f.add_param(bl, ir.TY_I64, 0x1010u64)
+    let e_in = f.new_edge(bl, 0u64, [rdi, rsi])
+    let _j0 = f.push_inst(b0, ir.OP_JUMP, 0u8, ir.TY_VOID, 0u32, 0u32, e_in, 0x1008u64)
+
+    let next_live = f.push_inst(bl, ir.OP_SUB, 0u8, ir.TY_I64, p_live, c1, 0u32, 0x1010u64)
+    let next_dead = f.push_inst(bl, ir.OP_ADD, 0u8, ir.TY_I64, p_dead, c1, 0u32, 0x1014u64)
+    let cond = f.push_inst(bl, ir.OP_ICMP, ir.ICC_NE, ir.TY_I1, next_live, c0, 0u32, 0x1018u64)
+    let e_back = f.new_edge(bl, 0u64, [next_live, next_dead])
+    let _e_out = f.new_edge(bx, 0u64, [next_live])
+    let _br = f.push_inst(bl, ir.OP_BRANCH, 0u8, ir.TY_VOID, cond, e_back, 0u32, 0x101cu64)
+
+    let p_ret = f.add_param(bx, ir.TY_I64, 0x1020u64)
+    let rr: [u16; 2] = [core.RREG_RAX.to_u16(), core.RREG_RSP.to_u16()]
+    let rs = f.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_NONE, ir.UNK_OTHER, false, rr)
+    let _rt = f.push_variadic(bx, ir.OP_RETURN, 0u8, ir.TY_VOID, [p_ret, rsp], rs, 0x1024u64)
+
+    let inp = EvalIrInput.new(ir.ABI_SYSV)
+    inp.set_gp_arg(ir.ABI_SYSV, 0u32, 5u64)
+    inp.set_gp_arg(ir.ABI_SYSV, 1u32, 99u64)
+    let before = eval_function_ir(f, inp)
+    assert before.status == EVAL_OK && before.ret_val == 0u64
+
+    let sc = OptScratch.new()
+    let summary = optimize(mut f, mut sc)
+    assert ir.verify(f, sc.simp.cfg) is .None
+    // Dead param p_dead + its update + unused entry RSI must all vanish!
+    assert f.blk_params[bl.to_u64()] == 1u32
+    assert f.edge_arg_len[e_in.to_u64()] == 1u32
+    assert f.edge_arg_len[e_back.to_u64()] == 1u32
+    assert f.inst_op[p_dead.to_u64()] == ir.OP_NOP
+    assert f.inst_op[next_dead.to_u64()] == ir.OP_NOP
+    assert !summary.reads.has(core.RREG_RSI)
+
+    let after = eval_function_ir(f, inp)
+    assert after.status == EVAL_OK && after.ret_val == before.ret_val
+}
+
+test "SP chain reassociation collapses nested sub/add offsets" {
+    let f = ir.Function.new()
+    f.abi_id = ir.ABI_SYSV
+    let b = f.add_block(0x1000u64)
+    let rsp = f.push_inst(b, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x1000u64)
+    let c8 = f.push_const(b, ir.TY_I64, 8u64, 0x1000u64)
+    let c16 = f.push_const(b, ir.TY_I64, 16u64, 0x1000u64)
+    let s1 = f.push_inst(b, ir.OP_SUB, 0u8, ir.TY_I64, rsp, c8, 0u32, 0x1004u64)
+    let s2 = f.push_inst(b, ir.OP_SUB, 0u8, ir.TY_I64, s1, c8, 0u32, 0x1008u64)
+    let s3 = f.push_inst(b, ir.OP_SUB, 0u8, ir.TY_I64, s2, c16, 0u32, 0x100cu64)
+    let rr: [u16; 2] = [core.RREG_RAX.to_u16(), core.RREG_RSP.to_u16()]
+    let rs = f.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_NONE, ir.UNK_OTHER, false, rr)
+    let _rt = f.push_variadic(b, ir.OP_RETURN, 0u8, ir.TY_VOID, [s3, rsp], rs, 0x1010u64)
+
+    let sc = OptScratch.new()
+    let _sum = optimize(mut f, mut sc)
+    // s3 should now be `OP_SUB(rsp, CONST 32)` with s1 and s2 dead!
+    assert f.inst_op[s3.to_u64()] == ir.OP_SUB
+    assert f.inst_a[s3.to_u64()] == rsp
+    assert f.const_u64(f.inst_b[s3.to_u64()]) == 32u64
+    assert f.inst_op[s1.to_u64()] == ir.OP_NOP
+    assert f.inst_op[s2.to_u64()] == ir.OP_NOP
+}
+
+test "trampoline thread_empty_blocks forwards params across chain safely" {
+    // b0 --[rdi, rsi]--> tramp1(t0, t1) --[t1, c99]--> tramp2(u0, u1) --[u0, u1]--> join(j0, j1) -> ret j0 + j1
+    // Also b0 branches: if rdi == 0 goto tramp1 else goto join([rdi, c1])
+    let f = ir.Function.new()
+    f.abi_id = ir.ABI_SYSV
+    let b0 = f.add_block(0x1000u64)
+    let bt1 = f.add_block(0x1010u64)
+    let bt2 = f.add_block(0x1020u64)
+    let bj = f.add_block(0x1030u64)
+
+    let rdi = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RDI, 0x1000u64)
+    let rsi = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSI, 0x1000u64)
+    let rsp = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x1000u64)
+    let c0 = f.push_const(b0, ir.TY_I64, 0u64, 0x1000u64)
+    let c1 = f.push_const(b0, ir.TY_I64, 1u64, 0x1000u64)
+    let c99 = f.push_const(b0, ir.TY_I64, 99u64, 0x1000u64)
+    let cmp = f.push_inst(b0, ir.OP_ICMP, ir.ICC_EQ, ir.TY_I1, rdi, c0, 0u32, 0x1004u64)
+    let e_t = f.new_edge(bt1, 0u64, [rdi, rsi])
+    let _e_f = f.new_edge(bj, 0u64, [rdi, c1])
+    let _br = f.push_inst(b0, ir.OP_BRANCH, 0u8, ir.TY_VOID, cmp, e_t, 0u32, 0x1008u64)
+
+    // tramp1: slot 0 = t0, slot 1 = t1 -> jump bt2([t1, c99])
+    let t1 = f.add_param(bt1, ir.TY_I64, 0x1010u64)
+    let _t0 = f.add_param(bt1, ir.TY_I64, 0x1010u64)
+    let et1 = f.new_edge(bt2, 0u64, [t1, c99])
+    let _jt1 = f.push_inst(bt1, ir.OP_JUMP, 0u8, ir.TY_VOID, 0u32, 0u32, et1, 0x1010u64)
+
+    // tramp2: slot 0 = u0, slot 1 = u1 -> jump bj([u0, u1])
+    let u1 = f.add_param(bt2, ir.TY_I64, 0x1020u64)
+    let u0 = f.add_param(bt2, ir.TY_I64, 0x1020u64)
+    let et2 = f.new_edge(bj, 0u64, [u0, u1])
+    let _jt2 = f.push_inst(bt2, ir.OP_JUMP, 0u8, ir.TY_VOID, 0u32, 0u32, et2, 0x1020u64)
+
+    // join: slot 0 = j0, slot 1 = j1 -> return j0 + j1
+    let j1 = f.add_param(bj, ir.TY_I64, 0x1030u64)
+    let j0 = f.add_param(bj, ir.TY_I64, 0x1030u64)
+    let sum = f.push_inst(bj, ir.OP_ADD, 0u8, ir.TY_I64, j0, j1, 0u32, 0x1030u64)
+    let rr: [u16; 2] = [core.RREG_RAX.to_u16(), core.RREG_RSP.to_u16()]
+    let rs = f.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_NONE, ir.UNK_OTHER, false, rr)
+    let _rt = f.push_variadic(bj, ir.OP_RETURN, 0u8, ir.TY_VOID, [sum, rsp], rs, 0x1034u64)
+
+    let sc = OptScratch.new()
+    let _summary = optimize(mut f, mut sc)
+    assert ir.verify(f, sc.simp.cfg) is .None
+    assert !f.blk_live[bt1.to_u64()]
+    assert !f.blk_live[bt2.to_u64()]
+    assert f.edge_target[e_t.to_u64()] == bj
+
+    let inp1 = EvalIrInput.new(ir.ABI_SYSV)
+    inp1.set_gp_arg(ir.ABI_SYSV, 0u32, 0u64)
+    inp1.set_gp_arg(ir.ABI_SYSV, 1u32, 42u64)
+    assert eval_function_ir(f, inp1).ret_val == 141u64
+    let inp2 = EvalIrInput.new(ir.ABI_SYSV)
+    inp2.set_gp_arg(ir.ABI_SYSV, 0u32, 10u64)
+    inp2.set_gp_arg(ir.ABI_SYSV, 1u32, 42u64)
+    assert eval_function_ir(f, inp2).ret_val == 11u64
+}
+
+test "cross-call stack slot promotion populates promoted_slots and guards below-call slots" {
+    // Non-escaping function with call at sp_call = rsp0 - 64:
+    //   slot A at [rsp0 - 16] (above call_min_sp = -64, read + written) -> SLOT_PROMOTED + in promoted_slots!
+    //   slot B at [rsp0 - 80] (below call_min_sp = -64, read + written) -> SLOT_MEM_BELOW_CALL, NOT promoted!
+    let f = ir.Function.new()
+    f.abi_id = ir.ABI_SYSV
+    let b0 = f.add_block(0x1000u64)
+    let b1 = f.add_block(0x1020u64)
+    let rsp0 = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x1000u64)
+    let rdi0 = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RDI, 0x1000u64)
+    let c16 = f.push_const(b0, ir.TY_I64, 16u64, 0x1000u64)
+    let c64 = f.push_const(b0, ir.TY_I64, 64u64, 0x1000u64)
+    let c80 = f.push_const(b0, ir.TY_I64, 80u64, 0x1000u64)
+    let c8 = f.push_const(b0, ir.TY_I64, 8u64, 0x1000u64)
+    let ctgt = f.push_const(b0, ir.TY_I64, 0x2000u64, 0x1008u64)
+
+    let slot_a = f.push_inst(b0, ir.OP_SUB, 0u8, ir.TY_I64, rsp0, c16, 0u32, 0x1004u64)
+    let slot_b = f.push_inst(b0, ir.OP_SUB, 0u8, ir.TY_I64, rsp0, c80, 0u32, 0x1004u64)
+    let sp_call = f.push_inst(b0, ir.OP_SUB, 0u8, ir.TY_I64, rsp0, c64, 0u32, 0x1004u64)
+    let _sta = f.push_inst(b0, ir.OP_STORE, 0u8, ir.TY_VOID, slot_a, rdi0, 0u32, 0x1006u64)
+    let _stb = f.push_inst(b0, ir.OP_STORE, 0u8, ir.TY_VOID, slot_b, rdi0, 0u32, 0x1007u64)
+    let creads: [u16; 1] = [core.RREG_RSP.to_u16()]
+    let csite = f.new_site(0x2000u64, true, core.RegSet.single(core.RREG_RAX), core.RegSet.empty(), ir.MEM_RW, 0u8, false, creads)
+    let _call = f.push_variadic(b0, ir.OP_CALL, 0u8, ir.TY_VOID, [ctgt, sp_call], csite, 0x1008u64)
+    let e0 = f.new_edge(b1, 0u64, [])
+    let _j = f.push_inst(b0, ir.OP_JUMP, 0u8, ir.TY_VOID, 0u32, 0u32, e0, 0x1010u64)
+
+    let lda = f.push_inst(b1, ir.OP_LOAD, 0u8, ir.TY_I64, slot_a, 0u32, 0u32, 0x1020u64)
+    let ldb = f.push_inst(b1, ir.OP_LOAD, 0u8, ir.TY_I64, slot_b, 0u32, 0u32, 0x1024u64)
+    let sum = f.push_inst(b1, ir.OP_ADD, 0u8, ir.TY_I64, lda, ldb, 0u32, 0x1028u64)
+    let sp_ret = f.push_inst(b1, ir.OP_ADD, 0u8, ir.TY_I64, rsp0, c8, 0u32, 0x102cu64)
+    let rr: [u16; 2] = [core.RREG_RAX.to_u16(), core.RREG_RSP.to_u16()]
+    let rs = f.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_NONE, ir.UNK_OTHER, false, rr)
+    let _rt = f.push_variadic(b1, ir.OP_RETURN, 0u8, ir.TY_VOID, [sum, sp_ret], rs, 0x102cu64)
+
+    let sc = OptScratch.new()
+    let _summary = optimize(mut f, mut sc)
+    // Only slot A (-16, 8B) is promoted; slot B (-80) must NOT be in promoted_slots!
+    assert f.promoted_slots.len() == 1u64
+    assert f.promoted_slots[0].lo == -16i64
+    assert f.promoted_slots[0].size == 8u8
+}
+
+test "escaped stack base populates FrameInfo.escaped_bases" {
+    let f = ir.Function.new()
+    f.abi_id = ir.ABI_SYSV
+    let b = f.add_block(0x1000u64)
+    let rsp = f.push_inst(b, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x1000u64)
+    let c32 = f.push_const(b, ir.TY_I64, 32u64, 0x1000u64)
+    let c24 = f.push_const(b, ir.TY_I64, 24u64, 0x1000u64)
+    let c8 = f.push_const(b, ir.TY_I64, 8u64, 0x1000u64)
+    let c0 = f.push_const(b, ir.TY_I64, 0u64, 0x1000u64)
+    let ctgt = f.push_const(b, ir.TY_I64, 0x3000u64, 0x1008u64)
+    let obj_p = f.push_inst(b, ir.OP_SUB, 0u8, ir.TY_I64, rsp, c32, 0u32, 0x1004u64)
+    let f1_p = f.push_inst(b, ir.OP_SUB, 0u8, ir.TY_I64, rsp, c24, 0u32, 0x1004u64)
+    let _s0 = f.push_inst(b, ir.OP_STORE, 0u8, ir.TY_VOID, obj_p, c0, 0u32, 0x1006u64)
+    let _s1 = f.push_inst(b, ir.OP_STORE, 0u8, ir.TY_VOID, f1_p, c8, 0u32, 0x1007u64)
+    let creads: [u16; 2] = [core.RREG_RDI.to_u16(), core.RREG_RSP.to_u16()]
+    let csite = f.new_site(0x3000u64, true, core.RegSet.single(core.RREG_RAX), core.RegSet.empty(), ir.MEM_RW, 0u8, false, creads)
+    let _call = f.push_variadic(b, ir.OP_CALL, 0u8, ir.TY_VOID, [ctgt, obj_p, obj_p], csite, 0x1008u64)
+    let sp_ret = f.push_inst(b, ir.OP_ADD, 0u8, ir.TY_I64, rsp, c8, 0u32, 0x1010u64)
+    let rr: [u16; 1] = [core.RREG_RSP.to_u16()]
+    let rs = f.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_NONE, ir.UNK_OTHER, false, rr)
+    let _rt = f.push_variadic(b, ir.OP_RETURN, 0u8, ir.TY_VOID, [sp_ret], rs, 0x1010u64)
+
+    let sc = OptScratch.new()
+    let summary = optimize(mut f, mut sc)
+    assert sc.frame.escaped
+    assert sc.frame.escaped_bases.len() == 1u64
+    assert sc.frame.escaped_bases[0].lo == -32i64
+    assert sc.frame.escaped_bases[0].hi == -16i64
+    assert (summary.effects & ir.EFF_NO_STACK_ESC) == 0u8
+    assert (summary.effects & ir.EFF_FLAT_SAFE) == 0u8
+}
+
+test "SysV va_start variadic detector strips phantom xmm and spilled vararg reads" {
+    let f = ir.Function.new()
+    f.abi_id = ir.ABI_SYSV
+    let b0 = f.add_block(0x1000u64)
+    let bxmm = f.add_block(0x1020u64)
+    let bjoin = f.add_block(0x1060u64)
+
+    let rsp = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x1000u64)
+    let rax = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RAX, 0x1000u64)
+    let rdi = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RDI, 0x1000u64)
+    let rsi = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSI, 0x1000u64)
+    let rdx = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RDX, 0x1000u64)
+    let rcx = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RCX, 0x1000u64)
+    let r8 = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_R8, 0x1000u64)
+    let r9 = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_R9, 0x1000u64)
+
+    // Spill rdx, rcx, r8, r9 into reg save area (fixed_gp = 2: rdi, rsi are fixed args!).
+    let c160 = f.push_const(b0, ir.TY_I64, 160u64, 0x1004u64)
+    let c152 = f.push_const(b0, ir.TY_I64, 152u64, 0x1004u64)
+    let c144 = f.push_const(b0, ir.TY_I64, 144u64, 0x1004u64)
+    let c136 = f.push_const(b0, ir.TY_I64, 136u64, 0x1004u64)
+    let p_rdx = f.push_inst(b0, ir.OP_SUB, 0u8, ir.TY_I64, rsp, c160, 0u32, 0x1004u64)
+    let p_rcx = f.push_inst(b0, ir.OP_SUB, 0u8, ir.TY_I64, rsp, c152, 0u32, 0x1004u64)
+    let p_r8 = f.push_inst(b0, ir.OP_SUB, 0u8, ir.TY_I64, rsp, c144, 0u32, 0x1004u64)
+    let p_r9 = f.push_inst(b0, ir.OP_SUB, 0u8, ir.TY_I64, rsp, c136, 0u32, 0x1004u64)
+    let _sd = f.push_inst(b0, ir.OP_STORE, 0u8, ir.TY_VOID, p_rdx, rdx, 0u32, 0x1004u64)
+    let _sc = f.push_inst(b0, ir.OP_STORE, 0u8, ir.TY_VOID, p_rcx, rcx, 0u32, 0x1004u64)
+    let _s8 = f.push_inst(b0, ir.OP_STORE, 0u8, ir.TY_VOID, p_r8, r8, 0u32, 0x1004u64)
+    let _s9 = f.push_inst(b0, ir.OP_STORE, 0u8, ir.TY_VOID, p_r9, r9, 0u32, 0x1004u64)
+
+    // test al, al; je bjoin
+    let al = f.push_inst(b0, ir.OP_TRUNC, 0u8, ir.TY_I8, rax, 0u32, 0u32, 0x100cu64)
+    let z8 = f.push_const(b0, ir.TY_I8, 0u64, 0x100cu64)
+    let cmp = f.push_inst(b0, ir.OP_ICMP, ir.ICC_EQ, ir.TY_I1, al, z8, 0u32, 0x1010u64)
+    let e_skip = f.new_edge(bjoin, 0u64, [])
+    let _e_xmm = f.new_edge(bxmm, 0u64, [])
+    let _br = f.push_inst(b0, ir.OP_BRANCH, 0u8, ir.TY_VOID, cmp, e_skip, 0u32, 0x1014u64)
+
+    // bxmm: spill XMM0..XMM7 (16B each)
+    for k in 0u32..8u32 {
+        let xm = f.push_inst(bxmm, ir.OP_ENTRY_REG, 0u8, ir.TY_I128, 0u32, 0u32, core.RREG_XMM0 + k, 0x1020u64)
+        let off = f.push_const(bxmm, ir.TY_I64, 128u64 - k.to_u64() * 16u64, 0x1020u64)
+        let px = f.push_inst(bxmm, ir.OP_SUB, 0u8, ir.TY_I64, rsp, off, 0u32, 0x1020u64)
+        let _sx = f.push_inst(bxmm, ir.OP_STORE, 0u8, ir.TY_VOID, px, xm, 0u32, 0x1020u64)
+    }
+    let ej = f.new_edge(bjoin, 0u64, [])
+    let _jx = f.push_inst(bxmm, ir.OP_JUMP, 0u8, ir.TY_VOID, 0u32, 0u32, ej, 0x105cu64)
+
+    // bjoin: initialize va_list coalesced (gp_offset=16, fp_offset=48) and return rdi + rsi
+    let c200 = f.push_const(bjoin, ir.TY_I64, 200u64, 0x1060u64)
+    let p_va = f.push_inst(bjoin, ir.OP_SUB, 0u8, ir.TY_I64, rsp, c200, 0u32, 0x1060u64)
+    let c_va_hdr = f.push_const(bjoin, ir.TY_I64, (48u64 << 32u64) | 16u64, 0x1060u64)
+    let _sva = f.push_inst(bjoin, ir.OP_STORE, 0u8, ir.TY_VOID, p_va, c_va_hdr, 0u32, 0x1060u64)
+    // Escape p_va to an external vprintf-like call so spill stores are not dead-dropped!
+    let ctgt = f.push_const(bjoin, ir.TY_I64, 0x5000u64, 0x1064u64)
+    let creads: [u16; 4] = [core.RREG_RDI.to_u16(), core.RREG_RSI.to_u16(), core.RREG_RDX.to_u16(), core.RREG_RSP.to_u16()]
+    let csite = f.new_site(0x5000u64, true, core.RegSet.single(core.RREG_RAX), core.RegSet.empty(), ir.MEM_RW, 0u8, false, creads)
+    let _call = f.push_variadic(bjoin, ir.OP_CALL, 0u8, ir.TY_VOID, [ctgt, rdi, rsi, p_va, p_va], csite, 0x1064u64)
+    let res = f.push_inst(bjoin, ir.OP_ADD, 0u8, ir.TY_I64, rdi, rsi, 0u32, 0x1068u64)
+    let c8 = f.push_const(bjoin, ir.TY_I64, 8u64, 0x106cu64)
+    let sp_ret = f.push_inst(bjoin, ir.OP_ADD, 0u8, ir.TY_I64, rsp, c8, 0u32, 0x106cu64)
+    let rr: [u16; 2] = [core.RREG_RAX.to_u16(), core.RREG_RSP.to_u16()]
+    let rs = f.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_NONE, ir.UNK_OTHER, false, rr)
+    let _rt = f.push_variadic(bjoin, ir.OP_RETURN, 0u8, ir.TY_VOID, [res, sp_ret], rs, 0x1070u64)
+
+    let sc = OptScratch.new()
+    let summary = optimize(mut f, mut sc)
+    assert summary.variadic
+    assert summary.fixed_gp == 2u8
+    assert summary.fixed_fp == 0u8
+    assert summary.reads.has(core.RREG_RDI)
+    assert summary.reads.has(core.RREG_RSI)
+    assert !summary.reads.has(core.RREG_RAX)
+    assert !summary.reads.has(core.RREG_RDX)
+    assert !summary.reads.has(core.RREG_XMM0)
+    assert !summary.reads.has(core.RREG_XMM0 + 7u32)
+}
+
+test "FearEffects classifies pure, flat-safe reader, and halting indirect functions" {
+    // 1. Pure integer function: `return rdi * 3 + rsi`
+    let f1 = ir.Function.new()
+    f1.abi_id = ir.ABI_SYSV
+    let b1 = f1.add_block(0x1000u64)
+    let rdi1 = f1.push_inst(b1, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RDI, 0x1000u64)
+    let rsi1 = f1.push_inst(b1, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSI, 0x1000u64)
+    let rsp1 = f1.push_inst(b1, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x1000u64)
+    let c3 = f1.push_const(b1, ir.TY_I64, 3u64, 0x1000u64)
+    let c8 = f1.push_const(b1, ir.TY_I64, 8u64, 0x1000u64)
+    let m1 = f1.push_inst(b1, ir.OP_MUL, 0u8, ir.TY_I64, rdi1, c3, 0u32, 0x1004u64)
+    let a1 = f1.push_inst(b1, ir.OP_ADD, 0u8, ir.TY_I64, m1, rsi1, 0u32, 0x1008u64)
+    let sp1 = f1.push_inst(b1, ir.OP_ADD, 0u8, ir.TY_I64, rsp1, c8, 0u32, 0x100cu64)
+    let rr: [u16; 2] = [core.RREG_RAX.to_u16(), core.RREG_RSP.to_u16()]
+    let rs1 = f1.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_NONE, ir.UNK_OTHER, false, rr)
+    let _rt1 = f1.push_variadic(b1, ir.OP_RETURN, 0u8, ir.TY_VOID, [a1, sp1], rs1, 0x100cu64)
+    let sc = OptScratch.new()
+    let s1 = optimize(mut f1, mut sc)
+    assert s1.is_pure()
+    assert s1.is_flat_safe()
+    assert (s1.effects & ir.EFF_NO_STACK_ESC) != 0u8
+    assert (s1.effects & (ir.EFF_MEM_READ | ir.EFF_MEM_WRITE | ir.EFF_HALTS | ir.EFF_INDIRECT | ir.EFF_EXT_CALL)) == 0u8
+
+    // 2. Flat-safe memory reader: `return *(u64*)rdi`
+    let f2 = ir.Function.new()
+    f2.abi_id = ir.ABI_SYSV
+    let b2 = f2.add_block(0x2000u64)
+    let rdi2 = f2.push_inst(b2, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RDI, 0x2000u64)
+    let rsp2 = f2.push_inst(b2, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x2000u64)
+    let c8_2 = f2.push_const(b2, ir.TY_I64, 8u64, 0x2000u64)
+    let ld = f2.push_inst(b2, ir.OP_LOAD, 0u8, ir.TY_I64, rdi2, 0u32, 0u32, 0x2004u64)
+    let sp2 = f2.push_inst(b2, ir.OP_ADD, 0u8, ir.TY_I64, rsp2, c8_2, 0u32, 0x2008u64)
+    let rs2 = f2.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_NONE, ir.UNK_OTHER, false, rr)
+    let _rt2 = f2.push_variadic(b2, ir.OP_RETURN, 0u8, ir.TY_VOID, [ld, sp2], rs2, 0x2008u64)
+    let s2 = optimize(mut f2, mut sc)
+    assert !s2.is_pure()
+    assert s2.is_flat_safe()
+    assert (s2.effects & ir.EFF_MEM_READ) != 0u8
+    assert (s2.effects & ir.EFF_MEM_WRITE) == 0u8
+    let fe2 = FearEffects.from_summary(s2)
+    assert fe2.is_flat_safe() && !fe2.is_pure()
+}
+
+test "ARM64 Darwin callee-saved x19/x29/x30/d8..d9 and rab=0 stack elimination" {
+    let f = ir.Function.new()
+    f.abi_id = ir.ABI_ARM64_DARWIN
+    let b0 = f.add_block(0x1_0000_1000u64)
+    let b1 = f.add_block(0x1_0000_1040u64)
+    let sp0 = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.A64_SP, 0x1_0000_1000u64)
+    let x0 = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.A64_X0, 0x1_0000_1000u64)
+    let x19 = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.A64_X19, 0x1_0000_1000u64)
+    let x29 = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.A64_X29, 0x1_0000_1000u64)
+    let x30 = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.A64_X30, 0x1_0000_1000u64)
+    let v8 = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I128, 0u32, 0u32, core.A64_V8, 0x1_0000_1000u64)
+    let d8 = f.push_inst(b0, ir.OP_TRUNC, 0u8, ir.TY_I64, v8, 0u32, 0u32, 0x1_0000_1004u64)
+    let c8 = f.push_const(b0, ir.TY_I64, 8u64, 0x1_0000_1000u64)
+    let c16 = f.push_const(b0, ir.TY_I64, 16u64, 0x1_0000_1000u64)
+    let c24 = f.push_const(b0, ir.TY_I64, 24u64, 0x1_0000_1000u64)
+    let c32 = f.push_const(b0, ir.TY_I64, 32u64, 0x1_0000_1000u64)
+    let c1 = f.push_const(b0, ir.TY_I64, 1u64, 0x1_0000_1000u64)
+    let ctgt = f.push_const(b0, ir.TY_I64, 0x1_0000_2000u64, 0x1_0000_1018u64)
+
+    // stp x29, x30, [sp, #-16]!; stp x19, d8, [sp, #-16]!
+    let s_x30 = f.push_inst(b0, ir.OP_SUB, 0u8, ir.TY_I64, sp0, c8, 0u32, 0x1_0000_1004u64)
+    let s_x29 = f.push_inst(b0, ir.OP_SUB, 0u8, ir.TY_I64, sp0, c16, 0u32, 0x1_0000_1004u64)
+    let s_x19 = f.push_inst(b0, ir.OP_SUB, 0u8, ir.TY_I64, sp0, c24, 0u32, 0x1_0000_1008u64)
+    let s_d8 = f.push_inst(b0, ir.OP_SUB, 0u8, ir.TY_I64, sp0, c32, 0u32, 0x1_0000_1008u64)
+    let _st30 = f.push_inst(b0, ir.OP_STORE, 0u8, ir.TY_VOID, s_x30, x30, 0u32, 0x1_0000_1004u64)
+    let _st29 = f.push_inst(b0, ir.OP_STORE, 0u8, ir.TY_VOID, s_x29, x29, 0u32, 0x1_0000_1004u64)
+    let _st19 = f.push_inst(b0, ir.OP_STORE, 0u8, ir.TY_VOID, s_x19, x19, 0u32, 0x1_0000_1008u64)
+    let _std8 = f.push_inst(b0, ir.OP_STORE, 0u8, ir.TY_VOID, s_d8, d8, 0u32, 0x1_0000_1008u64)
+
+    let creads: [u16; 2] = [core.A64_X0.to_u16(), core.A64_SP.to_u16()]
+    let csite = f.new_site(0x1_0000_2000u64, true, core.RegSet.single(core.A64_X0), core.RegSet.single(core.A64_X30), ir.MEM_RW, 0u8, false, creads)
+    let _call = f.push_variadic(b0, ir.OP_CALL, 0u8, ir.TY_VOID, [ctgt, x0, s_d8], csite, 0x1_0000_1018u64)
+    let e0 = f.new_edge(b1, 0u64, [])
+    let _j = f.push_inst(b0, ir.OP_JUMP, 0u8, ir.TY_VOID, 0u32, 0u32, e0, 0x1_0000_1020u64)
+
+    let l_d8 = f.push_inst(b1, ir.OP_LOAD, 0u8, ir.TY_I64, s_d8, 0u32, 0u32, 0x1_0000_1040u64)
+    let v8_r = f.push_inst(b1, ir.OP_INSERT, 0u8, ir.TY_I128, v8, l_d8, 0u32, 0x1_0000_1040u64)
+    let l_x19 = f.push_inst(b1, ir.OP_LOAD, 0u8, ir.TY_I64, s_x19, 0u32, 0u32, 0x1_0000_1044u64)
+    let l_x29 = f.push_inst(b1, ir.OP_LOAD, 0u8, ir.TY_I64, s_x29, 0u32, 0u32, 0x1_0000_1048u64)
+    let l_x30 = f.push_inst(b1, ir.OP_LOAD, 0u8, ir.TY_I64, s_x30, 0u32, 0u32, 0x1_0000_1048u64)
+    let res = f.push_inst(b1, ir.OP_ADD, 0u8, ir.TY_I64, x0, c1, 0u32, 0x1_0000_104cu64)
+    let rr: [u16; 6] = [
+        core.A64_X0.to_u16(), core.A64_X19.to_u16(), core.A64_X29.to_u16(),
+        core.A64_X30.to_u16(), core.A64_V8.to_u16(), core.A64_SP.to_u16(),
+    ]
+    let rs = f.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_NONE, ir.UNK_OTHER, false, rr)
+    let _rt = f.push_variadic(b1, ir.OP_RETURN, 0u8, ir.TY_VOID, [res, l_x19, l_x29, l_x30, v8_r, sp0], rs, 0x1_0000_1050u64)
+
+    let sc = OptScratch.new()
+    let summary = optimize(mut f, mut sc)
+    assert summary.known
+    assert summary.balanced
+    assert sc.frame.saved_slots == 4u32
+    assert sc.frame.promoted_stores == 4u32
+    assert sc.frame.promoted_loads == 4u32
+    assert summary.reads.has(core.A64_X0)
+    assert !summary.reads.has(core.A64_X19)
+    assert !summary.reads.has(core.A64_X29)
+    assert !summary.reads.has(core.A64_X30)
+    assert !summary.reads.has(core.A64_V8)
+    assert summary.ret_reg == core.A64_X0.to_u16()
+    assert !summary.ret_void
+    assert summary.param_mask == 1u16
+
+    // ARM64 Braun SSA construction from FORM_REG using high register slot >= 70 (A64_FPCR = 70).
+    let fa = ir.Function.new()
+    fa.abi_id = ir.ABI_ARM64_DARWIN
+    fa.form = ir.FORM_REG
+    let ba = fa.add_block(0x1_0000_3000u64)
+    let g_fpcr = fa.push_inst(ba, ir.OP_GET_REG, 0u8, ir.TY_I32, 0u32, 0u32, core.A64_FPCR, 0x1_0000_3000u64)
+    let z64 = fa.push_inst(ba, ir.OP_ZEXT, 0u8, ir.TY_I64, g_fpcr, 0u32, 0u32, 0x1_0000_3004u64)
+    let g_sp = fa.push_inst(ba, ir.OP_GET_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.A64_SP, 0x1_0000_3004u64)
+    let rra: [u16; 2] = [core.A64_X0.to_u16(), core.A64_SP.to_u16()]
+    let rsa = fa.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_NONE, ir.UNK_OTHER, false, rra)
+    let _rta = fa.push_variadic(ba, ir.OP_RETURN, 0u8, ir.TY_VOID, [z64, g_sp], rsa, 0x1_0000_3008u64)
+    let sa = optimize(mut fa, mut sc)
+    assert fa.form == ir.FORM_SSA
+    assert sa.reads.has(core.A64_FPCR)
+    assert sa.balanced
+}
+
+test "eval_function_ir handles parallel phi swap, switch, fuel limit, and arm64" {
+    // Compute Fibonacci(n) via parallel phi swap (a, b) = (b, a + b) on ARM64!
+    let f = ir.Function.new()
+    f.abi_id = ir.ABI_ARM64_DARWIN
+    let b0 = f.add_block(0x1000u64)
+    let bl = f.add_block(0x1010u64)
+    let bx = f.add_block(0x1020u64)
+
+    let x0 = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.A64_X0, 0x1000u64)
+    let sp = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.A64_SP, 0x1000u64)
+    let c0 = f.push_const(b0, ir.TY_I64, 0u64, 0x1000u64)
+    let c1 = f.push_const(b0, ir.TY_I64, 1u64, 0x1000u64)
+    let p_b = f.add_param(bl, ir.TY_I64, 0x1010u64)
+    let p_a = f.add_param(bl, ir.TY_I64, 0x1010u64)
+    let p_n = f.add_param(bl, ir.TY_I64, 0x1010u64)
+    let e0 = f.new_edge(bl, 0u64, [x0, c0, c1])
+    let _j0 = f.push_inst(b0, ir.OP_JUMP, 0u8, ir.TY_VOID, 0u32, 0u32, e0, 0x1004u64)
+
+    let done = f.push_inst(bl, ir.OP_ICMP, ir.ICC_EQ, ir.TY_I1, p_n, c0, 0u32, 0x1010u64)
+    let n1 = f.push_inst(bl, ir.OP_SUB, 0u8, ir.TY_I64, p_n, c1, 0u32, 0x1014u64)
+    let ab = f.push_inst(bl, ir.OP_ADD, 0u8, ir.TY_I64, p_a, p_b, 0u32, 0x1018u64)
+    let e_ex = f.new_edge(bx, 0u64, [p_a])
+    let _e_bk = f.new_edge(bl, 0u64, [n1, p_b, ab])
+    let _br = f.push_inst(bl, ir.OP_BRANCH, 0u8, ir.TY_VOID, done, e_ex, 0u32, 0x101cu64)
+
+    let p_res = f.add_param(bx, ir.TY_I64, 0x1020u64)
+    let rr: [u16; 2] = [core.A64_X0.to_u16(), core.A64_SP.to_u16()]
+    let rs = f.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_NONE, ir.UNK_OTHER, false, rr)
+    let _rt = f.push_variadic(bx, ir.OP_RETURN, 0u8, ir.TY_VOID, [p_res, sp], rs, 0x1024u64)
+
+    let inp = EvalIrInput.new(ir.ABI_ARM64_DARWIN)
+    inp.set_gp_arg(ir.ABI_ARM64_DARWIN, 0u32, 10u64)
+    let res = eval_function_ir(f, inp)
+    assert res.status == EVAL_OK
+    assert res.ret_val == 55u64
+    assert res.traced_blocks.len() == 13u64
+
+    // Fuel exhaustion check
+    let inp_low = EvalIrInput.new(ir.ABI_ARM64_DARWIN)
+    inp_low.set_gp_arg(ir.ABI_ARM64_DARWIN, 0u32, 1000u64)
+    inp_low.fuel = 25u32
+    let res_low = eval_function_ir(f, inp_low)
+    assert res_low.status == EVAL_FUEL
+}
+
+test "trampoline thread_empty_blocks refuses to bypass block whose OP_PARAM is used externally" {
+    // b0 --[rdi]--> tramp(t0) --[]--> b_use (which reads t0 directly, dominated by tramp!)
+    // Threading b0 -> b_use would destroy tramp and break SSA dominance of t0!
+    let f = ir.Function.new()
+    f.abi_id = ir.ABI_SYSV
+    let b0 = f.add_block(0x1000u64)
+    let btr = f.add_block(0x1010u64)
+    let bu = f.add_block(0x1020u64)
+
+    let rdi = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RDI, 0x1000u64)
+    let rsi = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSI, 0x1000u64)
+    let rsp = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x1000u64)
+    let c0 = f.push_const(b0, ir.TY_I64, 0u64, 0x1000u64)
+    let cmp = f.push_inst(b0, ir.OP_ICMP, ir.ICC_EQ, ir.TY_I1, rdi, c0, 0u32, 0x1004u64)
+    let et = f.new_edge(btr, 0u64, [rdi])
+    let _ef = f.new_edge(btr, 0u64, [rsi])
+    let _br = f.push_inst(b0, ir.OP_BRANCH, 0u8, ir.TY_VOID, cmp, et, 0u32, 0x1008u64)
+
+    let t0 = f.add_param(btr, ir.TY_I64, 0x1010u64)
+    let ej = f.new_edge(bu, 0u64, [])
+    let _j = f.push_inst(btr, ir.OP_JUMP, 0u8, ir.TY_VOID, 0u32, 0u32, ej, 0x1010u64)
+
+    let c7 = f.push_const(bu, ir.TY_I64, 7u64, 0x1020u64)
+    let ans = f.push_inst(bu, ir.OP_ADD, 0u8, ir.TY_I64, t0, c7, 0u32, 0x1020u64)
+    let rr: [u16; 2] = [core.RREG_RAX.to_u16(), core.RREG_RSP.to_u16()]
+    let rs = f.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_NONE, ir.UNK_OTHER, false, rr)
+    let _rt = f.push_variadic(bu, ir.OP_RETURN, 0u8, ir.TY_VOID, [ans, rsp], rs, 0x1024u64)
+
+    let cfg = ir.Cfg.new()
+    cfg.compute(f)
+    let th = thread_empty_blocks(mut f, mut cfg)
+    assert th == 0u32
+    assert f.blk_live[btr.to_u64()]
+    cfg.compute(f)
+    assert ir.verify(f, cfg) is .None
+
+    let inp = EvalIrInput.new(ir.ABI_SYSV)
+    inp.set_gp_arg(ir.ABI_SYSV, 0u32, 0u64)
+    inp.set_gp_arg(ir.ABI_SYSV, 1u32, 50u64)
+    assert eval_function_ir(f, inp).ret_val == 7u64
+    let inp2 = EvalIrInput.new(ir.ABI_SYSV)
+    inp2.set_gp_arg(ir.ABI_SYSV, 0u32, 1u64)
+    inp2.set_gp_arg(ir.ABI_SYSV, 1u32, 50u64)
+    assert eval_function_ir(f, inp2).ret_val == 57u64
+}

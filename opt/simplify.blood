@@ -238,6 +238,50 @@ fn is_pure_cse(op: u8) -> bool {
     false
 }
 
+// Returns true iff `inst` may trap at runtime (div-by-zero, INT_MIN / -1, OP_TRAP / OP_TRAP_IF).
+// Constant non-zero divisors (and != -1 for signed) are proven non-trapping.
+@overflow(wrap)
+pub fn is_trapping_inst(f: ir.Function, id: u32) -> bool {
+    let ii = id.to_u64()
+    if ii >= f.num_insts() { return false }
+    let op = f.inst_op[ii]
+    if op == ir.OP_TRAP || op == ir.OP_TRAP_IF { return true }
+    if op == ir.OP_UDIV || op == ir.OP_UREM || op == ir.OP_SDIV || op == ir.OP_SREM {
+        let ty = f.inst_ty[ii]
+        if ty == 0u16 || ty > 64u16 || ir.sub_lane(f.inst_sub[ii]) != ir.LANE_SCALAR {
+            return true
+        }
+        let b = f.inst_b[ii]
+        if !is_const(f, b) { return true }
+        let bv_raw = f.const_u64(b)
+        if is_img_va_val(f, bv_raw) { return true }
+        let bv = bv_raw & width_mask(ty)
+        if bv == 0u64 { return true }
+        if (op == ir.OP_SDIV || op == ir.OP_SREM) && is_all_ones(bv, ty) {
+            return true
+        }
+        return false
+    }
+    false
+}
+
+pub fn is_removable_inst(f: ir.Function, id: u32) -> bool {
+    let ii = id.to_u64()
+    if ii >= f.num_insts() { return false }
+    let op = f.inst_op[ii]
+    if ir.is_removable_when_unused(op) { return true }
+    if (op == ir.OP_UDIV || op == ir.OP_UREM || op == ir.OP_SDIV || op == ir.OP_SREM) && !is_trapping_inst(f, id) {
+        return true
+    }
+    false
+}
+
+fn is_pure_cse_inst(f: ir.Function, id: u32) -> bool {
+    let op = f.inst_op[id.to_u64()]
+    if is_pure_cse(op) { return true }
+    (op == ir.OP_UDIV || op == ir.OP_UREM || op == ir.OP_SDIV || op == ir.OP_SREM) && !is_trapping_inst(f, id)
+}
+
 fn is_commutative(op: u8) -> bool {
     op == ir.OP_ADD || op == ir.OP_MUL || op == ir.OP_AND || op == ir.OP_OR || op == ir.OP_XOR
         || op == ir.OP_UMIN || op == ir.OP_UMAX || op == ir.OP_SMIN || op == ir.OP_SMAX
@@ -332,14 +376,124 @@ pub fn apply_forwarding(mut f: ir.Function, fwd: [u32]) {
     }
 }
 
-// Recompute exact inst_uses across reachable live blocks and unlink unused pure ops.
+// Helper: check if `id` (OP_UREM/OP_SREM) is dominated by an identical sibling OP_UDIV/OP_SDIV
+// earlier in the same basic block (same a, b, ty, lane) so its trap is already covered.
+fn has_sibling_div_earlier(f: ir.Function, id: u32) -> bool {
+    let ii = id.to_u64()
+    let op = f.inst_op[ii]
+    let want_div = if op == ir.OP_UREM { ir.OP_UDIV }
+        else if op == ir.OP_SREM { ir.OP_SDIV }
+        else { return false }
+    let a = f.inst_a[ii]
+    let b = f.inst_b[ii]
+    let ty = f.inst_ty[ii]
+    let sub = f.inst_sub[ii]
+    let steps: u32 = 0u32
+    loop (cur: u32 = f.inst_prev[ii]) {
+        if cur == core.NONE || steps >= 32u32 { break false }
+        let ci = cur.to_u64()
+        if f.inst_op[ci] == want_div && f.inst_a[ci] == a && f.inst_b[ci] == b
+            && f.inst_ty[ci] == ty && f.inst_sub[ci] == sub
+        {
+            break true
+        }
+        steps = steps + 1u32
+        continue(f.inst_prev[ci])
+    }
+}
+
+fn mark_live_id(mut live: core.BitSet, mut wl: Vec<u32>, u: u32, ni: u64) {
+    let ui = u.to_u64()
+    if ui < ni && live.insert(ui) {
+        wl.push(u)
+    }
+}
+
+// Live-param worklist DCE: computes true semantic liveness from roots (side effects,
+// terminators, trapping ops, entry-loop params), propagating through edge_args ONLY
+// for live target OP_PARAMs. Recomputes exact inst_uses and unlinks dead pure ops.
 @overflow(wrap)
 pub fn run_dce(mut f: ir.Function, cfg: ir.Cfg, mut stats: SimplifyStats) -> u32 {
     let ni = f.num_insts()
+    if ni == 0u64 { return 0u32 }
+    let live = core.BitSet.with_bits(ni)
+    let wl = Vec.with_capacity<u32>(64u64)
+
+    // Pass 1: assign canonical slot index `k` to OP_PARAM.inst_a and seed live roots.
+    for blk in cfg.rpo {
+        let cur = f.blk_first[blk.to_u64()]
+        let pk: u32 = 0u32
+        loop (id: u32 = cur) {
+            if id == core.NONE { break () }
+            let ii = id.to_u64()
+            let next = f.inst_next[ii]
+            let op = f.inst_op[ii]
+            if op == ir.OP_PARAM {
+                f.inst_a[ii] = pk
+                pk = pk + 1u32
+                if blk == f.entry {
+                    mark_live_id(mut live, mut wl, id, ni)
+                }
+            } else if op != ir.OP_NOP {
+                let is_rem = is_removable_inst(f, id)
+                    || ((op == ir.OP_UREM || op == ir.OP_SREM) && has_sibling_div_earlier(f, id))
+                if !is_rem {
+                    mark_live_id(mut live, mut wl, id, ni)
+                }
+            }
+            continue(next)
+        }
+    }
+
+    // Pass 2: backward worklist liveness propagation (only traverse edge_args of live OP_PARAMs).
+    while wl.len() > 0u64 {
+        let top = wl.len() - 1u64
+        let id = wl[top]
+        wl.truncate(top)
+        let ii = id.to_u64()
+        let op = f.inst_op[ii]
+        if op == ir.OP_PARAM {
+            let blk = f.inst_block[ii]
+            if blk != core.NONE && blk.to_u64() < cfg.num_blocks {
+                let k = f.inst_a[ii]
+                let pe = cfg.pred_edges_view(blk)
+                for j in 0u64..pe.len() {
+                    let e = pe[j].to_u64()
+                    if k < f.edge_arg_len[e] {
+                        let arg = f.pool[(f.edge_arg_start[e] + k).to_u64()]
+                        mark_live_id(mut live, mut wl, arg, ni)
+                    }
+                }
+            }
+        } else if ir.is_variadic(op) {
+            let s = f.inst_a[ii].to_u64()
+            let n = f.inst_b[ii].to_u64()
+            for j in s..(s + n) {
+                mark_live_id(mut live, mut wl, f.pool[j], ni)
+            }
+        } else if op == ir.OP_BRANCH || op == ir.OP_SWITCH || op == ir.OP_TRAP_IF
+            || op == ir.OP_LOAD || op == ir.OP_CALL_DEF || op == ir.OP_EFFECT_DEF
+            || op == ir.OP_RESULT || op == ir.OP_SET_REG || is_unary(op)
+            || op == ir.OP_FSQRT || op == ir.OP_FNEG || op == ir.OP_FABS
+            || op == ir.OP_FROUND || op == ir.OP_FCONVERT || op == ir.OP_SITOF
+            || op == ir.OP_UITOF || op == ir.OP_FTOSI || op == ir.OP_FTOUI {
+            mark_live_id(mut live, mut wl, f.inst_a[ii], ni)
+        } else if op == ir.OP_STORE || is_binary(op) || (op >= ir.OP_FADD && op <= ir.OP_FDIV)
+            || op == ir.OP_FMIN || op == ir.OP_FMAX {
+            mark_live_id(mut live, mut wl, f.inst_a[ii], ni)
+            mark_live_id(mut live, mut wl, f.inst_b[ii], ni)
+        } else if is_ternary(op) || op == ir.OP_FMULADD {
+            mark_live_id(mut live, mut wl, f.inst_a[ii], ni)
+            mark_live_id(mut live, mut wl, f.inst_b[ii], ni)
+            mark_live_id(mut live, mut wl, f.inst_c[ii], ni)
+        }
+    }
+
+    // Pass 3: recompute exact inst_uses for live ops and unlink dead non-OP_PARAM instructions.
     for i in 0u64..ni {
         f.inst_uses[i] = 0u32
     }
-    // Count uses from reachable blocks only.
+    let removed: u32 = 0u32
     for blk in cfg.rpo {
         let cur = f.blk_first[blk.to_u64()]
         loop (id: u32 = cur) {
@@ -347,7 +501,24 @@ pub fn run_dce(mut f: ir.Function, cfg: ir.Cfg, mut stats: SimplifyStats) -> u32
             let ii = id.to_u64()
             let next = f.inst_next[ii]
             let op = f.inst_op[ii]
-            if ir.is_variadic(op) {
+            if !live.has(ii) {
+                if op != ir.OP_PARAM && op != ir.OP_NOP {
+                    f.unlink_inst(id)
+                    removed = removed + 1u32
+                }
+                continue(next)
+            }
+            if op == ir.OP_PARAM {
+                let k = f.inst_a[ii]
+                let pe = cfg.pred_edges_view(blk)
+                for j in 0u64..pe.len() {
+                    let e = pe[j].to_u64()
+                    if k < f.edge_arg_len[e] {
+                        let u = f.pool[(f.edge_arg_start[e] + k).to_u64()].to_u64()
+                        if u < ni { f.inst_uses[u] = f.inst_uses[u] + 1u32 }
+                    }
+                }
+            } else if ir.is_variadic(op) {
                 let s = f.inst_a[ii].to_u64()
                 let n = f.inst_b[ii].to_u64()
                 for j in s..(s + n) {
@@ -356,7 +527,7 @@ pub fn run_dce(mut f: ir.Function, cfg: ir.Cfg, mut stats: SimplifyStats) -> u32
                 }
             } else if op == ir.OP_BRANCH || op == ir.OP_SWITCH || op == ir.OP_TRAP_IF
                 || op == ir.OP_LOAD || op == ir.OP_CALL_DEF || op == ir.OP_EFFECT_DEF
-                || op == ir.OP_RESULT || is_unary(op)
+                || op == ir.OP_RESULT || op == ir.OP_SET_REG || is_unary(op)
                 || op == ir.OP_FSQRT || op == ir.OP_FNEG || op == ir.OP_FABS
                 || op == ir.OP_FROUND || op == ir.OP_FCONVERT || op == ir.OP_SITOF
                 || op == ir.OP_UITOF || op == ir.OP_FTOSI || op == ir.OP_FTOUI {
@@ -376,64 +547,100 @@ pub fn run_dce(mut f: ir.Function, cfg: ir.Cfg, mut stats: SimplifyStats) -> u32
                 if ub < ni { f.inst_uses[ub] = f.inst_uses[ub] + 1u32 }
                 if uc < ni { f.inst_uses[uc] = f.inst_uses[uc] + 1u32 }
             }
-            if op == ir.OP_JUMP || op == ir.OP_BRANCH || op == ir.OP_SWITCH {
-                let er = f.term_edge_range(blk)
-                for k in 0u32..er.len {
-                    let e = (er.start + k).to_u64()
-                    let s = f.edge_arg_start[e].to_u64()
-                    let n = f.edge_arg_len[e].to_u64()
-                    for j in s..(s + n) {
-                        let u = f.pool[j].to_u64()
-                        if u < ni { f.inst_uses[u] = f.inst_uses[u] + 1u32 }
-                    }
-                }
-            }
             continue(next)
         }
     }
+    stats.dce = stats.dce + removed
+    removed
+}
 
-    // Reverse sweep over RPO to cascade dead pure instructions in one pass.
+// Unlinks dead OP_PARAMs (inst_uses == 0) in non-entry reachable blocks and compacts
+// incoming edge arguments in-place so `blk_params[t] == edge_arg_len[e]` stays exact.
+// Reuses `s.param_map` (zero per-instruction heap allocation).
+@overflow(wrap)
+pub fn compact_dead_params(mut f: ir.Function, cfg: ir.Cfg, mut s: SimplifyScratch) -> u32 {
+    let nb = f.num_blocks()
+    if nb == 0u64 { return 0u32 }
+    s.param_map.clear()
+    s.blk_order.clear()
+    // Store per-block start offset in s.param_map (core.NONE if block unchanged).
+    for _bi in 0u64..nb {
+        s.blk_order.push(core.NONE)
+    }
+
     let removed: u32 = 0u32
-    let ri = cfg.rpo.len()
-    while ri > 0u64 {
-        ri = ri - 1u64
-        let blk = cfg.rpo[ri]
-        let cur = f.blk_last[blk.to_u64()]
-        loop (id: u32 = cur) {
-            if id == core.NONE { break () }
+    // Pass 1: unlink dead OP_PARAMs and record surviving old slot indices per changed block.
+    for blk in cfg.rpo {
+        if blk == f.entry { continue }
+        let bi = blk.to_u64()
+        let old_np = f.blk_params[bi]
+        if old_np == 0u32 { continue }
+        // Fast check: see if any OP_PARAM in `blk` is dead.
+        let any_dead = false
+        let scan_k: u32 = 0u32
+        loop (id: u32 = f.blk_first[bi]) {
+            if id == core.NONE || scan_k >= old_np { break () }
             let ii = id.to_u64()
-            let prev = f.inst_prev[ii]
-            let op = f.inst_op[ii]
-            if f.inst_uses[ii] == 0u32 && ir.is_removable_when_unused(op) {
-                // Decrement operand use counts so chains die in the same pass.
-                if op == ir.OP_LOAD || op == ir.OP_CALL_DEF || op == ir.OP_EFFECT_DEF
-                    || op == ir.OP_RESULT || is_unary(op)
-                    || op == ir.OP_FSQRT || op == ir.OP_FNEG || op == ir.OP_FABS
-                    || op == ir.OP_FROUND || op == ir.OP_FCONVERT || op == ir.OP_SITOF
-                    || op == ir.OP_UITOF || op == ir.OP_FTOSI || op == ir.OP_FTOUI {
-                    let ua = f.inst_a[ii].to_u64()
-                    if ua < ni && f.inst_uses[ua] > 0u32 { f.inst_uses[ua] = f.inst_uses[ua] - 1u32 }
-                } else if is_binary(op) || (op >= ir.OP_FADD && op <= ir.OP_FDIV)
-                    || op == ir.OP_FMIN || op == ir.OP_FMAX {
-                    let ua = f.inst_a[ii].to_u64()
-                    let ub = f.inst_b[ii].to_u64()
-                    if ua < ni && f.inst_uses[ua] > 0u32 { f.inst_uses[ua] = f.inst_uses[ua] - 1u32 }
-                    if ub < ni && f.inst_uses[ub] > 0u32 { f.inst_uses[ub] = f.inst_uses[ub] - 1u32 }
-                } else if is_ternary(op) || op == ir.OP_FMULADD {
-                    let ua = f.inst_a[ii].to_u64()
-                    let ub = f.inst_b[ii].to_u64()
-                    let uc = f.inst_c[ii].to_u64()
-                    if ua < ni && f.inst_uses[ua] > 0u32 { f.inst_uses[ua] = f.inst_uses[ua] - 1u32 }
-                    if ub < ni && f.inst_uses[ub] > 0u32 { f.inst_uses[ub] = f.inst_uses[ub] - 1u32 }
-                    if uc < ni && f.inst_uses[uc] > 0u32 { f.inst_uses[uc] = f.inst_uses[uc] - 1u32 }
-                }
+            if f.inst_op[ii] != ir.OP_PARAM { break () }
+            if f.inst_uses[ii] == 0u32 {
+                any_dead = true
+                break ()
+            }
+            scan_k = scan_k + 1u32
+            continue(f.inst_next[ii])
+        }
+        if !any_dead { continue }
+
+        let map_start = s.param_map.len().to_u32()
+        s.blk_order[bi] = map_start
+        let old_k: u32 = 0u32
+        let new_k: u32 = 0u32
+        loop (id: u32 = f.blk_first[bi]) {
+            if id == core.NONE || old_k >= old_np { break () }
+            let ii = id.to_u64()
+            let next = f.inst_next[ii]
+            if f.inst_op[ii] != ir.OP_PARAM { break () }
+            if f.inst_uses[ii] == 0u32 {
                 f.unlink_inst(id)
                 removed = removed + 1u32
+            } else {
+                f.inst_a[ii] = new_k
+                s.param_map.push(old_k)
+                new_k = new_k + 1u32
             }
-            continue(prev)
+            old_k = old_k + 1u32
+            continue(next)
+        }
+        f.blk_params[bi] = new_k
+    }
+
+    if removed == 0u32 { return 0u32 }
+
+    // Pass 2: compact incoming edge arguments in-place for every reachable outgoing edge.
+    for blk in cfg.rpo {
+        let er = f.term_edge_range(blk)
+        for k in 0u32..er.len {
+            let e = (er.start + k).to_u64()
+            let tgt = f.edge_target[e].to_u64()
+            if tgt >= nb { continue }
+            let map_start = s.blk_order[tgt]
+            if map_start == core.NONE { continue }
+            let new_np = f.blk_params[tgt]
+            let es = f.edge_arg_start[e].to_u64()
+            let en = f.edge_arg_len[e]
+            let base = map_start.to_u64()
+            let wn: u32 = 0u32
+            for j in 0u32..new_np {
+                let old_k = s.param_map[base + j.to_u64()]
+                if old_k < en {
+                    f.pool[es + wn.to_u64()] = f.pool[es + old_k.to_u64()]
+                    wn = wn + 1u32
+                }
+            }
+            f.edge_arg_len[e] = wn
         }
     }
-    stats.dce = stats.dce + removed
+    s.stats.params = s.stats.params + removed
     removed
 }
 
@@ -455,7 +662,7 @@ fn simplify_inst(mut f: ir.Function, inst: u32, mut fwd: Vec<u32>, mut stats: Si
     let m = width_mask(ty)
 
     // Constant folding & algebraic identities for binary ops.
-    if op >= ir.OP_ADD && op <= ir.OP_MULHIS {
+    if op >= ir.OP_ADD && op <= ir.OP_SMAX {
         let ca = is_const(f, a)
         let cb = is_const(f, b)
         if ca && cb {
@@ -489,10 +696,56 @@ fn simplify_inst(mut f: ir.Function, inst: u32, mut fwd: Vec<u32>, mut stats: Si
                 return true
             }
             // add(sub(x, y), y) -> x
-            if f.inst_op[a.to_u64()] == ir.OP_SUB && f.inst_b[a.to_u64()] == b {
-                fwd[ii] = f.inst_a[a.to_u64()]
+            let ai = a.to_u64()
+            if f.inst_op[ai] == ir.OP_SUB && f.inst_b[ai] == b {
+                fwd[ii] = f.inst_a[ai]
                 stats.algebra = stats.algebra + 1u32
                 return true
+            }
+            // SP/offset chain reassociation: add(add(x, c1), c2) / add(sub(x, c1), c2)
+            if cb && fwd[ai] == core.NONE && (f.inst_op[ai] == ir.OP_ADD || f.inst_op[ai] == ir.OP_SUB)
+                && f.inst_ty[ai] == ty && ir.sub_lane(f.inst_sub[ai]) == ir.LANE_SCALAR
+                && is_const(f, f.inst_b[ai])
+            {
+                let c1_raw = f.const_u64(f.inst_b[ai])
+                let c2_raw = f.const_u64(b)
+                if !is_img_va_val(f, c1_raw) && !is_img_va_val(f, c2_raw) {
+                    let c1 = c1_raw & m
+                    let c2 = c2_raw & m
+                    if c1 == 0u64 { return false }
+                    let base_x = f.inst_a[ai]
+                    if f.inst_op[ai] == ir.OP_ADD {
+                        let sum = (c1 + c2) & m
+                        if sum == 0u64 {
+                            fwd[ii] = base_x
+                        } else {
+                            let nc = f.insert_const_before(inst, ty, sum, f.inst_va[ii])
+                            fwd.push(core.NONE)
+                            f.inst_a[ii] = base_x
+                            f.inst_b[ii] = nc
+                        }
+                        stats.algebra = stats.algebra + 1u32
+                        return true
+                    } else {
+                        // add(sub(x, c1), c2)
+                        if c1 == c2 {
+                            fwd[ii] = base_x
+                        } else if c2 > c1 {
+                            let nc = f.insert_const_before(inst, ty, (c2 - c1) & m, f.inst_va[ii])
+                            fwd.push(core.NONE)
+                            f.inst_a[ii] = base_x
+                            f.inst_b[ii] = nc
+                        } else {
+                            let nc = f.insert_const_before(inst, ty, (c1 - c2) & m, f.inst_va[ii])
+                            fwd.push(core.NONE)
+                            f.inst_op[ii] = ir.OP_SUB
+                            f.inst_a[ii] = base_x
+                            f.inst_b[ii] = nc
+                        }
+                        stats.algebra = stats.algebra + 1u32
+                        return true
+                    }
+                }
             }
         } else if op == ir.OP_SUB {
             if cb && (f.const_u64(b) & m) == 0u64 {
@@ -506,16 +759,62 @@ fn simplify_inst(mut f: ir.Function, inst: u32, mut fwd: Vec<u32>, mut stats: Si
                 return true
             }
             // sub(add(x, y), y) -> x
-            if f.inst_op[a.to_u64()] == ir.OP_ADD {
-                if f.inst_b[a.to_u64()] == b {
-                    fwd[ii] = f.inst_a[a.to_u64()]
+            let ai = a.to_u64()
+            if f.inst_op[ai] == ir.OP_ADD {
+                if f.inst_b[ai] == b {
+                    fwd[ii] = f.inst_a[ai]
                     stats.algebra = stats.algebra + 1u32
                     return true
                 }
-                if f.inst_a[a.to_u64()] == b {
-                    fwd[ii] = f.inst_b[a.to_u64()]
+                if f.inst_a[ai] == b {
+                    fwd[ii] = f.inst_b[ai]
                     stats.algebra = stats.algebra + 1u32
                     return true
+                }
+            }
+            // SP/offset chain reassociation: sub(sub(x, c1), c2) / sub(add(x, c1), c2)
+            if cb && fwd[ai] == core.NONE && (f.inst_op[ai] == ir.OP_SUB || f.inst_op[ai] == ir.OP_ADD)
+                && f.inst_ty[ai] == ty && ir.sub_lane(f.inst_sub[ai]) == ir.LANE_SCALAR
+                && is_const(f, f.inst_b[ai])
+            {
+                let c1_raw = f.const_u64(f.inst_b[ai])
+                let c2_raw = f.const_u64(b)
+                if !is_img_va_val(f, c1_raw) && !is_img_va_val(f, c2_raw) {
+                    let c1 = c1_raw & m
+                    let c2 = c2_raw & m
+                    if c1 == 0u64 { return false }
+                    let base_x = f.inst_a[ai]
+                    if f.inst_op[ai] == ir.OP_SUB {
+                        let sum = (c1 + c2) & m
+                        if sum == 0u64 {
+                            fwd[ii] = base_x
+                        } else {
+                            let nc = f.insert_const_before(inst, ty, sum, f.inst_va[ii])
+                            fwd.push(core.NONE)
+                            f.inst_a[ii] = base_x
+                            f.inst_b[ii] = nc
+                        }
+                        stats.algebra = stats.algebra + 1u32
+                        return true
+                    } else {
+                        // sub(add(x, c1), c2)
+                        if c1 == c2 {
+                            fwd[ii] = base_x
+                        } else if c1 > c2 {
+                            let nc = f.insert_const_before(inst, ty, (c1 - c2) & m, f.inst_va[ii])
+                            fwd.push(core.NONE)
+                            f.inst_op[ii] = ir.OP_ADD
+                            f.inst_a[ii] = base_x
+                            f.inst_b[ii] = nc
+                        } else {
+                            let nc = f.insert_const_before(inst, ty, (c2 - c1) & m, f.inst_va[ii])
+                            fwd.push(core.NONE)
+                            f.inst_a[ii] = base_x
+                            f.inst_b[ii] = nc
+                        }
+                        stats.algebra = stats.algebra + 1u32
+                        return true
+                    }
                 }
             }
         } else if op == ir.OP_MUL {
@@ -528,6 +827,29 @@ fn simplify_inst(mut f: ir.Function, inst: u32, mut fwd: Vec<u32>, mut stats: Si
                 }
                 if bv == 1u64 {
                     fwd[ii] = a
+                    stats.algebra = stats.algebra + 1u32
+                    return true
+                }
+            }
+        } else if op == ir.OP_UDIV || op == ir.OP_SDIV {
+            if cb && !is_trapping_inst(f, inst) {
+                let bv = f.const_u64(b) & m
+                if bv == 1u64 {
+                    fwd[ii] = a
+                    stats.algebra = stats.algebra + 1u32
+                    return true
+                }
+                if ca && (f.const_u64(a) & m) == 0u64 {
+                    rewrite_to_const(mut f, inst, 0u64)
+                    stats.algebra = stats.algebra + 1u32
+                    return true
+                }
+            }
+        } else if op == ir.OP_UREM || op == ir.OP_SREM {
+            if cb && !is_trapping_inst(f, inst) {
+                let bv = f.const_u64(b) & m
+                if bv == 1u64 || (ca && (f.const_u64(a) & m) == 0u64) {
+                    rewrite_to_const(mut f, inst, 0u64)
                     stats.algebra = stats.algebra + 1u32
                     return true
                 }
@@ -1402,7 +1724,7 @@ pub fn simplify(mut f: ir.Function, mut s: SimplifyScratch) -> SimplifyStats {
                 s.stats.visits = s.stats.visits + 1u64
                 if simplify_inst(mut f, id, mut s.fwd, mut s.stats) {
                     round_changed = true
-                } else if run_cse && is_pure_cse(f.inst_op[ii]) {
+                } else if run_cse && is_pure_cse_inst(f, id) {
                     let rep = s.cse.find_or_insert(f, s.dom, id)
                     if rep != id {
                         s.fwd[ii] = rep
@@ -1442,12 +1764,13 @@ pub fn simplify(mut f: ir.Function, mut s: SimplifyScratch) -> SimplifyStats {
             s.cfg.compute(f)
         }
 
-        // 5. Dead code elimination.
+        // 5. Dead code elimination + dead block-param compaction.
         // Removing dead pure instructions creates no new fold/CSE opportunities, so do NOT
         // force another full simplify+CSE+dom round when ONLY DCE fired!
         let expr_changed = round_changed
         let dead = run_dce(mut f, s.cfg, mut s.stats)
-        if dead > 0u32 {
+        let compacted = compact_dead_params(mut f, s.cfg, mut s)
+        if dead > 0u32 || compacted > 0u32 {
             s.changed = true
         }
 

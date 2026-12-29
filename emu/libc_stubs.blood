@@ -19,12 +19,18 @@ priv fn is_darwin_arm64(cpu: EmuCpu, raw_name: str) -> bool {
     false
 }
 
-priv fn get_arg(mut cpu: EmuCpu, idx: u64) -> u64 {
+pub fn get_arg(mut cpu: EmuCpu, idx: u64) -> u64 {
     if cpu.arch == session.ARCH_ARM64 {
         if idx < 8u64 { return cpu.xregs[idx] }
         return cpu.mem.read_u64(cpu.xregs[31] + (idx - 8u64) * 8u64) ?? 0u64
     }
     if cpu.arch == session.ARCH_X86_64 {
+        if cpu.abi_id == ABI_WIN64 {
+            // Win64 ABI: RCX(1), RDX(2), R8(8), R9(9); stack args at [RSP + 40 + (idx - 4)*8]
+            let wmap: [u64; 4] = [1u64, 2u64, 8u64, 9u64]
+            if idx < 4u64 { return cpu.xregs[wmap[idx]] }
+            return cpu.mem.read_u64(cpu.xregs[4] + 40u64 + (idx - 4u64) * 8u64) ?? 0u64
+        }
         let map: [u64; 6] = [7u64, 6u64, 2u64, 1u64, 8u64, 9u64]
         if idx < 6u64 { return cpu.xregs[map[idx]] }
         return cpu.mem.read_u64(cpu.xregs[4] + 8u64 + (idx - 6u64) * 8u64) ?? 0u64
@@ -50,7 +56,7 @@ priv fn get_variadic_arg(mut cpu: EmuCpu, raw_name: str, fixed_count: u64, va_id
     get_arg(mut cpu, fixed_count + va_idx)
 }
 
-priv fn finish_stub_call(mut cpu: EmuCpu, ret_val: u64) {
+pub fn finish_stub_call(mut cpu: EmuCpu, ret_val: u64) {
     if cpu.arch == session.ARCH_ARM64 {
         cpu.xregs[0] = ret_val
         cpu.pc = cpu.xregs[30]
@@ -58,6 +64,11 @@ priv fn finish_stub_call(mut cpu: EmuCpu, ret_val: u64) {
         cpu.xregs[0] = ret_val
         let ret_pc = cpu.mem.read_u64(cpu.xregs[4]) ?? cpu.ret_sentinel
         cpu.xregs[4] = cpu.xregs[4] + 8u64
+        cpu.pc = ret_pc
+    } else if cpu.arch == session.ARCH_X86_32 {
+        cpu.xregs[0] = ret_val & 0xffff_ffffu64
+        let ret_pc = (cpu.mem.read_u32(cpu.xregs[4]) ?? (cpu.ret_sentinel & 0xffff_ffffu64).to_u32()).to_u64()
+        cpu.xregs[4] = cpu.xregs[4] + 4u64
         cpu.pc = ret_pc
     } else if cpu.arch == session.ARCH_RISCV64 {
         cpu.xregs[10] = ret_val
@@ -74,6 +85,43 @@ priv fn finish_stub_call(mut cpu: EmuCpu, ret_val: u64) {
         cpu.xregs[2] = ret_val
         cpu.pc = cpu.xregs[31]
     }
+}
+
+priv fn return_stub_preserve_regs(mut cpu: EmuCpu) {
+    if cpu.arch == session.ARCH_ARM64 {
+        cpu.pc = cpu.xregs[30]
+    } else if cpu.arch == session.ARCH_X86_64 {
+        let ret_pc = cpu.mem.read_u64(cpu.xregs[4]) ?? cpu.ret_sentinel
+        cpu.xregs[4] = cpu.xregs[4] + 8u64
+        cpu.pc = ret_pc
+    } else if cpu.arch == session.ARCH_X86_32 {
+        let ret_pc = (cpu.mem.read_u32(cpu.xregs[4]) ?? (cpu.ret_sentinel & 0xffff_ffffu64).to_u32()).to_u64()
+        cpu.xregs[4] = cpu.xregs[4] + 4u64
+        cpu.pc = ret_pc
+    } else if cpu.arch == session.ARCH_RISCV64 {
+        cpu.pc = cpu.xregs[1]
+    } else if cpu.arch == session.ARCH_ARM32 {
+        cpu.pc = cpu.xregs[14]
+    } else if cpu.arch == session.ARCH_SPARC32 || cpu.arch == session.ARCH_SPARC64 {
+        let mask = if cpu.arch == session.ARCH_SPARC32 { 0xffff_ffffu64 } else { 0xffff_ffff_ffff_ffffu64 }
+        cpu.pc = (cpu.xregs[15] + 8u64) & mask
+        cpu.sparc_has_npc = false
+    } else {
+        cpu.pc = cpu.xregs[31]
+    }
+}
+
+priv fn stub_read_u8(mut cpu: EmuCpu, va: u64) -> Option<u8> {
+    let allow_lazy = cpu.lazy_ptr_materialize || cpu.mem.lazy_ptr_materialize
+    match cpu.mem.read_sized_or_lazy(va, 1u8, allow_lazy) {
+        .Some(v) => .Some((v & 0xffu64).to_u8())
+        .None => .None
+    }
+}
+
+priv fn stub_write_u8(mut cpu: EmuCpu, va: u64, val: u8) -> bool {
+    let allow_lazy = cpu.lazy_ptr_materialize || cpu.mem.lazy_ptr_materialize
+    cpu.mem.write_sized_or_lazy(va, 1u8, val.to_u64(), allow_lazy)
 }
 
 priv fn parse_c_int(s: str) -> i64 {
@@ -99,10 +147,19 @@ pub fn try_emulate_libc(mut cpu: EmuCpu, raw_name: str) -> bool {
     let a2 = get_arg(mut cpu, 2u64)
     let a3 = get_arg(mut cpu, 3u64)
 
-    if nm == "strlen" {
+    // Stack probe helpers (Darwin ARM64 ___chkstk_darwin & Win64 __chkstk / ___chkstk_ms):
+    // Our stack region is pre-mapped (1 MiB); preserve all registers and return immediately.
+    if nm == "__chkstk_darwin" || nm == "_chkstk_darwin" || nm == "chkstk_darwin"
+        || nm == "_chkstk" || nm == "chkstk" || nm == "__chkstk_ms" || nm == "_alloca_probe" {
+        return_stub_preserve_regs(mut cpu)
+        return true
+    }
+
+    if nm == "strlen" || nm == "strnlen" {
+        let lim = if nm == "strnlen" && a1 < 65536u64 { a1 } else { 65536u64 }
         let len: u64 = 0u64
-        while len < 65536u64 {
-            let .Some(b) = cpu.mem.read_u8(a0 + len) else { break }
+        while len < lim {
+            let .Some(b) = stub_read_u8(mut cpu, a0 + len) else { break }
             if b == 0u8 { break }
             len += 1u64
         }
@@ -113,8 +170,8 @@ pub fn try_emulate_libc(mut cpu: EmuCpu, raw_name: str) -> bool {
         let limit = if nm == "strncmp" { a2 } else { 65536u64 }
         let res: i64 = 0i64
         for i in 0u64..limit {
-            let b0 = cpu.mem.read_u8(a0 + i) ?? 0u8
-            let b1 = cpu.mem.read_u8(a1 + i) ?? 0u8
+            let b0 = stub_read_u8(mut cpu, a0 + i) ?? 0u8
+            let b1 = stub_read_u8(mut cpu, a1 + i) ?? 0u8
             if b0 != b1 {
                 res = b0.to_i64() - b1.to_i64()
                 break
@@ -124,66 +181,171 @@ pub fn try_emulate_libc(mut cpu: EmuCpu, raw_name: str) -> bool {
         finish_stub_call(mut cpu, std.i64.cast_unsigned(res))
         return true
     }
-    if nm == "strchr" {
+    if nm == "strchr" || nm == "strrchr" {
         let target = (a1 & 0xffu64).to_u8()
         let found: u64 = 0u64
         for i in 0u64..65536u64 {
-            let .Some(b) = cpu.mem.read_u8(a0 + i) else { break }
-            if b == target { found = a0 + i; break }
+            let .Some(b) = stub_read_u8(mut cpu, a0 + i) else { break }
+            if b == target {
+                found = a0 + i
+                if nm == "strchr" { break }
+            }
             if b == 0u8 { break }
         }
         finish_stub_call(mut cpu, found)
         return true
     }
-    if nm == "strcpy" || nm == "strncpy" {
+    if nm == "strstr" {
+        let nlen: u64 = 0u64
+        while nlen < 4096u64 {
+            let .Some(nb) = stub_read_u8(mut cpu, a1 + nlen) else { break }
+            if nb == 0u8 { break }
+            nlen += 1u64
+        }
+        let found: u64 = if nlen == 0u64 { a0 } else { 0u64 }
+        if nlen > 0u64 {
+            for i in 0u64..65536u64 {
+                let .Some(hb) = stub_read_u8(mut cpu, a0 + i) else { break }
+                if hb == 0u8 { break }
+                let m = true
+                for j in 0u64..nlen {
+                    let c0 = stub_read_u8(mut cpu, a0 + i + j) ?? 0u8
+                    let c1 = stub_read_u8(mut cpu, a1 + j) ?? 0u8
+                    if c0 != c1 { m = false; break }
+                }
+                if m { found = a0 + i; break }
+            }
+        }
+        finish_stub_call(mut cpu, found)
+        return true
+    }
+    if nm == "memchr" {
+        let target = (a1 & 0xffu64).to_u8()
+        let found: u64 = 0u64
+        let lim = if a2 < 65536u64 { a2 } else { 65536u64 }
+        for i in 0u64..lim {
+            let .Some(b) = stub_read_u8(mut cpu, a0 + i) else { break }
+            if b == target { found = a0 + i; break }
+        }
+        finish_stub_call(mut cpu, found)
+        return true
+    }
+    if nm == "strcpy" || nm == "strncpy" || nm == "_strcpy_chk" || nm == "__strcpy_chk" {
         let limit = if nm == "strncpy" { a2 } else { 65536u64 }
         let i: u64 = 0u64
         while i < limit {
-            let b = cpu.mem.read_u8(a1 + i) ?? 0u8
-            let _ = cpu.mem.write_u8(a0 + i, b)
+            let b = stub_read_u8(mut cpu, a1 + i) ?? 0u8
+            let _ = stub_write_u8(mut cpu, a0 + i, b)
             i += 1u64
             if b == 0u8 { break }
         }
         if nm == "strncpy" {
             while i < limit {
-                let _ = cpu.mem.write_u8(a0 + i, 0u8)
+                let _ = stub_write_u8(mut cpu, a0 + i, 0u8)
                 i += 1u64
             }
         }
         finish_stub_call(mut cpu, a0)
         return true
     }
-    if nm == "memcpy" || nm == "memmove" || nm == "_memcpy_chk" || nm == "memmove_chk" {
-        let buf = cpu.mem.read_bytes(a1, a2)
-        let _ = cpu.mem.write_bytes(a0, buf.view_of())
-        finish_stub_call(mut cpu, a0)
+    if nm == "strlcpy" || nm == "_strlcpy_chk" || nm == "__strlcpy_chk" {
+        let slen: u64 = 0u64
+        while slen < 65536u64 {
+            let .Some(b) = stub_read_u8(mut cpu, a1 + slen) else { break }
+            if b == 0u8 { break }
+            slen += 1u64
+        }
+        if a2 > 0u64 {
+            let take = if slen < a2 - 1u64 { slen } else { a2 - 1u64 }
+            for i in 0u64..take {
+                let b = stub_read_u8(mut cpu, a1 + i) ?? 0u8
+                let _ = stub_write_u8(mut cpu, a0 + i, b)
+            }
+            let _ = stub_write_u8(mut cpu, a0 + take, 0u8)
+        }
+        finish_stub_call(mut cpu, slen)
         return true
     }
-    if nm == "memset" || nm == "_memset_chk" || nm == "bzero" {
-        let val = if nm == "bzero" { 0u8 } else { (a1 & 0xffu64).to_u8() }
-        let n = if nm == "bzero" { a1 } else { a2 }
-        for i in 0u64..n {
-            if !cpu.mem.write_u8(a0 + i, val) { break }
+    if nm == "strlcat" || nm == "_strlcat_chk" || nm == "__strlcat_chk" || nm == "strcat" || nm == "strncat" {
+        let dlen: u64 = 0u64
+        let dlim = if nm == "strlcat" || nm == "_strlcat_chk" || nm == "__strlcat_chk" { a2 } else { 65536u64 }
+        while dlen < dlim {
+            let .Some(b) = stub_read_u8(mut cpu, a0 + dlen) else { break }
+            if b == 0u8 { break }
+            dlen += 1u64
+        }
+        let slen: u64 = 0u64
+        while slen < 65536u64 {
+            let .Some(b) = stub_read_u8(mut cpu, a1 + slen) else { break }
+            if b == 0u8 { break }
+            slen += 1u64
+        }
+        if nm == "strlcat" || nm == "_strlcat_chk" || nm == "__strlcat_chk" {
+            if dlen < a2 {
+                let avail = a2 - dlen - 1u64
+                let take = if slen < avail { slen } else { avail }
+                for i in 0u64..take {
+                    let b = stub_read_u8(mut cpu, a1 + i) ?? 0u8
+                    let _ = stub_write_u8(mut cpu, a0 + dlen + i, b)
+                }
+                let _ = stub_write_u8(mut cpu, a0 + dlen + take, 0u8)
+            }
+            finish_stub_call(mut cpu, dlen + slen)
+        } else {
+            let take = if nm == "strncat" && a2 < slen { a2 } else { slen }
+            for i in 0u64..take {
+                let b = stub_read_u8(mut cpu, a1 + i) ?? 0u8
+                let _ = stub_write_u8(mut cpu, a0 + dlen + i, b)
+            }
+            let _ = stub_write_u8(mut cpu, a0 + dlen + take, 0u8)
+            finish_stub_call(mut cpu, a0)
+        }
+        return true
+    }
+    if nm == "memcpy" || nm == "memmove" || nm == "_memcpy_chk" || nm == "__memcpy_chk"
+        || nm == "memmove_chk" || nm == "_memmove_chk" || nm == "__memmove_chk"
+        || nm == "RtlCopyMemory" || nm == "RtlMoveMemory" {
+        let cap = if a2 < 1_048_576u64 { a2 } else { 1_048_576u64 }
+        let buf = Vec.with_capacity<u8>(cap)
+        for i in 0u64..cap {
+            let .Some(b) = stub_read_u8(mut cpu, a1 + i) else { break }
+            buf.push(b)
+        }
+        for i in 0u64..buf.len() {
+            if !stub_write_u8(mut cpu, a0 + i, buf[i]) { break }
         }
         finish_stub_call(mut cpu, a0)
         return true
     }
-    if nm == "memcmp" {
+    if nm == "memset" || nm == "_memset_chk" || nm == "__memset_chk" || nm == "bzero"
+        || nm == "RtlZeroMemory" || nm == "RtlFillMemory" {
+        let is_zero = nm == "bzero" || nm == "RtlZeroMemory"
+        let is_rtl_fill = nm == "RtlFillMemory"
+        let val = if is_zero { 0u8 } else if is_rtl_fill { (a2 & 0xffu64).to_u8() } else { (a1 & 0xffu64).to_u8() }
+        let n = if is_zero || is_rtl_fill { a1 } else { a2 }
+        let cap = if n < 1_048_576u64 { n } else { 1_048_576u64 }
+        for i in 0u64..cap {
+            if !stub_write_u8(mut cpu, a0 + i, val) { break }
+        }
+        finish_stub_call(mut cpu, a0)
+        return true
+    }
+    if nm == "memcmp" || nm == "bcmp" {
         let res: i64 = 0i64
         for i in 0u64..a2 {
-            let b0 = cpu.mem.read_u8(a0 + i) ?? 0u8
-            let b1 = cpu.mem.read_u8(a1 + i) ?? 0u8
+            let b0 = stub_read_u8(mut cpu, a0 + i) ?? 0u8
+            let b1 = stub_read_u8(mut cpu, a1 + i) ?? 0u8
             if b0 != b1 { res = b0.to_i64() - b1.to_i64(); break }
         }
         finish_stub_call(mut cpu, std.i64.cast_unsigned(res))
         return true
     }
-    if nm == "malloc" {
+    if nm == "malloc" || nm == "malloc_type_malloc" {
         let p = cpu.heap_alloc(a0)
         finish_stub_call(mut cpu, p)
         return true
     }
-    if nm == "calloc" {
+    if nm == "calloc" || nm == "malloc_type_calloc" {
         let total = a0 * a1
         let p = cpu.heap_alloc(total)
         if p != 0u64 {
@@ -192,8 +354,25 @@ pub fn try_emulate_libc(mut cpu: EmuCpu, raw_name: str) -> bool {
         finish_stub_call(mut cpu, p)
         return true
     }
+    if nm == "realloc" || nm == "malloc_type_realloc" {
+        let p = cpu.heap_alloc(a1)
+        if p != 0u64 && a0 != 0u64 {
+            let cap = if a1 < 1_048_576u64 { a1 } else { 1_048_576u64 }
+            for i in 0u64..cap {
+                let .Some(b) = cpu.mem.read_u8(a0 + i) else { break }
+                let _ = cpu.mem.write_u8(p + i, b)
+            }
+        }
+        finish_stub_call(mut cpu, p)
+        return true
+    }
     if nm == "free" {
         finish_stub_call(mut cpu, 0u64)
+        return true
+    }
+    if nm == "__error" || nm == "_errno_location" || nm == "__errno_location" {
+        // Return pointer to a valid mapped 4-byte errno cell inside [tls].
+        finish_stub_call(mut cpu, cpu.fs_base + 0x40u64)
         return true
     }
     if nm == "mmap" {
@@ -297,13 +476,13 @@ pub fn try_emulate_libc(mut cpu: EmuCpu, raw_name: str) -> bool {
         finish_stub_call(mut cpu, rv.len())
         return true
     }
-    if nm == "atoi" || nm == "strtol" || nm == "strtoul" {
+    if nm == "atoi" || nm == "atol" || nm == "atoll" || nm == "strtol" || nm == "strtoul" || nm == "strtoll" || nm == "strtoull" {
         let s = cpu.mem.read_cstring(a0, 128u64)
         let v = parse_c_int(s)
         finish_stub_call(mut cpu, std.i64.cast_unsigned(v))
         return true
     }
-    if nm == "_stack_chk_fail" || nm == "stack_chk_fail" {
+    if nm == "__stack_chk_fail" || nm == "_stack_chk_fail" || nm == "stack_chk_fail" {
         finish_stub_call(mut cpu, 0u64)
         return true
     }

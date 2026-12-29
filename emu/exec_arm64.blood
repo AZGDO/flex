@@ -223,7 +223,8 @@ priv fn a64_eval_bfm(dst_old: u64, src: u64, sf: bool, immr: u64, imms: u64) -> 
 
 @overflow(wrap)
 priv fn a64_load_mem(mut cpu: EmuCpu, pc: u64, addr: u64, size: u8, is_signed: bool, sf: bool) -> Result<u64, StopReason> {
-    let .Some(v) = cpu.mem.read_sized(addr, size) else {
+    let allow_lazy = cpu.lazy_ptr_materialize || cpu.mem.lazy_ptr_materialize
+    let .Some(v) = cpu.mem.read_sized_or_lazy(addr, size, allow_lazy) else {
         return .Err(.UnmappedMem { va: addr, pc, is_write: false })
     }
     cpu.check_watch(pc, addr, size, v, false)
@@ -237,7 +238,8 @@ priv fn a64_load_mem(mut cpu: EmuCpu, pc: u64, addr: u64, size: u8, is_signed: b
 
 @overflow(wrap)
 priv fn a64_store_mem(mut cpu: EmuCpu, pc: u64, addr: u64, size: u8, val: u64) -> Option<StopReason> {
-    if !cpu.mem.write_sized(addr, size, val) {
+    let allow_lazy = cpu.lazy_ptr_materialize || cpu.mem.lazy_ptr_materialize
+    if !cpu.mem.write_sized_or_lazy(addr, size, val, allow_lazy) {
         return .Some(.UnmappedMem { va: addr, pc, is_write: true })
     }
     cpu.check_watch(pc, addr, size, val, true)
@@ -645,7 +647,42 @@ pub fn step_arm64(mut cpu: EmuCpu) -> Option<StopReason> {
     let cond_taken = false
 
     match ins.op {
-        arm64.OP_NOP | arm64.OP_HINT => {
+        arm64.OP_NOP | arm64.OP_HINT | arm64.OP_PAC | arm64.OP_PRFM | arm64.OP_BARRIER | arm64.OP_CLREX => {
+            cpu.pc = next_pc
+        }
+        arm64.OP_LDRAA => {
+            is_load = true
+            let base = a64_r_sp(cpu, ins.rn, true)
+            let off = std.i64.cast_unsigned(ins.imm)
+            mem_addr = base + off
+            let v = match a64_load_mem(mut cpu, pc, mem_addr, 8u8, false, true) {
+                .Ok(x) => x
+                .Err(sr) => return .Some(sr)
+            }
+            mem_val = v
+            a64_w_zr(mut cpu, ins.rd, v, true)
+            if ins.wb == arm64.WB_PRE { a64_w_sp(mut cpu, ins.rn, mem_addr, true) }
+            cpu.pc = next_pc
+        }
+        arm64.OP_LDAPR => {
+            is_load = true
+            mem_addr = a64_r_sp(cpu, ins.rn, true)
+            let v = match a64_load_mem(mut cpu, pc, mem_addr, ins.size, false, ins.sf) {
+                .Ok(x) => x
+                .Err(sr) => return .Some(sr)
+            }
+            mem_val = v
+            a64_w_zr(mut cpu, ins.rd, v, ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_STLR => {
+            is_store = true
+            mem_addr = a64_r_sp(cpu, ins.rn, true)
+            let v = a64_r_zr(cpu, ins.rd, ins.sf)
+            mem_val = v
+            if a64_store_mem(mut cpu, pc, mem_addr, ins.size, v) is .Some(sr) {
+                return .Some(sr)
+            }
             cpu.pc = next_pc
         }
         arm64.OP_BRK => {
@@ -665,11 +702,13 @@ pub fn step_arm64(mut cpu: EmuCpu) -> Option<StopReason> {
             is_indirect = true
             is_branch = true
             cpu.trace.record_edge(pc, target, true, false)
+            cpu.record_cov_edge(pc, target)
             cpu.pc = target
         }
         arm64.OP_B => {
             is_branch = true
             cond_taken = true
+            cpu.record_cov_edge(pc, ins.target)
             cpu.pc = ins.target
         }
         arm64.OP_BL => {
@@ -677,7 +716,9 @@ pub fn step_arm64(mut cpu: EmuCpu) -> Option<StopReason> {
             is_call = true
             cond_taken = true
             cpu.xregs[30] = next_pc
+            cpu.last_call_site = pc
             cpu.trace.record_edge(pc, ins.target, false, true)
+            cpu.record_cov_edge(pc, ins.target)
             cpu.pc = ins.target
         }
         arm64.OP_BR => {
@@ -686,6 +727,7 @@ pub fn step_arm64(mut cpu: EmuCpu) -> Option<StopReason> {
             is_indirect = true
             cond_taken = true
             cpu.trace.record_edge(pc, target, true, false)
+            cpu.record_cov_edge(pc, target)
             cpu.trace.record_hub_snapshot(pc, cpu.trace.total_steps, cpu.xregs, cpu.flags)
             cpu.pc = target
         }
@@ -696,7 +738,9 @@ pub fn step_arm64(mut cpu: EmuCpu) -> Option<StopReason> {
             is_call = true
             cond_taken = true
             cpu.xregs[30] = next_pc
+            cpu.last_call_site = pc
             cpu.trace.record_edge(pc, target, true, true)
+            cpu.record_cov_edge(pc, target)
             cpu.trace.record_hub_snapshot(pc, cpu.trace.total_steps, cpu.xregs, cpu.flags)
             cpu.pc = target
         }
@@ -708,6 +752,7 @@ pub fn step_arm64(mut cpu: EmuCpu) -> Option<StopReason> {
             } else {
                 cpu.pc = next_pc
             }
+            cpu.record_cov_edge(pc, cpu.pc)
         }
         arm64.OP_CBZ | arm64.OP_CBNZ => {
             is_branch = true
@@ -715,6 +760,7 @@ pub fn step_arm64(mut cpu: EmuCpu) -> Option<StopReason> {
             let take = if ins.op == arm64.OP_CBZ { v == 0u64 } else { v != 0u64 }
             cond_taken = take
             cpu.pc = if take { ins.target } else { next_pc }
+            cpu.record_cov_edge(pc, cpu.pc)
         }
         arm64.OP_TBZ | arm64.OP_TBNZ => {
             is_branch = true
@@ -723,6 +769,7 @@ pub fn step_arm64(mut cpu: EmuCpu) -> Option<StopReason> {
             let take = if ins.op == arm64.OP_TBZ { bit == 0u64 } else { bit != 0u64 }
             cond_taken = take
             cpu.pc = if take { ins.target } else { next_pc }
+            cpu.record_cov_edge(pc, cpu.pc)
         }
         arm64.OP_ADR | arm64.OP_ADRP => {
             a64_w_zr(mut cpu, ins.rd, ins.target, true)

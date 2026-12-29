@@ -16,6 +16,12 @@ const SCOPE_ROOT: u8 = 0u8
 const SCOPE_LOOP_BODY: u8 = 1u8
 const SCOPE_ARM: u8 = 2u8
 
+const TAIL_NONE: u8 = 0u8
+const TAIL_EXIT: u8 = 1u8
+const TAIL_CONTINUE: u8 = 2u8
+const TAIL_BREAK: u8 = 3u8
+const TAIL_BRIDGE: u8 = 4u8
+
 @derive(Copy, Eq)
 pub struct TailSet {
     pub b0: u32,
@@ -85,6 +91,7 @@ pub struct StructureScratch {
     info_tail_effects: Vec<u8>,
     info_tail_insts: Vec<u16>,
     info_tail_tests: Vec<bool>,
+    info_tail_kind: Vec<u8>,
     info_copyable: Vec<bool>,
     info_in_copy: Vec<bool>,
 
@@ -127,6 +134,7 @@ pub struct StructureScratch {
     pub no_branching: bool,
     pub copy_failed: bool,
     loop_continue: u32,
+    tail_c_continue_safe: bool,
     break_to: u32,
 
     group_of: Vec<u32>,
@@ -147,6 +155,8 @@ pub struct StructureScratch {
     pub brk_depth: Vec<u32>,
     pub cnt_node: Vec<u32>,
     pub cnt_depth: Vec<u32>,
+    pub cnt_c_safe: Vec<bool>,
+    pub block_is_copied: Vec<bool>,
     pub exits: Vec<CondExitEntry>,
 
     // Prune buffer
@@ -189,6 +199,7 @@ pub fn StructureScratch.new() -> StructureScratch {
         info_tail_effects: Vec.new(),
         info_tail_insts: Vec.new(),
         info_tail_tests: Vec.new(),
+        info_tail_kind: Vec.new(),
         info_copyable: Vec.new(),
         info_in_copy: Vec.new(),
         cs_cond: Vec.new(),
@@ -223,6 +234,7 @@ pub fn StructureScratch.new() -> StructureScratch {
         no_branching: false,
         copy_failed: false,
         loop_continue: NONE,
+        tail_c_continue_safe: true,
         break_to: NONE,
         group_of: Vec.new(),
         grp_target: Vec.new(),
@@ -238,6 +250,8 @@ pub fn StructureScratch.new() -> StructureScratch {
         brk_depth: Vec.new(),
         cnt_node: Vec.new(),
         cnt_depth: Vec.new(),
+        cnt_c_safe: Vec.new(),
+        block_is_copied: Vec.new(),
         exits: Vec.new(),
         broken: BitSet.new(),
         sort_lo: Vec.new(),
@@ -390,11 +404,11 @@ fn build_run(g: Graph, opts: Options, mut out: Regions, mut s: StructureScratch)
     analyse(g, mut s)
     s.cond_blocks_valid = true
     merge_conditions(g, opts, mut out, mut s)
+    loop_tails(mut s)
     if opts.tail_copies {
         find_tails(g, mut s)
     }
     analyse_subtrees(g, mut s)
-    loop_tails(mut s)
     exit_levels(mut s)
     if !s.loops.is_empty() {
         exit_order(mut s)
@@ -402,6 +416,7 @@ fn build_run(g: Graph, opts: Options, mut out: Regions, mut s: StructureScratch)
     }
     place_blocks(g, mut s)
     s.loop_continue = NONE
+    s.tail_c_continue_safe = true
     s.break_to = NONE
     out.root = emit_scope(g, opts, entry, SCOPE_ROOT, 0u32, NONE, NONE, mut out, mut s)
 }
@@ -466,6 +481,7 @@ fn analyse(g: Graph, mut s: StructureScratch) {
     reset_vec_u8(mut s.info_tail_effects, n, 0u8)
     reset_vec_u16(mut s.info_tail_insts, n, 0u16)
     reset_vec_bool(mut s.info_tail_tests, n, false)
+    reset_vec_u8(mut s.info_tail_kind, n, TAIL_NONE)
     reset_vec_bool(mut s.info_copyable, n, false)
     reset_vec_bool(mut s.info_in_copy, n, false)
 
@@ -544,7 +560,7 @@ fn analyse_subtrees(g: Graph, mut s: StructureScratch) {
             let target = g.target[e]
             let ti = target.to_u64()
             let backwards = s.info_rpo[ti] <= my_rpo
-            let meet = if s.info_copyable[ti] {
+            let meet = if s.info_tail_kind[ti] == TAIL_EXIT && s.info_copyable[ti] {
                 block
             } else if backwards && s.dom.dominates(target, block, s.cfg) {
                 target
@@ -561,7 +577,8 @@ fn analyse_subtrees(g: Graph, mut s: StructureScratch) {
             let exits = s.loop_exits[li]
             for k in 0u32..ne {
                 let target = g.target[(fe + k).to_u64()]
-                if !s.loops.contains(lp, target) && !s.info_copyable[target.to_u64()] {
+                let ti = target.to_u64()
+                if !s.loops.contains(lp, target) && !(s.info_tail_kind[ti] == TAIL_EXIT && s.info_copyable[ti]) {
                     exits.add(target)
                 }
             }
@@ -602,32 +619,248 @@ fn is_exit_term(t: u8) -> bool {
     t == TERM_RETURN || t == TERM_TAIL_CALL || t == TERM_TRAP || t == TERM_UNREACHABLE || t == TERM_INDIRECT_JUMP
 }
 
+fn is_valid_for_jump_step(g: Graph, step: u32, header: u32) -> bool {
+    let si = step.to_u64()
+    if si >= g.term.len() { return false }
+    if g.term[si] != TERM_JUMP || g.num_edges[si] != 1u32 { return false }
+    if g.target[g.first_edge[si].to_u64()] != header { return false }
+    if g.has_loop_step_info() {
+        g.is_loop_step_ok(step)
+    } else {
+        g.effects[si] <= 1u32 && g.insts[si] <= 8u32
+    }
+}
+
+fn is_tail_cond_stmt_free(g: Graph, tail: u32, s: StructureScratch) -> bool {
+    let ti = tail.to_u64()
+    if ti >= g.cond.len() { return false }
+    loop (member: u32 = tail) {
+        let mi = member.to_u64()
+        if !g.cond[mi] || g.effects[mi] != 0u32 { break false }
+        let nxt = if member == tail { s.cs_op_first[ti] } else { s.info_op_next[mi] }
+        if nxt == NONE { break true }
+        continue(nxt)
+    }
+}
+
+fn is_tail_c_continue_safe_quick(g: Graph, lp: u32, header: u32, tail: u32, s: StructureScratch) -> bool {
+    if tail == NONE || tail == header { return true }
+    let hi = header.to_u64()
+    let ti = tail.to_u64()
+    let header_exits = g.term[hi] == TERM_BRANCH
+        && g.cond[hi]
+        && s.cs_out0[hi] != s.cs_out1[hi]
+        && ((!s.loops.contains(lp, s.cs_out0[hi]) && s.loops.contains(lp, s.cs_out1[hi]))
+            || (!s.loops.contains(lp, s.cs_out1[hi]) && s.loops.contains(lp, s.cs_out0[hi])))
+    if header_exits {
+        let body_entry = if !s.loops.contains(lp, s.cs_out0[hi]) { s.cs_out1[hi] } else { s.cs_out0[hi] }
+        return body_entry != tail && is_valid_for_jump_step(g, tail, header)
+    }
+    if g.term[ti] == TERM_BRANCH && s.cs_out0[ti] != s.cs_out1[ti] {
+        let o0 = s.cs_out0[ti]
+        let o1 = s.cs_out1[ti]
+        let is_latch_branch = (o0 == header && !s.loops.contains(lp, o1))
+            || (o1 == header && !s.loops.contains(lp, o0))
+        if is_latch_branch {
+            if g.has_loop_step_info() && g.is_loop_step_ok(tail) {
+                return true
+            }
+            return is_tail_cond_stmt_free(g, tail, s)
+        }
+    }
+    false
+}
+
+fn is_loop_tail_c_continue_safe(
+    g: Graph,
+    lp: u32,
+    header: u32,
+    loop_tail: u32,
+    follow: u32,
+    s: StructureScratch,
+) -> bool {
+    // Header IS the continue target: C `continue;` always jumps to header natively.
+    if loop_tail == NONE || loop_tail == header {
+        return true
+    }
+    let hi = header.to_u64()
+    let ti = loop_tail.to_u64()
+    let header_is_while = follow != NONE
+        && g.term[hi] == TERM_BRANCH
+        && g.cond[hi]
+        && s.cs_out0[hi] != s.cs_out1[hi]
+        && ((s.cs_out0[hi] == follow && s.loops.contains(lp, s.cs_out1[hi]))
+            || (s.cs_out1[hi] == follow && s.loops.contains(lp, s.cs_out0[hi])))
+    if header_is_while {
+        let body_entry = if s.cs_out0[hi] == follow { s.cs_out1[hi] } else { s.cs_out0[hi] }
+        return body_entry != loop_tail && is_valid_for_jump_step(g, loop_tail, header)
+    }
+    if follow != NONE && g.term[ti] == TERM_BRANCH && s.cs_out0[ti] != s.cs_out1[ti] {
+        let o0 = s.cs_out0[ti]
+        let o1 = s.cs_out1[ti]
+        let is_latch_branch = (o0 == header && o1 == follow) || (o1 == header && o0 == follow)
+        if is_latch_branch {
+            if g.has_loop_step_info() && g.is_loop_step_ok(loop_tail) {
+                return true
+            }
+            return is_tail_cond_stmt_free(g, loop_tail, s)
+        }
+    }
+    false
+}
+
 fn find_tails(g: Graph, mut s: StructureScratch) {
     let rpo_len = s.cfg.rpo.len()
     loop (ri: u64 = rpo_len) {
         if ri == 0u64 { break }
         let block = s.cfg.rpo[ri - 1u64]
         let bi = block.to_u64()
+        if ri == 1u64
+            || s.info_operand_of[bi] != NONE
+            || s.loops.headed_by(block) != NONE
+            || s.info_place[bi] == PLACE_LOOP_TAIL
+        {
+            continue(ri - 1u64)
+        }
         let tk = g.term[bi]
+        let my_rpo = s.info_rpo[bi]
         let next0 = NONE
         let next1 = NONE
+        let base_kind = TAIL_NONE
         let skip = false
         if is_exit_term(tk) {
-            skip = false
+            base_kind = TAIL_EXIT
         } else if tk == TERM_JUMP {
             if g.num_edges[bi] == 1u32 {
-                next0 = g.target[g.first_edge[bi].to_u64()]
+                let tgt = g.target[g.first_edge[bi].to_u64()]
+                let ti = tgt.to_u64()
+                let tkind = s.info_tail_kind[ti]
+                let my_lp = s.loops.innermost(block)
+                if s.info_tail_blocks[ti] != 0u8 && s.info_rpo[ti] > my_rpo && tkind != TAIL_BRIDGE {
+                    if tkind == TAIL_EXIT || my_lp == s.loops.innermost(tgt) {
+                        next0 = tgt
+                        base_kind = tkind
+                    } else {
+                        skip = true
+                    }
+                } else if s.dom.child_range_start(block) == s.dom.child_range_end(block) {
+                    let d_b = s.dom.idom_of(block)
+                    let dom_lp = if d_b != NONE { s.loops.innermost(d_b) } else { NONE }
+                    let is_sw_case = if d_b != NONE && g.term[d_b.to_u64()] == TERM_SWITCH {
+                        let dfe = g.first_edge[d_b.to_u64()]
+                        let dne = g.num_edges[d_b.to_u64()]
+                        loop (k: u32 = 0u32) {
+                            if k >= dne { break false }
+                            if g.target[(dfe + k).to_u64()] == block { break true }
+                            continue(k + 1u32)
+                        }
+                    } else {
+                        false
+                    }
+                    let is_cont = if !is_sw_case && my_lp != NONE {
+                        let li = my_lp.to_u64()
+                        let hdr = s.loops.header[li]
+                        let lt = s.tail[li]
+                        let hit = (tgt == hdr && lt == NONE)
+                            || (lt != NONE && tgt == lt && is_tail_c_continue_safe_quick(g, my_lp, hdr, lt, s))
+                        if hit {
+                            let ps = s.cfg.pred_range_start(block)
+                            let pe = s.cfg.pred_range_end(block)
+                            loop (pi: u64 = ps) {
+                                if pi >= pe { break true }
+                                let pred = s.cfg.preds[pi]
+                                if s.cfg.is_reachable(pred) && !s.loops.contains(my_lp, pred) {
+                                    break false
+                                }
+                                continue(pi + 1u64)
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                    // Break tail: block has exited enclosing loop `dom_lp` (`!loops.contains(dom_lp, block)`)
+                    // and jumps forward to a non-copyable loop exit dominated by `dom_lp`'s header.
+                    let is_brk = if !is_cont && !is_sw_case && dom_lp != NONE && !s.loops.contains(dom_lp, block) {
+                        let hdr = s.loops.header[dom_lp.to_u64()]
+                        let hit = !s.loops.contains(dom_lp, tgt)
+                            && s.info_rpo[ti] > my_rpo
+                            && s.info_tail_blocks[ti] == 0u8
+                            && !s.info_copyable[ti]
+                            && s.dom.dominates(hdr, tgt, s.cfg)
+                        if hit {
+                            let ps = s.cfg.pred_range_start(block)
+                            let pe = s.cfg.pred_range_end(block)
+                            loop (pi: u64 = ps) {
+                                if pi >= pe { break true }
+                                let pred = s.cfg.preds[pi]
+                                if s.cfg.is_reachable(pred) && !s.loops.contains(dom_lp, pred) {
+                                    break false
+                                }
+                                continue(pi + 1u64)
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                    if is_cont {
+                        base_kind = TAIL_CONTINUE
+                    } else if is_brk {
+                        base_kind = TAIL_BREAK
+                    } else {
+                        skip = true
+                    }
+                } else {
+                    skip = true
+                }
+                // 1-block pure bridge-to-join copy (same dominator & loop scope).
+                if skip
+                    && g.effects[bi] == 0u32
+                    && g.insts[bi] <= BRIDGE_INSTS
+                    && g.params[bi] <= 4u32
+                    && s.info_fwd_in[bi] >= 2u32
+                    && s.dom.child_range_start(block) == s.dom.child_range_end(block)
+                    && s.info_rpo[ti] > my_rpo
+                    && s.info_tail_blocks[ti] == 0u8
+                    && !s.info_copyable[ti]
+                    && my_lp == s.loops.innermost(tgt)
+                {
+                    let d_b = s.dom.idom_of(block)
+                    if d_b != NONE && d_b == s.dom.idom_of(tgt) {
+                        let is_sw_case = if g.term[d_b.to_u64()] == TERM_SWITCH {
+                            let dfe = g.first_edge[d_b.to_u64()]
+                            let dne = g.num_edges[d_b.to_u64()]
+                            loop (k: u32 = 0u32) {
+                                if k >= dne { break false }
+                                if g.target[(dfe + k).to_u64()] == block { break true }
+                                continue(k + 1u32)
+                            }
+                        } else {
+                            false
+                        }
+                        if !is_sw_case {
+                            skip = false
+                            base_kind = TAIL_BRIDGE
+                        }
+                    }
+                }
             } else {
                 skip = true
             }
-        } else if tk == TERM_BRANCH && !s.no_branching && s.info_operand_of[bi] == NONE {
+        } else if tk == TERM_BRANCH && !s.no_branching {
             let o0 = s.cs_out0[bi]
             let o1 = s.cs_out1[bi]
             if o0 == o1 {
                 skip = true
-            } else {
+            } else if s.info_tail_kind[o0.to_u64()] == TAIL_EXIT && s.info_tail_kind[o1.to_u64()] == TAIL_EXIT {
                 next0 = o0
                 next1 = o1
+                base_kind = TAIL_EXIT
+            } else {
+                skip = true
             }
         } else {
             skip = true
@@ -639,7 +872,6 @@ fn find_tails(g: Graph, mut s: StructureScratch) {
         let insts: u32 = 0u32
         let tests = tk == TERM_BRANCH
         let fits = true
-        let my_rpo = s.info_rpo[bi]
 
         if next0 != NONE {
             let ai = next0.to_u64()
@@ -672,12 +904,13 @@ fn find_tails(g: Graph, mut s: StructureScratch) {
             if operand != NONE {
                 continue(operand, bcnt + 1u32, ne, ni)
             }
-            let max_effects = if tests { 0u32 } else { TAIL_EFFECTS }
+            let max_effects = if tests { TAIL_BRANCH_EFFECTS } else { TAIL_EFFECTS }
             if bcnt <= TAIL_BLOCKS && ne <= max_effects && ni <= TAIL_INSTS {
                 s.info_tail_tests[bi] = tests
                 s.info_tail_blocks[bi] = bcnt.to_u8()
                 s.info_tail_effects[bi] = ne.to_u8()
                 s.info_tail_insts[bi] = ni.to_u16()
+                s.info_tail_kind[bi] = base_kind
                 s.info_copyable[bi] = s.info_fwd_in[bi] >= 2u32
             }
             break
@@ -691,17 +924,22 @@ fn find_tails(g: Graph, mut s: StructureScratch) {
         let bi = block.to_u64()
         if s.info_copyable[bi] { s.info_in_copy[bi] = true }
         if !s.info_in_copy[bi] { continue }
+        let my_rpo = s.info_rpo[bi]
         let tk = g.term[bi]
         if tk == TERM_JUMP && g.num_edges[bi] == 1u32 {
             let ti = g.target[g.first_edge[bi].to_u64()].to_u64()
-            if s.info_tail_blocks[ti] != 0u8 && s.info_fwd_in[ti] == 1u32 {
+            if s.info_tail_blocks[ti] != 0u8 && s.info_rpo[ti] > my_rpo && s.info_fwd_in[ti] == 1u32 {
                 s.info_in_copy[ti] = true
             }
         } else if tk == TERM_BRANCH && s.info_tail_blocks[bi] != 0u8 {
             let t0 = s.cs_out0[bi].to_u64()
-            if s.info_fwd_in[t0] == s.cs_n0[bi] { s.info_in_copy[t0] = true }
+            if s.info_tail_blocks[t0] != 0u8 && s.info_rpo[t0] > my_rpo && s.info_fwd_in[t0] == s.cs_n0[bi] {
+                s.info_in_copy[t0] = true
+            }
             let t1 = s.cs_out1[bi].to_u64()
-            if s.info_fwd_in[t1] == s.cs_n1[bi] { s.info_in_copy[t1] = true }
+            if s.info_tail_blocks[t1] != 0u8 && s.info_rpo[t1] > my_rpo && s.info_fwd_in[t1] == s.cs_n1[bi] {
+                s.info_in_copy[t1] = true
+            }
         }
     }
     s.copy_budget = rpo_len.to_u32()
@@ -1173,13 +1411,14 @@ fn place_children(g: Graph, head: u32, mut s: StructureScratch) {
         nt = node_tails(g, head, tk, s)
     }
 
-    // Followers: first children that lead on, then at most one sink.
+    // Followers: first children that lead on, then at most one sink/copyable.
     let fol_start = s.fol_pool.len()
     let last = NONE
     for i in 0u64..klen {
         let child = s.kids[i]
         let ci = child.to_u64()
-        if s.info_place[ci] == PLACE_UNSET && s.info_level[ci] == NONE && !(info_is_sink(s, ci) && s.info_fwd_in[ci] >= 2u32) {
+        let defer_or_copy = (info_is_sink(s, ci) || s.info_copyable[ci]) && s.info_fwd_in[ci] >= 2u32
+        if s.info_place[ci] == PLACE_UNSET && s.info_level[ci] == NONE && !defer_or_copy {
             s.info_place[ci] = PLACE_FOLLOWER
             s.fol_pool.push(child)
             last = child
@@ -1571,23 +1810,31 @@ fn emit_scope(
             }
             let index = out.loops.len().to_u32()
             let node = out.push_node(Node.Loop { index: index, body: NONE })
+            let follow = next_in_scope(s, base, cont_after)
+            let tail_safe = is_loop_tail_c_continue_safe(g, lp, block, loop_tail, follow, s)
             out.loops.push(LoopInfo {
                 node: node,
                 header: block,
                 form: LoopForm.Endless,
+                kind: LOOP_ENDLESS,
                 continue_target: block,
                 step: NONE,
+                loop_tail_blk: loop_tail,
+                for_step_blk: NONE,
+                tail_c_continue_safe: tail_safe,
             })
             s.region_loops.push(lp)
             list.push(mut out, node)
             let continue_to = if loop_tail != NONE { loop_tail } else { block }
             let outer_cnt = s.loop_continue
+            let outer_cnt_safe = s.tail_c_continue_safe
             s.loop_continue = continue_to
-            let follow = next_in_scope(s, base, cont_after)
+            s.tail_c_continue_safe = tail_safe
             let outer_brk = s.break_to
             s.break_to = follow
             let body = emit_scope(g, opts, block, SCOPE_LOOP_BODY, depth + 1u32, block, loop_tail, mut out, mut s)
             s.loop_continue = outer_cnt
+            s.tail_c_continue_safe = outer_cnt_safe
             s.break_to = outer_brk
             out.nodes[node.to_u64()] = Node.Loop { index: index, body: body }
         }
@@ -1721,7 +1968,7 @@ fn case_exits(head: u32, target: u32, s: StructureScratch) -> u32 {
 }
 
 fn reached_plainly(s: StructureScratch, target: u32, cont: u32) -> bool {
-    target == cont || target == s.break_to || target == s.loop_continue
+    target == cont || target == s.break_to || (target == s.loop_continue && s.tail_c_continue_safe)
 }
 
 fn defer_copy(target: u32, mut s: StructureScratch) {
@@ -1796,11 +2043,11 @@ fn emit_if(
         }
     }
 
-    // Guard check
+    // Guard check (only for exit tails so pure bridges never manufacture gotos)
     if distinct && depth < opts.max_depth {
-        if !b0 && b1 && o0 == cont && is_copyable(s, o0) && s.info_size[o1.to_u64()] >= GUARDED_BODY {
+        if !b0 && b1 && o0 == cont && is_copyable(s, o0) && s.info_tail_kind[o0.to_u64()] == TAIL_EXIT && s.info_size[o1.to_u64()] >= GUARDED_BODY {
             if take_copy(o0, out, mut s) { b0 = true }
-        } else if !b1 && b0 && o1 == cont && is_copyable(s, o1) && s.info_size[o0.to_u64()] >= GUARDED_BODY {
+        } else if !b1 && b0 && o1 == cont && is_copyable(s, o1) && s.info_tail_kind[o1.to_u64()] == TAIL_EXIT && s.info_size[o0.to_u64()] >= GUARDED_BODY {
             if take_copy(o1, out, mut s) { b1 = true }
         }
     }
@@ -1812,13 +2059,13 @@ fn emit_if(
     let mc0 = if b0 {
         s.info_tails[o0.to_u64()].may_contain(cont)
     } else {
-        let repeats = o0 == s.loop_continue && s.info_size[o1.to_u64()] >= 2u32
+        let repeats = o0 == s.loop_continue && s.tail_c_continue_safe && s.info_size[o1.to_u64()] >= 2u32
         cont != NONE && o0 == cont && !repeats
     }
     let mc1 = if b1 {
         s.info_tails[o1.to_u64()].may_contain(cont)
     } else {
-        let repeats = o1 == s.loop_continue && s.info_size[o0.to_u64()] >= 2u32
+        let repeats = o1 == s.loop_continue && s.tail_c_continue_safe && s.info_size[o0.to_u64()] >= 2u32
         cont != NONE && o1 == cont && !repeats
     }
     let hoist = if b0 && b1 && !mc0 && !mc1 {
@@ -1985,7 +2232,7 @@ fn emit_switch(
     if !flat {
         for gi in 0u64..ng {
             let tgt = s.grp_target[gi]
-            let plain = tgt == cont_inside || tgt == s.loop_continue
+            let plain = tgt == cont_inside || (tgt == s.loop_continue && s.tail_c_continue_safe)
             if s.grp_body[gi] || plain || !is_copyable(s, tgt) { continue }
             if !nest {
                 defer_copy(tgt, mut s)

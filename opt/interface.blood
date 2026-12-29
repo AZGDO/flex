@@ -1,11 +1,30 @@
 namespace opt
 
-// Fast interprocedural Summary computation (sound over-approximation for callers +
-// presentation parameter/result shape).
+// Fast interprocedural Summary computation (sound over-approximation for callers,
+// presentation parameter/result shape, SysV hardware variadic detection, and Fast-FEAR effects).
+// Parameterized across x86-64 (SysV/Win64) and ARM64 (Darwin/AAPCS/Win64) via `ir.abi_*`.
 // Invariants:
 // - unknowns stay explicit; no invented prototypes;
 // - status flags always clobbered at return (premise P1);
-// - RSP omitted from reads (always read).
+// - SP omitted from reads (always read).
+
+@derive(Copy, Eq)
+pub struct FearEffects {
+    pub bits: u8,
+    pub sem_flags: u16,
+}
+
+pub fn FearEffects.from_summary(s: ir.Summary) -> FearEffects {
+    FearEffects { bits: s.effects, sem_flags: s.sem_flags }
+}
+
+pub fn FearEffects.is_pure(e: FearEffects) -> bool {
+    (e.sem_flags & ir.SEM_PURE) != 0u16
+}
+
+pub fn FearEffects.is_flat_safe(e: FearEffects) -> bool {
+    (e.bits & ir.EFF_FLAT_SAFE) != 0u8
+}
 
 @overflow(wrap)
 fn ir_val_flows_from_scalar_fop(f: ir.Function, id: u32, depth: u32) -> bool {
@@ -51,7 +70,7 @@ fn ir_val_flows_from_scalar_fop(f: ir.Function, id: u32, depth: u32) -> bool {
 }
 
 @overflow(wrap)
-fn ir_val_scalar_float_bits(f: ir.Function, id: u32, depth: u32) -> u16 {
+fn ir_val_scalar_float_bits(f: ir.Function, id: u32, ret_fp0: u32, depth: u32) -> u16 {
     let ni = f.num_insts()
     if depth == 0u32 || id == core.NONE || id.to_u64() >= ni {
         return 0u16
@@ -78,7 +97,7 @@ fn ir_val_scalar_float_bits(f: ir.Function, id: u32, depth: u32) -> u16 {
         }
         return 0u16
     }
-    if op == ir.OP_CALL_DEF && f.inst_c[vi] == core.RREG_XMM0 {
+    if op == ir.OP_CALL_DEF && f.inst_c[vi] == ret_fp0 {
         let ci = f.inst_a[vi].to_u64()
         if ci < ni && f.inst_op[ci] == ir.OP_CALL {
             let sid = f.inst_c[ci].to_u64()
@@ -89,8 +108,8 @@ fn ir_val_scalar_float_bits(f: ir.Function, id: u32, depth: u32) -> u16 {
         return 0u16
     }
     if op == ir.OP_SELECT {
-        let tb = ir_val_scalar_float_bits(f, f.inst_b[vi], depth - 1u32)
-        let fb = ir_val_scalar_float_bits(f, f.inst_c[vi], depth - 1u32)
+        let tb = ir_val_scalar_float_bits(f, f.inst_b[vi], ret_fp0, depth - 1u32)
+        let fb = ir_val_scalar_float_bits(f, f.inst_c[vi], ret_fp0, depth - 1u32)
         return if tb >= fb { tb } else { fb }
     }
     if op == ir.OP_PARAM {
@@ -103,7 +122,7 @@ fn ir_val_scalar_float_bits(f: ir.Function, id: u32, depth: u32) -> u16 {
                 if f.edge_target[ei] == blk && pk < f.edge_arg_len[ei] {
                     let av = f.pool[f.edge_arg_start[ei].to_u64() + pk.to_u64()]
                     if av != id {
-                        let ab = ir_val_scalar_float_bits(f, av, depth - 1u32)
+                        let ab = ir_val_scalar_float_bits(f, av, ret_fp0, depth - 1u32)
                         if ab > best { best = ab }
                     }
                 }
@@ -140,8 +159,6 @@ fn ir_internal_uses(f: ir.Function, cfg: ir.Cfg, val_id: u32) -> u32 {
         let ru = ir_ret_use_count(f, cfg, val_id)
         if u > ru { return u - ru }
     }
-    // Sub-register writes (e.g. `add eax, 3; cvtsi2sd xmm0, eax`) wrap the 32-bit value in
-    // `OP_ZEXT(v32, 64)` for 64-bit `rax`, while internal consumers read `v32` directly.
     if f.inst_op[vi] == ir.OP_ZEXT {
         let inner = f.inst_a[vi].to_u64()
         if inner < f.num_insts() && f.inst_uses[inner] > 1u32 {
@@ -206,6 +223,283 @@ fn ir_val_consumed_by_sink(f: ir.Function, cfg: ir.Cfg, val_id: u32) -> bool {
     false
 }
 
+// Resolves a simple SP-relative constant offset `sp_reg +/- C` up to depth 4.
+@overflow(wrap)
+fn sp_const_offset(f: ir.Function, sp_reg: u32, id: u32, depth: u32) -> Option<i64> {
+    let ni = f.num_insts()
+    if depth == 0u32 || id == core.NONE || id.to_u64() >= ni { return .None }
+    let ii = id.to_u64()
+    let op = f.inst_op[ii]
+    if op == ir.OP_ENTRY_REG && f.inst_c[ii] == sp_reg {
+        return .Some(0i64)
+    }
+    if (op == ir.OP_ADD || op == ir.OP_SUB) && f.inst_ty[ii] == 64u16 {
+        let a = f.inst_a[ii]
+        let b = f.inst_b[ii]
+        if b.to_u64() < ni && f.inst_op[b.to_u64()] == ir.OP_CONST {
+            if sp_const_offset(f, sp_reg, a, depth - 1u32) is .Some(base_off) {
+                let d = std.u64.cast_signed(f.const_u64(b))
+                return .Some(if op == ir.OP_SUB { base_off - d } else { base_off + d })
+            }
+        }
+        if op == ir.OP_ADD && a.to_u64() < ni && f.inst_op[a.to_u64()] == ir.OP_CONST {
+            if sp_const_offset(f, sp_reg, b, depth - 1u32) is .Some(base_off) {
+                let d = std.u64.cast_signed(f.const_u64(a))
+                return .Some(base_off + d)
+            }
+        }
+    }
+    .None
+}
+
+fn is_promoted_slot_access(f: ir.Function, sp_reg: u32, addr: u32, byte_sz: u8) -> bool {
+    if f.promoted_slots.len() == 0u64 { return false }
+    if sp_const_offset(f, sp_reg, addr, 4u32) is .Some(off) {
+        let lo: u64 = 0u64
+        let hi: u64 = f.promoted_slots.len()
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1u64)
+            let ps = f.promoted_slots[mid]
+            if ps.lo == off {
+                return ps.size == byte_sz
+            } else if ps.lo < off {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+    }
+    false
+}
+
+// Checks whether `id` tests the low byte (AL) or value of `OP_ENTRY_REG(RREG_RAX)` against 0.
+fn cond_tests_entry_rax_zero(f: ir.Function, cond: u32) -> Option<bool> {
+    let ni = f.num_insts()
+    if cond == core.NONE || cond.to_u64() >= ni { return .None }
+    let ci = cond.to_u64()
+    if f.inst_op[ci] != ir.OP_ICMP { return .None }
+    let cc = ir.sub_kind(f.inst_sub[ci])
+    if cc != ir.ICC_EQ && cc != ir.ICC_NE { return .None }
+    let a = f.inst_a[ci]
+    let b = f.inst_b[ci]
+    let lhs = a
+    let rhs = b
+    if a.to_u64() < ni && f.inst_op[a.to_u64()] == ir.OP_CONST && f.const_u64(a) == 0u64 {
+        lhs = b
+        rhs = a
+    }
+    if rhs.to_u64() >= ni || f.inst_op[rhs.to_u64()] != ir.OP_CONST || f.const_u64(rhs) != 0u64 {
+        return .None
+    }
+    // Unwrap trunc/extract/and(0xff) to OP_ENTRY_REG(RREG_RAX).
+    let cur = lhs
+    for _step in 0u32..4u32 {
+        let li = cur.to_u64()
+        if li >= ni { return .None }
+        let lop = f.inst_op[li]
+        if lop == ir.OP_ENTRY_REG && f.inst_c[li] == core.RREG_RAX {
+            // Returns .Some(true) if taken edge is `al != 0`, .Some(false) if taken edge is `al == 0`.
+            return .Some(cc == ir.ICC_NE)
+        }
+        if lop == ir.OP_TRUNC || (lop == ir.OP_EXTRACT && f.inst_c[li] == 0u32) {
+            cur = f.inst_a[li]
+        } else if lop == ir.OP_AND {
+            let ab = f.inst_b[li]
+            if ab.to_u64() < ni && f.inst_op[ab.to_u64()] == ir.OP_CONST && f.const_u64(ab) == 0xffu64 {
+                cur = f.inst_a[li]
+            } else {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+// Checks if `val_id` directly carries `OP_ENTRY_REG(r)` (possibly via trunc/extract(0)).
+fn stored_entry_reg(f: ir.Function, val_id: u32) -> u32 {
+    let ni = f.num_insts()
+    let cur = val_id
+    for _step in 0u32..3u32 {
+        let vi = cur.to_u64()
+        if vi >= ni { return core.NONE }
+        let op = f.inst_op[vi]
+        if op == ir.OP_ENTRY_REG {
+            return f.inst_c[vi]
+        }
+        if op == ir.OP_TRUNC || (op == ir.OP_EXTRACT && f.inst_c[vi] == 0u32) {
+            cur = f.inst_a[vi]
+        } else {
+            return core.NONE
+        }
+    }
+    core.NONE
+}
+
+// Scans a block for 16B OP_STOREs of OP_ENTRY_REG(XMM0..XMM7) and returns the bitmask (bits 0..7).
+fn scan_xmm_spill_block(f: ir.Function, blk: u32) -> u8 {
+    let mask: u8 = 0u8
+    if blk == core.NONE || blk.to_u64() >= f.num_blocks() { return 0u8 }
+    let cur = f.blk_first[blk.to_u64()]
+    loop (id: u32 = cur) {
+        if id == core.NONE { break () }
+        let ii = id.to_u64()
+        if f.inst_op[ii] == ir.OP_STORE {
+            let val = f.inst_b[ii]
+            let r = stored_entry_reg(f, val)
+            if r >= core.RREG_XMM0 && r < core.RREG_XMM0 + 8u32 {
+                let idx = (r - core.RREG_XMM0).to_u8()
+                mask = mask | (1u8 << idx)
+            }
+        }
+        continue(f.inst_next[ii])
+    }
+    mask
+}
+
+// Detects SysV AMD64 hardware `va_start` variadic prologue directly on SSA IR.
+// Returns (is_variadic, fixed_gp, fixed_fp, xmm_spill_mask, gp_spill_mask).
+@overflow(wrap)
+fn detect_sysv_variadic(f: ir.Function, cfg: ir.Cfg) -> (bool, u8, u8, u8, u8) {
+    if f.abi_id != ir.ABI_SYSV || cfg.rpo.len() == 0u64 {
+        return (false, 0xffu8, 0xffu8, 0u8, 0u8)
+    }
+    let ni = f.num_insts()
+    let found_xmm_mask: u8 = 0u8
+    let spill_blk = core.NONE
+    let branch_blk = core.NONE
+
+    // Step 1: find `test al, al; je/jne` guarding >= 4 XMM0..XMM7 spill stores.
+    let limit = if cfg.rpo.len() < 8u64 { cfg.rpo.len() } else { 8u64 }
+    for ri in 0u64..limit {
+        let blk = cfg.rpo[ri]
+        let last = f.blk_last[blk.to_u64()]
+        if last == core.NONE { continue }
+        let li = last.to_u64()
+        if f.inst_op[li] != ir.OP_BRANCH { continue }
+        if cond_tests_entry_rax_zero(f, f.inst_a[li]) is .Some(taken_is_nz) {
+            let e0 = f.inst_b[li]
+            let e1 = e0 + 1u32
+            if e1.to_u64() >= f.num_edges() { continue }
+            let nz_blk = if taken_is_nz { f.edge_target[e0.to_u64()] } else { f.edge_target[e1.to_u64()] }
+            let m = scan_xmm_spill_block(f, nz_blk)
+            if m.to_u64().popcount() >= 4u64 {
+                found_xmm_mask = m
+                spill_blk = nz_blk
+                branch_blk = blk
+                break
+            }
+        }
+    }
+    if found_xmm_mask == 0u8 {
+        return (false, 0xffu8, 0xffu8, 0u8, 0u8)
+    }
+
+    // Step 2: infer fixed_fp from lowest spilled XMM index.
+    let fixed_fp: u8 = 8u8
+    for k in 0u8..8u8 {
+        if (found_xmm_mask & (1u8 << k)) != 0u8 {
+            fixed_fp = k
+            break
+        }
+    }
+
+    // Step 3: inspect va_list struct init (gp_offset in {0,8,16,24,32,40,48}, fp_offset == 48)
+    // and prologue GP register spills to frame slots.
+    let va_gp_off_found = false
+    let va_gp_off: u8 = 0xffu8
+    let saw_fp48 = false
+    let gp_off_candidate: u8 = 0xffu8
+    let gp_spilled_mask: u8 = 0u8
+    let gp_nonspill_mask: u8 = 0u8
+
+    for blk in cfg.rpo {
+        let cur = f.blk_first[blk.to_u64()]
+        loop (id: u32 = cur) {
+            if id == core.NONE { break () }
+            let ii = id.to_u64()
+            let op = f.inst_op[ii]
+            if op == ir.OP_STORE {
+                let val = f.inst_b[ii]
+                let vi = val.to_u64()
+                if vi < ni && f.inst_op[vi] == ir.OP_CONST {
+                    let cv = f.const_u64(val)
+                    let vt = f.inst_ty[vi]
+                    if vt == 64u16 && (cv >> 32u64) == 48u64 {
+                        let lo32 = cv & 0xffff_ffffu64
+                        if lo32 <= 48u64 && (lo32 & 7u64) == 0u64 {
+                            va_gp_off_found = true
+                            va_gp_off = (lo32 / 8u64).to_u8()
+                        }
+                    } else if vt == 32u16 {
+                        if cv == 48u64 {
+                            saw_fp48 = true
+                        }
+                        if cv <= 48u64 && (cv & 7u64) == 0u64 && sp_const_offset(f, core.RREG_RSP, f.inst_a[ii], 4u32) is .Some(_) {
+                            if gp_off_candidate == 0xffu8 || cv < 48u64 {
+                                gp_off_candidate = (cv / 8u64).to_u8()
+                            }
+                        }
+                    }
+                } else {
+                    let sr = stored_entry_reg(f, val)
+                    if sr != core.NONE && sp_const_offset(f, core.RREG_RSP, f.inst_a[ii], 4u32) is .Some(_) {
+                        for k in 0u32..6u32 {
+                            if ir.SYSV_INT_ARGS[k.to_u64()] == sr {
+                                gp_spilled_mask = gp_spilled_mask | (1u8 << k.to_u8())
+                            }
+                        }
+                    }
+                }
+            }
+            continue(f.inst_next[ii])
+        }
+    }
+
+    // Track whether any GP arg entry reg is used more than once (i.e. outside its single spill store).
+    for blk in cfg.rpo {
+        let cur = f.blk_first[blk.to_u64()]
+        loop (id: u32 = cur) {
+            if id == core.NONE { break () }
+            let ii = id.to_u64()
+            if f.inst_op[ii] == ir.OP_ENTRY_REG {
+                let r = f.inst_c[ii]
+                for k in 0u32..6u32 {
+                    if ir.SYSV_INT_ARGS[k.to_u64()] == r && f.inst_uses[ii] > 1u32 {
+                        gp_nonspill_mask = gp_nonspill_mask | (1u8 << k.to_u8())
+                    }
+                }
+            }
+            continue(f.inst_next[ii])
+        }
+    }
+
+    let fixed_gp: u8 = 0xffu8
+    if va_gp_off_found {
+        fixed_gp = va_gp_off
+    } else if saw_fp48 && gp_off_candidate != 0xffu8 {
+        fixed_gp = gp_off_candidate
+    } else {
+        // Infer fixed_gp from trailing GP arg regs spilled solely to save area.
+        let fg: u8 = 6u8
+        let k: u8 = 6u8
+        while k > 0u8 {
+            k = k - 1u8
+            let bit = 1u8 << k
+            if (gp_spilled_mask & bit) != 0u8 && (gp_nonspill_mask & bit) == 0u8 {
+                fg = k
+            } else {
+                break
+            }
+        }
+        fixed_gp = fg
+    }
+    let _ = spill_blk
+    let _ = branch_blk
+    (true, fixed_gp, fixed_fp, found_xmm_mask, gp_spilled_mask & (0x3fu8 ^ gp_nonspill_mask))
+}
+
 @overflow(wrap)
 pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summary {
     let abi_id = f.abi_id
@@ -213,16 +507,13 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
         return ir.Summary.unknown(abi_id)
     }
 
+    let sp_reg = ir.abi_sp_reg(abi_id)
+    let ret_gp0 = ir.abi_ret_gp_reg(abi_id)
+    let ret_fp0 = ir.abi_ret_fp_reg(abi_id)
     let reads = core.RegSet.empty()
     let writes = core.RegSet.empty()
-    let clobbers = core.RegSet.empty()
     // Status flags are always clobbered across calls (no convention preserves them).
-    clobbers.add(core.RREG_CF)
-    clobbers.add(core.RREG_PF)
-    clobbers.add(core.RREG_AF)
-    clobbers.add(core.RREG_ZF)
-    clobbers.add(core.RREG_SF)
-    clobbers.add(core.RREG_OF)
+    let clobbers = ir.abi_status_flags(abi_id)
 
     let has_return = false
     let has_tail = false
@@ -232,7 +523,23 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
     let abi_res = ir.abi_call_results(abi_id)
     let callee_saved = ir.abi_callee_saved_set(abi_id)
     let int_arg_cnt = ir.abi_int_arg_count(abi_id)
-    let vec_arg_cnt: u32 = if abi_id == ir.ABI_WIN64 { 4u32 } else { 8u32 }
+    let vec_arg_cnt = ir.abi_vec_arg_count(abi_id)
+    let tls_regs = ir.abi_tls_regs(abi_id)
+
+    // Effect tracking for Fast-FEAR (L4).
+    let eff_mem_read = false
+    let eff_mem_write = false
+    let eff_halts = false
+    let eff_indirect = false
+    let eff_ext_call = false
+    let eff_uses_sp = frame.stack_bytes > 0u32 || frame.dynamic || frame.escaped
+    let sem_flags: u16 = ir.SEM_NONE
+    for sl in frame.slots {
+        if sl.kind == SLOT_MEM_RETADDR && sl.loads > 0u32 {
+            sem_flags = sem_flags | ir.SEM_READS_RETADDR
+            eff_uses_sp = true
+        }
+    }
 
     // 1. Collect entry registers actually read by reachable live instructions.
     // 2. Collect registers written/preserved/clobbered at OP_RETURN sites.
@@ -274,13 +581,62 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
 
             if op == ir.OP_ENTRY_REG {
                 let r = f.inst_c[ii]
-                if r != core.RREG_RSP && f.inst_uses[ii] > 0u32 {
+                if r != sp_reg && f.inst_uses[ii] > 0u32 {
                     reads.add(r)
+                    if tls_regs.has(r) {
+                        sem_flags = sem_flags | ir.SEM_SYS_OR_IO
+                    }
                 }
+            } else if op == ir.OP_LOAD {
+                let byte_sz = (ty / 8u16).to_u8()
+                if !is_promoted_slot_access(f, sp_reg, f.inst_a[ii], byte_sz) {
+                    eff_mem_read = true
+                    if sp_const_offset(f, sp_reg, f.inst_a[ii], 4u32) is .Some(_) {
+                        eff_uses_sp = true
+                    }
+                }
+            } else if op == ir.OP_STORE {
+                let val = f.inst_b[ii].to_u64()
+                let byte_sz = if val < ni { (f.inst_ty[val] / 8u16).to_u8() } else { 0u8 }
+                if !is_promoted_slot_access(f, sp_reg, f.inst_a[ii], byte_sz) {
+                    eff_mem_write = true
+                    if sp_const_offset(f, sp_reg, f.inst_a[ii], 4u32) is .Some(_) {
+                        eff_uses_sp = true
+                    }
+                }
+            } else if op == ir.OP_INTRINSIC {
+                let intr = f.inst_c[ii]
+                if intr == ir.INTR_MEMSET {
+                    eff_mem_write = true
+                } else if intr == ir.INTR_MEMCPY {
+                    eff_mem_read = true
+                    eff_mem_write = true
+                } else if intr >= 120u32 && intr <= 201u32 {
+                    sem_flags = sem_flags | ir.SEM_SYS_OR_IO
+                    if intr >= ir.INTR_ATOMIC_CMPXCHG && intr <= ir.INTR_ATOMIC_CMPXCHG16B {
+                        eff_mem_read = true
+                        eff_mem_write = true
+                    }
+                } else if intr == ir.INTR_VEC_MASKLOAD {
+                    eff_mem_read = true
+                } else if intr == ir.INTR_VEC_MASKSTORE {
+                    eff_mem_write = true
+                }
+            } else if op == ir.OP_UNKNOWN {
+                eff_halts = true
+                sem_flags = sem_flags | ir.SEM_SYS_OR_IO
+            } else if op == ir.OP_TRAP_IF {
+                eff_halts = true
             } else if op == ir.OP_CALL || op == ir.OP_TAIL_CALL {
+                eff_ext_call = true
                 let site_id = f.inst_c[ii].to_u64()
                 if site_id < f.site_has_target.len() && !f.site_has_target[site_id] {
                     has_opaque_call = true
+                    eff_indirect = true
+                    eff_halts = true
+                }
+                if site_id < f.site_noreturn.len() && f.site_noreturn[site_id] {
+                    eff_halts = true
                 }
                 if op == ir.OP_TAIL_CALL {
                     let is_nr = site_id < f.site_noreturn.len() && f.site_noreturn[site_id]
@@ -293,7 +649,6 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
                                 tail_ret_fbits = f.site_ret_float_bits[site_id]
                             }
                         }
-                        // Tail call can return whatever its target returns.
                         if site_id < f.site_writes.len() {
                             writes = core.RegSet.union(writes, core.RegSet.diff(f.site_writes[site_id], callee_saved))
                             let tc_clob = core.RegSet.diff(f.site_clobbers[site_id], callee_saved)
@@ -315,24 +670,23 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
                     let ret_xmm0_val = core.NONE
                     for k in 0u32..rref.len {
                         let r = f.site_reg_pool[(rref.start + k).to_u64()].to_u32()
-                        if r == core.RREG_RSP { continue }
+                        if r == sp_reg { continue }
                         if k.to_u64() < pn {
                             let val = f.pool[ps + k.to_u64()]
                             let vi = val.to_u64()
                             let is_same_entry = vi < ni && f.inst_op[vi] == ir.OP_ENTRY_REG && f.inst_c[vi] == r
                             let is_clob = vi < ni && f.inst_op[vi] == ir.OP_UNDEF && ir.sub_kind(f.inst_sub[vi]) == ir.UNDEF_CLOBBER
                             if is_clob {
-                                // Never let inherited UNDEF_CLOBBER pollute ABI callee-saved registers.
                                 if !callee_saved.has(r) {
                                     clobbers.add(r)
                                 }
                             } else if !is_same_entry {
                                 writes.add(r)
-                                if r == core.RREG_RAX {
+                                if r == ret_gp0 {
                                     any_ret_rax_modified = true
                                     ret_rax_val = val
                                     if vi < ni { rax_bits_found = f.inst_ty[vi] }
-                                } else if r == core.RREG_XMM0 {
+                                } else if r == ret_fp0 {
                                     any_ret_xmm0_modified = true
                                     ret_xmm0_val = val
                                 }
@@ -348,7 +702,7 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
                             let ci = f.inst_a[xvi].to_u64()
                             if ci < ni && f.inst_op[ci] == ir.OP_CALL {
                                 let csid = f.inst_c[ci].to_u64()
-                                if csid < f.site_ret_reg.len() && f.site_ret_reg[csid] == core.RREG_XMM0.to_u16() {
+                                if csid < f.site_ret_reg.len() && f.site_ret_reg[csid] == ret_fp0.to_u16() {
                                     x_is_vec_call = true
                                     xmm0_from_vec_call = true
                                 }
@@ -361,7 +715,7 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
                         if ir_val_flows_from_scalar_fop(f, ret_xmm0_val, 4u32) {
                             xmm0_is_fop = true
                         }
-                        let fb = ir_val_scalar_float_bits(f, ret_xmm0_val, 4u32)
+                        let fb = ir_val_scalar_float_bits(f, ret_xmm0_val, ret_fp0, 4u32)
                         if fb > xmm0_float_bits { xmm0_float_bits = fb }
                     }
                     if ret_rax_val != core.NONE && ret_rax_val.to_u64() < ni {
@@ -374,14 +728,14 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
                             let ci = call_id.to_u64()
                             if ci < ni && f.inst_op[ci] == ir.OP_CALL {
                                 let csid = f.inst_c[ci].to_u64()
-                                if csid < f.site_ret_reg.len() && f.site_ret_reg[csid] == core.RREG_XMM0.to_u16() {
+                                if csid < f.site_ret_reg.len() && f.site_ret_reg[csid] == ret_fp0.to_u16() {
                                     r_spurious = true
-                                } else if r_iuses == 0u32 && ir_call_consumes_reg(f, cfg, call_id, core.RREG_XMM0) {
+                                } else if r_iuses == 0u32 && ir_call_consumes_reg(f, cfg, call_id, ret_fp0) {
                                     r_spurious = true
                                 } else if r_iuses == 0u32 && ret_xmm0_val != core.NONE && ret_xmm0_val.to_u64() < ni {
                                     let xop = f.inst_op[ret_xmm0_val.to_u64()]
                                     if xop != ir.OP_CALL_DEF && xop != ir.OP_EFFECT_DEF && ir_internal_uses(f, cfg, ret_xmm0_val) == 0u32 {
-                                        let xfb = ir_val_scalar_float_bits(f, ret_xmm0_val, 4u32)
+                                        let xfb = ir_val_scalar_float_bits(f, ret_xmm0_val, ret_fp0, 4u32)
                                         if xfb > 0u16 || ir_val_flows_from_scalar_fop(f, ret_xmm0_val, 4u32) {
                                             r_spurious = true
                                         }
@@ -400,13 +754,18 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
                         }
                     }
                 }
-            } else if op == ir.OP_TRAP && ir.sub_kind(f.inst_sub[ii]) == ir.TRAP_BP {
-                // `int3` breakpoints (e.g. DbgBreakPointWithStatus) are resumable by the kernel debugger
-                // and preserve registers across Trap03 return, so they must not propagate noreturn.
-                has_return = true
+            } else if op == ir.OP_TRAP {
+                if ir.sub_kind(f.inst_sub[ii]) == ir.TRAP_BP {
+                    has_return = true
+                } else {
+                    eff_halts = true
+                }
+            } else if op == ir.OP_UNREACHABLE {
+                eff_halts = true
             } else if op == ir.OP_INDIRECT_JUMP {
-                // Unresolved indirect jump: conservative reads/writes.
                 has_return = true
+                eff_indirect = true
+                eff_halts = true
                 writes = core.RegSet.union(writes, abi_res)
                 clobbers = core.RegSet.union(clobbers, core.RegSet.diff(abi_clob, abi_res))
             }
@@ -414,7 +773,7 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
         }
     }
 
-    // Only check sink uses on xmm0 in the rare tie-breaker where both rax and xmm0 were used internally.
+    // Only check sink uses on ret_fp0 in the rare tie-breaker where both gp0 and fp0 were used internally.
     if any_ret_rax_modified && any_ret_xmm0_modified && xmm0_is_fop && !xmm0_explicit_ret_only && !rax_nonconst_ret_only && !rax_is_const {
         for blk in cfg.rpo {
             let last = f.blk_last[blk.to_u64()]
@@ -429,7 +788,7 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
             for k in 0u32..rref.len {
                 if k.to_u64() >= pn { break }
                 let r = f.site_reg_pool[(rref.start + k).to_u64()].to_u32()
-                if r == core.RREG_XMM0 {
+                if r == ret_fp0 {
                     let val = f.pool[ps + k.to_u64()]
                     if ir_val_consumed_by_sink(f, cfg, val) {
                         xmm0_sink_used = true
@@ -440,23 +799,34 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
         }
     }
 
-    // Callee-saved registers are preserved by standard ABI-conforming functions (P1);
-    // strip them from writes so split epilogues / tail calls cannot infect callers.
-    if abi_id == ir.ABI_SYSV || abi_id == ir.ABI_WIN64 {
-        writes = core.RegSet.diff(writes, callee_saved)
-    }
-    // Untouched volatile regs on normal return are omitted from writes.
+    // Callee-saved registers are preserved by standard ABI-conforming functions (P1).
+    writes = core.RegSet.diff(writes, callee_saved)
     clobbers = core.RegSet.diff(clobbers, writes)
-    // Strictly saved-and-restored callee-saved registers (e.g. push rbx; ...; pop rbx; ret)
-    // and TLS segment bases (fs_base, gs_base) are never incoming ABI parameters.
     let saved_only = core.RegSet.diff(callee_saved, core.RegSet.union(writes, clobbers))
     reads = core.RegSet.diff(reads, saved_only)
-    let seg_regs = core.RegSet.empty()
-    seg_regs.add(core.RREG_FS_BASE)
-    seg_regs.add(core.RREG_GS_BASE)
-    reads = core.RegSet.diff(reads, seg_regs)
+    reads = core.RegSet.diff(reads, tls_regs)
+
+    // Detect SysV hardware `va_start` variadic prologue and prune spilled vararg regs from `reads`.
+    let (variadic, fixed_gp, fixed_fp, va_xmm_mask, va_gp_only_mask) = detect_sysv_variadic(f, cfg)
+    if variadic {
+        // RAX is only read by `test al, al` to count vector args.
+        reads.remove(core.RREG_RAX)
+        for k in 0u8..8u8 {
+            if k >= fixed_fp && (va_xmm_mask & (1u8 << k)) != 0u8 {
+                reads.remove(core.RREG_XMM0 + k.to_u32())
+            }
+        }
+        for k in 0u8..6u8 {
+            if k >= fixed_gp && (va_gp_only_mask & (1u8 << k)) != 0u8 {
+                reads.remove(ir.SYSV_INT_ARGS[k.to_u64()])
+            }
+        }
+    }
 
     let noreturn = !has_return && !has_tail
+    if noreturn {
+        eff_halts = true
+    }
 
     // Build compact param_mask (int args in bits 0..int_arg_cnt, vec args in bits int_arg_cnt..).
     let param_mask: u16 = 0u16
@@ -472,16 +842,18 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
     }
     if max_int_idx >= 0i32 {
         for i in 0u32..(max_int_idx.to_u32() + 1u32) {
-            param_mask = param_mask | (1u16 << i.to_u16())
-            if !reads.has(ir.abi_int_arg(abi_id, i)) {
-                param_likely = param_likely | (1u16 << i.to_u16())
+            if i < 16u32 {
+                param_mask = param_mask | (1u16 << i.to_u16())
+                if !reads.has(ir.abi_int_arg(abi_id, i)) {
+                    param_likely = param_likely | (1u16 << i.to_u16())
+                }
             }
         }
     }
 
     let max_vec_idx: i32 = -1i32
     for i in 0u32..vec_arg_cnt {
-        let reg = core.RREG_XMM0 + i
+        let reg = ir.abi_vec_arg(abi_id, i)
         if reads.has(reg) {
             max_vec_idx = i.to_i32()
         }
@@ -489,9 +861,11 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
     if max_vec_idx >= 0i32 {
         for i in 0u32..(max_vec_idx.to_u32() + 1u32) {
             let slot = int_arg_cnt + i
-            param_mask = param_mask | (1u16 << slot.to_u16())
-            if !reads.has(core.RREG_XMM0 + i) {
-                param_likely = param_likely | (1u16 << slot.to_u16())
+            if slot < 16u32 {
+                param_mask = param_mask | (1u16 << slot.to_u16())
+                if !reads.has(ir.abi_vec_arg(abi_id, i)) {
+                    param_likely = param_likely | (1u16 << slot.to_u16())
+                }
             }
         }
     }
@@ -506,11 +880,11 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
     }
     if !noreturn {
         if any_ret_xmm0_modified && !any_ret_rax_modified {
-            ret_reg_found = core.RREG_XMM0.to_u16()
+            ret_reg_found = ret_fp0.to_u16()
             ret_bits_found = if eff_xmm0_bits > 0u16 { eff_xmm0_bits } else { 128u16 }
             ret_float = eff_xmm0_bits == 32u16 || eff_xmm0_bits == 64u16
         } else if any_ret_rax_modified && !any_ret_xmm0_modified {
-            ret_reg_found = core.RREG_RAX.to_u16()
+            ret_reg_found = ret_gp0.to_u16()
             ret_bits_found = rax_bits_found
             ret_float = false
         } else if any_ret_rax_modified && any_ret_xmm0_modified {
@@ -518,17 +892,17 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
                 || (xmm0_explicit_ret_only && (!rax_nonconst_ret_only || rax_all_spurious_calldef))
                 || (xmm0_is_fop && !xmm0_sink_used && !rax_nonconst_ret_only && !rax_is_const)
             if pick_xmm0 {
-                ret_reg_found = core.RREG_XMM0.to_u16()
+                ret_reg_found = ret_fp0.to_u16()
                 ret_bits_found = if eff_xmm0_bits > 0u16 { eff_xmm0_bits } else { 128u16 }
                 ret_float = eff_xmm0_bits == 32u16 || eff_xmm0_bits == 64u16
             } else {
-                ret_reg_found = core.RREG_RAX.to_u16()
+                ret_reg_found = ret_gp0.to_u16()
                 ret_bits_found = rax_bits_found
                 ret_float = false
             }
         } else if has_tail && tail_ret_reg != 0xffffu16 {
             ret_reg_found = tail_ret_reg
-            if tail_ret_reg == core.RREG_XMM0.to_u16() {
+            if tail_ret_reg == ret_fp0.to_u16() {
                 ret_bits_found = if tail_ret_fbits > 0u16 { tail_ret_fbits } else { 128u16 }
                 ret_float = tail_ret_fbits == 32u16 || tail_ret_fbits == 64u16
             } else {
@@ -545,6 +919,26 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
         ret_float = false
     }
 
+    // Assemble FearEffects bitmask.
+    let effects: u8 = ir.EFF_NONE
+    if eff_mem_read { effects = effects | ir.EFF_MEM_READ }
+    if eff_mem_write { effects = effects | ir.EFF_MEM_WRITE }
+    if eff_halts { effects = effects | ir.EFF_HALTS }
+    if eff_indirect { effects = effects | ir.EFF_INDIRECT }
+    if eff_ext_call { effects = effects | ir.EFF_EXT_CALL }
+    if eff_uses_sp { effects = effects | ir.EFF_USES_SP }
+    let no_stack_esc = !frame.escaped && !frame.dynamic && frame.stack_bytes == 0u32
+    if no_stack_esc {
+        effects = effects | ir.EFF_NO_STACK_ESC
+    }
+    let sys_or_retaddr = (sem_flags & (ir.SEM_READS_RETADDR | ir.SEM_SYS_OR_IO)) != 0u16
+    if no_stack_esc && !eff_halts && !eff_indirect && !eff_uses_sp && !sys_or_retaddr {
+        effects = effects | ir.EFF_FLAT_SAFE
+    }
+    if !eff_mem_read && !eff_mem_write && !eff_halts && !eff_indirect && !eff_ext_call && !eff_uses_sp && !sys_or_retaddr {
+        sem_flags = sem_flags | ir.SEM_PURE
+    }
+
     ir.Summary {
         known: true,
         reads,
@@ -552,7 +946,7 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
         clobbers,
         noreturn,
         balanced: frame.balanced,
-        variadic: false,
+        variadic,
         stack_bytes: frame.stack_bytes,
         read_widths,
         param_mask,
@@ -562,5 +956,10 @@ pub fn compute_summary(f: ir.Function, cfg: ir.Cfg, frame: FrameInfo) -> ir.Summ
         ret_likely,
         ret_void,
         ret_float,
+        fixed_gp,
+        fixed_fp,
+        fmt_arg_slot: 255u8,
+        effects,
+        sem_flags,
     }
 }

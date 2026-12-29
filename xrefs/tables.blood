@@ -1,0 +1,677 @@
+namespace xrefs
+
+// Struct-Frame-Invariant `(cstr_ptr, fn_ptr)` Descriptor Table Miner,
+// Function-Pointer Table Call-Graph Lifter (`TableFamily`), and
+// Enum-to-String pointer-table reader.
+
+pub struct DescriptorEntry {
+    pub table_va: u64,
+    pub record_va: u64,
+    pub name_va: u64,
+    pub fn_va: u64,
+    pub fn_id: u32,
+    pub stride: u32,
+    pub name: str,
+    pub is_wide: bool,
+}
+
+pub struct DescriptorTable {
+    pub table_va: u64,
+    pub stride: u32,
+    pub count: u32,
+    pub str_field_off: u32,
+    pub fn_field_off: u32,
+    pub frame_proven: bool,
+    pub entries: Vec<DescriptorEntry>,
+}
+
+pub struct TableFamily {
+    pub table_va: u64,
+    pub end_va: u64,
+    pub entry_count: u32,
+    pub dispatcher_fids: Vec<u32>,
+    pub entry_fids: Vec<u32>,
+    pub entry_vas: Vec<u64>,
+    pub slot_vas: Vec<u64>,
+}
+
+fn is_excluded_table_section(name: view str) -> bool {
+    str_eq_bytes(name, ".eh_frame")
+        || str_eq_bytes(name, ".eh_frame_hdr")
+        || str_eq_bytes(name, ".gcc_except_table")
+        || str_eq_bytes(name, ".pdata")
+        || str_eq_bytes(name, ".xdata")
+        || str_eq_bytes(name, "__eh_frame")
+        || str_eq_bytes(name, "__unwind_info")
+        || str_eq_bytes(name, ".symtab")
+        || str_eq_bytes(name, ".dynsym")
+        || str_eq_bytes(name, ".strtab")
+        || str_eq_bytes(name, ".shstrtab")
+        || str_eq_bytes(name, ".dynstr")
+        || str_starts_with_bytes(name, ".debug")
+}
+
+// High-precision identifier quality filter for descriptor table names:
+// `^[A-Za-z_][A-Za-z0-9_.\-]{1,40}$` (length 2..41).
+pub fn is_descriptor_ident(s: view str) -> bool {
+    let bs: [u8] = s
+    let n = bs.len()
+    if n < 2u64 || n > 41u64 { return false }
+    let c0 = bs[0u64]
+    let first_ok = (c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_'
+    if !first_ok { return false }
+    let alpha_cnt: u64 = if c0 != '_' { 1u64 } else { 0u64 }
+    for i in 1u64..n {
+        let c = bs[i]
+        let is_alpha = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+        let is_dig = c >= '0' && c <= '9'
+        if is_alpha {
+            alpha_cnt += 1u64
+        } else if !is_dig && c != '_' && c != '.' && c != '-' {
+            return false
+        }
+    }
+    alpha_cnt >= 1u64
+}
+
+fn collect_table_scan_ranges(img: image.Image) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let sc = img.section_count()
+    for i in 0u64..sc {
+        if img.section(i) is .Some(sec) {
+            if sec.file_size >= 24u64
+                && sec.va != 0u64
+                && (sec.kind is .ReadOnlyData || sec.kind is .Data)
+                && !is_excluded_table_section(sec.name)
+            {
+                out.push((sec.va, sec.va + sec.file_size))
+            }
+        }
+    }
+    if out.len() == 0u64 {
+        for m in img.mappings() {
+            if m.perm.readable() && !m.perm.executable() && m.file_size >= 24u64 {
+                out.push((m.va, m.va + m.file_size))
+            }
+        }
+    }
+    sort_va_ranges(mut out)
+    out
+}
+
+fn read_ident_string_at(img: image.Image, va: u64, ro_ranges: [(u64, u64)], allow_wide: bool) -> (u8, str) {
+    // Returns (0=none, 1=cstr, 2=wide_str, text)
+    if !va_in_ranges(ro_ranges, va) { return (0u8, "") }
+    if read_cstr_at(img, va, 2u64, 48u64) is .Some(cs) {
+        if is_descriptor_ident(cs) {
+            return (1u8, move cs)
+        }
+    }
+    if allow_wide {
+        if read_utf16le_at(img, va, 2u64, 48u64) is .Some(ws) {
+            if is_descriptor_ident(ws) {
+                return (2u8, move ws)
+            }
+        }
+    }
+    (0u8, "")
+}
+
+@overflow(wrap)
+fn resolve_u32_ref(
+    raw: u32,
+    slot_va: u64,
+    image_base: u64,
+    func_va_to_id: core.U64Map,
+    ro_ranges: [(u64, u64)],
+) -> u64 {
+    if raw == 0u32 { return 0u64 }
+    let direct = raw.to_u64()
+    if func_va_to_id.contains(direct) || va_in_ranges(ro_ranges, direct) {
+        return direct
+    }
+    let from_base = image_base + direct
+    if func_va_to_id.contains(from_base) || va_in_ranges(ro_ranges, from_base) {
+        return from_base
+    }
+    let rel = slot_va + std.i64.cast_unsigned(std.u32.cast_signed(raw).to_i64())
+    if func_va_to_id.contains(rel) || va_in_ranges(ro_ranges, rel) {
+        return rel
+    }
+    0u64
+}
+
+// Mines aligned strided `(cstr_ptr/wstr_ptr, fn_ptr)` descriptor tables across `.rodata`/`.data.rel.ro`/`.rdata`/`.data`.
+// Uses the code-xref Struct-Frame Invariant and trailing `{0,0}` sentinel scoring to eliminate off-by-one shifts.
+pub fn mine_descriptor_tables(
+    img: image.Image,
+    func_va_to_id: core.U64Map,
+    idx: XrefIndex,
+) -> Vec<DescriptorTable> {
+    let tables: Vec<DescriptorTable> = []
+    let ro_ranges = collect_ro_data_ranges(img)
+    let ro_v = ro_ranges.view_of()
+    let scan_ranges = collect_table_scan_ranges(img)
+    let allow_wide = img.format() is .Pe || img.abi() is .Win64
+
+    // Build O(1) lookup set of all code-referenced data VAs for the Struct-Frame Invariant.
+    let code_data_refs = core.U64Map.with_capacity(idx.recs.len() / 2u64 + 16u64)
+    for r in idx.recs {
+        if r.kind == XREF_OFFSET || r.kind == XREF_DATA_READ || r.kind == XREF_DATA_WRITE
+            || r.kind == XREF_STRING_REF || r.kind == XREF_WIDE_STRING_REF
+        {
+            let _ = code_data_refs.insert(r.to_va, 1u32)
+        }
+    }
+
+    for sr in scan_ranges {
+        let sec_va = sr.0
+        let sec_len = sr.1 - sr.0
+        if sec_len < 24u64 { continue }
+
+        // ---- Pass A: 64-bit aligned word tables (strides 16..=128 bytes, step 8) ----
+        let nwords = sec_len >> 3u64
+        if nwords >= 6u64 {
+            let word_vals = Vec.with_capacity<u64>(nwords)
+            let fn_ids = Vec.with_capacity<u32>(nwords)
+            let str_kind = Vec.with_capacity<u8>(nwords)
+
+            for w in 0u64..nwords {
+                let va = sec_va + (w << 3u64)
+                let val = img.read_pointer(va) ?? 0u64
+                word_vals.push(val)
+                let fid = if val != 0u64 { func_va_to_id.get_or_none(val) } else { core.NONE }
+                fn_ids.push(fid)
+                if fid == core.NONE && val != 0u64 && va_in_ranges(ro_v, val) {
+                    let (sk, _) = read_ident_string_at(img, val, ro_v, allow_wide)
+                    str_kind.push(sk)
+                } else {
+                    str_kind.push(0u8)
+                }
+            }
+
+            let used_str = core.BitSet.with_bits(nwords)
+
+            for stride_w in 2u64..=16u64 {
+                for w in 0u64..nwords {
+                    if used_str.has(w) || str_kind[w] == 0u8 { continue }
+                    if w + stride_w >= nwords || str_kind[w + stride_w] == 0u8 { continue }
+
+                    // Measure maximal homogeneous string column run length.
+                    let rl: u64 = 1u64
+                    while w + rl * stride_w < nwords
+                        && str_kind[w + rl * stride_w] != 0u8
+                        && !used_str.has(w + rl * stride_w)
+                    {
+                        rl += 1u64
+                    }
+                    if rl < 3u64 { continue }
+
+                    // Struct-Frame Invariant: check if a code data-xref lands in [w - (stride_w - 1) ..= w].
+                    let has_rec0 = false
+                    let exact_rec0: u64 = 0u64
+                    let lo_cand = if w + 1u64 >= stride_w { w + 1u64 - stride_w } else { 0u64 }
+                    let c = lo_cand
+                    while c <= w {
+                        if code_data_refs.contains(sec_va + (c << 3u64)) {
+                            has_rec0 = true
+                            exact_rec0 = c
+                            break
+                        }
+                        c += 1u64
+                    }
+
+                    // Evaluate every candidate signed word offset `delta_w` in [-(stride_w-1) .. stride_w-1], delta != 0.
+                    let found_best = false
+                    let best_score: i64 = -1000000i64
+                    let best_vfn: u64 = 0u64
+                    let best_delta: i64 = 0i64
+
+                    let sw_i = stride_w.to_i64()
+                    let dw: i64 = -(sw_i - 1i64)
+                    while dw < sw_i {
+                        if dw == 0i64 {
+                            dw += 1i64
+                            continue
+                        }
+                        let first_po_i = w.to_i64() + dw
+                        let last_po_i = (w + (rl - 1u64) * stride_w).to_i64() + dw
+                        if first_po_i < 0i64 || last_po_i >= nwords.to_i64() {
+                            dw += 1i64
+                            continue
+                        }
+                        let first_po = first_po_i.to_u64()
+                        if has_rec0 {
+                            if first_po < exact_rec0 || first_po >= exact_rec0 + stride_w {
+                                dw += 1i64
+                                continue
+                            }
+                        }
+                        // Strict homogeneity validation: every fn_col slot must be valid fn_ptr or NULL (0).
+                        let vfn: u64 = 0u64
+                        let ok = true
+                        for k in 0u64..rl {
+                            let po = (w.to_i64() + (k * stride_w).to_i64() + dw).to_u64()
+                            if fn_ids[po] != core.NONE {
+                                vfn += 1u64
+                            } else if word_vals[po] != 0u64 {
+                                ok = false
+                                break
+                            }
+                        }
+                        if ok && vfn >= 2u64 && vfn * 2u64 >= rl {
+                            let sc: i64 = if has_rec0 { 200i64 } else { 0i64 }
+                            if dw > 0i64 {
+                                // Off-by-one neighbor check (previous row has fn_ptr without str)
+                                if w >= stride_w {
+                                    let prev_str = w - stride_w
+                                    let prev_fn_i = prev_str.to_i64() + dw
+                                    if prev_fn_i >= 0i64 && prev_fn_i < nwords.to_i64() {
+                                        if fn_ids[prev_fn_i.to_u64()] != core.NONE && str_kind[prev_str] == 0u8 {
+                                            sc -= 100i64
+                                        }
+                                    }
+                                }
+                                // Trailing {0, 0} NULL sentinel check
+                                let end_str = w + rl * stride_w
+                                let end_fn_i = end_str.to_i64() + dw
+                                if end_str < nwords && end_fn_i >= 0i64 && end_fn_i < nwords.to_i64() {
+                                    if word_vals[end_str] == 0u64 && word_vals[end_fn_i.to_u64()] == 0u64 {
+                                        sc += 50i64
+                                    }
+                                }
+                            } else {
+                                // Negative delta off-by-one check (next row has fn_ptr without str)
+                                let next_str = w + rl * stride_w
+                                let next_fn_i = next_str.to_i64() + dw
+                                if next_str < nwords && next_fn_i >= 0i64 && next_fn_i < nwords.to_i64() {
+                                    if fn_ids[next_fn_i.to_u64()] != core.NONE && str_kind[next_str] == 0u8 {
+                                        sc -= 100i64
+                                    }
+                                }
+                            }
+                            let abs_bytes = (if dw < 0i64 { -dw } else { dw }) * 8i64
+                            sc -= abs_bytes
+                            let better = !found_best
+                                || sc > best_score
+                                || (sc == best_score && vfn > best_vfn)
+                                || (sc == best_score && vfn == best_vfn && dw > best_delta)
+                            if better {
+                                found_best = true
+                                best_score = sc
+                                best_vfn = vfn
+                                best_delta = dw
+                            }
+                        }
+                        dw += 1i64
+                    }
+
+                    if !found_best { continue }
+
+                    // Claim string words and materialize DescriptorTable.
+                    for k in 0u64..rl {
+                        used_str.set(w + k * stride_w)
+                    }
+                    let rec0_w = if has_rec0 {
+                        exact_rec0
+                    } else if best_delta > 0i64 {
+                        w
+                    } else {
+                        (w.to_i64() + best_delta).to_u64()
+                    }
+                    let table_va = sec_va + (rec0_w << 3u64)
+                    let stride_b = (stride_w * 8u64).to_u32()
+                    let str_field_off = ((w - rec0_w) * 8u64).to_u32()
+                    let fn_first_w = (w.to_i64() + best_delta).to_u64()
+                    let fn_field_off = ((fn_first_w - rec0_w) * 8u64).to_u32()
+
+                    let entries: Vec<DescriptorEntry> = Vec.with_capacity(rl)
+                    for k in 0u64..rl {
+                        let sw = w + k * stride_w
+                        let po = (sw.to_i64() + best_delta).to_u64()
+                        let fid = fn_ids[po]
+                        if fid == core.NONE { continue }
+                        let name_va = word_vals[sw]
+                        let (sk, nm) = read_ident_string_at(img, name_va, ro_v, allow_wide)
+                        if sk == 0u8 { continue }
+                        entries.push(DescriptorEntry {
+                            table_va,
+                            record_va: table_va + k * stride_b.to_u64(),
+                            name_va,
+                            fn_va: word_vals[po],
+                            fn_id: fid,
+                            stride: stride_b,
+                            name: move nm,
+                            is_wide: sk == 2u8,
+                        })
+                    }
+                    if entries.len() >= 2u64 {
+                        tables.push(DescriptorTable {
+                            table_va,
+                            stride: stride_b,
+                            count: rl.to_u32(),
+                            str_field_off,
+                            fn_field_off,
+                            frame_proven: has_rec0,
+                            entries: move entries,
+                        })
+                    }
+                }
+            }
+        }
+
+        // ---- Pass B: Compact 8-byte stride `(u32 str_ref, u32 fn_ref)` tables ----
+        let n32 = sec_len >> 2u64
+        if n32 >= 6u64 {
+            let img_base = img.image_base()
+            let used_32 = core.BitSet.with_bits(n32)
+            // Mark words already claimed by Pass A tables in this section.
+            for tbl in tables {
+                if tbl.table_va >= sec_va && tbl.table_va < sr.1 {
+                    let s_i = (tbl.table_va - sec_va) >> 2u64
+                    let e_i = s_i + ((tbl.count.to_u64() * tbl.stride.to_u64()) >> 2u64)
+                    let lim = if e_i < n32 { e_i } else { n32 }
+                    for p in s_i..lim { used_32.set(p) }
+                }
+            }
+            let pos: u64 = 0u64
+            while pos + 6u64 <= n32 {
+                if used_32.has(pos) || used_32.has(pos + 1u64) {
+                    pos += 2u64
+                    continue
+                }
+                // Try both column orders: (str@0, fn@4) and (fn@0, str@4)
+                let matched = false
+                for order in 0u8..2u8 {
+                    let s_off: u64 = if order == 0u8 { 0u64 } else { 1u64 }
+                    let f_off: u64 = if order == 0u8 { 1u64 } else { 0u64 }
+                    let rl: u64 = 0u64
+                    let vfn: u64 = 0u64
+                    while pos + rl * 2u64 + 1u64 < n32 && !used_32.has(pos + rl * 2u64) {
+                        let sva_slot = sec_va + (pos + rl * 2u64 + s_off) * 4u64
+                        let fva_slot = sec_va + (pos + rl * 2u64 + f_off) * 4u64
+                        let sraw = img.read_u32(sva_slot) ?? 0u32
+                        let fraw = img.read_u32(fva_slot) ?? 0u32
+                        let sva = resolve_u32_ref(sraw, sva_slot, img_base, func_va_to_id, ro_v)
+                        if sva == 0u64 { break }
+                        let (sk, _) = read_ident_string_at(img, sva, ro_v, allow_wide)
+                        if sk == 0u8 { break }
+                        if fraw != 0u32 {
+                            let fva = resolve_u32_ref(fraw, fva_slot, img_base, func_va_to_id, ro_v)
+                            if fva == 0u64 || !func_va_to_id.contains(fva) { break }
+                            vfn += 1u64
+                        }
+                        rl += 1u64
+                    }
+                    if rl >= 3u64 && vfn >= 2u64 && vfn * 2u64 >= rl {
+                        let table_va = sec_va + pos * 4u64
+                        let entries: Vec<DescriptorEntry> = Vec.with_capacity(rl)
+                        for k in 0u64..rl {
+                            used_32.set(pos + k * 2u64)
+                            used_32.set(pos + k * 2u64 + 1u64)
+                            let sva_slot = sec_va + (pos + k * 2u64 + s_off) * 4u64
+                            let fva_slot = sec_va + (pos + k * 2u64 + f_off) * 4u64
+                            let sraw = img.read_u32(sva_slot) ?? 0u32
+                            let fraw = img.read_u32(fva_slot) ?? 0u32
+                            if fraw == 0u32 { continue }
+                            let sva = resolve_u32_ref(sraw, sva_slot, img_base, func_va_to_id, ro_v)
+                            let fva = resolve_u32_ref(fraw, fva_slot, img_base, func_va_to_id, ro_v)
+                            let fid = func_va_to_id.get_or_none(fva)
+                            if fid == core.NONE { continue }
+                            let (sk, nm) = read_ident_string_at(img, sva, ro_v, allow_wide)
+                            if sk == 0u8 { continue }
+                            entries.push(DescriptorEntry {
+                                table_va,
+                                record_va: table_va + k * 8u64,
+                                name_va: sva,
+                                fn_va: fva,
+                                fn_id: fid,
+                                stride: 8u32,
+                                name: move nm,
+                                is_wide: sk == 2u8,
+                            })
+                        }
+                        if entries.len() >= 2u64 {
+                            let proven = code_data_refs.contains(table_va)
+                            tables.push(DescriptorTable {
+                                table_va,
+                                stride: 8u32,
+                                count: rl.to_u32(),
+                                str_field_off: (s_off * 4u64).to_u32(),
+                                fn_field_off: (f_off * 4u64).to_u32(),
+                                frame_proven: proven,
+                                entries: move entries,
+                            })
+                        }
+                        pos += rl * 2u64
+                        matched = true
+                        break
+                    }
+                }
+                if !matched {
+                    pos += 2u64
+                }
+            }
+        }
+    }
+
+    tables
+}
+
+// ---- Function-Pointer Table Call-Graph Lifter (`TableFamily`) ----
+
+fn sort_u64_u32_pairs(mut pairs: Vec<(u64, u32)>) {
+    let n = pairs.len()
+    if n <= 1u64 { return }
+    let tmp = Vec.with_capacity<(u64, u32)>(n)
+    for _ in 0u64..n { tmp.push((0u64, 0u32)) }
+    let width: u64 = 1u64
+    while width < n {
+        let i: u64 = 0u64
+        while i < n {
+            let mid = if i + width < n { i + width } else { n }
+            let end = if i + width * 2u64 < n { i + width * 2u64 } else { n }
+            let l = i
+            let r = mid
+            let k = i
+            while l < mid && r < end {
+                let a = pairs[l]
+                let b = pairs[r]
+                let le = (a.0 < b.0) || (a.0 == b.0 && a.1 <= b.1)
+                if le {
+                    tmp[k] = a
+                    l += 1u64
+                } else {
+                    tmp[k] = b
+                    r += 1u64
+                }
+                k += 1u64
+            }
+            while l < mid { tmp[k] = pairs[l]; l += 1u64; k += 1u64 }
+            while r < end { tmp[k] = pairs[r]; r += 1u64; k += 1u64 }
+            i += width * 2u64
+        }
+        for j in 0u64..n { pairs[j] = tmp[j] }
+        width = width << 1u64
+    }
+}
+
+fn sort_and_dedup_u32(mut vals: Vec<u32>) {
+    let n = vals.len()
+    for i in 1u64..n {
+        let cur = vals[i]
+        loop (j: u64 = i) {
+            if j == 0u64 || vals[j - 1u64] <= cur {
+                vals[j] = cur
+                break ()
+            }
+            vals[j] = vals[j - 1u64]
+            continue(j - 1u64)
+        }
+    }
+    if n <= 1u64 { return }
+    let w: u64 = 1u64
+    for r in 1u64..n {
+        if vals[r] != vals[w - 1u64] {
+            vals[w] = vals[r]
+            w += 1u64
+        }
+    }
+    vals.truncate(w)
+}
+
+fn collect_dispatchers_in_range(refs: [(u64, u32)], lo_va: u64, hi_va: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = refs.len()
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if refs[mid].0 < lo_va {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let i = lo
+    while i < n && refs[i].0 <= hi_va {
+        out.push(refs[i].1)
+        i += 1u64
+    }
+    sort_and_dedup_u32(mut out)
+    out
+}
+
+fn finalize_cluster(
+    cluster_slots: [(u64, u64, u32)],
+    data_refs: [(u64, u32)],
+    mut out: Vec<TableFamily>,
+) {
+    let clen = cluster_slots.len()
+    if clen < 4u64 { return }
+    let t_lo = cluster_slots[0u64].0
+    let t_hi = cluster_slots[clen - 1u64].0
+    let q_lo = if t_lo > 64u64 { t_lo - 64u64 } else { 0u64 }
+    let disps = collect_dispatchers_in_range(data_refs, q_lo, t_hi)
+    if disps.len() == 0u64 { return }
+
+    let entry_fids = Vec.with_capacity<u32>(clen)
+    let entry_vas = Vec.with_capacity<u64>(clen)
+    let slot_vas = Vec.with_capacity<u64>(clen)
+    for item in cluster_slots {
+        slot_vas.push(item.0)
+        entry_vas.push(item.1)
+        entry_fids.push(item.2)
+    }
+    out.push(TableFamily {
+        table_va: t_lo,
+        end_va: t_hi + 8u64,
+        entry_count: clen.to_u32(),
+        dispatcher_fids: move disps,
+        entry_fids: move entry_fids,
+        entry_vas: move entry_vas,
+        slot_vas: move slot_vas,
+    })
+}
+
+// Detects `.rdata`/`.rodata`/`.data` vtables and function-pointer dispatch tables (>=4 entries, gap <=64B)
+// referenced by dispatcher function(s), returning deterministic `TableFamily` clusters.
+pub fn lift_func_ptr_tables(
+    img: image.Image,
+    func_va_to_id: core.U64Map,
+    idx: XrefIndex,
+) -> Vec<TableFamily> {
+    let families: Vec<TableFamily> = []
+    let scan_ranges = collect_table_scan_ranges(img)
+
+    // Sorted (target_va, from_func) index for O(log R) dispatcher lookup.
+    let data_refs: Vec<(u64, u32)> = []
+    for r in idx.recs {
+        if r.from_func != core.NONE
+            && (r.kind == XREF_OFFSET || r.kind == XREF_DATA_READ || r.kind == XREF_DATA_WRITE)
+        {
+            data_refs.push((r.to_va, r.from_func))
+        }
+    }
+    sort_u64_u32_pairs(mut data_refs)
+    let refs_v = data_refs.view_of()
+
+    for sr in scan_ranges {
+        let sec_va = sr.0
+        let sec_len = sr.1 - sr.0
+        let nwords = sec_len >> 3u64
+        if nwords < 4u64 { continue }
+
+        let cluster: Vec<(u64, u64, u32)> = []
+        for w in 0u64..nwords {
+            let slot_va = sec_va + (w << 3u64)
+            let val = img.read_pointer(slot_va) ?? 0u64
+            if val == 0u64 { continue }
+            let fid = func_va_to_id.get_or_none(val)
+            if fid == core.NONE { continue }
+            if cluster.len() > 0u64 {
+                let prev_slot = cluster[cluster.len() - 1u64].0
+                if slot_va - prev_slot > 64u64 {
+                    finalize_cluster(cluster.view_of(), refs_v, mut families)
+                    cluster.clear()
+                }
+            }
+            cluster.push((slot_va, val, fid))
+        }
+        finalize_cluster(cluster.view_of(), refs_v, mut families)
+    }
+
+    families
+}
+
+// Emits `XREF_TABLE_ENTRY` links from table dispatchers into `idx` and re-finalizes `idx`
+// so lifted callback functions connect directly into `idx.call_graph` / `idx.rev_call_graph`.
+pub fn apply_table_family_xrefs(
+    families: [TableFamily],
+    mut idx: XrefIndex,
+    num_funcs: u64,
+    func_va_to_id: core.U64Map,
+) {
+    let added = false
+    for fam in families {
+        let nd = if fam.dispatcher_fids.len() < 2u64 { fam.dispatcher_fids.len() } else { 2u64 }
+        for di in 0u64..nd {
+            let dfid = fam.dispatcher_fids[di]
+            for ei in 0u64..fam.entry_fids.len() {
+                if fam.entry_fids[ei] == dfid { continue }
+                idx.add(XrefRec {
+                    from_va: fam.slot_vas[ei],
+                    to_va: fam.entry_vas[ei],
+                    from_func: dfid,
+                    kind: XREF_TABLE_ENTRY,
+                    is_user: false,
+                })
+                added = true
+            }
+        }
+    }
+    if added {
+        idx.finalize(num_funcs, func_va_to_id)
+    }
+}
+
+// Reads a contiguous array of C-string pointers (enum-to-string lookup table, e.g. `["zero","one","two",...]`).
+pub fn read_str_ptr_table_at(
+    img: image.Image,
+    va: u64,
+    ro_ranges: [(u64, u64)],
+    max_entries: u64,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if !va_in_ranges(ro_ranges, va) { return out }
+    let lim = if max_entries == 0u64 { 8u64 } else { max_entries }
+    for k in 0u64..lim {
+        let slot_va = va + k * 8u64
+        if !va_in_ranges(ro_ranges, slot_va) { break }
+        let .Some(ptr) = img.read_pointer(slot_va) else { break }
+        if !va_in_ranges(ro_ranges, ptr) { break }
+        let .Some(s) = read_cstr_at(img, ptr, 2u64, 48u64) else { break }
+        out.push(move s)
+    }
+    out
+}

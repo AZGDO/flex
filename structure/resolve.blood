@@ -5,10 +5,24 @@ namespace structure
 fn resolve_run(g: Graph, max_depth: u32, mut out: Regions, mut s: StructureScratch) {
     let n = g.num_blocks()
     out.labels.reset(n)
+    reset_vec_transfer(mut out.transfers, g.num_edges(), Transfer.Unset)
     reset_vec_u32(mut s.brk_node, n, NONE)
     reset_vec_u32(mut s.brk_depth, n, 0u32)
     reset_vec_u32(mut s.cnt_node, n, NONE)
     reset_vec_u32(mut s.cnt_depth, n, 0u32)
+    reset_vec_bool(mut s.cnt_c_safe, n, false)
+    reset_vec_bool(mut s.block_is_copied, n, false)
+    let nn = out.nodes.len()
+    for ni in 0u64..nn {
+        if out.copy[ni] {
+            match out.nodes[ni] {
+                .Block { block } => { s.block_is_copied[block.to_u64()] = true }
+                .If { head, .. } => { s.block_is_copied[head.to_u64()] = true }
+                .Switch { .. } => {}
+                .Loop { .. } => {}
+            }
+        }
+    }
     s.exits.clear()
 
     let body_limit = if out.is_flat { 0u32 } else { max_depth }
@@ -23,11 +37,12 @@ fn res_classify(
     cont: u32,
     breakable: u32,
     loop_node: u32,
+    prefer_structured: bool,
     mut out: Regions,
     s: StructureScratch,
 ) -> Transfer {
     let target = g.target[edge.to_u64()]
-    if target == cont {
+    if target == cont && !prefer_structured {
         return Transfer.Next
     }
     let ti = target.to_u64()
@@ -35,6 +50,9 @@ fn res_classify(
     let brk_d = s.brk_depth[ti]
     let cnt = s.cnt_node[ti]
     let cnt_d = s.cnt_depth[ti]
+    if target == cont && brk == NONE && cnt == NONE {
+        return Transfer.Next
+    }
     let transfer = if brk != NONE && cnt == NONE {
         Transfer.Break { node: brk }
     } else if brk == NONE && cnt != NONE {
@@ -62,6 +80,17 @@ fn res_classify(
     transfer
 }
 
+fn res_set_block_transfer(g: Graph, edge: u32, tr: Transfer, mut out: Regions) {
+    let ei = edge.to_u64()
+    let prev = out.transfers[ei]
+    if prev != Transfer.Unset && prev != tr {
+        out.transfers[ei] = Transfer.Goto
+        out.labels.insert(g.target[ei])
+    } else {
+        out.transfers[ei] = tr
+    }
+}
+
 fn res_arm(
     g: Graph,
     edge: u32,
@@ -75,7 +104,7 @@ fn res_arm(
     let tr = if body != NONE {
         Transfer.Next
     } else {
-        res_classify(g, edge, cont, breakable, loop_node, mut out, s)
+        res_classify(g, edge, cont, breakable, loop_node, false, mut out, s)
     }
     out.transfers[edge.to_u64()] = tr
 }
@@ -96,9 +125,14 @@ fn resolve_body(
         let node = at
         let ni = node.to_u64()
         match out.nodes[ni] {
-            .If { cond, then_body, else_body, .. } => {
-                if then_body == NONE && else_body == NONE {
-                    res_adopt(g, node, cond, depth, max_depth, mut out, mut s)
+            .If { head, cond, then_body, else_body } => {
+                let not_copied = !out.is_copy(node) && !(head.to_u64() < s.block_is_copied.len() && s.block_is_copied[head.to_u64()])
+                if not_copied {
+                    if then_body == NONE && else_body == NONE {
+                        res_adopt(g, node, cond, depth, max_depth, mut out, mut s)
+                    } else if (then_body != NONE && else_body == NONE) || (then_body == NONE && else_body != NONE) {
+                        res_adopt_one_armed(g, node, cond, then_body, else_body, depth, max_depth, mut out, mut s)
+                    }
                 }
             }
             .Block { .. } => {}
@@ -112,8 +146,9 @@ fn resolve_body(
                 let bi = block.to_u64()
                 if g.term[bi] == TERM_JUMP && g.num_edges[bi] == 1u32 {
                     let edge = g.first_edge[bi]
-                    let tr = res_classify(g, edge, cont, breakable, loop_node, mut out, s)
-                    out.transfers[edge.to_u64()] = tr
+                    let copied = bi < s.block_is_copied.len() && s.block_is_copied[bi]
+                    let tr = res_classify(g, edge, cont, breakable, loop_node, copied, mut out, s)
+                    res_set_block_transfer(g, edge, tr, mut out)
                 }
             }
             .If { cond, then_body, else_body, .. } => {
@@ -187,18 +222,29 @@ fn resolve_body(
                 }
                 let saved_cnt_n = NONE
                 let saved_cnt_d = 0u32
+                let saved_cnt_safe = false
                 if continue_target != NONE && continue_target.to_u64() < s.cnt_node.len() {
                     let ti = continue_target.to_u64()
                     saved_cnt_n = s.cnt_node[ti]
                     saved_cnt_d = s.cnt_depth[ti]
+                    saved_cnt_safe = s.cnt_c_safe[ti]
                     s.cnt_node[ti] = node
                     s.cnt_depth[ti] = depth
+                    let is_safe = if continue_target == header {
+                        true
+                    } else if index.to_u64() < out.loops.len() {
+                        out.loops[index.to_u64()].tail_c_continue_safe
+                    } else {
+                        false
+                    }
+                    s.cnt_c_safe[ti] = is_safe
                 }
                 resolve_body(g, body, header, depth + 1u32, max_depth, node, node, mut out, mut s)
                 if continue_target != NONE && continue_target.to_u64() < s.cnt_node.len() {
                     let ti = continue_target.to_u64()
                     s.cnt_node[ti] = saved_cnt_n
                     s.cnt_depth[ti] = saved_cnt_d
+                    s.cnt_c_safe[ti] = saved_cnt_safe
                 }
                 if cont != NONE && cont.to_u64() < s.brk_node.len() {
                     let ci = cont.to_u64()
@@ -247,7 +293,7 @@ fn res_adopt(g: Graph, node: u32, cond: u32, depth: u32, max_depth: u32, mut out
     let other = if side == 0u32 { t1 } else { t0 }
     if mixed || other == NONE || other == next { return }
     let oi = other.to_u64()
-    if oi >= s.brk_node.len() || s.brk_node[oi] != NONE || s.cnt_node[oi] != NONE { return }
+    if oi >= s.brk_node.len() || s.brk_node[oi] != NONE || (s.cnt_node[oi] != NONE && s.cnt_c_safe[oi]) { return }
 
     let last = follower
     let rest = NONE
@@ -276,6 +322,255 @@ fn res_adopt(g: Graph, node: u32, cond: u32, depth: u32, max_depth: u32, mut out
         .Block { .. } => {}
         .Switch { .. } => {}
         .Loop { .. } => {}
+    }
+}
+
+@derive(Copy, Eq)
+struct TailJump {
+    ok: bool,
+    target: u32,
+}
+
+fn res_tail_jump_target(
+    g: Graph,
+    out: Regions,
+    first: u32,
+    next_blk: u32,
+    rec_depth: u32,
+    mut s: StructureScratch,
+) -> TailJump {
+    let bad = TailJump { ok: false, target: NONE }
+    if first == NONE || rec_depth > 16u32 { return bad }
+    let last = loop (cur: u32 = first) {
+        let nxt = out.next[cur.to_u64()]
+        if nxt == NONE { break cur }
+        continue(nxt)
+    }
+    match out.nodes[last.to_u64()] {
+        .Block { block } => {
+            let bi = block.to_u64()
+            let tk = g.term[bi]
+            if tk == TERM_JUMP && g.num_edges[bi] == 1u32 {
+                let tgt = g.target[g.first_edge[bi].to_u64()]
+                if tgt == next_blk { bad } else { TailJump { ok: true, target: tgt } }
+            } else if is_exit_term(tk) {
+                TailJump { ok: true, target: NONE }
+            } else {
+                bad
+            }
+        }
+        .If { cond, then_body, else_body, .. } => {
+            let et0 = NONE
+            let et1 = NONE
+            let ok0 = true
+            let ok1 = true
+            let base = s.exits.len()
+            out.fill_cond_exits(g, cond, mut s.exits)
+            let elen = s.exits.len()
+            for i in base..elen {
+                let entry = s.exits[i]
+                let to = g.target[entry.edge.to_u64()]
+                match entry.exit {
+                    .Then => {
+                        if then_body == NONE {
+                            if to == next_blk || (et0 != NONE && et0 != to) { ok0 = false }
+                            et0 = to
+                        }
+                    }
+                    .Else => {
+                        if else_body == NONE {
+                            if to == next_blk || (et1 != NONE && et1 != to) { ok1 = false }
+                            et1 = to
+                        }
+                    }
+                    .Operand { .. } => {}
+                }
+            }
+            s.exits.truncate(base)
+            let r0 = if then_body != NONE {
+                res_tail_jump_target(g, out, then_body, next_blk, rec_depth + 1u32, mut s)
+            } else if ok0 {
+                TailJump { ok: true, target: et0 }
+            } else {
+                bad
+            }
+            if !r0.ok { return bad }
+            let r1 = if else_body != NONE {
+                res_tail_jump_target(g, out, else_body, next_blk, rec_depth + 1u32, mut s)
+            } else if ok1 {
+                TailJump { ok: true, target: et1 }
+            } else {
+                bad
+            }
+            if !r1.ok { return bad }
+            if r0.target == NONE { return r1 }
+            if r1.target == NONE { return r0 }
+            if r0.target == r1.target { return r0 }
+            let i0 = r0.target.to_u64()
+            let i1 = r1.target.to_u64()
+            let bc0 = i0 < s.brk_node.len() && (s.brk_node[i0] != NONE || (s.cnt_node[i0] != NONE && s.cnt_c_safe[i0]))
+            let bc1 = i1 < s.brk_node.len() && (s.brk_node[i1] != NONE || (s.cnt_node[i1] != NONE && s.cnt_c_safe[i1]))
+            if bc0 && !bc1 { return r1 }
+            if bc1 && !bc0 { return r0 }
+            bad
+        }
+        .Switch { .. } => bad,
+        .Loop { .. } => bad,
+    }
+}
+
+fn res_body_reaches_block(
+    g: Graph,
+    out: Regions,
+    first: u32,
+    target_blk: u32,
+    rec_depth: u32,
+    mut s: StructureScratch,
+) -> bool {
+    if first == NONE || rec_depth > 16u32 { return false }
+    let last = loop (cur: u32 = first) {
+        let nxt = out.next[cur.to_u64()]
+        if nxt == NONE { break cur }
+        continue(nxt)
+    }
+    match out.nodes[last.to_u64()] {
+        .Block { block } => {
+            let bi = block.to_u64()
+            g.term[bi] == TERM_JUMP && g.num_edges[bi] == 1u32 && g.target[g.first_edge[bi].to_u64()] == target_blk
+        }
+        .If { cond, then_body, else_body, .. } => {
+            let hit = false
+            let base = s.exits.len()
+            out.fill_cond_exits(g, cond, mut s.exits)
+            let elen = s.exits.len()
+            for i in base..elen {
+                let entry = s.exits[i]
+                let to = g.target[entry.edge.to_u64()]
+                match entry.exit {
+                    .Then => { if then_body == NONE && to == target_blk { hit = true } }
+                    .Else => { if else_body == NONE && to == target_blk { hit = true } }
+                    .Operand { .. } => {}
+                }
+            }
+            s.exits.truncate(base)
+            if hit { return true }
+            if then_body != NONE && res_body_reaches_block(g, out, then_body, target_blk, rec_depth + 1u32, mut s) {
+                return true
+            }
+            else_body != NONE && res_body_reaches_block(g, out, else_body, target_blk, rec_depth + 1u32, mut s)
+        }
+        .Switch { .. } => false,
+        .Loop { .. } => false,
+    }
+}
+
+fn res_adopt_one_armed(
+    g: Graph,
+    node: u32,
+    cond: u32,
+    then_body: u32,
+    else_body: u32,
+    depth: u32,
+    max_depth: u32,
+    mut out: Regions,
+    mut s: StructureScratch,
+) {
+    let follower = out.next[node.to_u64()]
+    if follower == NONE { return }
+    let next = out.entry_block(follower)
+    let t0 = NONE
+    let t1 = NONE
+    let mixed = false
+    let base = s.exits.len()
+    out.fill_cond_exits(g, cond, mut s.exits)
+    let elen = s.exits.len()
+    for i in base..elen {
+        let entry = s.exits[i]
+        let to = g.target[entry.edge.to_u64()]
+        match entry.exit {
+            .Then => {
+                if t0 != NONE && t0 != to { mixed = true }
+                t0 = to
+            }
+            .Else => {
+                if t1 != NONE && t1 != to { mixed = true }
+                t1 = to
+            }
+            .Operand { .. } => {}
+        }
+    }
+    s.exits.truncate(base)
+    if mixed { return }
+    let has_then = then_body != NONE
+    let arm_body = if has_then { then_body } else { else_body }
+    let empty_tgt = if has_then { t1 } else { t0 }
+    if empty_tgt == NONE { return }
+
+    if empty_tgt == next {
+        // Mode A: copy-carrying / single-use forward skip arm jumping over `follower..last` to `other`.
+        // `if (c) { [copies;] goto L; } rest; L:` -> `if (c) { [copies;] } else { rest; } L:`
+        let tj = res_tail_jump_target(g, out, arm_body, next, 0u32, mut s)
+        if !tj.ok || tj.target == NONE || tj.target == next { return }
+        let other = tj.target
+        let oi = other.to_u64()
+        if oi >= s.brk_node.len() || s.brk_node[oi] != NONE || (s.cnt_node[oi] != NONE && s.cnt_c_safe[oi]) { return }
+        let last = follower
+        let rest = NONE
+        for _ in 0u64..ADOPT_SCAN {
+            let nxt = out.next[last.to_u64()]
+            if nxt == NONE { break }
+            if out.entry_block(nxt) == other {
+                rest = nxt
+                break
+            }
+            last = nxt
+        }
+        if rest == NONE { return }
+        let avail = if depth > max_depth { 0u32 } else { max_depth - depth }
+        if depth > max_depth || !res_fits(out, follower, last, avail) { return }
+        out.next[last.to_u64()] = NONE
+        out.next[node.to_u64()] = rest
+        match out.nodes[node.to_u64()] {
+            .If { head, cond: c, then_body: tb, else_body: eb } => {
+                if has_then {
+                    out.nodes[node.to_u64()] = Node.If { head: head, cond: c, then_body: tb, else_body: follower }
+                } else {
+                    out.nodes[node.to_u64()] = Node.If { head: head, cond: c, then_body: follower, else_body: eb }
+                }
+            }
+            .Block { .. } => {}
+            .Switch { .. } => {}
+            .Loop { .. } => {}
+        }
+    } else {
+        // Mode B: empty arm skips over `follower..last` to `other`, while `arm_body` falls into `follower`.
+        // `if (c) { T } else goto L; rest; L:` -> `if (c) { T; rest; } L:`
+        let other = empty_tgt
+        let oi = other.to_u64()
+        if oi >= s.brk_node.len() || s.brk_node[oi] != NONE || (s.cnt_node[oi] != NONE && s.cnt_c_safe[oi]) { return }
+        if !res_body_reaches_block(g, out, arm_body, next, 0u32, mut s) { return }
+        let last = follower
+        let rest = NONE
+        for _ in 0u64..ADOPT_SCAN {
+            let nxt = out.next[last.to_u64()]
+            if nxt == NONE { break }
+            if out.entry_block(nxt) == other {
+                rest = nxt
+                break
+            }
+            last = nxt
+        }
+        if rest == NONE { return }
+        let avail = if depth > max_depth { 0u32 } else { max_depth - depth }
+        if depth > max_depth || !res_fits(out, follower, last, avail) { return }
+        let arm_last = loop (cur: u32 = arm_body) {
+            let nxt = out.next[cur.to_u64()]
+            if nxt == NONE { break cur }
+            continue(nxt)
+        }
+        out.next[last.to_u64()] = NONE
+        out.next[arm_last.to_u64()] = follower
+        out.next[node.to_u64()] = rest
     }
 }
 
@@ -395,6 +690,29 @@ fn res_arm_transfers(g: Graph, node: u32, out: Regions, mut s: StructureScratch)
     ArmTransfers { ok: agree, a0: a0, a1: a1, has0: has0, has1: has1 }
 }
 
+fn is_cond_stmt_free(g: Graph, r: Regions, cond: u32) -> bool {
+    is_cond_stmt_free_rec(g, r, cond, 0u8)
+}
+
+fn is_cond_stmt_free_rec(g: Graph, r: Regions, cond: u32, depth: u8) -> bool {
+    if depth > MAX_COND_DEPTH || cond.to_u64() >= r.conds.len() { return false }
+    match r.conds[cond.to_u64()] {
+        .Leaf { block, .. } => {
+            let bi = block.to_u64()
+            bi < g.cond.len() && g.cond[bi] && g.effects[bi] == 0u32
+        }
+        .Not { inner } => is_cond_stmt_free_rec(g, r, inner, depth + 1u8),
+        .And { first, second } => {
+            is_cond_stmt_free_rec(g, r, first, depth + 1u8)
+                && is_cond_stmt_free_rec(g, r, second, depth + 1u8)
+        }
+        .Or { first, second } => {
+            is_cond_stmt_free_rec(g, r, first, depth + 1u8)
+                && is_cond_stmt_free_rec(g, r, second, depth + 1u8)
+        }
+    }
+}
+
 fn resolve_loop_forms(g: Graph, mut out: Regions, mut s: StructureScratch) {
     let nloops = out.loops.len()
     for index in 0u64..nloops {
@@ -437,6 +755,7 @@ fn resolve_loop_forms(g: Graph, mut out: Regions, mut s: StructureScratch) {
         }
 
         let continue_target = if tl.single { tl.tail } else { info.header }
+        let loop_tail_blk = if continue_target != info.header { continue_target } else { NONE }
         let step = match out.nodes[tl.last.to_u64()] {
             .Block { block } => {
                 if form == LoopForm.While && continue_target == block { block } else { NONE }
@@ -445,8 +764,40 @@ fn resolve_loop_forms(g: Graph, mut out: Regions, mut s: StructureScratch) {
             .Switch { .. } => NONE,
             .Loop { .. } => NONE,
         }
+        let kind = match form {
+            .Endless => LOOP_ENDLESS,
+            .While => LOOP_WHILE,
+            .DoWhile => LOOP_DO_WHILE,
+        }
+        let for_step_blk = NONE
+        let tail_safe = continue_target == info.header
+        if form == LoopForm.While && step != NONE && out.next[body.to_u64()] != tl.last {
+            if is_valid_for_jump_step(g, step, info.header) {
+                kind = LOOP_FOR
+                for_step_blk = step
+                tail_safe = true
+            }
+        } else if form == LoopForm.DoWhile && tl.single && tl.tail != info.header {
+            if g.has_loop_step_info() && g.is_loop_step_ok(tl.tail) {
+                kind = LOOP_FOR
+                for_step_blk = tl.tail
+                tail_safe = true
+            } else {
+                let latch_stmt_free = match out.nodes[tl.last.to_u64()] {
+                    .If { cond, .. } => s.cond_blocks_valid && is_cond_stmt_free(g, out, cond),
+                    .Block { .. } => false,
+                    .Switch { .. } => false,
+                    .Loop { .. } => false,
+                }
+                tail_safe = latch_stmt_free
+            }
+        }
         out.loops[index].form = form
+        out.loops[index].kind = kind
         out.loops[index].continue_target = continue_target
         out.loops[index].step = step
+        out.loops[index].loop_tail_blk = loop_tail_blk
+        out.loops[index].for_step_blk = for_step_blk
+        out.loops[index].tail_c_continue_safe = tail_safe
     }
 }

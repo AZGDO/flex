@@ -1,0 +1,2387 @@
+namespace opt
+
+// Tier-1 Bit-Exact Compiler-Inversion De-Lowering Engine (Lane 2).
+// Single O(N) RPO forward Known-Bits analysis + 5 causally-composed algebraic inversion layers:
+//   L0: OP_INSERT/OP_TRUNC de-camouflage, redundant-mask elision, 128-bit/64-bit div narrowing
+//   L1: OP_SUB_BORROW(_,_,0), sbb-mask -> OP_SELECT, OP_UMIN/UMAX/SMIN/SMAX, rol/ror/bswap, sign-bit
+//   L2: Affine `lea` shift-add multiply folding -> OP_MUL(x, C)
+//   L3: All 7 Granlund-Montgomery magic-division forms (mathematically proven bit-exact over 2^W)
+//       + modulo fusion `x - (x / d) * d -> x % d` + exact divisibility
+//   L4: Scalarized `punpckldq+pcmpgtd` -> scalar stores + contiguous 128b memset/memcpy fusion
+
+pub struct DeLowerStats {
+    pub insert_strip: u32,
+    pub narrow_div128: u32,
+    pub sbb_sel: u32,
+    pub minmax: u32,
+    pub rot_bswap: u32,
+    pub lea_mul: u32,
+    pub div_magic: u32,
+    pub rem_fuse: u32,
+    pub exact_div: u32,
+    pub simd_pack: u32,
+    pub mem_intr: u32,
+}
+
+pub fn DeLowerStats.new() -> DeLowerStats {
+    DeLowerStats {
+        insert_strip: 0u32,
+        narrow_div128: 0u32,
+        sbb_sel: 0u32,
+        minmax: 0u32,
+        rot_bswap: 0u32,
+        lea_mul: 0u32,
+        div_magic: 0u32,
+        rem_fuse: 0u32,
+        exact_div: 0u32,
+        simd_pack: 0u32,
+        mem_intr: 0u32,
+    }
+}
+
+pub struct DeLowerScratch {
+    pub known_zero: Vec<u64>,
+    pub known_one: Vec<u64>,
+    pub sign_bits: Vec<u8>,
+    pub fwd: Vec<u32>,
+    pub stats: DeLowerStats,
+}
+
+pub fn DeLowerScratch.new() -> DeLowerScratch {
+    DeLowerScratch {
+        known_zero: Vec.new<u64>(),
+        known_one: Vec.new<u64>(),
+        sign_bits: Vec.new<u8>(),
+        fwd: Vec.new<u32>(),
+        stats: DeLowerStats.new(),
+    }
+}
+
+fn dl_sync_scratch(mut s: DeLowerScratch, ni: u64) {
+    let cur = s.known_zero.len()
+    let keep = if ni < cur { ni } else { cur }
+    if keep > 0u64 {
+        let kz = s.known_zero.slice_mut(0u64, keep)
+        for x in mut kz { x = 0u64 }
+        let ko = s.known_one.slice_mut(0u64, keep)
+        for x in mut ko { x = 0u64 }
+        let sb = s.sign_bits.slice_mut(0u64, keep)
+        for x in mut sb { x = 1u8 }
+    }
+    if ni > cur {
+        for _i in cur..ni {
+            s.known_zero.push(0u64)
+            s.known_one.push(0u64)
+            s.sign_bits.push(1u8)
+        }
+    }
+    ensure_fwd(mut s.fwd, ni)
+}
+
+@overflow(wrap)
+fn dl_insert_const(mut f: ir.Function, before: u32, ty: u16, val: u64, va: u64, mut s: DeLowerScratch) -> u32 {
+    let m = width_mask(ty)
+    let v = val & m
+    let id = f.insert_const_before(before, ty, v, va)
+    s.fwd.push(core.NONE)
+    s.known_zero.push((v ^ m) & m)
+    s.known_one.push(v)
+    s.sign_bits.push(1u8)
+    id
+}
+
+fn dl_insert_inst(
+    mut f: ir.Function,
+    before: u32,
+    op: u8,
+    sub: u8,
+    ty: u16,
+    a: u32,
+    b: u32,
+    c: u32,
+    va: u64,
+    mut s: DeLowerScratch,
+) -> u32 {
+    let id = f.create_inst(op, sub, ty, a, b, c, va)
+    f.insert_before(before, id)
+    s.fwd.push(core.NONE)
+    s.known_zero.push(0u64)
+    s.known_one.push(0u64)
+    s.sign_bits.push(1u8)
+    id
+}
+
+fn dl_res(s: DeLowerScratch, id: u32) -> u32 {
+    resolve(s.fwd.view_of(), id)
+}
+
+fn dl_is_const_non_va(f: ir.Function, id: u32) -> bool {
+    if !is_const(f, id) { return false }
+    !is_img_va_val(f, f.const_u64(id))
+}
+
+fn dl_is_zero_val(f: ir.Function, id: u32) -> bool {
+    if id == core.NONE || id.to_u64() >= f.num_insts() { return false }
+    let ii = id.to_u64()
+    let op = f.inst_op[ii]
+    if op == ir.OP_CONST {
+        let v = f.const_u64(id)
+        return !is_img_va_val(f, v) && (v & width_mask(f.inst_ty[ii])) == 0u64
+    }
+    if op == ir.OP_CONST_WIDE {
+        let ci = f.inst_c[ii].to_u64()
+        return ci + 1u64 < f.wide_consts.len()
+            && f.wide_consts[ci] == 0u64
+            && f.wide_consts[ci + 1u64] == 0u64
+    }
+    if op == ir.OP_ZEXT || op == ir.OP_SEXT {
+        return dl_is_zero_val(f, f.inst_a[ii])
+    }
+    if op == ir.OP_XOR && f.inst_a[ii] == f.inst_b[ii] {
+        return true
+    }
+    if op == ir.OP_INTRINSIC && f.inst_c[ii] == ir.INTR_VEC_XOR && f.inst_b[ii] >= 2u32 {
+        let ps = f.inst_a[ii].to_u64()
+        return f.pool[ps] == f.pool[ps + 1u64]
+    }
+    false
+}
+
+// ---- Pass 0: Single O(N) Forward RPO Known-Bits Analysis ----
+
+@overflow(wrap)
+fn const_sign_bits(v: u64, ty: u16) -> u8 {
+    if ty == 0u16 || ty > 64u16 { return 1u8 }
+    let m = width_mask(ty)
+    let mv = v & m
+    let sb = sign_bit(ty)
+    let shifted = mv << (64u16 - ty).to_u64()
+    let cnt = if (mv & sb) != 0u64 {
+        (shifted ^ 0xffff_ffff_ffff_ffffu64).leading_zeros()
+    } else {
+        shifted.leading_zeros()
+    }
+    let clamped = if cnt > ty.to_u64() { ty.to_u64() } else if cnt == 0u64 { 1u64 } else { cnt }
+    clamped.to_u8()
+}
+
+@overflow(wrap)
+pub fn compute_known_bits(f: ir.Function, cfg: ir.Cfg, mut s: DeLowerScratch) {
+    let ni = f.num_insts()
+    dl_sync_scratch(mut s, ni)
+    for blk in cfg.rpo {
+        let cur = f.blk_first[blk.to_u64()]
+        loop (id: u32 = cur) {
+            if id == core.NONE { break () }
+            let ii = id.to_u64()
+            let next = f.inst_next[ii]
+            let op = f.inst_op[ii]
+            let ty = f.inst_ty[ii]
+            let lane = ir.sub_lane(f.inst_sub[ii])
+            if ty == 0u16 || ty > 64u16 || lane != ir.LANE_SCALAR {
+                continue(next)
+            }
+            let m = width_mask(ty)
+            let kz: u64 = 0u64
+            let ko: u64 = 0u64
+            let sb: u8 = 1u8
+
+            if op == ir.OP_CONST {
+                let v = f.const_u64(id) & m
+                if !is_img_va_val(f, f.const_u64(id)) {
+                    kz = (v ^ m) & m
+                    ko = v
+                    sb = const_sign_bits(v, ty)
+                }
+            } else if op == ir.OP_ZEXT {
+                let ai = f.inst_a[ii].to_u64()
+                if ai < ni {
+                    let sw = f.inst_ty[ai]
+                    if sw > 0u16 && sw <= 64u16 {
+                        let sm = width_mask(sw)
+                        kz = (s.known_zero[ai] & sm) | (m ^ sm)
+                        ko = s.known_one[ai] & sm
+                        if ty > sw {
+                            sb = (ty - sw).to_u8()
+                        }
+                    }
+                }
+            } else if op == ir.OP_SEXT {
+                let ai = f.inst_a[ii].to_u64()
+                if ai < ni {
+                    let sw = f.inst_ty[ai]
+                    if sw > 0u16 && sw <= 64u16 {
+                        let sm = width_mask(sw)
+                        let ext = m ^ sm
+                        let sbit = sign_bit(sw)
+                        if (s.known_zero[ai] & sbit) != 0u64 {
+                            kz = (s.known_zero[ai] & sm) | ext
+                            ko = s.known_one[ai] & sm
+                        } else if (s.known_one[ai] & sbit) != 0u64 {
+                            kz = s.known_zero[ai] & sm
+                            ko = (s.known_one[ai] & sm) | ext
+                        } else {
+                            kz = s.known_zero[ai] & sm
+                            ko = s.known_one[ai] & sm
+                        }
+                        let nsb = s.sign_bits[ai].to_u16() + (if ty > sw { ty - sw } else { 0u16 })
+                        sb = if nsb > ty { ty.to_u8() } else { nsb.to_u8() }
+                    }
+                }
+            } else if op == ir.OP_TRUNC {
+                let ai = f.inst_a[ii].to_u64()
+                if ai < ni {
+                    let sw = f.inst_ty[ai]
+                    if sw <= 64u16 {
+                        kz = s.known_zero[ai] & m
+                        ko = s.known_one[ai] & m
+                        if sw >= ty && s.sign_bits[ai].to_u16() > (sw - ty) {
+                            sb = (s.sign_bits[ai].to_u16() - (sw - ty)).to_u8()
+                        }
+                    } else if f.inst_op[ai] == ir.OP_INSERT && f.inst_c[ai] == 0u32 {
+                        let vi = f.inst_b[ai].to_u64()
+                        if vi < ni && f.inst_ty[vi] >= ty && f.inst_ty[vi] <= 64u16 {
+                            kz = s.known_zero[vi] & m
+                            ko = s.known_one[vi] & m
+                        }
+                    } else if f.inst_op[ai] == ir.OP_ZEXT {
+                        let vi = f.inst_a[ai].to_u64()
+                        if vi < ni && f.inst_ty[vi] <= 64u16 {
+                            let sm = width_mask(f.inst_ty[vi])
+                            kz = ((s.known_zero[vi] & sm) | (0xffff_ffff_ffff_ffffu64 ^ sm)) & m
+                            ko = s.known_one[vi] & sm & m
+                        }
+                    }
+                }
+            } else if op == ir.OP_AND {
+                let ai = f.inst_a[ii].to_u64()
+                let bi = f.inst_b[ii].to_u64()
+                if ai < ni && bi < ni {
+                    kz = (s.known_zero[ai] | s.known_zero[bi]) & m
+                    ko = (s.known_one[ai] & s.known_one[bi]) & m
+                }
+            } else if op == ir.OP_OR {
+                let ai = f.inst_a[ii].to_u64()
+                let bi = f.inst_b[ii].to_u64()
+                if ai < ni && bi < ni {
+                    kz = (s.known_zero[ai] & s.known_zero[bi]) & m
+                    ko = (s.known_one[ai] | s.known_one[bi]) & m
+                }
+            } else if op == ir.OP_XOR {
+                let ai = f.inst_a[ii].to_u64()
+                let bi = f.inst_b[ii].to_u64()
+                if ai < ni && bi < ni {
+                    kz = ((s.known_zero[ai] & s.known_zero[bi]) | (s.known_one[ai] & s.known_one[bi])) & m
+                    ko = ((s.known_zero[ai] & s.known_one[bi]) | (s.known_one[ai] & s.known_zero[bi])) & m
+                }
+            } else if op == ir.OP_NOT {
+                let ai = f.inst_a[ii].to_u64()
+                if ai < ni {
+                    kz = s.known_one[ai] & m
+                    ko = s.known_zero[ai] & m
+                    sb = s.sign_bits[ai]
+                }
+            } else if op == ir.OP_SHL {
+                let ai = f.inst_a[ii].to_u64()
+                let b = f.inst_b[ii]
+                if ai < ni && dl_is_const_non_va(f, b) {
+                    let sh = f.const_u64(b)
+                    if sh < ty.to_u64() {
+                        kz = ((s.known_zero[ai] << sh) | width_mask(sh.to_u16())) & m
+                        ko = (s.known_one[ai] << sh) & m
+                    } else {
+                        kz = m
+                    }
+                }
+            } else if op == ir.OP_LSHR {
+                let ai = f.inst_a[ii].to_u64()
+                let b = f.inst_b[ii]
+                if ai < ni && dl_is_const_non_va(f, b) {
+                    let sh = f.const_u64(b)
+                    if sh < ty.to_u64() {
+                        let rem_w = (ty.to_u64() - sh).to_u16()
+                        kz = ((s.known_zero[ai] >> sh) | (m ^ width_mask(rem_w))) & m
+                        ko = (s.known_one[ai] >> sh) & m
+                    } else {
+                        kz = m
+                    }
+                }
+            } else if op == ir.OP_ASHR {
+                let ai = f.inst_a[ii].to_u64()
+                let b = f.inst_b[ii]
+                if ai < ni && dl_is_const_non_va(f, b) {
+                    let sh_raw = f.const_u64(b)
+                    let sh = if sh_raw >= ty.to_u64() { (ty - 1u16).to_u64() } else { sh_raw }
+                    let rem_w = (ty.to_u64() - sh).to_u16()
+                    let top_m = m ^ width_mask(rem_w)
+                    let sbit = sign_bit(ty)
+                    kz = (s.known_zero[ai] >> sh) & m
+                    ko = (s.known_one[ai] >> sh) & m
+                    if (s.known_zero[ai] & sbit) != 0u64 {
+                        kz = (kz | top_m) & m
+                    } else if (s.known_one[ai] & sbit) != 0u64 {
+                        ko = (ko | top_m) & m
+                    }
+                    let nsb = s.sign_bits[ai].to_u64() + sh
+                    sb = if nsb > ty.to_u64() { ty.to_u8() } else { nsb.to_u8() }
+                }
+            } else if op == ir.OP_EXTRACT {
+                let ai = f.inst_a[ii].to_u64()
+                let off = f.inst_c[ii].to_u64()
+                if ai < ni && f.inst_ty[ai] <= 64u16 && off < 64u64 {
+                    kz = (s.known_zero[ai] >> off) & m
+                    ko = (s.known_one[ai] >> off) & m
+                }
+            } else if op == ir.OP_INSERT {
+                let ai = f.inst_a[ii].to_u64()
+                let bi = f.inst_b[ii].to_u64()
+                let off = f.inst_c[ii].to_u64()
+                if ai < ni && bi < ni {
+                    let vb = f.inst_ty[bi]
+                    if vb > 0u16 && off + vb.to_u64() <= ty.to_u64() {
+                        let vm = width_mask(vb) << off
+                        let hole = m ^ vm
+                        kz = ((s.known_zero[ai] & hole) | ((s.known_zero[bi] << off) & vm)) & m
+                        ko = ((s.known_one[ai] & hole) | ((s.known_one[bi] << off) & vm)) & m
+                    }
+                }
+            } else if op == ir.OP_SELECT {
+                let bi = f.inst_b[ii].to_u64()
+                let ci = f.inst_c[ii].to_u64()
+                if bi < ni && ci < ni {
+                    kz = (s.known_zero[bi] & s.known_zero[ci]) & m
+                    ko = (s.known_one[bi] & s.known_one[ci]) & m
+                    sb = if s.sign_bits[bi] < s.sign_bits[ci] { s.sign_bits[bi] } else { s.sign_bits[ci] }
+                }
+            } else if op == ir.OP_UDIV {
+                let ai = f.inst_a[ii].to_u64()
+                let b = f.inst_b[ii]
+                if ai < ni && dl_is_const_non_va(f, b) {
+                    let d = f.const_u64(b) & m
+                    if d >= 2u64 {
+                        let max_a = (s.known_zero[ai] ^ m) & m
+                        let max_q = max_a / d
+                        if max_q == 0u64 {
+                            kz = m
+                        } else {
+                            let used_bits = (64u64 - max_q.leading_zeros()).to_u16()
+                            kz = (m ^ width_mask(used_bits)) & m
+                        }
+                    }
+                }
+            }
+
+            if (kz & ko) != 0u64 {
+                kz = 0u64
+                ko = 0u64
+            }
+            s.known_zero[ii] = kz & m
+            s.known_one[ii] = ko & m
+            s.sign_bits[ii] = sb
+            continue(next)
+        }
+    }
+}
+
+// ---- Layer 0: OP_INSERT/OP_TRUNC De-Camouflage & 128-bit/64-bit Div Narrowing ----
+
+@overflow(wrap)
+fn pass_l0_decamouflage(mut f: ir.Function, cfg: ir.Cfg, mut s: DeLowerScratch) -> bool {
+    let changed = false
+    for blk in cfg.rpo {
+        let cur = f.blk_first[blk.to_u64()]
+        loop (id: u32 = cur) {
+            if id == core.NONE { break () }
+            let ii = id.to_u64()
+            let next = f.inst_next[ii]
+            let op = f.inst_op[ii]
+            let ty = f.inst_ty[ii]
+            let lane = ir.sub_lane(f.inst_sub[ii])
+            if lane != ir.LANE_SCALAR {
+                continue(next)
+            }
+
+            if op == ir.OP_TRUNC && ty <= 64u16 {
+                let a = dl_res(s, f.inst_a[ii])
+                let ai = a.to_u64()
+                if ai < f.num_insts() && f.inst_op[ai] == ir.OP_INSERT && f.inst_c[ai] == 0u32 {
+                    let val = dl_res(s, f.inst_b[ai])
+                    let vb = f.inst_ty[val.to_u64()]
+                    if ty == vb {
+                        s.fwd[ii] = val
+                        s.stats.insert_strip = s.stats.insert_strip + 1u32
+                        changed = true
+                        continue(next)
+                    } else if ty < vb {
+                        f.inst_a[ii] = val
+                        s.stats.insert_strip = s.stats.insert_strip + 1u32
+                        changed = true
+                        continue(next)
+                    }
+                } else if ai < f.num_insts() && (f.inst_op[ai] == ir.OP_ZEXT || f.inst_op[ai] == ir.OP_SEXT) {
+                    let inner = dl_res(s, f.inst_a[ai])
+                    if f.inst_ty[inner.to_u64()] == ty {
+                        s.fwd[ii] = inner
+                        s.stats.insert_strip = s.stats.insert_strip + 1u32
+                        changed = true
+                        continue(next)
+                    }
+                }
+            } else if op == ir.OP_INSERT && (ty <= 64u16 || ty == 128u16) {
+                let base = dl_res(s, f.inst_a[ii])
+                let val = dl_res(s, f.inst_b[ii])
+                let off = f.inst_c[ii]
+                let bi = base.to_u64()
+                let vi = val.to_u64()
+                let vb = f.inst_ty[vi]
+                // OP_INSERT(b, OP_TRUNC(w, b), 0) -> b (e.g. ARM64 d8..d15 restore!)
+                if off == 0u32 && f.inst_op[vi] == ir.OP_TRUNC && dl_res(s, f.inst_a[vi]) == base {
+                    s.fwd[ii] = base
+                    s.stats.insert_strip = s.stats.insert_strip + 1u32
+                    changed = true
+                    continue(next)
+                }
+                // OP_INSERT(base, val, 0) when upper bits of base are zero -> OP_ZEXT(ty, val)
+                if off == 0u32 && vb < ty {
+                    let upper_zero = dl_is_zero_val(f, base)
+                        || (ty <= 64u16 && vb <= 64u16 && (s.known_zero[bi] & (width_mask(ty) ^ width_mask(vb))) == (width_mask(ty) ^ width_mask(vb)))
+                    if upper_zero {
+                        f.inst_op[ii] = ir.OP_ZEXT
+                        f.inst_a[ii] = val
+                        f.inst_b[ii] = 0u32
+                        f.inst_c[ii] = 0u32
+                        s.stats.insert_strip = s.stats.insert_strip + 1u32
+                        changed = true
+                        continue(next)
+                    }
+                }
+                // OP_INSERT(OP_INSERT(b0, v1, off), v2, off) where ty(v2) >= ty(v1) -> OP_INSERT(b0, v2, off)
+                if f.inst_op[bi] == ir.OP_INSERT && f.inst_c[bi] == off {
+                    let v1 = dl_res(s, f.inst_b[bi])
+                    if vb >= f.inst_ty[v1.to_u64()] {
+                        f.inst_a[ii] = dl_res(s, f.inst_a[bi])
+                        s.stats.insert_strip = s.stats.insert_strip + 1u32
+                        changed = true
+                        continue(next)
+                    }
+                }
+                // OP_INSERT(b, OP_XOR|OR|AND(OP_EXTRACT(b, off, w) | OP_TRUNC(w, b), K), off)
+                if ty <= 64u16 && vb < ty && off.to_u16() + vb <= ty {
+                    let vop = f.inst_op[vi]
+                    if vop == ir.OP_XOR || vop == ir.OP_OR || vop == ir.OP_AND {
+                        let va_id = dl_res(s, f.inst_a[vi])
+                        let vb_id = dl_res(s, f.inst_b[vi])
+                        let lhs = va_id
+                        let rhs = vb_id
+                        if dl_is_const_non_va(f, va_id) && !dl_is_const_non_va(f, vb_id) {
+                            lhs = vb_id
+                            rhs = va_id
+                        }
+                        if dl_is_const_non_va(f, rhs) {
+                            let li = lhs.to_u64()
+                            let matches_base = (f.inst_op[li] == ir.OP_EXTRACT && dl_res(s, f.inst_a[li]) == base && f.inst_c[li] == off)
+                                || (off == 0u32 && f.inst_op[li] == ir.OP_TRUNC && dl_res(s, f.inst_a[li]) == base)
+                            if matches_base {
+                                let m = width_mask(ty)
+                                let vm = width_mask(vb)
+                                let kv = f.const_u64(rhs) & vm
+                                let sh = off.to_u64()
+                                let new_k: u64 = if vop == ir.OP_AND {
+                                    ((m ^ (vm << sh)) | (kv << sh)) & m
+                                } else {
+                                    (kv << sh) & m
+                                }
+                                let kc = dl_insert_const(mut f, id, ty, new_k, f.inst_va[ii], mut s)
+                                f.inst_op[ii] = vop
+                                f.inst_a[ii] = base
+                                f.inst_b[ii] = kc
+                                f.inst_c[ii] = 0u32
+                                s.stats.insert_strip = s.stats.insert_strip + 1u32
+                                changed = true
+                                continue(next)
+                            }
+                        }
+                    }
+                }
+            } else if op == ir.OP_AND && ty <= 64u16 {
+                let a = dl_res(s, f.inst_a[ii])
+                let b = dl_res(s, f.inst_b[ii])
+                if dl_is_const_non_va(f, b) {
+                    let m = width_mask(ty)
+                    let kv = f.const_u64(b) & m
+                    let cleared = (kv ^ m) & m
+                    let ai = a.to_u64()
+                    if (cleared & ((s.known_zero[ai] ^ m) & m)) == 0u64 {
+                        s.fwd[ii] = a
+                        s.stats.insert_strip = s.stats.insert_strip + 1u32
+                        changed = true
+                        continue(next)
+                    }
+                }
+            } else if (op == ir.OP_UDIV || op == ir.OP_UREM || op == ir.OP_SDIV || op == ir.OP_SREM)
+                && (ty == 128u16 || ty == 64u16)
+            {
+                let half = ty / 2u16
+                let a = dl_res(s, f.inst_a[ii])
+                let b = dl_res(s, f.inst_b[ii])
+                let ai = a.to_u64()
+                let bi = b.to_u64()
+                let is_unsigned = op == ir.OP_UDIV || op == ir.OP_UREM
+                let lo_val = core.NONE
+                let d_val = core.NONE
+
+                if is_unsigned {
+                    if f.inst_op[ai] == ir.OP_CONCAT {
+                        let hi = dl_res(s, f.inst_a[ai])
+                        let lo = dl_res(s, f.inst_b[ai])
+                        if f.inst_ty[hi.to_u64()] == half && f.inst_ty[lo.to_u64()] == half && dl_is_zero_val(f, hi) {
+                            lo_val = lo
+                        }
+                    } else if f.inst_op[ai] == ir.OP_ZEXT {
+                        let inner = dl_res(s, f.inst_a[ai])
+                        if f.inst_ty[inner.to_u64()] == half {
+                            lo_val = inner
+                        }
+                    }
+                    if lo_val != core.NONE {
+                        if f.inst_op[bi] == ir.OP_ZEXT && f.inst_ty[dl_res(s, f.inst_a[bi]).to_u64()] == half {
+                            d_val = dl_res(s, f.inst_a[bi])
+                        } else if f.inst_op[bi] == ir.OP_CONCAT {
+                            let dhi = dl_res(s, f.inst_a[bi])
+                            let dlo = dl_res(s, f.inst_b[bi])
+                            if f.inst_ty[dhi.to_u64()] == half && f.inst_ty[dlo.to_u64()] == half && dl_is_zero_val(f, dhi) {
+                                d_val = dlo
+                            }
+                        } else if f.inst_op[bi] == ir.OP_CONST_WIDE && half == 64u16 {
+                            let ci = f.inst_c[bi].to_u64()
+                            if ci + 1u64 < f.wide_consts.len() && f.wide_consts[ci + 1u64] == 0u64 {
+                                d_val = dl_insert_const(mut f, id, 64u16, f.wide_consts[ci], f.inst_va[ii], mut s)
+                            }
+                        } else if dl_is_const_non_va(f, b) {
+                            let dv = f.const_u64(b)
+                            if (dv & width_mask(half)) == dv {
+                                d_val = dl_insert_const(mut f, id, half, dv, f.inst_va[ii], mut s)
+                            }
+                        }
+                    }
+                    if lo_val != core.NONE && d_val != core.NONE {
+                        let narrow = dl_insert_inst(mut f, id, op, 0u8, half, lo_val, d_val, 0u32, f.inst_va[ii], mut s)
+                        f.inst_op[ii] = ir.OP_ZEXT
+                        f.inst_sub[ii] = 0u8
+                        f.inst_a[ii] = narrow
+                        f.inst_b[ii] = 0u32
+                        f.inst_c[ii] = 0u32
+                        s.stats.narrow_div128 = s.stats.narrow_div128 + 1u32
+                        changed = true
+                        continue(next)
+                    }
+                } else {
+                    if f.inst_op[ai] == ir.OP_CONCAT {
+                        let hi = dl_res(s, f.inst_a[ai])
+                        let lo = dl_res(s, f.inst_b[ai])
+                        let hii = hi.to_u64()
+                        if f.inst_ty[hii] == half && f.inst_ty[lo.to_u64()] == half
+                            && f.inst_op[hii] == ir.OP_ASHR && dl_res(s, f.inst_a[hii]) == lo
+                            && dl_is_const_non_va(f, f.inst_b[hii])
+                            && f.const_u64(f.inst_b[hii]) == (half - 1u16).to_u64()
+                        {
+                            lo_val = lo
+                        }
+                    } else if f.inst_op[ai] == ir.OP_SEXT {
+                        let inner = dl_res(s, f.inst_a[ai])
+                        if f.inst_ty[inner.to_u64()] == half {
+                            lo_val = inner
+                        }
+                    }
+                    if lo_val != core.NONE {
+                        if f.inst_op[bi] == ir.OP_SEXT && f.inst_ty[dl_res(s, f.inst_a[bi]).to_u64()] == half {
+                            d_val = dl_res(s, f.inst_a[bi])
+                        } else if dl_is_const_non_va(f, b) && ty == 64u16 {
+                            let dv = f.const_u64(b)
+                            if sext_val(dv, half) == dv {
+                                d_val = dl_insert_const(mut f, id, half, dv & width_mask(half), f.inst_va[ii], mut s)
+                            }
+                        }
+                    }
+                    if lo_val != core.NONE && d_val != core.NONE {
+                        let narrow = dl_insert_inst(mut f, id, op, 0u8, half, lo_val, d_val, 0u32, f.inst_va[ii], mut s)
+                        f.inst_op[ii] = ir.OP_SEXT
+                        f.inst_sub[ii] = 0u8
+                        f.inst_a[ii] = narrow
+                        f.inst_b[ii] = 0u32
+                        f.inst_c[ii] = 0u32
+                        s.stats.narrow_div128 = s.stats.narrow_div128 + 1u32
+                        changed = true
+                        continue(next)
+                    }
+                }
+            }
+            continue(next)
+        }
+    }
+    changed
+}
+
+// ---- Layer 1: Flag/Borrow, sbb-Mask, Min/Max, Rotate/Bswap, Sign-Bit ----
+
+fn extract_bool_mask(f: ir.Function, s: DeLowerScratch, id: u32) -> u32 {
+    let r = dl_res(s, id)
+    let ri = r.to_u64()
+    if ri >= f.num_insts() { return core.NONE }
+    let op = f.inst_op[ri]
+    if op == ir.OP_SEXT {
+        let inner = dl_res(s, f.inst_a[ri])
+        if f.inst_ty[inner.to_u64()] == 1u16 { return inner }
+    } else if op == ir.OP_NEG {
+        let inner = dl_res(s, f.inst_a[ri])
+        let ini = inner.to_u64()
+        if f.inst_op[ini] == ir.OP_ZEXT && f.inst_ty[dl_res(s, f.inst_a[ini]).to_u64()] == 1u16 {
+            return dl_res(s, f.inst_a[ini])
+        }
+    } else if op == ir.OP_SUB {
+        let a = dl_res(s, f.inst_a[ri])
+        let b = dl_res(s, f.inst_b[ri])
+        if dl_is_zero_val(f, a) {
+            let bi = b.to_u64()
+            if f.inst_op[bi] == ir.OP_ZEXT && f.inst_ty[dl_res(s, f.inst_a[bi]).to_u64()] == 1u16 {
+                return dl_res(s, f.inst_a[bi])
+            }
+        }
+    }
+    core.NONE
+}
+
+// Extracts single byte lane extraction `(src_x, src_byte, dst_byte)` for bswap32/bswap64 matching.
+@overflow(wrap)
+fn match_bswap_byte_term(f: ir.Function, s: DeLowerScratch, id: u32, ty: u16) -> Option<(u32, u8, u8)> {
+    let r = dl_res(s, id)
+    let ri = r.to_u64()
+    if ri >= f.num_insts() || f.inst_ty[ri] != ty { return .None }
+    let nbytes = (ty / 8u16).to_u8()
+    let op = f.inst_op[ri]
+    let m = width_mask(ty)
+
+    // Top byte: (x << ((nbytes - 1) * 8)) -> src_byte 0, dst_byte nbytes-1
+    if op == ir.OP_SHL && dl_is_const_non_va(f, f.inst_b[ri]) {
+        let sh = f.const_u64(f.inst_b[ri])
+        let a = dl_res(s, f.inst_a[ri])
+        if sh == ((nbytes - 1u8).to_u64() * 8u64) {
+            return .Some((a, 0u8, nbytes - 1u8))
+        }
+        // ((x & (0xff << (sb*8))) << sh)
+        let ai = a.to_u64()
+        if (sh & 7u64) == 0u64 && sh < ty.to_u64() && f.inst_op[ai] == ir.OP_AND && dl_is_const_non_va(f, f.inst_b[ai]) {
+            let mask = f.const_u64(f.inst_b[ai]) & m
+            for sb in 0u8..nbytes {
+                if mask == (0xffu64 << (sb.to_u64() * 8u64)) {
+                    let db = sb + (sh / 8u64).to_u8()
+                    if db < nbytes {
+                        return .Some((dl_res(s, f.inst_a[ai]), sb, db))
+                    }
+                }
+            }
+        }
+    }
+    // Bottom byte: (x >> ((nbytes - 1) * 8)) -> src_byte nbytes-1, dst_byte 0
+    if op == ir.OP_LSHR && dl_is_const_non_va(f, f.inst_b[ri]) {
+        let sh = f.const_u64(f.inst_b[ri])
+        let a = dl_res(s, f.inst_a[ri])
+        if sh == ((nbytes - 1u8).to_u64() * 8u64) {
+            return .Some((a, nbytes - 1u8, 0u8))
+        }
+        // ((x & (0xff << (sb*8))) >> sh)
+        let ai = a.to_u64()
+        if (sh & 7u64) == 0u64 && sh < ty.to_u64() && f.inst_op[ai] == ir.OP_AND && dl_is_const_non_va(f, f.inst_b[ai]) {
+            let mask = f.const_u64(f.inst_b[ai]) & m
+            for sb in 0u8..nbytes {
+                if mask == (0xffu64 << (sb.to_u64() * 8u64)) {
+                    let sbytes = (sh / 8u64).to_u8()
+                    if sb >= sbytes {
+                        return .Some((dl_res(s, f.inst_a[ai]), sb, sb - sbytes))
+                    }
+                }
+            }
+        }
+    }
+    // Masked after shift: ((x << sh) & (0xff << (db*8))) or ((x >> sh) & (0xff << (db*8)))
+    if op == ir.OP_AND && dl_is_const_non_va(f, f.inst_b[ri]) {
+        let mask = f.const_u64(f.inst_b[ri]) & m
+        let a = dl_res(s, f.inst_a[ri])
+        let ai = a.to_u64()
+        for db in 0u8..nbytes {
+            if mask == (0xffu64 << (db.to_u64() * 8u64)) {
+                if f.inst_op[ai] == ir.OP_SHL && dl_is_const_non_va(f, f.inst_b[ai]) {
+                    let sh = f.const_u64(f.inst_b[ai])
+                    if (sh & 7u64) == 0u64 && (sh / 8u64) <= db.to_u64() {
+                        return .Some((dl_res(s, f.inst_a[ai]), db - (sh / 8u64).to_u8(), db))
+                    }
+                } else if f.inst_op[ai] == ir.OP_LSHR && dl_is_const_non_va(f, f.inst_b[ai]) {
+                    let sh = f.const_u64(f.inst_b[ai])
+                    if (sh & 7u64) == 0u64 && db.to_u64() + (sh / 8u64) < nbytes.to_u64() {
+                        return .Some((dl_res(s, f.inst_a[ai]), db + (sh / 8u64).to_u8(), db))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn collect_bswap_leaves(
+    f: ir.Function,
+    s: DeLowerScratch,
+    id: u32,
+    ty: u16,
+    depth: u32,
+    src_x: u32,
+    seen_mask: u8,
+) -> (bool, u32, u8) {
+    if depth == 0u32 { return (false, src_x, seen_mask) }
+    let r = dl_res(s, id)
+    let ri = r.to_u64()
+    if ri >= f.num_insts() { return (false, src_x, seen_mask) }
+    if f.inst_op[ri] == ir.OP_OR {
+        let (ok1, x1, m1) = collect_bswap_leaves(f, s, f.inst_a[ri], ty, depth - 1u32, src_x, seen_mask)
+        if !ok1 { return (false, x1, m1) }
+        return collect_bswap_leaves(f, s, f.inst_b[ri], ty, depth - 1u32, x1, m1)
+    }
+    match match_bswap_byte_term(f, s, r, ty) {
+        .Some((x, sb, db)) => {
+            let nbytes = (ty / 8u16).to_u8()
+            if sb + db != nbytes - 1u8 { return (false, src_x, seen_mask) }
+            if src_x != core.NONE && src_x != x { return (false, src_x, seen_mask) }
+            let bit = 1u8 << db
+            if (seen_mask & bit) != 0u8 { return (false, src_x, seen_mask) }
+            (true, x, seen_mask | bit)
+        },
+        .None => (false, src_x, seen_mask),
+    }
+}
+
+@overflow(wrap)
+fn pass_l1_flags_and_select(mut f: ir.Function, cfg: ir.Cfg, mut s: DeLowerScratch) -> bool {
+    let changed = false
+    for blk in cfg.rpo {
+        let cur = f.blk_first[blk.to_u64()]
+        loop (id: u32 = cur) {
+            if id == core.NONE { break () }
+            let ii = id.to_u64()
+            let next = f.inst_next[ii]
+            let op = f.inst_op[ii]
+            let ty = f.inst_ty[ii]
+            let lane = ir.sub_lane(f.inst_sub[ii])
+            if lane != ir.LANE_SCALAR || ty > 64u16 {
+                continue(next)
+            }
+
+            if op == ir.OP_SUB_BORROW {
+                let a = dl_res(s, f.inst_a[ii])
+                let b = dl_res(s, f.inst_b[ii])
+                let c = dl_res(s, f.inst_c[ii])
+                if dl_is_zero_val(f, c) {
+                    if dl_is_zero_val(f, a) {
+                        f.inst_op[ii] = ir.OP_ICMP
+                        f.inst_sub[ii] = ir.pack_sub(ir.ICC_NE, ir.LANE_SCALAR)
+                        f.inst_a[ii] = b
+                        f.inst_b[ii] = a
+                        f.inst_c[ii] = 0u32
+                    } else {
+                        f.inst_op[ii] = ir.OP_ICMP
+                        f.inst_sub[ii] = ir.pack_sub(ir.ICC_ULT, ir.LANE_SCALAR)
+                        f.inst_a[ii] = a
+                        f.inst_b[ii] = b
+                        f.inst_c[ii] = 0u32
+                    }
+                    s.stats.sbb_sel = s.stats.sbb_sel + 1u32
+                    changed = true
+                    continue(next)
+                }
+            } else if op == ir.OP_AND {
+                let a = dl_res(s, f.inst_a[ii])
+                let b = dl_res(s, f.inst_b[ii])
+                let mc = extract_bool_mask(f, s, a)
+                let other = b
+                if mc == core.NONE {
+                    mc = extract_bool_mask(f, s, b)
+                    other = a
+                }
+                if mc != core.NONE {
+                    let z = dl_insert_const(mut f, id, ty, 0u64, f.inst_va[ii], mut s)
+                    f.inst_op[ii] = ir.OP_SELECT
+                    f.inst_sub[ii] = 0u8
+                    f.inst_a[ii] = mc
+                    f.inst_b[ii] = other
+                    f.inst_c[ii] = z
+                    s.stats.sbb_sel = s.stats.sbb_sel + 1u32
+                    changed = true
+                    continue(next)
+                }
+            } else if op == ir.OP_OR {
+                let a = dl_res(s, f.inst_a[ii])
+                let b = dl_res(s, f.inst_b[ii])
+                // (a < b) | (a == b) -> a <= b (and signed/gt variants)
+                if ty == 1u16 && f.inst_op[a.to_u64()] == ir.OP_ICMP && f.inst_op[b.to_u64()] == ir.OP_ICMP {
+                    let ai = a.to_u64()
+                    let bi = b.to_u64()
+                    let ca = ir.sub_kind(f.inst_sub[ai])
+                    let cb = ir.sub_kind(f.inst_sub[bi])
+                    let cmp_i = ai
+                    let eq_i = bi
+                    let cc = ca
+                    if ca == ir.ICC_EQ && cb != ir.ICC_EQ {
+                        cmp_i = bi; eq_i = ai; cc = cb
+                    }
+                    if ir.sub_kind(f.inst_sub[eq_i]) == ir.ICC_EQ {
+                        let x = dl_res(s, f.inst_a[cmp_i])
+                        let y = dl_res(s, f.inst_b[cmp_i])
+                        let ex = dl_res(s, f.inst_a[eq_i])
+                        let ey = dl_res(s, f.inst_b[eq_i])
+                        if (x == ex && y == ey) || (x == ey && y == ex) {
+                            let merged_cc: u8 = if cc == ir.ICC_ULT { ir.ICC_ULE }
+                                else if cc == ir.ICC_UGT { ir.ICC_UGE }
+                                else if cc == ir.ICC_SLT { ir.ICC_SLE }
+                                else if cc == ir.ICC_SGT { ir.ICC_SGE }
+                                else { 255u8 }
+                            if merged_cc != 255u8 {
+                                f.inst_op[ii] = ir.OP_ICMP
+                                f.inst_sub[ii] = ir.pack_sub(merged_cc, ir.LANE_SCALAR)
+                                f.inst_a[ii] = x
+                                f.inst_b[ii] = y
+                                f.inst_c[ii] = 0u32
+                                s.stats.sbb_sel = s.stats.sbb_sel + 1u32
+                                changed = true
+                                continue(next)
+                            }
+                        }
+                    }
+                }
+                // sbb-mask | K -> select(cond, -1, K)
+                let mc = extract_bool_mask(f, s, a)
+                let other = b
+                if mc == core.NONE {
+                    mc = extract_bool_mask(f, s, b)
+                    other = a
+                }
+                if mc != core.NONE {
+                    let ones = dl_insert_const(mut f, id, ty, width_mask(ty), f.inst_va[ii], mut s)
+                    f.inst_op[ii] = ir.OP_SELECT
+                    f.inst_sub[ii] = 0u8
+                    f.inst_a[ii] = mc
+                    f.inst_b[ii] = ones
+                    f.inst_c[ii] = other
+                    s.stats.sbb_sel = s.stats.sbb_sel + 1u32
+                    changed = true
+                    continue(next)
+                }
+                // Rotate recovery: (x << k1) | (x >>_u k2) with k1 + k2 == ty
+                if ty == 16u16 || ty == 32u16 || ty == 64u16 {
+                    let ai = a.to_u64()
+                    let bi = b.to_u64()
+                    let shl_i = if f.inst_op[ai] == ir.OP_SHL && f.inst_op[bi] == ir.OP_LSHR { ai }
+                        else if f.inst_op[bi] == ir.OP_SHL && f.inst_op[ai] == ir.OP_LSHR { bi }
+                        else { f.num_insts() }
+                    let shr_i = if shl_i == ai { bi } else { ai }
+                    if shl_i < f.num_insts() {
+                        let x = dl_res(s, f.inst_a[shl_i])
+                        if x == dl_res(s, f.inst_a[shr_i]) {
+                            let s1 = dl_res(s, f.inst_b[shl_i])
+                            let s2 = dl_res(s, f.inst_b[shr_i])
+                            if dl_is_const_non_va(f, s1) && dl_is_const_non_va(f, s2) {
+                                let k1 = f.const_u64(s1)
+                                let k2 = f.const_u64(s2)
+                                if k1 > 0u64 && k2 > 0u64 && k1 + k2 == ty.to_u64() {
+                                    if ty == 16u16 && k1 == 8u64 {
+                                        f.inst_op[ii] = ir.OP_BSWAP
+                                        f.inst_a[ii] = x
+                                        f.inst_b[ii] = 0u32
+                                        f.inst_c[ii] = 0u32
+                                    } else {
+                                        f.inst_op[ii] = ir.OP_ROL
+                                        f.inst_a[ii] = x
+                                        f.inst_b[ii] = s1
+                                        f.inst_c[ii] = 0u32
+                                    }
+                                    s.stats.rot_bswap = s.stats.rot_bswap + 1u32
+                                    changed = true
+                                    continue(next)
+                                }
+                            } else if f.inst_op[s2.to_u64()] == ir.OP_SUB
+                                && dl_is_const_non_va(f, f.inst_a[s2.to_u64()])
+                                && f.const_u64(f.inst_a[s2.to_u64()]) == ty.to_u64()
+                                && dl_res(s, f.inst_b[s2.to_u64()]) == s1
+                            {
+                                f.inst_op[ii] = ir.OP_ROL
+                                f.inst_a[ii] = x
+                                f.inst_b[ii] = s1
+                                f.inst_c[ii] = 0u32
+                                s.stats.rot_bswap = s.stats.rot_bswap + 1u32
+                                changed = true
+                                continue(next)
+                            }
+                        }
+                    }
+                    // Bswap32 / Bswap64 recovery over OR trees.
+                    if ty == 32u16 || ty == 64u16 {
+                        let (ok_bs, bx, bmask) = collect_bswap_leaves(f, s, id, ty, 6u32, core.NONE, 0u8)
+                        let want_mask: u8 = if ty == 32u16 { 0x0fu8 } else { 0xffu8 }
+                        if ok_bs && bx != core.NONE && bmask == want_mask {
+                            f.inst_op[ii] = ir.OP_BSWAP
+                            f.inst_a[ii] = bx
+                            f.inst_b[ii] = 0u32
+                            f.inst_c[ii] = 0u32
+                            s.stats.rot_bswap = s.stats.rot_bswap + 1u32
+                            changed = true
+                            continue(next)
+                        }
+                    }
+                }
+            } else if op == ir.OP_ADD {
+                // select(c, K, 0) + B -> select(c, B + K, B) when K, B are consts
+                let a = dl_res(s, f.inst_a[ii])
+                let b = dl_res(s, f.inst_b[ii])
+                let sel_id = if f.inst_op[a.to_u64()] == ir.OP_SELECT && dl_is_const_non_va(f, b) { a }
+                    else if f.inst_op[b.to_u64()] == ir.OP_SELECT && dl_is_const_non_va(f, a) { b }
+                    else { core.NONE }
+                let b_const = if sel_id == a { b } else { a }
+                if sel_id != core.NONE {
+                    let si = sel_id.to_u64()
+                    let st = dl_res(s, f.inst_b[si])
+                    let sf = dl_res(s, f.inst_c[si])
+                    if dl_is_const_non_va(f, st) && dl_is_zero_val(f, sf) {
+                        let m = width_mask(ty)
+                        let sum_c = dl_insert_const(mut f, id, ty, (f.const_u64(b_const) + f.const_u64(st)) & m, f.inst_va[ii], mut s)
+                        f.inst_op[ii] = ir.OP_SELECT
+                        f.inst_sub[ii] = 0u8
+                        f.inst_a[ii] = dl_res(s, f.inst_a[si])
+                        f.inst_b[ii] = sum_c
+                        f.inst_c[ii] = b_const
+                        s.stats.sbb_sel = s.stats.sbb_sel + 1u32
+                        changed = true
+                        continue(next)
+                    }
+                }
+            } else if op == ir.OP_SUB {
+                let a = dl_res(s, f.inst_a[ii])
+                let b = dl_res(s, f.inst_b[ii])
+                if dl_is_const_non_va(f, a) && f.inst_op[b.to_u64()] == ir.OP_SELECT {
+                    let si = b.to_u64()
+                    let st = dl_res(s, f.inst_b[si])
+                    let sf = dl_res(s, f.inst_c[si])
+                    if dl_is_const_non_va(f, st) && dl_is_zero_val(f, sf) {
+                        let m = width_mask(ty)
+                        let diff_c = dl_insert_const(mut f, id, ty, (f.const_u64(a) - f.const_u64(st)) & m, f.inst_va[ii], mut s)
+                        f.inst_op[ii] = ir.OP_SELECT
+                        f.inst_sub[ii] = 0u8
+                        f.inst_a[ii] = dl_res(s, f.inst_a[si])
+                        f.inst_b[ii] = diff_c
+                        f.inst_c[ii] = a
+                        s.stats.sbb_sel = s.stats.sbb_sel + 1u32
+                        changed = true
+                        continue(next)
+                    }
+                }
+            } else if op == ir.OP_SELECT {
+                // OP_SELECT(OP_ICMP(cc, x, y), t, fl) -> OP_UMIN/UMAX/SMIN/SMAX
+                let cond = dl_res(s, f.inst_a[ii])
+                let t_val = dl_res(s, f.inst_b[ii])
+                let f_val = dl_res(s, f.inst_c[ii])
+                let ci = cond.to_u64()
+                if f.inst_op[ci] == ir.OP_ICMP && ir.sub_lane(f.inst_sub[ci]) == ir.LANE_SCALAR {
+                    let cc = ir.sub_kind(f.inst_sub[ci])
+                    let x = dl_res(s, f.inst_a[ci])
+                    let y = dl_res(s, f.inst_b[ci])
+                    if f.inst_ty[x.to_u64()] == ty {
+                        let mm_op: u8 = 0u8
+                        if t_val == x && f_val == y {
+                            if cc == ir.ICC_ULT || cc == ir.ICC_ULE { mm_op = ir.OP_UMIN }
+                            else if cc == ir.ICC_UGT || cc == ir.ICC_UGE { mm_op = ir.OP_UMAX }
+                            else if cc == ir.ICC_SLT || cc == ir.ICC_SLE { mm_op = ir.OP_SMIN }
+                            else if cc == ir.ICC_SGT || cc == ir.ICC_SGE { mm_op = ir.OP_SMAX }
+                        } else if t_val == y && f_val == x {
+                            if cc == ir.ICC_ULT || cc == ir.ICC_ULE { mm_op = ir.OP_UMAX }
+                            else if cc == ir.ICC_UGT || cc == ir.ICC_UGE { mm_op = ir.OP_UMIN }
+                            else if cc == ir.ICC_SLT || cc == ir.ICC_SLE { mm_op = ir.OP_SMAX }
+                            else if cc == ir.ICC_SGT || cc == ir.ICC_SGE { mm_op = ir.OP_SMIN }
+                        }
+                        if mm_op != 0u8 {
+                            f.inst_op[ii] = mm_op
+                            f.inst_sub[ii] = 0u8
+                            f.inst_a[ii] = x
+                            f.inst_b[ii] = y
+                            f.inst_c[ii] = 0u32
+                            s.stats.minmax = s.stats.minmax + 1u32
+                            changed = true
+                            continue(next)
+                        }
+                    }
+                }
+            } else if op == ir.OP_EXTRACT && ty == 1u16 {
+                // OP_EXTRACT(1, x, W-1) -> OP_ICMP(SLT, x, 0)
+                let x = dl_res(s, f.inst_a[ii])
+                let xw = f.inst_ty[x.to_u64()]
+                if (xw == 8u16 || xw == 16u16 || xw == 32u16 || xw == 64u16)
+                    && f.inst_c[ii] == (xw - 1u16).to_u32()
+                {
+                    let c0 = dl_insert_const(mut f, id, xw, 0u64, f.inst_va[ii], mut s)
+                    f.inst_op[ii] = ir.OP_ICMP
+                    f.inst_sub[ii] = ir.pack_sub(ir.ICC_SLT, ir.LANE_SCALAR)
+                    f.inst_a[ii] = x
+                    f.inst_b[ii] = c0
+                    f.inst_c[ii] = 0u32
+                    s.stats.sbb_sel = s.stats.sbb_sel + 1u32
+                    changed = true
+                    continue(next)
+                }
+            } else if op == ir.OP_ICMP {
+                let cc = ir.sub_kind(f.inst_sub[ii])
+                let a = dl_res(s, f.inst_a[ii])
+                let b = dl_res(s, f.inst_b[ii])
+                let ai = a.to_u64()
+                if (cc == ir.ICC_EQ || cc == ir.ICC_NE) && f.inst_op[ai] == ir.OP_LSHR
+                    && dl_is_const_non_va(f, f.inst_b[ai]) && dl_is_const_non_va(f, b)
+                {
+                    let x = dl_res(s, f.inst_a[ai])
+                    let xw = f.inst_ty[x.to_u64()]
+                    let sh = f.const_u64(f.inst_b[ai])
+                    let bv = f.const_u64(b) & width_mask(xw)
+                    if (xw == 8u16 || xw == 16u16 || xw == 32u16 || xw == 64u16) && sh == (xw - 1u16).to_u64() {
+                        let new_cc: u8 = if (cc == ir.ICC_NE && bv == 0u64) || (cc == ir.ICC_EQ && bv == 1u64) {
+                            ir.ICC_SLT
+                        } else if (cc == ir.ICC_EQ && bv == 0u64) || (cc == ir.ICC_NE && bv == 1u64) {
+                            ir.ICC_SGE
+                        } else {
+                            255u8
+                        }
+                        if new_cc != 255u8 {
+                            let c0 = dl_insert_const(mut f, id, xw, 0u64, f.inst_va[ii], mut s)
+                            f.inst_sub[ii] = ir.pack_sub(new_cc, ir.LANE_SCALAR)
+                            f.inst_a[ii] = x
+                            f.inst_b[ii] = c0
+                            s.stats.sbb_sel = s.stats.sbb_sel + 1u32
+                            changed = true
+                            continue(next)
+                        }
+                    }
+                }
+            }
+            continue(next)
+        }
+    }
+    changed
+}
+
+// ---- Layer 2: Affine `lea` Strength-Reduction Collapse -> OP_MUL(x, C) ----
+
+@overflow(wrap)
+fn as_linear_mul(f: ir.Function, s: DeLowerScratch, id: u32, ty: u16) -> (u32, u64) {
+    let r = dl_res(s, id)
+    let ri = r.to_u64()
+    if ri >= f.num_insts() || f.inst_ty[ri] != ty { return (r, 1u64) }
+    let op = f.inst_op[ri]
+    let m = width_mask(ty)
+    if op == ir.OP_MUL && dl_is_const_non_va(f, f.inst_b[ri]) {
+        return (dl_res(s, f.inst_a[ri]), f.const_u64(f.inst_b[ri]) & m)
+    }
+    if op == ir.OP_SHL && dl_is_const_non_va(f, f.inst_b[ri]) {
+        let k = f.const_u64(f.inst_b[ri])
+        if k >= 1u64 && k < ty.to_u64() {
+            return (dl_res(s, f.inst_a[ri]), (1u64 << k) & m)
+        }
+    }
+    (r, 1u64)
+}
+
+@overflow(wrap)
+fn pass_l2_lea_mul(mut f: ir.Function, cfg: ir.Cfg, mut s: DeLowerScratch) -> bool {
+    let changed = false
+    for blk in cfg.rpo {
+        let cur = f.blk_first[blk.to_u64()]
+        loop (id: u32 = cur) {
+            if id == core.NONE { break () }
+            let ii = id.to_u64()
+            let next = f.inst_next[ii]
+            let op = f.inst_op[ii]
+            let ty = f.inst_ty[ii]
+            let lane = ir.sub_lane(f.inst_sub[ii])
+            if lane != ir.LANE_SCALAR || (ty != 16u16 && ty != 32u16 && ty != 64u16) {
+                continue(next)
+            }
+            let m = width_mask(ty)
+
+            if op == ir.OP_ADD {
+                let a = dl_res(s, f.inst_a[ii])
+                let b = dl_res(s, f.inst_b[ii])
+                let (xa, ca) = as_linear_mul(f, s, a, ty)
+                let (xb, cb) = as_linear_mul(f, s, b, ty)
+                if xa == xb && (ca > 1u64 || cb > 1u64) && !is_const(f, xa) {
+                    let cn = (ca + cb) & m
+                    if cn == 0u64 {
+                        rewrite_to_const(mut f, id, 0u64)
+                    } else if cn == 1u64 {
+                        s.fwd[ii] = xa
+                    } else if (cn & (cn - 1u64)) == 0u64 {
+                        let sh = cn.trailing_zeros()
+                        let sc = dl_insert_const(mut f, id, ty, sh, f.inst_va[ii], mut s)
+                        f.inst_op[ii] = ir.OP_SHL
+                        f.inst_a[ii] = xa
+                        f.inst_b[ii] = sc
+                    } else {
+                        let mc = dl_insert_const(mut f, id, ty, cn, f.inst_va[ii], mut s)
+                        f.inst_op[ii] = ir.OP_MUL
+                        f.inst_a[ii] = xa
+                        f.inst_b[ii] = mc
+                    }
+                    s.stats.lea_mul = s.stats.lea_mul + 1u32
+                    changed = true
+                    continue(next)
+                }
+            } else if op == ir.OP_SUB {
+                let a = dl_res(s, f.inst_a[ii])
+                let b = dl_res(s, f.inst_b[ii])
+                let (xa, ca) = as_linear_mul(f, s, a, ty)
+                let (xb, cb) = as_linear_mul(f, s, b, ty)
+                if xa == xb && (ca > 1u64 || cb > 1u64) && ca > cb && !is_const(f, xa) {
+                    let cn = (ca - cb) & m
+                    if cn == 1u64 {
+                        s.fwd[ii] = xa
+                    } else if (cn & (cn - 1u64)) == 0u64 {
+                        let sh = cn.trailing_zeros()
+                        let sc = dl_insert_const(mut f, id, ty, sh, f.inst_va[ii], mut s)
+                        f.inst_op[ii] = ir.OP_SHL
+                        f.inst_a[ii] = xa
+                        f.inst_b[ii] = sc
+                    } else {
+                        let mc = dl_insert_const(mut f, id, ty, cn, f.inst_va[ii], mut s)
+                        f.inst_op[ii] = ir.OP_MUL
+                        f.inst_a[ii] = xa
+                        f.inst_b[ii] = mc
+                    }
+                    s.stats.lea_mul = s.stats.lea_mul + 1u32
+                    changed = true
+                    continue(next)
+                }
+            } else if op == ir.OP_SHL {
+                let a = dl_res(s, f.inst_a[ii])
+                let b = dl_res(s, f.inst_b[ii])
+                let ai = a.to_u64()
+                if f.inst_op[ai] == ir.OP_MUL && dl_is_const_non_va(f, f.inst_b[ai]) && dl_is_const_non_va(f, b) {
+                    let k = f.const_u64(b)
+                    if k >= 1u64 && k < ty.to_u64() {
+                        let c1 = f.const_u64(f.inst_b[ai]) & m
+                        let cn = (c1 << k) & m
+                        if cn != 0u64 && (cn & (cn - 1u64)) != 0u64 {
+                            let mc = dl_insert_const(mut f, id, ty, cn, f.inst_va[ii], mut s)
+                            f.inst_op[ii] = ir.OP_MUL
+                            f.inst_a[ii] = dl_res(s, f.inst_a[ai])
+                            f.inst_b[ii] = mc
+                            s.stats.lea_mul = s.stats.lea_mul + 1u32
+                            changed = true
+                            continue(next)
+                        }
+                    }
+                }
+            } else if op == ir.OP_MUL {
+                let a = dl_res(s, f.inst_a[ii])
+                let b = dl_res(s, f.inst_b[ii])
+                let ai = a.to_u64()
+                if f.inst_op[ai] == ir.OP_MUL && dl_is_const_non_va(f, f.inst_b[ai]) && dl_is_const_non_va(f, b) {
+                    let c1 = f.const_u64(f.inst_b[ai]) & m
+                    let c2 = f.const_u64(b) & m
+                    let cn = (c1 * c2) & m
+                    let mc = dl_insert_const(mut f, id, ty, cn, f.inst_va[ii], mut s)
+                    f.inst_a[ii] = dl_res(s, f.inst_a[ai])
+                    f.inst_b[ii] = mc
+                    s.stats.lea_mul = s.stats.lea_mul + 1u32
+                    changed = true
+                    continue(next)
+                }
+            }
+            continue(next)
+        }
+    }
+    changed
+}
+
+// ---- Layer 3: All 7 Granlund-Montgomery Magic-Division Forms + Modulo Fusion + Exact Divisibility ----
+
+// Unwraps optional unsigned pre-shift `y = OP_LSHR(x0, CONST p)` -> (x0, p).
+fn unwrap_preshift(f: ir.Function, s: DeLowerScratch, y: u32, ty: u16) -> (u32, u32) {
+    let r = dl_res(s, y)
+    let ri = r.to_u64()
+    if ri < f.num_insts() && f.inst_op[ri] == ir.OP_LSHR && f.inst_ty[ri] == ty
+        && dl_is_const_non_va(f, f.inst_b[ri])
+    {
+        let p = f.const_u64(f.inst_b[ri])
+        if p >= 1u64 && p < ty.to_u64() {
+            return (dl_res(s, f.inst_a[ri]), p.to_u32())
+        }
+    }
+    (r, 0u32)
+}
+
+// Extracts unsigned mulhi `(y, M_lo)` from either `OP_MULHIU(W, y, M)` or widened
+// `OP_TRUNC(W, OP_LSHR(2W, OP_MUL(2W, OP_ZEXT(2W, y), M), W))` / `OP_EXTRACT(W, ..., W)`.
+@overflow(wrap)
+fn match_unsigned_mulhi_base(f: ir.Function, s: DeLowerScratch, id: u32, w: u16) -> Option<(u32, u64)> {
+    let r = dl_res(s, id)
+    let ri = r.to_u64()
+    if ri >= f.num_insts() || f.inst_ty[ri] != w { return .None }
+    let op = f.inst_op[ri]
+    if op == ir.OP_MULHIU {
+        let a = dl_res(s, f.inst_a[ri])
+        let b = dl_res(s, f.inst_b[ri])
+        if dl_is_const_non_va(f, b) {
+            return .Some((a, f.const_u64(b) & width_mask(w)))
+        }
+        if dl_is_const_non_va(f, a) {
+            return .Some((b, f.const_u64(a) & width_mask(w)))
+        }
+    }
+    if op == ir.OP_TRUNC {
+        let inner = dl_res(s, f.inst_a[ri])
+        let ii = inner.to_u64()
+        if f.inst_op[ii] == ir.OP_LSHR && f.inst_ty[ii] == w * 2u16
+            && dl_is_const_non_va(f, f.inst_b[ii]) && f.const_u64(f.inst_b[ii]) == w.to_u64()
+        {
+            let mul = dl_res(s, f.inst_a[ii])
+            let mi = mul.to_u64()
+            if f.inst_op[mi] == ir.OP_MUL && f.inst_ty[mi] == w * 2u16 {
+                let ma = dl_res(s, f.inst_a[mi])
+                let mb = dl_res(s, f.inst_b[mi])
+                let x_src = ma
+                let m_c = mb
+                if dl_is_const_non_va(f, ma) && !dl_is_const_non_va(f, mb) {
+                    x_src = mb; m_c = ma
+                }
+                if dl_is_const_non_va(f, m_c) && f.inst_op[x_src.to_u64()] == ir.OP_ZEXT {
+                    let y = dl_res(s, f.inst_a[x_src.to_u64()])
+                    if f.inst_ty[y.to_u64()] == w {
+                        return .Some((y, f.const_u64(m_c) & width_mask(w)))
+                    }
+                }
+            }
+        }
+    }
+    if op == ir.OP_EXTRACT && f.inst_c[ri] == w.to_u32() {
+        let mul = dl_res(s, f.inst_a[ri])
+        let mi = mul.to_u64()
+        if f.inst_op[mi] == ir.OP_MUL && f.inst_ty[mi] == w * 2u16 {
+            let ma = dl_res(s, f.inst_a[mi])
+            let mb = dl_res(s, f.inst_b[mi])
+            let x_src = ma
+            let m_c = mb
+            if dl_is_const_non_va(f, ma) && !dl_is_const_non_va(f, mb) {
+                x_src = mb; m_c = ma
+            }
+            if dl_is_const_non_va(f, m_c) && f.inst_op[x_src.to_u64()] == ir.OP_ZEXT {
+                let y = dl_res(s, f.inst_a[x_src.to_u64()])
+                if f.inst_ty[y.to_u64()] == w {
+                    return .Some((y, f.const_u64(m_c) & width_mask(w)))
+                }
+            }
+        }
+    }
+    .None
+}
+
+// Matches unsigned add-half overflow idiom: `q + ((x - q) >> 1)` -> Some((x, M_lo)).
+fn match_udiv_add_half(f: ir.Function, s: DeLowerScratch, id: u32, w: u16) -> Option<(u32, u64)> {
+    let r = dl_res(s, id)
+    let ri = r.to_u64()
+    if ri >= f.num_insts() || f.inst_op[ri] != ir.OP_ADD || f.inst_ty[ri] != w { return .None }
+    let a = dl_res(s, f.inst_a[ri])
+    let b = dl_res(s, f.inst_b[ri])
+    for side in 0u8..2u8 {
+        let q = if side == 0u8 { a } else { b }
+        let half_diff = if side == 0u8 { b } else { a }
+        let hi = half_diff.to_u64()
+        if f.inst_op[hi] == ir.OP_LSHR && dl_is_const_non_va(f, f.inst_b[hi]) && f.const_u64(f.inst_b[hi]) == 1u64 {
+            let sub = dl_res(s, f.inst_a[hi])
+            let si = sub.to_u64()
+            if f.inst_op[si] == ir.OP_SUB && dl_res(s, f.inst_b[si]) == q {
+                let x = dl_res(s, f.inst_a[si])
+                if match_unsigned_mulhi_base(f, s, q, w) is .Some((qx, m_lo)) {
+                    if qx == x {
+                        return .Some((x, m_lo))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+// Matches signed mulhi `mulhi_s(x, M_s)` directly or via widened `2W`-bit `OP_MUL(sext(x), sext(M_s)) >> W`.
+@overflow(wrap)
+fn match_signed_mulhi_raw(f: ir.Function, s: DeLowerScratch, id: u32, w: u16) -> Option<(u32, i64)> {
+    let r = dl_res(s, id)
+    let ri = r.to_u64()
+    if ri >= f.num_insts() || f.inst_ty[ri] != w { return .None }
+    let op = f.inst_op[ri]
+    if op == ir.OP_MULHIS {
+        let a = dl_res(s, f.inst_a[ri])
+        let b = dl_res(s, f.inst_b[ri])
+        if dl_is_const_non_va(f, b) {
+            return .Some((a, sext_i64(f.const_u64(b), w)))
+        }
+        if dl_is_const_non_va(f, a) {
+            return .Some((b, sext_i64(f.const_u64(a), w)))
+        }
+    }
+    if op == ir.OP_TRUNC && w <= 32u16 {
+        let inner = dl_res(s, f.inst_a[ri])
+        let ii = inner.to_u64()
+        if (f.inst_op[ii] == ir.OP_ASHR || f.inst_op[ii] == ir.OP_LSHR) && f.inst_ty[ii] == w * 2u16
+            && dl_is_const_non_va(f, f.inst_b[ii]) && f.const_u64(f.inst_b[ii]) == w.to_u64()
+        {
+            let mul = dl_res(s, f.inst_a[ii])
+            let mi = mul.to_u64()
+            if f.inst_op[mi] == ir.OP_MUL && f.inst_ty[mi] == w * 2u16 {
+                let ma = dl_res(s, f.inst_a[mi])
+                let mb = dl_res(s, f.inst_b[mi])
+                let x_src = ma
+                let m_c = mb
+                if dl_is_const_non_va(f, ma) && !dl_is_const_non_va(f, mb) {
+                    x_src = mb; m_c = ma
+                }
+                if dl_is_const_non_va(f, m_c) && f.inst_op[x_src.to_u64()] == ir.OP_SEXT {
+                    let x = dl_res(s, f.inst_a[x_src.to_u64()])
+                    if f.inst_ty[x.to_u64()] == w {
+                        let mv = f.const_u64(m_c)
+                        if sext_val(mv, w) == (mv & width_mask(w * 2u16)) {
+                            return .Some((x, sext_i64(mv, w)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if op == ir.OP_EXTRACT && w <= 32u16 && f.inst_c[ri] == w.to_u32() {
+        let mul = dl_res(s, f.inst_a[ri])
+        let mi = mul.to_u64()
+        if f.inst_op[mi] == ir.OP_MUL && f.inst_ty[mi] == w * 2u16 {
+            let ma = dl_res(s, f.inst_a[mi])
+            let mb = dl_res(s, f.inst_b[mi])
+            let x_src = ma
+            let m_c = mb
+            if dl_is_const_non_va(f, ma) && !dl_is_const_non_va(f, mb) {
+                x_src = mb; m_c = ma
+            }
+            if dl_is_const_non_va(f, m_c) && f.inst_op[x_src.to_u64()] == ir.OP_SEXT {
+                let x = dl_res(s, f.inst_a[x_src.to_u64()])
+                if f.inst_ty[x.to_u64()] == w {
+                    let mv = f.const_u64(m_c)
+                    if sext_val(mv, w) == (mv & width_mask(w * 2u16)) {
+                        return .Some((x, sext_i64(mv, w)))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+// Matches signed magic-mul quotient pre-sign-correction `q_sh`:
+// Returns Some((x, t_inst, m_abs, shift, neg_div)).
+@overflow(wrap)
+fn match_signed_q_shifted(f: ir.Function, s: DeLowerScratch, q_sh: u32, w: u16) -> Option<(u32, u32, u64, u32, bool)> {
+    let r = dl_res(s, q_sh)
+    let ri = r.to_u64()
+    if ri >= f.num_insts() || f.inst_ty[ri] != w { return .None }
+
+    // Direct widened form: OP_TRUNC(W, OP_ASHR(2W, OP_MUL(2W, OP_SEXT(2W, x), M_sext), W + s))
+    if w <= 32u16 && f.inst_op[ri] == ir.OP_TRUNC {
+        let inner = dl_res(s, f.inst_a[ri])
+        let ii = inner.to_u64()
+        if f.inst_op[ii] == ir.OP_ASHR && f.inst_ty[ii] == w * 2u16 && dl_is_const_non_va(f, f.inst_b[ii]) {
+            let sh = f.const_u64(f.inst_b[ii])
+            if sh >= w.to_u64() && sh < (w * 2u16).to_u64() {
+                let mul = dl_res(s, f.inst_a[ii])
+                let mi = mul.to_u64()
+                if f.inst_op[mi] == ir.OP_MUL && f.inst_ty[mi] == w * 2u16 {
+                    let ma = dl_res(s, f.inst_a[mi])
+                    let mb = dl_res(s, f.inst_b[mi])
+                    let x_src = ma
+                    let m_c = mb
+                    if dl_is_const_non_va(f, ma) && !dl_is_const_non_va(f, mb) {
+                        x_src = mb; m_c = ma
+                    }
+                    if dl_is_const_non_va(f, m_c) && f.inst_op[x_src.to_u64()] == ir.OP_SEXT {
+                        let x = dl_res(s, f.inst_a[x_src.to_u64()])
+                        if f.inst_ty[x.to_u64()] == w {
+                            let mv = f.const_u64(m_c) & width_mask(w * 2u16)
+                            let m_s64 = sext_i64(mv, w * 2u16)
+                            let neg_div = m_s64 < 0i64
+                            let m_abs = std.i64.cast_unsigned(if neg_div { 0i64 - m_s64 } else { m_s64 })
+                            // Must fit within signed magic range (< 2^W).
+                            if m_abs > 0u64 && m_abs <= width_mask(w) {
+                                return .Some((x, r, m_abs, (sh - w.to_u64()).to_u32(), neg_div))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Unwrap optional `OP_ASHR(t, CONST sh)`.
+    let t = r
+    let sh: u32 = 0u32
+    if f.inst_op[ri] == ir.OP_ASHR && dl_is_const_non_va(f, f.inst_b[ri]) {
+        let sv = f.const_u64(f.inst_b[ri])
+        if sv >= 1u64 && sv < w.to_u64() {
+            t = dl_res(s, f.inst_a[ri])
+            sh = sv.to_u32()
+        }
+    }
+
+    let ti = t.to_u64()
+    if ti >= f.num_insts() { return .None }
+    let top = f.inst_op[ti]
+
+    // Signed add-high: `t = mulhi_s(x, M_s) + x` (with M_s < 0 -> M_eff = M_s + 2^W > 0)
+    if top == ir.OP_ADD {
+        let ta = dl_res(s, f.inst_a[ti])
+        let tb = dl_res(s, f.inst_b[ti])
+        for side in 0u8..2u8 {
+            let hi = if side == 0u8 { ta } else { tb }
+            let x = if side == 0u8 { tb } else { ta }
+            if match_signed_mulhi_raw(f, s, hi, w) is .Some((mx, ms)) {
+                if mx == x && ms < 0i64 {
+                    let m_u = std.i64.cast_unsigned(ms) & width_mask(w)
+                    return .Some((x, t, m_u, sh, false))
+                }
+            }
+        }
+    }
+    // Signed sub-high: `t = mulhi_s(x, M_s) - x` (with M_s > 0 -> M_eff = -(2^W - M_s) < 0)
+    if top == ir.OP_SUB {
+        let hi = dl_res(s, f.inst_a[ti])
+        let x = dl_res(s, f.inst_b[ti])
+        if match_signed_mulhi_raw(f, s, hi, w) is .Some((mx, ms)) {
+            if mx == x && ms > 0i64 {
+                let m_pos = std.i64.cast_unsigned(ms) & width_mask(w)
+                let m_abs = if w == 64u16 { 0u64 - m_pos } else { (1u64 << w.to_u64()) - m_pos }
+                return .Some((x, t, m_abs, sh, true))
+            }
+        }
+    }
+    // Signed direct: `t = mulhi_s(x, M_s)`
+    if match_signed_mulhi_raw(f, s, t, w) is .Some((x, ms)) {
+        if ms > 0i64 {
+            return .Some((x, t, std.i64.cast_unsigned(ms), sh, false))
+        } else if ms < 0i64 {
+            return .Some((x, t, std.i64.cast_unsigned(0i64 - ms), sh, true))
+        }
+    }
+    .None
+}
+
+// Checks if `cond` tests `x <s 0` (returns 1) or `x >=s 0` (returns 2), else 0.
+fn match_is_neg_cond(f: ir.Function, s: DeLowerScratch, cond: u32, x: u32) -> u8 {
+    let r = dl_res(s, cond)
+    let ri = r.to_u64()
+    if ri >= f.num_insts() { return 0u8 }
+    if f.inst_op[ri] == ir.OP_ICMP {
+        let cc = ir.sub_kind(f.inst_sub[ri])
+        let a = dl_res(s, f.inst_a[ri])
+        let b = dl_res(s, f.inst_b[ri])
+        if a == x && dl_is_const_non_va(f, b) {
+            let xw = f.inst_ty[x.to_u64()]
+            let bv = f.const_u64(b) & width_mask(xw)
+            if bv == 0u64 {
+                if cc == ir.ICC_SLT { return 1u8 }
+                if cc == ir.ICC_SGE { return 2u8 }
+            } else if is_all_ones(bv, xw) {
+                if cc == ir.ICC_SLE { return 1u8 }
+                if cc == ir.ICC_SGT { return 2u8 }
+            }
+        }
+    }
+    0u8
+}
+
+// Extracts `(div_op, x, d)` if `q` is `OP_UDIV`/`OP_SDIV(w, x, CONST d)` (peeking through trunc(zext(div))).
+@overflow(wrap)
+fn match_const_div_inst(f: ir.Function, s: DeLowerScratch, q: u32, w: u16) -> Option<(u8, u32, u64)> {
+    let r = dl_res(s, q)
+    let ri = r.to_u64()
+    if ri >= f.num_insts() { return .None }
+    if f.inst_op[ri] == ir.OP_TRUNC && f.inst_ty[ri] == w {
+        let inner = dl_res(s, f.inst_a[ri])
+        let ii = inner.to_u64()
+        if f.inst_op[ii] == ir.OP_ZEXT || f.inst_op[ii] == ir.OP_SEXT {
+            r = dl_res(s, f.inst_a[ii])
+            ri = r.to_u64()
+        }
+    }
+    if ri >= f.num_insts() || f.inst_ty[ri] != w { return .None }
+    let op = f.inst_op[ri]
+    if (op == ir.OP_UDIV || op == ir.OP_SDIV) && dl_is_const_non_va(f, f.inst_b[ri]) {
+        return .Some((op, dl_res(s, f.inst_a[ri]), f.const_u64(f.inst_b[ri]) & width_mask(w)))
+    }
+    .None
+}
+
+// Extracts `(q, d)` from `OP_MUL(q, CONST d)` or `OP_SHL(q, CONST k)`.
+@overflow(wrap)
+fn match_mul_const_rhs(f: ir.Function, s: DeLowerScratch, prod: u32, w: u16) -> Option<(u32, u64)> {
+    let r = dl_res(s, prod)
+    let ri = r.to_u64()
+    if ri >= f.num_insts() || f.inst_ty[ri] != w { return .None }
+    let op = f.inst_op[ri]
+    let m = width_mask(w)
+    if op == ir.OP_MUL {
+        let a = dl_res(s, f.inst_a[ri])
+        let b = dl_res(s, f.inst_b[ri])
+        if dl_is_const_non_va(f, b) { return .Some((a, f.const_u64(b) & m)) }
+        if dl_is_const_non_va(f, a) { return .Some((b, f.const_u64(a) & m)) }
+    } else if op == ir.OP_SHL && dl_is_const_non_va(f, f.inst_b[ri]) {
+        let k = f.const_u64(f.inst_b[ri])
+        if k >= 1u64 && k < w.to_u64() {
+            return .Some((dl_res(s, f.inst_a[ri]), (1u64 << k) & m))
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+fn pass_l3_magic_div_mod(mut f: ir.Function, cfg: ir.Cfg, mut s: DeLowerScratch, mut simp_stats: SimplifyStats) -> bool {
+    let changed = false
+    let bare_mulhi_cands = Vec.new<u32>()
+    let consumed_mulhi = core.BitSet.with_bits(f.num_insts())
+
+    for blk in cfg.rpo {
+        let cur = f.blk_first[blk.to_u64()]
+        loop (id: u32 = cur) {
+            if id == core.NONE { break () }
+            let ii = id.to_u64()
+            let next = f.inst_next[ii]
+            let op = f.inst_op[ii]
+            let ty = f.inst_ty[ii]
+            let lane = ir.sub_lane(f.inst_sub[ii])
+            if lane != ir.LANE_SCALAR || ty > 64u16 {
+                continue(next)
+            }
+
+            if op == ir.OP_MULHIU && (ty == 16u16 || ty == 32u16 || ty == 64u16) {
+                bare_mulhi_cands.push(id)
+                continue(next)
+            }
+
+            // ---- Form 1, 2, 3: Unsigned magic division on OP_LSHR ----
+            if op == ir.OP_LSHR && dl_is_const_non_va(f, f.inst_b[ii]) && (ty == 16u16 || ty == 32u16 || ty == 64u16) {
+                let sh_val = f.const_u64(f.inst_b[ii])
+                let lhs = dl_res(s, f.inst_a[ii])
+                let li = lhs.to_u64()
+
+                // Form 3: `((q + ((x - q) >> 1)) >> s)` (unsigned overflow add-half!)
+                if sh_val < ty.to_u64() {
+                    if match_udiv_add_half(f, s, lhs, ty) is .Some((x, m_lo)) {
+                        let m_eff = if ty == 64u16 {
+                            U128 { hi: 1u64, lo: m_lo }
+                        } else {
+                            U128 { hi: 0u64, lo: (1u64 << ty.to_u64()) + (m_lo & width_mask(ty)) }
+                        }
+                        let y_max = (s.known_zero[x.to_u64()] ^ width_mask(ty)) & width_mask(ty)
+                        if verify_udiv_magic(ty, m_eff, sh_val.to_u32() + 1u32, y_max) is .Some(d) {
+                            let dc = dl_insert_const(mut f, id, ty, d, f.inst_va[ii], mut s)
+                            f.inst_op[ii] = ir.OP_UDIV
+                            f.inst_a[ii] = x
+                            f.inst_b[ii] = dc
+                            s.stats.div_magic = s.stats.div_magic + 1u32
+                            simp_stats.division = simp_stats.division + 1u32
+                            changed = true
+                            continue(next)
+                        }
+                    }
+                }
+
+                // Form 1 & 2 (direct MULHIU): `mulhi_u(x [>> p], M) >> s`
+                if f.inst_op[li] == ir.OP_MULHIU && sh_val < ty.to_u64() {
+                    let ma = dl_res(s, f.inst_a[li])
+                    let mb = dl_res(s, f.inst_b[li])
+                    let y = ma
+                    let mc = mb
+                    if dl_is_const_non_va(f, ma) && !dl_is_const_non_va(f, mb) {
+                        y = mb; mc = ma
+                    }
+                    if dl_is_const_non_va(f, mc) {
+                        let m_u = f.const_u64(mc) & width_mask(ty)
+                        let (x0, p) = unwrap_preshift(f, s, y, ty)
+                        let y_max = ((s.known_zero[x0.to_u64()] ^ width_mask(ty)) & width_mask(ty)) >> p.to_u64()
+                        if verify_udiv_magic(ty, u128_from_u64(m_u), sh_val.to_u32(), y_max) is .Some(d_odd) {
+                            let d_full = d_odd << p.to_u64()
+                            let wm = width_mask(ty)
+                            if (d_full & wm) == d_full && (d_full >> p.to_u64()) == d_odd {
+                                consumed_mulhi.set(li)
+                                let dc = dl_insert_const(mut f, id, ty, d_full, f.inst_va[ii], mut s)
+                                f.inst_op[ii] = ir.OP_UDIV
+                                f.inst_a[ii] = x0
+                                f.inst_b[ii] = dc
+                                s.stats.div_magic = s.stats.div_magic + 1u32
+                                simp_stats.division = simp_stats.division + 1u32
+                                changed = true
+                                continue(next)
+                            }
+                        }
+                    }
+                }
+
+                // Form 1 & 2 (widened 2W-bit MUL, works even when MUL is CSE-shared!):
+                // `(zext_2W(y_W) * M) >> (W + s)` for 32->64 and 16->32!
+                if f.inst_op[li] == ir.OP_MUL && (ty == 64u16 || ty == 32u16) {
+                    let half = ty / 2u16
+                    if sh_val >= half.to_u64() && sh_val < ty.to_u64() {
+                        let ma = dl_res(s, f.inst_a[li])
+                        let mb = dl_res(s, f.inst_b[li])
+                        let y_wide = ma
+                        let mc = mb
+                        if dl_is_const_non_va(f, ma) && !dl_is_const_non_va(f, mb) {
+                            y_wide = mb; mc = ma
+                        }
+                        if dl_is_const_non_va(f, mc) {
+                            let hm = width_mask(half)
+                            let hi_mask = width_mask(ty) ^ hm
+                            let ywi = y_wide.to_u64()
+                            let top_zero = (f.inst_op[ywi] == ir.OP_ZEXT && f.inst_ty[dl_res(s, f.inst_a[ywi]).to_u64()] <= half)
+                                || (s.known_zero[ywi] & hi_mask) == hi_mask
+                            let m_u = f.const_u64(mc) & width_mask(ty)
+                            if top_zero && m_u > 0u64 && m_u <= hm {
+                                let y_narrow = if f.inst_op[ywi] == ir.OP_ZEXT && f.inst_ty[dl_res(s, f.inst_a[ywi]).to_u64()] == half {
+                                    dl_res(s, f.inst_a[ywi])
+                                } else {
+                                    core.NONE
+                                }
+                                let (x0_n, p) = if y_narrow != core.NONE {
+                                    unwrap_preshift(f, s, y_narrow, half)
+                                } else {
+                                    (core.NONE, 0u32)
+                                }
+                                let y_max: u64 = if x0_n != core.NONE {
+                                    ((s.known_zero[x0_n.to_u64()] ^ hm) & hm) >> p.to_u64()
+                                } else {
+                                    (s.known_zero[ywi] ^ hm) & hm
+                                }
+                                if verify_udiv_magic(half, u128_from_u64(m_u), (sh_val - half.to_u64()).to_u32(), y_max) is .Some(d_odd) {
+                                    let d_full = d_odd << p.to_u64()
+                                    if (d_full & hm) == d_full && (d_full >> p.to_u64()) == d_odd {
+                                        let lhs_half = if x0_n != core.NONE {
+                                            x0_n
+                                        } else {
+                                            dl_insert_inst(mut f, id, ir.OP_TRUNC, 0u8, half, y_wide, 0u32, 0u32, f.inst_va[ii], mut s)
+                                        }
+                                        let dc = dl_insert_const(mut f, id, half, d_full, f.inst_va[ii], mut s)
+                                        let q_half = dl_insert_inst(mut f, id, ir.OP_UDIV, 0u8, half, lhs_half, dc, 0u32, f.inst_va[ii], mut s)
+                                        f.inst_op[ii] = ir.OP_ZEXT
+                                        f.inst_a[ii] = q_half
+                                        f.inst_b[ii] = 0u32
+                                        f.inst_c[ii] = 0u32
+                                        s.stats.div_magic = s.stats.div_magic + 1u32
+                                        simp_stats.division = simp_stats.division + 1u32
+                                        changed = true
+                                        continue(next)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Form 3 with s == 0: bare `q + ((x - q) >> 1)` (div by 3 etc. when shift=0)
+            if op == ir.OP_ADD && (ty == 16u16 || ty == 32u16 || ty == 64u16) {
+                if match_udiv_add_half(f, s, id, ty) is .Some((x, m_lo)) {
+                    let m_eff = if ty == 64u16 {
+                        U128 { hi: 1u64, lo: m_lo }
+                    } else {
+                        U128 { hi: 0u64, lo: (1u64 << ty.to_u64()) + (m_lo & width_mask(ty)) }
+                    }
+                    let y_max = (s.known_zero[x.to_u64()] ^ width_mask(ty)) & width_mask(ty)
+                    if verify_udiv_magic(ty, m_eff, 1u32, y_max) is .Some(d) {
+                        let dc = dl_insert_const(mut f, id, ty, d, f.inst_va[ii], mut s)
+                        f.inst_op[ii] = ir.OP_UDIV
+                        f.inst_a[ii] = x
+                        f.inst_b[ii] = dc
+                        s.stats.div_magic = s.stats.div_magic + 1u32
+                        simp_stats.division = simp_stats.division + 1u32
+                        changed = true
+                        continue(next)
+                    }
+                }
+            }
+
+            // ---- Form 4 & 5: Signed magic division (`q_sh - (v >>_a (W-1))` or `q_sh + (v >>_u (W-1))`) ----
+            if (op == ir.OP_SUB || op == ir.OP_ADD) && (ty == 16u16 || ty == 32u16 || ty == 64u16) {
+                let a = dl_res(s, f.inst_a[ii])
+                let b = dl_res(s, f.inst_b[ii])
+                let matched_sdiv = false
+                let sides: u8 = if op == ir.OP_ADD { 2u8 } else { 1u8 }
+                for side in 0u8..sides {
+                    let q_cand = if side == 0u8 { a } else { b }
+                    let s_cand = if side == 0u8 { b } else { a }
+                    let si = s_cand.to_u64()
+                    let sop = f.inst_op[si]
+                    if (sop == ir.OP_ASHR || sop == ir.OP_LSHR) && dl_is_const_non_va(f, f.inst_b[si])
+                        && f.const_u64(f.inst_b[si]) == (ty - 1u16).to_u64()
+                    {
+                        let s_src = dl_res(s, f.inst_a[si])
+                        let is_pos_adj = (op == ir.OP_SUB && sop == ir.OP_ASHR) || (op == ir.OP_ADD && sop == ir.OP_LSHR)
+                        if match_signed_q_shifted(f, s, q_cand, ty) is .Some((x, t_inst, m_abs, sh, neg_div)) {
+                            let sign_ok = if !neg_div {
+                                is_pos_adj && (s_src == x || s_src == t_inst || s_src == q_cand)
+                            } else {
+                                is_pos_adj && (s_src == t_inst || s_src == q_cand)
+                            }
+                            if sign_ok {
+                                if verify_sdiv_magic(ty, m_abs, sh, neg_div) is .Some(d_signed) {
+                                    let dc = dl_insert_const(mut f, id, ty, std.i64.cast_unsigned(d_signed) & width_mask(ty), f.inst_va[ii], mut s)
+                                    f.inst_op[ii] = ir.OP_SDIV
+                                    f.inst_a[ii] = x
+                                    f.inst_b[ii] = dc
+                                    s.stats.div_magic = s.stats.div_magic + 1u32
+                                    simp_stats.division = simp_stats.division + 1u32
+                                    changed = true
+                                    matched_sdiv = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                if matched_sdiv { continue(next) }
+            }
+
+            // ---- Form 6: Signed power-of-2 division bias adjustment ----
+            if op == ir.OP_ASHR && dl_is_const_non_va(f, f.inst_b[ii]) && (ty == 16u16 || ty == 32u16 || ty == 64u16) {
+                let k = f.const_u64(f.inst_b[ii])
+                if k >= 1u64 && k + 1u64 < ty.to_u64() {
+                    let biased = dl_res(s, f.inst_a[ii])
+                    let bi = biased.to_u64()
+                    let bias_mask = (1u64 << k) - 1u64
+                    let found_x = core.NONE
+
+                    if f.inst_op[bi] == ir.OP_ADD {
+                        let ba = dl_res(s, f.inst_a[bi])
+                        let bb = dl_res(s, f.inst_b[bi])
+                        for side in 0u8..2u8 {
+                            let x = if side == 0u8 { ba } else { bb }
+                            let adj = if side == 0u8 { bb } else { ba }
+                            let adji = adj.to_u64()
+                            // 6a: (x >>_a (W-1)) & (2^k - 1)
+                            if f.inst_op[adji] == ir.OP_AND && dl_is_const_non_va(f, f.inst_b[adji])
+                                && (f.const_u64(f.inst_b[adji]) & width_mask(ty)) == bias_mask
+                            {
+                                let sh_in = dl_res(s, f.inst_a[adji])
+                                let shii = sh_in.to_u64()
+                                if f.inst_op[shii] == ir.OP_ASHR && dl_res(s, f.inst_a[shii]) == x
+                                    && dl_is_const_non_va(f, f.inst_b[shii])
+                                    && f.const_u64(f.inst_b[shii]) == (ty - 1u16).to_u64()
+                                {
+                                    found_x = x; break
+                                }
+                            }
+                            // 6b: (x >>_a (W-1)) >>_u (W - k)
+                            if f.inst_op[adji] == ir.OP_LSHR && dl_is_const_non_va(f, f.inst_b[adji])
+                                && f.const_u64(f.inst_b[adji]) == (ty.to_u64() - k)
+                            {
+                                let sh_in = dl_res(s, f.inst_a[adji])
+                                let shii = sh_in.to_u64()
+                                if f.inst_op[shii] == ir.OP_ASHR && dl_res(s, f.inst_a[shii]) == x
+                                    && dl_is_const_non_va(f, f.inst_b[shii])
+                                    && f.const_u64(f.inst_b[shii]) == (ty - 1u16).to_u64()
+                                {
+                                    found_x = x; break
+                                }
+                            }
+                            // 6c: k == 1 and `x >>_u (W - 1)`
+                            if k == 1u64 && f.inst_op[adji] == ir.OP_LSHR && dl_res(s, f.inst_a[adji]) == x
+                                && dl_is_const_non_va(f, f.inst_b[adji])
+                                && f.const_u64(f.inst_b[adji]) == (ty - 1u16).to_u64()
+                            {
+                                found_x = x; break
+                            }
+                        }
+                    } else if f.inst_op[bi] == ir.OP_SELECT {
+                        // 6d: select(x <s 0, x + (2^k - 1), x) or select(x >=s 0, x, x + (2^k - 1))
+                        let cond = dl_res(s, f.inst_a[bi])
+                        let tv = dl_res(s, f.inst_b[bi])
+                        let fv = dl_res(s, f.inst_c[bi])
+                        if f.inst_op[tv.to_u64()] == ir.OP_ADD && dl_res(s, f.inst_a[tv.to_u64()]) == fv
+                            && dl_is_const_non_va(f, f.inst_b[tv.to_u64()])
+                            && (f.const_u64(f.inst_b[tv.to_u64()]) & width_mask(ty)) == bias_mask
+                            && match_is_neg_cond(f, s, cond, fv) == 1u8
+                        {
+                            found_x = fv
+                        } else if f.inst_op[fv.to_u64()] == ir.OP_ADD && dl_res(s, f.inst_a[fv.to_u64()]) == tv
+                            && dl_is_const_non_va(f, f.inst_b[fv.to_u64()])
+                            && (f.const_u64(f.inst_b[fv.to_u64()]) & width_mask(ty)) == bias_mask
+                            && match_is_neg_cond(f, s, cond, tv) == 2u8
+                        {
+                            found_x = tv
+                        }
+                    }
+
+                    if found_x != core.NONE {
+                        let dc = dl_insert_const(mut f, id, ty, 1u64 << k, f.inst_va[ii], mut s)
+                        f.inst_op[ii] = ir.OP_SDIV
+                        f.inst_a[ii] = found_x
+                        f.inst_b[ii] = dc
+                        s.stats.div_magic = s.stats.div_magic + 1u32
+                        simp_stats.division = simp_stats.division + 1u32
+                        changed = true
+                        continue(next)
+                    }
+                }
+            }
+
+            // ---- Form 7a: Exact modulo fusion `x - (x / d) * d -> x % d` ----
+            if op == ir.OP_SUB && (ty == 16u16 || ty == 32u16 || ty == 64u16) {
+                let x = dl_res(s, f.inst_a[ii])
+                let prod = dl_res(s, f.inst_b[ii])
+                if match_mul_const_rhs(f, s, prod, ty) is .Some((q, d)) {
+                    if match_const_div_inst(f, s, q, ty) is .Some((div_op, dx, dd)) {
+                        if dx == x && dd == d && d != 0u64 {
+                            let rem_op = if div_op == ir.OP_UDIV { ir.OP_UREM } else { ir.OP_SREM }
+                            let dc = dl_insert_const(mut f, id, ty, d, f.inst_va[ii], mut s)
+                            f.inst_op[ii] = rem_op
+                            f.inst_a[ii] = x
+                            f.inst_b[ii] = dc
+                            s.stats.rem_fuse = s.stats.rem_fuse + 1u32
+                            simp_stats.division = simp_stats.division + 1u32
+                            changed = true
+                            continue(next)
+                        }
+                    }
+                }
+            }
+
+            // ---- Form 7a (cmp) & Form 7b (Granlund-Montgomery exact divisibility) ----
+            if op == ir.OP_ICMP {
+                let cc = ir.sub_kind(f.inst_sub[ii])
+                let a = dl_res(s, f.inst_a[ii])
+                let b = dl_res(s, f.inst_b[ii])
+                let w = f.inst_ty[a.to_u64()]
+                if (cc == ir.ICC_EQ || cc == ir.ICC_NE) && (w == 16u16 || w == 32u16 || w == 64u16) {
+                    for side in 0u8..2u8 {
+                        let x = if side == 0u8 { a } else { b }
+                        let prod = if side == 0u8 { b } else { a }
+                        if match_mul_const_rhs(f, s, prod, w) is .Some((q, d)) {
+                            if match_const_div_inst(f, s, q, w) is .Some((div_op, dx, dd)) {
+                                if dx == x && dd == d && d != 0u64 {
+                                    let rem_op = if div_op == ir.OP_UDIV { ir.OP_UREM } else { ir.OP_SREM }
+                                    let dc = dl_insert_const(mut f, id, w, d, f.inst_va[ii], mut s)
+                                    let rem = dl_insert_inst(mut f, id, rem_op, 0u8, w, x, dc, 0u32, f.inst_va[ii], mut s)
+                                    let c0 = dl_insert_const(mut f, id, w, 0u64, f.inst_va[ii], mut s)
+                                    f.inst_a[ii] = rem
+                                    f.inst_b[ii] = c0
+                                    s.stats.rem_fuse = s.stats.rem_fuse + 1u32
+                                    simp_stats.division = simp_stats.division + 1u32
+                                    changed = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    continue(next)
+                }
+
+                // Granlund-Montgomery exact divisibility:
+                // Unsigned: ror?(x * inv_odd, k) <=u B  <==>  x %u d == 0
+                // Signed:   ror?(x * inv_odd + C, k) <=u B  <==>  x %s d == 0
+                if (cc == ir.ICC_ULE || cc == ir.ICC_ULT || cc == ir.ICC_UGT || cc == ir.ICC_UGE)
+                    && dl_is_const_non_va(f, b) && (w == 16u16 || w == 32u16 || w == 64u16)
+                {
+                    let wm = width_mask(w)
+                    let bv = f.const_u64(b) & wm
+                    let valid_b = true
+                    let want_eq = cc == ir.ICC_ULE || cc == ir.ICC_ULT
+                    let b_le = bv
+                    if cc == ir.ICC_ULT || cc == ir.ICC_UGE {
+                        if bv == 0u64 { valid_b = false } else { b_le = bv - 1u64 }
+                    }
+                    if valid_b {
+                        let inner = a
+                        let rot_k: u32 = 0u32
+                        if f.inst_op[inner.to_u64()] == ir.OP_ROR && dl_is_const_non_va(f, f.inst_b[inner.to_u64()]) {
+                            let kv = f.const_u64(f.inst_b[inner.to_u64()])
+                            if kv < w.to_u64() {
+                                rot_k = kv.to_u32()
+                                inner = dl_res(s, f.inst_a[inner.to_u64()])
+                            }
+                        }
+                        let ini = inner.to_u64()
+                        if f.inst_op[ini] == ir.OP_MUL {
+                            let ma = dl_res(s, f.inst_a[ini])
+                            let mb = dl_res(s, f.inst_b[ini])
+                            let x = ma
+                            let ic = mb
+                            if dl_is_const_non_va(f, ma) && !dl_is_const_non_va(f, mb) {
+                                x = mb; ic = ma
+                            }
+                            if dl_is_const_non_va(f, ic) {
+                                if verify_exact_divisibility_u(w, f.const_u64(ic), rot_k, b_le) is .Some(d) {
+                                    let dc = dl_insert_const(mut f, id, w, d, f.inst_va[ii], mut s)
+                                    let rem = dl_insert_inst(mut f, id, ir.OP_UREM, 0u8, w, x, dc, 0u32, f.inst_va[ii], mut s)
+                                    let c0 = dl_insert_const(mut f, id, w, 0u64, f.inst_va[ii], mut s)
+                                    f.inst_sub[ii] = ir.pack_sub(if want_eq { ir.ICC_EQ } else { ir.ICC_NE }, ir.LANE_SCALAR)
+                                    f.inst_a[ii] = rem
+                                    f.inst_b[ii] = c0
+                                    s.stats.exact_div = s.stats.exact_div + 1u32
+                                    simp_stats.division = simp_stats.division + 1u32
+                                    changed = true
+                                    continue(next)
+                                }
+                            }
+                        } else if f.inst_op[ini] == ir.OP_ADD || f.inst_op[ini] == ir.OP_SUB {
+                            let aa = dl_res(s, f.inst_a[ini])
+                            let ab = dl_res(s, f.inst_b[ini])
+                            let mul_id = aa
+                            let c_id = ab
+                            if f.inst_op[ini] == ir.OP_ADD && dl_is_const_non_va(f, aa) && !dl_is_const_non_va(f, ab) {
+                                mul_id = ab; c_id = aa
+                            }
+                            if dl_is_const_non_va(f, c_id) && f.inst_op[mul_id.to_u64()] == ir.OP_MUL {
+                                let add_c = if f.inst_op[ini] == ir.OP_ADD {
+                                    f.const_u64(c_id) & wm
+                                } else {
+                                    (0u64 - f.const_u64(c_id)) & wm
+                                }
+                                let mi = mul_id.to_u64()
+                                let ma = dl_res(s, f.inst_a[mi])
+                                let mb = dl_res(s, f.inst_b[mi])
+                                let x = ma
+                                let ic = mb
+                                if dl_is_const_non_va(f, ma) && !dl_is_const_non_va(f, mb) {
+                                    x = mb; ic = ma
+                                }
+                                if dl_is_const_non_va(f, ic) {
+                                    if verify_exact_divisibility_s(w, f.const_u64(ic), rot_k, add_c, b_le) is .Some(d) {
+                                        let dc = dl_insert_const(mut f, id, w, d, f.inst_va[ii], mut s)
+                                        let rem = dl_insert_inst(mut f, id, ir.OP_SREM, 0u8, w, x, dc, 0u32, f.inst_va[ii], mut s)
+                                        let c0 = dl_insert_const(mut f, id, w, 0u64, f.inst_va[ii], mut s)
+                                        f.inst_sub[ii] = ir.pack_sub(if want_eq { ir.ICC_EQ } else { ir.ICC_NE }, ir.LANE_SCALAR)
+                                        f.inst_a[ii] = rem
+                                        f.inst_b[ii] = c0
+                                        s.stats.exact_div = s.stats.exact_div + 1u32
+                                        simp_stats.division = simp_stats.division + 1u32
+                                        changed = true
+                                        continue(next)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue(next)
+        }
+    }
+
+    // Secondary check for bare `OP_MULHIU(y, M)` with shift == 0 (e.g. pre-shifted `(x >> p) * M >> W`).
+    for id in bare_mulhi_cands {
+        let ii = id.to_u64()
+        if consumed_mulhi.has(ii) || f.inst_op[ii] != ir.OP_MULHIU { continue }
+        let ty = f.inst_ty[ii]
+        let a = dl_res(s, f.inst_a[ii])
+        let b = dl_res(s, f.inst_b[ii])
+        let y = a
+        let mc = b
+        if dl_is_const_non_va(f, a) && !dl_is_const_non_va(f, b) {
+            y = b; mc = a
+        }
+        if dl_is_const_non_va(f, mc) {
+            let m_u = f.const_u64(mc) & width_mask(ty)
+            let (x0, p) = unwrap_preshift(f, s, y, ty)
+            let y_max = ((s.known_zero[x0.to_u64()] ^ width_mask(ty)) & width_mask(ty)) >> p.to_u64()
+            if verify_udiv_magic(ty, u128_from_u64(m_u), 0u32, y_max) is .Some(d_odd) {
+                let d_full = d_odd << p.to_u64()
+                let wm = width_mask(ty)
+                if (d_full & wm) == d_full && (d_full >> p.to_u64()) == d_odd {
+                    let dc = dl_insert_const(mut f, id, ty, d_full, f.inst_va[ii], mut s)
+                    f.inst_op[ii] = ir.OP_UDIV
+                    f.inst_a[ii] = x0
+                    f.inst_b[ii] = dc
+                    s.stats.div_magic = s.stats.div_magic + 1u32
+                    simp_stats.division = simp_stats.division + 1u32
+                    changed = true
+                }
+            }
+        }
+    }
+    changed
+}
+
+// ---- Layer 4: Scalarized-SIMD Pack & Contiguous 128-bit Memset/Memcpy Fusion ----
+
+// Extracts a 32-bit scalar lane-0 source from `zext_128(a32)` / `zext_128(zext_64(a32))` / `insert128(0, a32, 0)`.
+fn extract_simd_lane0_i32(mut f: ir.Function, before: u32, id: u32, mut s: DeLowerScratch) -> u32 {
+    let r = dl_res(s, id)
+    let ri = r.to_u64()
+    if ri >= f.num_insts() { return core.NONE }
+    let op = f.inst_op[ri]
+    if op == ir.OP_ZEXT {
+        let inner = dl_res(s, f.inst_a[ri])
+        let iw = f.inst_ty[inner.to_u64()]
+        if iw == 32u16 { return inner }
+        if iw == 64u16 {
+            let ini = inner.to_u64()
+            if f.inst_op[ini] == ir.OP_ZEXT && f.inst_ty[dl_res(s, f.inst_a[ini]).to_u64()] == 32u16 {
+                return dl_res(s, f.inst_a[ini])
+            }
+            return dl_insert_inst(mut f, before, ir.OP_TRUNC, 0u8, 32u16, inner, 0u32, 0u32, f.inst_va[before.to_u64()], mut s)
+        }
+    } else if op == ir.OP_INSERT && f.inst_c[ri] == 0u32 {
+        let val = dl_res(s, f.inst_b[ri])
+        let vw = f.inst_ty[val.to_u64()]
+        if vw == 32u16 { return val }
+        if vw == 64u16 {
+            return dl_insert_inst(mut f, before, ir.OP_TRUNC, 0u8, 32u16, val, 0u32, 0u32, f.inst_va[before.to_u64()], mut s)
+        }
+    }
+    core.NONE
+}
+
+@overflow(wrap)
+fn decompose_ptr_off(f: ir.Function, s: DeLowerScratch, addr0: u32) -> (u32, i64) {
+    let cur = dl_res(s, addr0)
+    let total: i64 = 0i64
+    for _d in 0u32..4u32 {
+        let ci = cur.to_u64()
+        if ci >= f.num_insts() { break }
+        let op = f.inst_op[ci]
+        if (op == ir.OP_ADD || op == ir.OP_SUB) && f.inst_ty[ci] == 64u16 && ir.sub_lane(f.inst_sub[ci]) == ir.LANE_SCALAR {
+            let a = dl_res(s, f.inst_a[ci])
+            let b = dl_res(s, f.inst_b[ci])
+            if dl_is_const_non_va(f, b) {
+                let d = std.u64.cast_signed(f.const_u64(b))
+                total = if op == ir.OP_SUB { total - d } else { total + d }
+                cur = a
+                continue
+            }
+            if op == ir.OP_ADD && dl_is_const_non_va(f, a) {
+                let d = std.u64.cast_signed(f.const_u64(a))
+                total = total + d
+                cur = b
+                continue
+            }
+        }
+        break
+    }
+    (cur, total)
+}
+
+fn is_frame_base_val(f: ir.Function, id: u32) -> bool {
+    let ii = id.to_u64()
+    ii < f.num_insts() && f.inst_op[ii] == ir.OP_ENTRY_REG && f.inst_c[ii] == ir.abi_sp_reg(f.abi_id)
+}
+
+fn is_non_sp_entry_or_img(f: ir.Function, id: u32) -> bool {
+    let ii = id.to_u64()
+    if ii >= f.num_insts() { return false }
+    if f.inst_op[ii] == ir.OP_ENTRY_REG && f.inst_c[ii] != ir.abi_sp_reg(f.abi_id) {
+        return true
+    }
+    f.inst_op[ii] == ir.OP_CONST && is_img_va_val(f, f.const_u64(id))
+}
+
+@overflow(wrap)
+fn prove_non_overlapping(f: ir.Function, dst_base: u32, dst_off: i64, src_base: u32, src_off: i64, nbytes: i64) -> bool {
+    if dst_base == src_base {
+        let diff = if dst_off >= src_off { dst_off - src_off } else { src_off - dst_off }
+        return diff >= nbytes
+    }
+    // Callee local stack frame cannot alias caller parameter pointers or image .rodata constants.
+    if is_frame_base_val(f, dst_base) && dst_off + nbytes <= 0i64 && is_non_sp_entry_or_img(f, src_base) {
+        return true
+    }
+    if is_frame_base_val(f, src_base) && src_off + nbytes <= 0i64 && is_non_sp_entry_or_img(f, dst_base) {
+        return true
+    }
+    false
+}
+
+@overflow(wrap)
+fn pass_l4_simd_and_mem(mut f: ir.Function, cfg: ir.Cfg, mut s: DeLowerScratch) -> bool {
+    let changed = false
+
+    // 4a. Auto-vectorized scalar i32->i64 pack:
+    //   OP_STORE(128, ptr, punpckldq(v3, pcmpgtd(0, v3))) where v3 = punpckldq(a, b)
+    for blk in cfg.rpo {
+        let cur = f.blk_first[blk.to_u64()]
+        loop (id: u32 = cur) {
+            if id == core.NONE { break () }
+            let ii = id.to_u64()
+            let next = f.inst_next[ii]
+            if f.inst_op[ii] == ir.OP_STORE {
+                let addr = dl_res(s, f.inst_a[ii])
+                let v5 = dl_res(s, f.inst_b[ii])
+                let v5i = v5.to_u64()
+                if v5i < f.num_insts() && f.inst_ty[v5i] == 128u16
+                    && f.inst_op[v5i] == ir.OP_INTRINSIC && f.inst_c[v5i] == ir.INTR_VEC_UNPCKL
+                    && ir.sub_lane(f.inst_sub[v5i]) == ir.LANE_X32 && f.inst_b[v5i] == 2u32
+                    && f.inst_uses[v5i] == 1u32
+                {
+                    let p5 = f.inst_a[v5i].to_u64()
+                    let v3 = dl_res(s, f.pool[p5])
+                    let v4 = dl_res(s, f.pool[p5 + 1u64])
+                    let v3i = v3.to_u64()
+                    let v4i = v4.to_u64()
+                    if v4i < f.num_insts() && f.inst_op[v4i] == ir.OP_INTRINSIC
+                        && f.inst_c[v4i] == ir.INTR_VEC_ICMPGT && ir.sub_lane(f.inst_sub[v4i]) == ir.LANE_X32
+                        && f.inst_b[v4i] == 2u32 && f.inst_uses[v4i] == 1u32
+                    {
+                        let p4 = f.inst_a[v4i].to_u64()
+                        let z4 = dl_res(s, f.pool[p4])
+                        let arg4 = dl_res(s, f.pool[p4 + 1u64])
+                        if dl_is_zero_val(f, z4) && arg4 == v3
+                            && v3i < f.num_insts() && f.inst_op[v3i] == ir.OP_INTRINSIC
+                            && f.inst_c[v3i] == ir.INTR_VEC_UNPCKL && ir.sub_lane(f.inst_sub[v3i]) == ir.LANE_X32
+                            && f.inst_b[v3i] == 2u32 && f.inst_uses[v3i] == 2u32
+                        {
+                            let p3 = f.inst_a[v3i].to_u64()
+                            let lo_src = dl_res(s, f.pool[p3])
+                            let hi_src = dl_res(s, f.pool[p3 + 1u64])
+                            let a32 = extract_simd_lane0_i32(mut f, id, lo_src, mut s)
+                            let b32 = extract_simd_lane0_i32(mut f, id, hi_src, mut s)
+                            if a32 != core.NONE && b32 != core.NONE {
+                                let va = f.inst_va[ii]
+                                let sa = dl_insert_inst(mut f, id, ir.OP_SEXT, 0u8, 64u16, a32, 0u32, 0u32, va, mut s)
+                                let sb = dl_insert_inst(mut f, id, ir.OP_SEXT, 0u8, 64u16, b32, 0u32, 0u32, va, mut s)
+                                let c8 = dl_insert_const(mut f, id, 64u16, 8u64, va, mut s)
+                                let addr8 = dl_insert_inst(mut f, id, ir.OP_ADD, 0u8, 64u16, addr, c8, 0u32, va, mut s)
+                                let _st0 = dl_insert_inst(mut f, id, ir.OP_STORE, 0u8, ir.TY_VOID, addr, sa, 0u32, va, mut s)
+                                let _st1 = dl_insert_inst(mut f, id, ir.OP_STORE, 0u8, ir.TY_VOID, addr8, sb, 0u32, va, mut s)
+                                f.unlink_inst(id)
+                                f.unlink_inst(v5)
+                                f.unlink_inst(v4)
+                                f.unlink_inst(v3)
+                                s.stats.simd_pack = s.stats.simd_pack + 1u32
+                                changed = true
+                                continue(next)
+                            }
+                        }
+                    }
+                }
+            }
+            continue(next)
+        }
+    }
+
+    // 4b. Contiguous 128-bit zero-store runs -> INTR_MEMSET(dst, 0, n*16)
+    //     and provably non-overlapping contiguous 128-bit copy runs -> INTR_MEMCPY(dst, src, n*16).
+    let run_stores = Vec.new<u32>()
+    let run_loads = Vec.new<u32>()
+    for blk in cfg.rpo {
+        // Scan for contiguous 128-bit zero stores.
+        run_stores.clear()
+        let z_base = core.NONE
+        let z_first_off: i64 = 0i64
+        let z_first_addr = core.NONE
+        let z_expected_off: i64 = 0i64
+
+        let cur = f.blk_first[blk.to_u64()]
+        loop (id: u32 = cur) {
+            let flush = false
+            let consumed = false
+            let next = if id != core.NONE { f.inst_next[id.to_u64()] } else { core.NONE }
+            if id == core.NONE {
+                flush = true
+            } else {
+                let ii = id.to_u64()
+                let op = f.inst_op[ii]
+                if op == ir.OP_STORE {
+                    let addr = dl_res(s, f.inst_a[ii])
+                    let val = dl_res(s, f.inst_b[ii])
+                    if f.inst_ty[val.to_u64()] == 128u16 && dl_is_zero_val(f, val) {
+                        let (b_id, off) = decompose_ptr_off(f, s, addr)
+                        if run_stores.len() == 0u64 {
+                            z_base = b_id
+                            z_first_off = off
+                            z_first_addr = addr
+                            z_expected_off = off + 16i64
+                            run_stores.push(id)
+                            consumed = true
+                        } else if b_id == z_base && off == z_expected_off {
+                            z_expected_off = off + 16i64
+                            run_stores.push(id)
+                            consumed = true
+                        } else {
+                            flush = true
+                        }
+                    } else {
+                        flush = true
+                    }
+                } else if ir.is_ordered_effect(op) || ir.is_terminator(op) {
+                    flush = true
+                }
+            }
+            if flush {
+                if run_stores.len() >= 2u64 {
+                    let first_st = run_stores[0u64]
+                    let va = f.inst_va[first_st.to_u64()]
+                    let zbyte = dl_insert_const(mut f, first_st, 8u16, 0u64, va, mut s)
+                    let cnt = dl_insert_const(mut f, first_st, 64u16, run_stores.len() * 16u64, va, mut s)
+                    let ps = f.pool.len().to_u32()
+                    f.pool.push(z_first_addr)
+                    f.pool.push(zbyte)
+                    f.pool.push(cnt)
+                    let _intr = dl_insert_inst(mut f, first_st, ir.OP_INTRINSIC, 0u8, ir.TY_VOID, ps, 3u32, ir.INTR_MEMSET, va, mut s)
+                    for st_id in run_stores {
+                        f.unlink_inst(st_id)
+                    }
+                    s.stats.mem_intr = s.stats.mem_intr + 1u32
+                    changed = true
+                }
+                run_stores.clear()
+                // Start a new run if `id` itself was a 128-bit zero store that broke the prior run.
+                if id != core.NONE && !consumed && f.inst_op[id.to_u64()] == ir.OP_STORE {
+                    let addr = dl_res(s, f.inst_a[id.to_u64()])
+                    let val = dl_res(s, f.inst_b[id.to_u64()])
+                    if f.inst_ty[val.to_u64()] == 128u16 && dl_is_zero_val(f, val) {
+                        let (b_id, off) = decompose_ptr_off(f, s, addr)
+                        z_base = b_id
+                        z_first_off = off
+                        z_first_addr = addr
+                        z_expected_off = off + 16i64
+                        run_stores.push(id)
+                    }
+                }
+            }
+            if id == core.NONE { break () }
+            continue(next)
+        }
+
+        // Scan for contiguous 128-bit load->store copy runs (ld_k immediately paired with st_k).
+        run_stores.clear()
+        run_loads.clear()
+        let c_dst_base = core.NONE
+        let c_src_base = core.NONE
+        let c_dst_off0: i64 = 0i64
+        let c_src_off0: i64 = 0i64
+        let c_dst_addr0 = core.NONE
+        let c_src_addr0 = core.NONE
+        let c_dst_exp: i64 = 0i64
+        let c_src_exp: i64 = 0i64
+        let pending_ld = core.NONE
+
+        let cur2 = f.blk_first[blk.to_u64()]
+        loop (id: u32 = cur2) {
+            let flush = false
+            let next = if id != core.NONE { f.inst_next[id.to_u64()] } else { core.NONE }
+            if id == core.NONE {
+                flush = true
+            } else {
+                let ii = id.to_u64()
+                let op = f.inst_op[ii]
+                if op == ir.OP_LOAD && f.inst_ty[ii] == 128u16 && f.inst_uses[ii] == 1u32 && pending_ld == core.NONE {
+                    pending_ld = id
+                } else if op == ir.OP_STORE && pending_ld != core.NONE && dl_res(s, f.inst_b[ii]) == pending_ld {
+                    let ld_id = pending_ld
+                    pending_ld = core.NONE
+                    let dst_addr = dl_res(s, f.inst_a[ii])
+                    let src_addr = dl_res(s, f.inst_a[ld_id.to_u64()])
+                    let (db, doff) = decompose_ptr_off(f, s, dst_addr)
+                    let (sb, soff) = decompose_ptr_off(f, s, src_addr)
+                    if run_stores.len() == 0u64 {
+                        c_dst_base = db; c_src_base = sb
+                        c_dst_off0 = doff; c_src_off0 = soff
+                        c_dst_addr0 = dst_addr; c_src_addr0 = src_addr
+                        c_dst_exp = doff + 16i64; c_src_exp = soff + 16i64
+                        run_loads.push(ld_id)
+                        run_stores.push(id)
+                    } else if db == c_dst_base && sb == c_src_base && doff == c_dst_exp && soff == c_src_exp {
+                        c_dst_exp = doff + 16i64
+                        c_src_exp = soff + 16i64
+                        run_loads.push(ld_id)
+                        run_stores.push(id)
+                    } else {
+                        flush = true
+                    }
+                } else if ir.is_ordered_effect(op) || ir.is_terminator(op) {
+                    pending_ld = core.NONE
+                    flush = true
+                }
+            }
+            if flush {
+                if run_stores.len() >= 2u64 {
+                    let nbytes = (run_stores.len() * 16u64).to_i64()
+                    if prove_non_overlapping(f, c_dst_base, c_dst_off0, c_src_base, c_src_off0, nbytes) {
+                        let first_ld = run_loads[0u64]
+                        let va = f.inst_va[first_ld.to_u64()]
+                        let cnt = dl_insert_const(mut f, first_ld, 64u16, nbytes.to_u64(), va, mut s)
+                        let ps = f.pool.len().to_u32()
+                        f.pool.push(c_dst_addr0)
+                        f.pool.push(c_src_addr0)
+                        f.pool.push(cnt)
+                        let _intr = dl_insert_inst(mut f, first_ld, ir.OP_INTRINSIC, 0u8, ir.TY_VOID, ps, 3u32, ir.INTR_MEMCPY, va, mut s)
+                        for st_id in run_stores { f.unlink_inst(st_id) }
+                        for ld_id in run_loads { f.unlink_inst(ld_id) }
+                        s.stats.mem_intr = s.stats.mem_intr + 1u32
+                        changed = true
+                    }
+                }
+                run_stores.clear()
+                run_loads.clear()
+                pending_ld = core.NONE
+            }
+            if id == core.NONE { break () }
+            continue(next)
+        }
+        let _ = z_first_off
+    }
+    changed
+}
+
+// Top-level Tier-1 De-Lowering pass. Runs strictly O(N) over RPO with zero steady-state allocs.
+@overflow(wrap)
+pub fn delower(
+    mut f: ir.Function,
+    cfg: ir.Cfg,
+    dom: ir.DomTree,
+    mut s: DeLowerScratch,
+    mut simp_stats: SimplifyStats,
+) -> bool {
+    let _ = dom
+    s.stats = DeLowerStats.new()
+    if f.entry == core.NONE || cfg.rpo.len() == 0u64 { return false }
+
+    compute_known_bits(f, cfg, mut s)
+    let any_changed = false
+
+    let c0 = pass_l0_decamouflage(mut f, cfg, mut s)
+    if c0 {
+        apply_forwarding(mut f, s.fwd.view_of())
+        any_changed = true
+        compute_known_bits(f, cfg, mut s)
+    }
+
+    let c1 = pass_l1_flags_and_select(mut f, cfg, mut s)
+    if c1 {
+        apply_forwarding(mut f, s.fwd.view_of())
+        any_changed = true
+        ensure_fwd(mut s.fwd, f.num_insts())
+    }
+
+    let c2 = pass_l2_lea_mul(mut f, cfg, mut s)
+    if c2 {
+        apply_forwarding(mut f, s.fwd.view_of())
+        any_changed = true
+        ensure_fwd(mut s.fwd, f.num_insts())
+    }
+
+    let c3 = pass_l3_magic_div_mod(mut f, cfg, mut s, mut simp_stats)
+    if c3 {
+        apply_forwarding(mut f, s.fwd.view_of())
+        any_changed = true
+        ensure_fwd(mut s.fwd, f.num_insts())
+    }
+
+    let c4 = pass_l4_simd_and_mem(mut f, cfg, mut s)
+    if c4 {
+        apply_forwarding(mut f, s.fwd.view_of())
+        any_changed = true
+    }
+
+    any_changed
+}

@@ -9,8 +9,14 @@ pub const DEFAULT_STACK_TOP: u64 = 0x0000_7fff_f00f_f000u64
 pub const DEFAULT_HEAP_BASE: u64 = 0x0000_0000_6000_0000u64
 pub const DEFAULT_HEAP_SIZE: u64 = 0x0040_0000u64 // 4 MiB
 pub const DEFAULT_TLS_BASE: u64 = 0x0000_0000_7000_0000u64
+pub const DEFAULT_EXTERN_DATA_BASE: u64 = 0x0000_0000_7010_0000u64
 pub const DEFAULT_STUB_BASE: u64 = 0x0000_0000_f000_0000u64
 pub const DEFAULT_RET_SENTINEL: u64 = 0x0000_dead_beef_0000u64
+
+// Calling convention ABI identifiers (matching ir.ABI_SYSV=0 / ir.ABI_WIN64=1).
+pub const ABI_SYSV: u8 = 0u8
+pub const ABI_WIN64: u8 = 1u8
+pub const ABI_ARM64: u8 = 2u8
 
 // ARM64 NZCV flags stored in `cpu.flags` bits 28..31
 pub const NZCV_N: u64 = 1u64 << 31u64
@@ -76,6 +82,14 @@ pub fn StopReason.kind_name(sr: StopReason) -> str {
     }
 }
 
+pub struct CallLogEntry {
+    pub call_site: u64,
+    pub target: u64,
+    pub name: str,
+    pub args: [u64; 6],
+    pub ret: u64,
+}
+
 pub struct EmuCheckpoint {
     pub mem_epoch: u32,
     pub xregs: [u64; 32],
@@ -84,12 +98,26 @@ pub struct EmuCheckpoint {
     pub pc: u64,
     pub flags: u64,
     pub fs_base: u64,
+    pub gs_base: u64,
+    pub rdtsc_counter: u64,
     pub sparc_y: u64,
     pub sparc_npc: u64,
     pub sparc_has_npc: bool,
     pub sparc_win_stack: Vec<u64>,
     pub heap_ptr: u64,
+    pub extern_data_ptr: u64,
     pub total_steps: u64,
+    pub elapsed_ns: u64,
+    pub trace_insns_len: u64,
+    pub trace_hot_path_len: u64,
+    pub trace_edges_len: u64,
+    pub trace_hub_snaps_len: u64,
+    pub trace_self_mod_len: u64,
+    pub trace_stdout_len: u64,
+    pub call_log_len: u64,
+    pub cov_edges_len: u64,
+    pub last_call_site: u64,
+    pub cov_entry_recorded: bool,
 }
 
 pub struct WatchRange {
@@ -100,6 +128,7 @@ pub struct WatchRange {
 
 pub struct EmuCpu {
     pub arch: u8,
+    pub abi_id: u8,
     pub is_be: bool,
     pub xregs: [u64; 32],
     pub vregs_lo: [u64; 32],
@@ -107,6 +136,8 @@ pub struct EmuCpu {
     pub pc: u64,
     pub flags: u64,
     pub fs_base: u64,
+    pub gs_base: u64,
+    pub rdtsc_counter: u64,
     pub sparc_y: u64,
     pub sparc_npc: u64,
     pub sparc_has_npc: bool,
@@ -118,11 +149,21 @@ pub struct EmuCpu {
     pub heap_base: u64,
     pub heap_ptr: u64,
     pub heap_limit: u64,
+    pub extern_data_ptr: u64,
     pub ret_sentinel: u64,
     pub stop_on_self_mod: bool,
     pub stop_on_unknown_import: bool,
+    pub mock_unknown_imports: bool,
+    pub mock_import_ret: u64,
     pub handle_libc_stubs: bool,
     pub handle_syscalls: bool,
+    pub lazy_ptr_materialize: bool,
+    pub track_cov_edges: bool,
+    pub cov_edges: Vec<u64>,
+    pub cov_edge_set: core.U64Map,
+    pub cov_entry_recorded: bool,
+    pub call_log: Vec<CallLogEntry>,
+    pub last_call_site: u64,
     pub breakpoints: Vec<u64>,
     pub watches: Vec<WatchRange>,
     pub hook_vas: core.U64Map,       // va -> tag index
@@ -140,19 +181,26 @@ pub fn EmuCpu.new(arch: u8) -> EmuCpu {
     mem.map_region(DEFAULT_STACK_BASE, DEFAULT_STACK_SIZE, PERM_RW, "[stack]")
     mem.map_region(DEFAULT_HEAP_BASE, 0x0002_0000u64, PERM_RW, "[heap]")
     mem.map_region(DEFAULT_TLS_BASE, PAGE_SIZE * 2u64, PERM_RW, "[tls]")
-    mem.map_region(DEFAULT_STUB_BASE, PAGE_SIZE * 4u64, PERM_RX, "[import_stubs]")
+    mem.map_region(DEFAULT_STUB_BASE, PAGE_SIZE * 4u64, PERM_RWX, "[import_stubs]")
     mem.map_page(DEFAULT_RET_SENTINEL, PERM_RX, "[ret_sentinel]")
+
+    let fs_base = DEFAULT_TLS_BASE
+    let gs_base = DEFAULT_TLS_BASE + PAGE_SIZE
+    let _ = mem.write_u64(fs_base, fs_base)
+    let _ = mem.write_u64(fs_base + 0x28u64, 0x595a_4b3c_2d1e_0f00u64) // Linux stack canary
+    let _ = mem.write_u64(gs_base + 0x30u64, gs_base) // Win64 TEB self-ptr
 
     let xregs: [u64; 32] = [0u64; 32]
     let vregs_lo: [u64; 32] = [0u64; 32]
     let vregs_hi: [u64; 32] = [0u64; 32]
     let default_be = false
+    let default_abi: u8 = if arch == session.ARCH_ARM64 { ABI_ARM64 } else { ABI_SYSV }
     if arch == session.ARCH_ARM64 {
         xregs[31] = DEFAULT_STACK_TOP
         xregs[30] = DEFAULT_RET_SENTINEL
     } else if arch == session.ARCH_X86_64 {
-        xregs[4] = DEFAULT_STACK_TOP // RSP
-        let _ = mem.write_u64(DEFAULT_STACK_TOP, DEFAULT_RET_SENTINEL)
+        xregs[4] = DEFAULT_STACK_TOP - 8u64 // RSP (RSP % 16 == 8 at callee entry)
+        let _ = mem.write_u64(xregs[4], DEFAULT_RET_SENTINEL)
     } else if arch == session.ARCH_X86_32 {
         xregs[4] = DEFAULT_STACK_TOP & 0x0fff_f000u64
         mem.map_region(xregs[4] - 0x10000u64, 0x20000u64, PERM_RW, "[stack32]")
@@ -180,13 +228,16 @@ pub fn EmuCpu.new(arch: u8) -> EmuCpu {
 
     EmuCpu {
         arch,
+        abi_id: default_abi,
         is_be: default_be,
         xregs,
         vregs_lo,
         vregs_hi,
         pc: 0u64,
         flags: 0u64,
-        fs_base: DEFAULT_TLS_BASE,
+        fs_base,
+        gs_base,
+        rdtsc_counter: 1000u64,
         sparc_y: 0u64,
         sparc_npc: 0u64,
         sparc_has_npc: false,
@@ -198,11 +249,21 @@ pub fn EmuCpu.new(arch: u8) -> EmuCpu {
         heap_base: DEFAULT_HEAP_BASE,
         heap_ptr: DEFAULT_HEAP_BASE,
         heap_limit: DEFAULT_HEAP_BASE + DEFAULT_HEAP_SIZE,
+        extern_data_ptr: DEFAULT_EXTERN_DATA_BASE,
         ret_sentinel: DEFAULT_RET_SENTINEL,
         stop_on_self_mod: false,
         stop_on_unknown_import: true,
+        mock_unknown_imports: false,
+        mock_import_ret: 0u64,
         handle_libc_stubs: true,
         handle_syscalls: true,
+        lazy_ptr_materialize: false,
+        track_cov_edges: true,
+        cov_edges: Vec.new<u64>(),
+        cov_edge_set: core.U64Map.with_capacity(64u64),
+        cov_entry_recorded: false,
+        call_log: Vec.new<CallLogEntry>(),
+        last_call_site: 0u64,
         breakpoints: Vec.new<u64>(),
         watches: Vec.new<WatchRange>(),
         hook_vas: core.U64Map.with_capacity(16u64),
@@ -216,14 +277,179 @@ pub fn EmuCpu.new(arch: u8) -> EmuCpu {
     }
 }
 
+priv fn image_perm_to_emu(img_perm: u8) -> u8 {
+    // image.Perm uses bit0=R, bit1=W, bit2=X; EmuMem uses bit2=R, bit1=W, bit0=X.
+    let p: u8 = 0u8
+    if (img_perm & 1u8) != 0u8 { p = p | PERM_R }
+    if (img_perm & 2u8) != 0u8 { p = p | PERM_W }
+    if (img_perm & 4u8) != 0u8 { p = p | PERM_X }
+    p
+}
+
+priv fn is_non_alloc_section(seg: session.SessionSegment, mode: u8) -> bool {
+    if seg.perm == 0u8 { return true }
+    if seg.name.starts_with(".debug_") || seg.name.starts_with(".zdebug_")
+        || seg.name.starts_with("__debug_") || seg.name == "__PAGEZERO" {
+        return true
+    }
+    if seg.start_va == 0u64 && mode != session.MODE_RAW {
+        return true
+    }
+    false
+}
+
+priv fn is_known_data_import(name: str) -> bool {
+    name == "___stack_chk_guard" || name == "__stack_chk_guard"
+        || name == "___stderrp" || name == "___stdinp" || name == "___stdoutp"
+        || name == "__DefaultRuneLocale" || name == "_CurrentRuneLocale"
+        || name == "___progname" || name == "_optarg" || name == "_optind"
+        || name == "_opterr" || name == "_optopt" || name == "_environ"
+        || name == "___mb_cur_max" || name == "_sys_nerr" || name == "_sys_errlist"
+        || name == "_tzname" || name == "_timezone" || name == "_daylight"
+        || name == "stdin" || name == "stdout" || name == "stderr"
+        || name == "_stdin" || name == "_stdout" || name == "_stderr"
+        || name == "_errno" || name == "___sF" || name == "_mach_task_self_"
+        || name == "KdDebuggerNotPresent" || name == "KdComPortInUse"
+        || name == "HalPrivateDispatchTable"
+}
+
+pub fn EmuCpu.alloc_extern_data(mut cpu: EmuCpu, size: u64) -> u64 {
+    let sz = if size < 256u64 { 256u64 } else { (size + 255u64) & 0xffff_ffff_ffff_ff00u64 }
+    let va = cpu.extern_data_ptr
+    cpu.mem.map_region(va, sz, PERM_RW, "[extern_data]")
+    cpu.extern_data_ptr = va + sz
+    va
+}
+
+priv fn alloc_data_import_va(mut cpu: EmuCpu, name: str, mut cache: Map<str, u64>) -> u64 {
+    if cache.lookup(name) is .Some(existing) {
+        return existing
+    }
+    let va: u64 = if name == "__DefaultRuneLocale" || name == "_CurrentRuneLocale" {
+        // Allocate a 4 KiB valid _RuneLocale buffer so ctype table lookups never fault.
+        cpu.alloc_extern_data(PAGE_SIZE)
+    } else if name == "___stack_chk_guard" || name == "__stack_chk_guard" {
+        let cell = cpu.alloc_extern_data(256u64)
+        let _ = cpu.mem.write_u64(cell, 0x0000_feed_face_cafeu64)
+        cell
+    } else if name == "___stderrp" || name == "___stdinp" || name == "___stdoutp"
+        || name == "stdin" || name == "stdout" || name == "stderr"
+        || name == "_stdin" || name == "_stdout" || name == "_stderr" {
+        // FILE** global: cell holds a pointer to a valid 256-byte fake FILE struct.
+        let file_obj = cpu.alloc_extern_data(256u64)
+        let cell = cpu.alloc_extern_data(256u64)
+        let _ = cpu.mem.write_u64(cell, file_obj)
+        cell
+    } else {
+        cpu.alloc_extern_data(256u64)
+    }
+    let _ = cache.insert(name.clone(), va)
+    va
+}
+
+priv fn va_in_exec_segment(s: session.Session, va: u64) -> bool {
+    for seg in s.segments {
+        if va >= seg.start_va && va < seg.end_va {
+            if (seg.perm & 4u8) != 0u8 || seg.seg_class == "CODE"
+                || seg.name == "__stubs" || seg.name == "__auth_stubs"
+                || seg.name == ".plt" || seg.name == ".plt.sec" || seg.name == ".plt.got" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn macho_sext_bits(val: u64, bits: u64) -> i64 {
+    let sh = 64u64 - bits
+    std.u64.cast_signed(val << sh) >> sh.to_i64()
+}
+
+// Decode a Mach-O __stubs / __auth_stubs entry to find the underlying GOT / __auth_got slot VA.
+@overflow(wrap)
+priv fn decode_macho_stub_slot(mut cpu: EmuCpu, arch: u8, stub_va: u64) -> Option<u64> {
+    if arch == session.ARCH_ARM64 {
+        let w0 = cpu.mem.read_u32(stub_va)?
+        let w1 = cpu.mem.read_u32(stub_va + 4u64)?
+        let w2 = cpu.mem.read_u32(stub_va + 8u64)?
+        if (w0 & 0x9f00_0000u32) == 0x9000_0000u32 { // ADRP
+            let immlo = ((w0 >> 29u32) & 3u32).to_u64()
+            let immhi = ((w0 >> 5u32) & 0x7ffffu32).to_u64()
+            let page_off = macho_sext_bits((immhi << 2u64) | immlo, 21u64) << 12i64
+            let page_va = (stub_va & 0xffff_ffff_ffff_f000u64) + std.i64.cast_unsigned(page_off)
+            // Standard 12-byte ARM64 stub: ADRP x16, page; LDR x16, [x16, #off]; BR x16
+            if (w1 & 0xffc0_0000u32) == 0xf940_0000u32 && (w2 & 0xffff_fc1fu32) == 0xd61f_0000u32 {
+                let imm12 = ((w1 >> 10u32) & 0xfffu32).to_u64()
+                return .Some(page_va + imm12 * 8u64)
+            }
+            // 16-byte ARM64e __auth_stubs: ADRP x17, page; ADD x17, x17, #off; LDR x16, [x17]; BRAA x16, x17
+            if (w1 & 0xff80_0000u32) == 0x9100_0000u32 {
+                let imm12 = ((w1 >> 10u32) & 0xfffu32).to_u64()
+                let sh = ((w1 >> 22u32) & 1u32) != 0u32
+                let add_off = if sh { imm12 << 12u64 } else { imm12 }
+                return .Some(page_va + add_off)
+            }
+        }
+        return .None
+    }
+    if arch == session.ARCH_X86_64 {
+        let b0 = cpu.mem.read_u8(stub_va)?
+        let b1 = cpu.mem.read_u8(stub_va + 1u64)?
+        if b0 == 0xffu8 && b1 == 0x25u8 {
+            let disp = cpu.mem.read_u32(stub_va + 2u64)?
+            let sdisp = macho_sext_bits(disp.to_u64(), 32u64)
+            return .Some(stub_va + 6u64 + std.i64.cast_unsigned(sdisp))
+        }
+    }
+    .None
+}
+
+priv fn get_or_alloc_import_stub(mut cpu: EmuCpu, name: str, mut cache: Map<str, u64>) -> u64 {
+    if cache.lookup(name) is .Some(existing) {
+        return existing
+    }
+    let va = cpu.alloc_import_stub(name)
+    let _ = cache.insert(name.clone(), va)
+    va
+}
+
+priv fn record_macho_chain_next(
+    raw: u64,
+    slot_va: u64,
+    is_arm64e: bool,
+    mut in_chain: core.U64Map,
+) {
+    if is_arm64e {
+        let next_skip = (raw >> 51u64) & 0x7ffu64
+        if next_skip > 0u64 && next_skip <= 512u64 {
+            let _ = in_chain.insert(slot_va + next_skip * 8u64, 1u32)
+        }
+    } else {
+        let next_skip = (raw >> 51u64) & 0xfffu64
+        if next_skip > 0u64 && next_skip <= 1024u64 {
+            let _ = in_chain.insert(slot_va + next_skip * 4u64, 1u32)
+        }
+    }
+}
+
 pub fn EmuCpu.load_from_session(mut s: session.Session) -> EmuCpu {
     let cpu = EmuCpu.new(s.arch)
     cpu.is_be = s.is_be
+    if s.arch == session.ARCH_ARM64 {
+        cpu.abi_id = ABI_ARM64
+    } else if s.arch == session.ARCH_X86_64 && (s.format_name == "PE32+" || s.format_name.starts_with("PE")) {
+        cpu.abi_id = ABI_WIN64
+    } else {
+        cpu.abi_id = ABI_SYSV
+    }
+
     for seg in s.segments {
+        if is_non_alloc_section(seg, s.mode) { continue }
         let span = if seg.end_va > seg.start_va { seg.end_va - seg.start_va } else { seg.file_size }
         if span == 0u64 { continue }
         let capped_span = if span > 0x0100_0000u64 { 0x0100_0000u64 } else { span }
-        let rperm = if seg.perm == 0u8 { PERM_RWX } else { seg.perm }
+        let rperm = image_perm_to_emu(seg.perm)
         let buf = Vec.new<u8>()
         s.read_bytes(seg.start_va, capped_span, mut buf)
         if buf.len() > 0u64 {
@@ -232,13 +458,182 @@ pub fn EmuCpu.load_from_session(mut s: session.Session) -> EmuCpu {
             cpu.mem.map_region(seg.start_va, capped_span, rperm, seg.name)
         }
     }
-    // Bind session imports so calls to stub/GOT slots hit libc emulation or clean ImportCall stops.
-    for imp in s.imports {
-        if imp.va != 0u64 {
-            cpu.register_import_stub(imp.va, imp.name)
+
+    let is_pe = s.format_name == "PE32+" || s.format_name.starts_with("PE")
+    let is_macho = s.format_name == "Mach-O 64"
+    let is_arm64e = false
+    if is_macho {
+        for seg in s.segments {
+            if seg.name == "__auth_got" || seg.name == "__auth_stubs" || seg.name == "__auth_ptr" {
+                is_arm64e = true
+                break
+            }
+        }
+        if !is_arm64e && s.image_base != 0u64 {
+            let hdr = Vec.new<u8>()
+            s.read_bytes(s.image_base, 12u64, mut hdr)
+            if hdr.len() >= 12u64 {
+                let magic = std.bytes.load_u32_le(hdr.view_of(), 0u64)
+                let cpusub = std.bytes.load_u32_le(hdr.view_of(), 8u64)
+                if magic == 0xfeed_facfu32 && (cpusub & 0xffu32) == 2u32 {
+                    is_arm64e = true
+                }
+            }
         }
     }
-    // Also map zero-page/GOT-adjacent fallback stubs if entry_va is known.
+
+    let patched_slots = core.U64Map.with_capacity(128u64)
+    let in_chain = core.U64Map.with_capacity(256u64)
+    let stub_cache = Map.new<str, u64>()
+    let data_cache = Map.new<str, u64>()
+
+    // Bind session imports:
+    // - Executable code stubs (.plt, __stubs, __auth_stubs) register directly + patch their GOT slot.
+    // - Non-exec pointer slots (PE32+ IAT, ELF .got, Mach-O __got/__auth_got/__auth_ptr) get patched
+    //   with either a dedicated RW data cell (for data imports) or an allocated import stub VA.
+    for imp in s.imports {
+        if imp.va == 0u64 { continue }
+        let is_exec_stub = !is_pe && va_in_exec_segment(s, imp.va)
+        if is_exec_stub {
+            cpu.register_import_stub(imp.va, imp.name)
+            let _ = stub_cache.insert(imp.name.clone(), imp.va)
+            if is_macho {
+                if decode_macho_stub_slot(mut cpu, s.arch, imp.va) is .Some(slot_va) {
+                    if cpu.mem.read_u64(slot_va) is .Some(old_raw) {
+                        record_macho_chain_next(old_raw, slot_va, is_arm64e, mut in_chain)
+                    }
+                    let _ = cpu.mem.write_u64(slot_va, imp.va)
+                    let _ = patched_slots.insert(slot_va, 1u32)
+                }
+            }
+        } else {
+            if is_macho {
+                if cpu.mem.read_u64(imp.va) is .Some(old_raw) {
+                    record_macho_chain_next(old_raw, imp.va, is_arm64e, mut in_chain)
+                }
+            }
+            if is_known_data_import(imp.name) {
+                let data_va = alloc_data_import_va(mut cpu, imp.name, mut data_cache)
+                if s.is_64 {
+                    let _ = cpu.mem.write_u64(imp.va, data_va)
+                } else {
+                    let _ = cpu.mem.write_u32(imp.va, (data_va & 0xffff_ffffu64).to_u32())
+                }
+                let _ = patched_slots.insert(imp.va, 1u32)
+            } else {
+                let stub_va = get_or_alloc_import_stub(mut cpu, imp.name, mut stub_cache)
+                if s.is_64 {
+                    let _ = cpu.mem.write_u64(imp.va, stub_va)
+                } else {
+                    let _ = cpu.mem.write_u32(imp.va, (stub_va & 0xffff_ffffu64).to_u32())
+                }
+                let _ = patched_slots.insert(imp.va, 1u32)
+            }
+        }
+    }
+
+    // Patch remaining Mach-O 64 / ARM64e chained-fixup rebase & secondary bind slots
+    // across writable non-exec data sections (__DATA_CONST.__const/__got/__auth_got/__auth_ptr, __DATA.__data).
+    if is_macho {
+        for seg in s.segments {
+            if is_non_alloc_section(seg, s.mode) { continue }
+            // Only writable non-exec non-BSS sections hold dyld chained fixups.
+            if (seg.perm & 4u8) != 0u8 || (seg.perm & 2u8) == 0u8 || seg.seg_class == "BSS" { continue }
+            let span = if seg.end_va > seg.start_va { seg.end_va - seg.start_va } else { seg.file_size }
+            if span < 8u64 || span > 0x0100_0000u64 { continue }
+            let slot_va = seg.start_va
+            let end_va = seg.start_va + span
+            let is_got_sec = seg.name == "__got"
+            let is_auth_sec = seg.name == "__auth_got" || seg.name == "__auth_ptr"
+            while slot_va + 8u64 <= end_va {
+                if patched_slots.contains(slot_va) {
+                    slot_va = slot_va + 8u64
+                    continue
+                }
+                let .Some(raw) = cpu.mem.read_u64(slot_va) else {
+                    slot_va = slot_va + 8u64
+                    continue
+                }
+                let chained_from_prev = in_chain.contains(slot_va)
+                if is_arm64e {
+                    let is_auth = ((raw >> 63u64) & 1u64) != 0u64
+                    let is_bind = ((raw >> 62u64) & 1u64) != 0u64
+                    let next_skip = (raw >> 51u64) & 0x7ffu64
+                    let has_next = next_skip > 0u64 && next_skip <= 512u64
+                    let looks_like_bind = is_bind && (is_got_sec || is_auth_sec || chained_from_prev || has_next)
+                    let looks_like_rebase = !is_bind && (chained_from_prev || (has_next && (is_auth || ((raw & 0x0000_07ff_ffff_ffffu64) > 0u64 && (raw & 0x0000_07ff_ffff_ffffu64) < 0x1000_0000u64))))
+                    if looks_like_bind || looks_like_rebase {
+                        if has_next {
+                            let _ = in_chain.insert(slot_va + next_skip * 8u64, 1u32)
+                        }
+                        if is_bind {
+                            let ord = raw & 0x00ff_ffffu64
+                            let imp_name = if ord < s.imports.len() { s.imports[ord].name.clone() } else { "__import" }
+                            let target_va = if !is_auth && (is_got_sec || is_known_data_import(imp_name)) {
+                                alloc_data_import_va(mut cpu, imp_name, mut data_cache)
+                            } else {
+                                get_or_alloc_import_stub(mut cpu, imp_name, mut stub_cache)
+                            }
+                            let _ = cpu.mem.write_u64(slot_va, target_va)
+                            let _ = patched_slots.insert(slot_va, 1u32)
+                        } else {
+                            let resolved: u64 = if is_auth {
+                                s.image_base + (raw & 0xffff_ffffu64)
+                            } else {
+                                let target_off = raw & 0x0000_07ff_ffff_ffffu64
+                                if target_off > 0u64 && target_off < 0x1000_0000u64 && s.image_base > 0u64 {
+                                    s.image_base + target_off
+                                } else {
+                                    target_off
+                                }
+                            }
+                            if resolved != raw {
+                                let _ = cpu.mem.write_u64(slot_va, resolved)
+                                let _ = patched_slots.insert(slot_va, 1u32)
+                            }
+                        }
+                    }
+                } else {
+                    // DYLD_CHAINED_PTR_64 / DYLD_CHAINED_PTR_64_OFFSET (stride = 4)
+                    let is_bind = ((raw >> 63u64) & 1u64) != 0u64
+                    let next_skip = (raw >> 51u64) & 0xfffu64
+                    let has_next = next_skip > 0u64 && next_skip <= 1024u64
+                    let hi_zero = ((raw >> 44u64) & 0x7fu64) == 0u64
+                    let target_off = raw & 0x0000_000f_ffff_ffffu64
+                    let looks_like_bind = is_bind && (is_got_sec || chained_from_prev || (has_next && (raw & 0x0000_7fff_ff00_0000u64) == 0u64))
+                    let looks_like_rebase = !is_bind && (chained_from_prev || (has_next && hi_zero && target_off > 0u64 && target_off < 0x1000_0000u64))
+                    if looks_like_bind || looks_like_rebase {
+                        if has_next {
+                            let _ = in_chain.insert(slot_va + next_skip * 4u64, 1u32)
+                        }
+                        if is_bind {
+                            let ord = raw & 0x00ff_ffffu64
+                            let imp_name = if ord < s.imports.len() { s.imports[ord].name.clone() } else { "__import" }
+                            let target_va = if is_known_data_import(imp_name) {
+                                alloc_data_import_va(mut cpu, imp_name, mut data_cache)
+                            } else {
+                                get_or_alloc_import_stub(mut cpu, imp_name, mut stub_cache)
+                            }
+                            let _ = cpu.mem.write_u64(slot_va, target_va)
+                            let _ = patched_slots.insert(slot_va, 1u32)
+                        } else if target_off > 0u64 {
+                            let resolved = if target_off < 0x1000_0000u64 && s.image_base > 0u64 {
+                                s.image_base + target_off
+                            } else {
+                                target_off
+                            }
+                            if resolved != raw {
+                                let _ = cpu.mem.write_u64(slot_va, resolved)
+                                let _ = patched_slots.insert(slot_va, 1u32)
+                            }
+                        }
+                    }
+                }
+                slot_va = slot_va + 8u64
+            }
+        }
+    }
+
     cpu.pc = s.entry_va
     cpu.sparc_has_npc = false
     if s.arch == session.ARCH_ARM64 {
@@ -249,42 +644,6 @@ pub fn EmuCpu.load_from_session(mut s: session.Session) -> EmuCpu {
         cpu.xregs[15] = ((cpu.ret_sentinel & 0xffff_ffffu64) - 8u64) & 0xffff_ffffu64
     } else if s.arch == session.ARCH_SPARC64 {
         cpu.xregs[15] = cpu.ret_sentinel - 8u64
-    }
-    // Also fix GOT / __la_symbol_ptr / __DATA_CONST pointers so direct calls to __stack_chk_guard succeed.
-    // Scan pages with `PERM_W` or DATA/const names: Mach-O 64 chained ptr offset format.
-    if s.format_name == "Mach-O 64" {
-        let guard_va = DEFAULT_TLS_BASE + 0x100u64
-        let _ = cpu.mem.write_u64(guard_va, 0x0000_feed_face_cafeu64)
-        for pi in 0u64..cpu.mem.pages.len() {
-            let pname = cpu.mem.pages[pi].name.clone()
-            let is_data_seg = pname.contains("DATA") || pname.contains("const") || pname.contains("got") || pname.contains("data") || pname == "__const" || pname == "__la_symbol_ptr" || pname == "__nl_symbol_ptr"
-            if !is_data_seg { continue }
-            let off: u64 = 0u64
-            while off + 8u64 <= PAGE_SIZE {
-                let raw = std.bytes.load_u64_le(cpu.mem.pages[pi].data.view_of(), off)
-                let next_stride = (raw >> 51u64) & 0xfffu64
-                if next_stride > 0u64 && next_stride <= 64u64 {
-                    let is_bind = (raw & 0x8000_0000_0000_0000u64) != 0u64
-                    let resolved: u64 = if is_bind {
-                        guard_va
-                    } else {
-                        let target_off = raw & 0x0000_000f_ffff_ffffu64
-                        let hi_zero = ((raw >> 36u64) & 0x7fffu64) == 0u64
-                        if hi_zero && target_off > 0u64 && target_off < 0x0100_0000u64 {
-                            s.image_base + target_off
-                        } else {
-                            raw
-                        }
-                    }
-                    if resolved != raw {
-                        for k in 0u64..8u64 {
-                            cpu.mem.pages[pi].data[off + k] = ((resolved >> (k * 8u64)) & 0xffu64).to_u8()
-                        }
-                    }
-                }
-                off = off + 8u64
-            }
-        }
     }
     cpu.mem.freeze_baseline()
     cpu
@@ -306,6 +665,7 @@ pub fn EmuCpu.register_import_stub(mut cpu: EmuCpu, va: u64, name: str) {
 
 pub fn EmuCpu.alloc_import_stub(mut cpu: EmuCpu, name: str) -> u64 {
     let va = DEFAULT_STUB_BASE + cpu.import_names.len() * 16u64
+    let _ = cpu.mem.map_page(va, PERM_RWX, "[import_stubs]")
     cpu.register_import_stub(va, name)
     va
 }
@@ -331,6 +691,31 @@ pub fn EmuCpu.add_watch(mut cpu: EmuCpu, start: u64, len: u64, is_write: bool) {
     cpu.watches.push(WatchRange { start, end: start + len, is_write })
 }
 
+@overflow(wrap)
+pub fn EmuCpu.record_cov_edge(mut cpu: EmuCpu, src_va: u64, dst_va: u64) {
+    if !cpu.track_cov_edges { return }
+    let key = ((src_va & 0xffff_ffffu64) << 32u64)
+        | (dst_va & 0xffff_ffffu64)
+        ^ ((src_va >> 32u64) * 0x9e37_79b9u64)
+        ^ ((dst_va >> 32u64) * 0x85eb_ca6bu64)
+    if cpu.cov_edge_set.get_or_none(key) == core.NONE {
+        let _ = cpu.cov_edge_set.insert(key, 1u32)
+        cpu.cov_edges.push(key)
+    }
+}
+
+pub fn EmuCpu.cov_edge_count(cpu: EmuCpu) -> u64 {
+    cpu.cov_edges.len()
+}
+
+pub fn EmuCpu.clear_cov_edges(mut cpu: EmuCpu) {
+    for k in cpu.cov_edges {
+        let _ = cpu.cov_edge_set.insert(k, core.NONE)
+    }
+    cpu.cov_edges.clear()
+    cpu.cov_entry_recorded = false
+}
+
 pub fn EmuCpu.checkpoint(mut cpu: EmuCpu) -> EmuCheckpoint {
     let mem_epoch = cpu.mem.checkpoint()
     let win_cp = Vec.with_capacity<u64>(cpu.sparc_win_stack.len())
@@ -343,12 +728,26 @@ pub fn EmuCpu.checkpoint(mut cpu: EmuCpu) -> EmuCheckpoint {
         pc: cpu.pc,
         flags: cpu.flags,
         fs_base: cpu.fs_base,
+        gs_base: cpu.gs_base,
+        rdtsc_counter: cpu.rdtsc_counter,
         sparc_y: cpu.sparc_y,
         sparc_npc: cpu.sparc_npc,
         sparc_has_npc: cpu.sparc_has_npc,
         sparc_win_stack: move win_cp,
         heap_ptr: cpu.heap_ptr,
+        extern_data_ptr: cpu.extern_data_ptr,
         total_steps: cpu.trace.total_steps,
+        elapsed_ns: cpu.trace.elapsed_ns,
+        trace_insns_len: cpu.trace.insns.len(),
+        trace_hot_path_len: cpu.trace.hot_path.len(),
+        trace_edges_len: cpu.trace.edges.len(),
+        trace_hub_snaps_len: cpu.trace.hub_snapshots.len(),
+        trace_self_mod_len: cpu.trace.self_mod_pages.len(),
+        trace_stdout_len: cpu.trace.stdout_buf.len(),
+        call_log_len: cpu.call_log.len(),
+        cov_edges_len: cpu.cov_edges.len(),
+        last_call_site: cpu.last_call_site,
+        cov_entry_recorded: cpu.cov_entry_recorded,
     }
 }
 
@@ -360,13 +759,46 @@ pub fn EmuCpu.restore(mut cpu: EmuCpu, cp: EmuCheckpoint) {
     cpu.pc = cp.pc
     cpu.flags = cp.flags
     cpu.fs_base = cp.fs_base
+    cpu.gs_base = cp.gs_base
+    cpu.rdtsc_counter = cp.rdtsc_counter
     cpu.sparc_y = cp.sparc_y
     cpu.sparc_npc = cp.sparc_npc
     cpu.sparc_has_npc = cp.sparc_has_npc
     cpu.sparc_win_stack.clear()
     for v in cp.sparc_win_stack { cpu.sparc_win_stack.push(v) }
     cpu.heap_ptr = cp.heap_ptr
-    cpu.trace.total_steps = cp.total_steps
+    cpu.extern_data_ptr = cp.extern_data_ptr
+    cpu.last_call_site = cp.last_call_site
+    cpu.cov_entry_recorded = cp.cov_entry_recorded
+
+    // Reset/truncate trace state cleanly with zero cross-trial leaks.
+    if cp.total_steps == 0u64 {
+        cpu.trace.clear()
+    } else {
+        while cpu.trace.insns.len() > cp.trace_insns_len { let _ = (try cpu.trace.insns.pop()).ok() }
+        while cpu.trace.hot_path.len() > cp.trace_hot_path_len { let _ = (try cpu.trace.hot_path.pop()).ok() }
+        while cpu.trace.edges.len() > cp.trace_edges_len { let _ = (try cpu.trace.edges.pop()).ok() }
+        while cpu.trace.hub_snapshots.len() > cp.trace_hub_snaps_len { let _ = (try cpu.trace.hub_snapshots.pop()).ok() }
+        while cpu.trace.self_mod_pages.len() > cp.trace_self_mod_len { let _ = (try cpu.trace.self_mod_pages.pop()).ok() }
+        if cp.trace_stdout_len == 0u64 {
+            cpu.trace.stdout_buf.clear()
+        }
+        cpu.trace.total_steps = cp.total_steps
+        cpu.trace.elapsed_ns = cp.elapsed_ns
+    }
+
+    // Truncate call_log back to checkpoint.
+    while cpu.call_log.len() > cp.call_log_len {
+        let _ = (try cpu.call_log.pop()).ok()
+    }
+
+    // O(new edges) unwind of cov_edges and cov_edge_set.
+    while cpu.cov_edges.len() > cp.cov_edges_len {
+        if (try cpu.cov_edges.pop()).ok() is .Some(k) {
+            let _ = cpu.cov_edge_set.insert(k, core.NONE)
+        }
+    }
+
     cpu.pending_watch = .None
     cpu.last_stop = .None
 }
@@ -399,31 +831,85 @@ pub fn EmuCpu.check_watch(mut cpu: EmuCpu, pc: u64, va: u64, size: u8, val: u64,
     }
 }
 
-// Helper to prepare a clean function call on ARM64 or x86-64.
-pub fn EmuCpu.prepare_call(mut cpu: EmuCpu, func_va: u64, args: [u64]) {
+// ABI-aware call setup supporting SysV x86-64, Win64 x86-64 (4 reg + 32B shadow space + stack + XMM0..3),
+// ARM64 (X0..7 + stack + V0..7 + LR=sentinel), and all multiarch targets.
+pub fn EmuCpu.prepare_call_abi(
+    mut cpu: EmuCpu,
+    func_va: u64,
+    abi_id: u8,
+    int_args: [u64],
+    fp_args: [u64],
+) {
     cpu.pc = func_va
+    cpu.abi_id = abi_id
     cpu.sparc_has_npc = false
     cpu.sparc_win_stack.clear()
-    if cpu.arch == session.ARCH_ARM64 {
+    cpu.last_call_site = 0u64
+    cpu.cov_entry_recorded = false
+
+    if cpu.arch == session.ARCH_ARM64 || abi_id == ABI_ARM64 {
         cpu.xregs[31] = cpu.stack_top
         cpu.xregs[30] = cpu.ret_sentinel
-        let lim = if args.len() < 8u64 { args.len() } else { 8u64 }
-        for i in 0u64..lim { cpu.xregs[i] = args[i] }
+        let lim = if int_args.len() < 8u64 { int_args.len() } else { 8u64 }
+        for i in 0u64..lim { cpu.xregs[i] = int_args[i] }
+        if int_args.len() > 8u64 {
+            for i in 8u64..int_args.len() {
+                let _ = cpu.mem.write_u64(cpu.stack_top + (i - 8u64) * 8u64, int_args[i])
+            }
+        }
+        let flim = if fp_args.len() < 8u64 { fp_args.len() } else { 8u64 }
+        for i in 0u64..flim {
+            cpu.vregs_lo[i] = fp_args[i]
+            cpu.vregs_hi[i] = 0u64
+        }
     } else if cpu.arch == session.ARCH_X86_64 {
-        cpu.xregs[4] = cpu.stack_top
-        let _ = cpu.mem.write_u64(cpu.stack_top, cpu.ret_sentinel)
-        let arg_regs: [u64; 6] = [7u64, 6u64, 2u64, 1u64, 8u64, 9u64] // RDI, RSI, RDX, RCX, R8, R9
-        let lim = if args.len() < 6u64 { args.len() } else { 6u64 }
-        for i in 0u64..lim { cpu.xregs[arg_regs[i]] = args[i] }
+        let rsp = cpu.stack_top - 8u64 // 16-byte aligned before CALL -> RSP % 16 == 8 on entry
+        cpu.xregs[4] = rsp
+        let _ = cpu.mem.write_u64(rsp, cpu.ret_sentinel)
+        if abi_id == ABI_WIN64 {
+            // Win64 ABI: RCX(1), RDX(2), R8(8), R9(9) + 32-byte home/shadow space [RSP+8..RSP+39]
+            // + stack args [RSP+40+] + XMM0..XMM3
+            for k in 0u64..4u64 {
+                let _ = cpu.mem.write_u64(rsp + 8u64 + k * 8u64, 0u64)
+            }
+            let w_regs: [u64; 4] = [1u64, 2u64, 8u64, 9u64]
+            let lim = if int_args.len() < 4u64 { int_args.len() } else { 4u64 }
+            for i in 0u64..lim { cpu.xregs[w_regs[i]] = int_args[i] }
+            if int_args.len() > 4u64 {
+                for i in 4u64..int_args.len() {
+                    let _ = cpu.mem.write_u64(rsp + 40u64 + (i - 4u64) * 8u64, int_args[i])
+                }
+            }
+            let flim = if fp_args.len() < 4u64 { fp_args.len() } else { 4u64 }
+            for i in 0u64..flim {
+                cpu.vregs_lo[i] = fp_args[i]
+                cpu.vregs_hi[i] = 0u64
+            }
+        } else {
+            // SysV AMD64 ABI: RDI(7), RSI(6), RDX(2), RCX(1), R8(8), R9(9) + stack args [RSP+8+] + XMM0..XMM7
+            let arg_regs: [u64; 6] = [7u64, 6u64, 2u64, 1u64, 8u64, 9u64]
+            let lim = if int_args.len() < 6u64 { int_args.len() } else { 6u64 }
+            for i in 0u64..lim { cpu.xregs[arg_regs[i]] = int_args[i] }
+            if int_args.len() > 6u64 {
+                for i in 6u64..int_args.len() {
+                    let _ = cpu.mem.write_u64(rsp + 8u64 + (i - 6u64) * 8u64, int_args[i])
+                }
+            }
+            let flim = if fp_args.len() < 8u64 { fp_args.len() } else { 8u64 }
+            for i in 0u64..flim {
+                cpu.vregs_lo[i] = fp_args[i]
+                cpu.vregs_hi[i] = 0u64
+            }
+        }
     } else if cpu.arch == session.ARCH_RISCV64 {
         cpu.xregs[2] = cpu.stack_top
         cpu.xregs[1] = cpu.ret_sentinel
-        let lim = if args.len() < 8u64 { args.len() } else { 8u64 }
-        for i in 0u64..lim { cpu.xregs[10u64 + i] = args[i] }
+        let lim = if int_args.len() < 8u64 { int_args.len() } else { 8u64 }
+        for i in 0u64..lim { cpu.xregs[10u64 + i] = int_args[i] }
     } else if cpu.arch == session.ARCH_ARM32 {
         cpu.xregs[14] = cpu.ret_sentinel & 0xffff_ffffu64
-        let lim = if args.len() < 4u64 { args.len() } else { 4u64 }
-        for i in 0u64..lim { cpu.xregs[i] = args[i] & 0xffff_ffffu64 }
+        let lim = if int_args.len() < 4u64 { int_args.len() } else { 4u64 }
+        for i in 0u64..lim { cpu.xregs[i] = int_args[i] & 0xffff_ffffu64 }
     } else if cpu.arch == session.ARCH_SPARC32 || cpu.arch == session.ARCH_SPARC64 {
         let is_32 = cpu.arch == session.ARCH_SPARC32
         if is_32 {
@@ -433,15 +919,20 @@ pub fn EmuCpu.prepare_call(mut cpu: EmuCpu, func_va: u64, args: [u64]) {
             cpu.xregs[14] = cpu.stack_top - 2047u64
             cpu.xregs[15] = cpu.ret_sentinel - 8u64
         }
-        let lim = if args.len() < 6u64 { args.len() } else { 6u64 }
+        let lim = if int_args.len() < 6u64 { int_args.len() } else { 6u64 }
         for i in 0u64..lim {
-            cpu.xregs[8u64 + i] = if is_32 { args[i] & 0xffff_ffffu64 } else { args[i] }
+            cpu.xregs[8u64 + i] = if is_32 { int_args[i] & 0xffff_ffffu64 } else { int_args[i] }
         }
     } else {
         cpu.xregs[31] = cpu.ret_sentinel
-        let lim = if args.len() < 4u64 { args.len() } else { 4u64 }
-        for i in 0u64..lim { cpu.xregs[4u64 + i] = args[i] }
+        let lim = if int_args.len() < 4u64 { int_args.len() } else { 4u64 }
+        for i in 0u64..lim { cpu.xregs[4u64 + i] = int_args[i] }
     }
+}
+
+// Helper to prepare a clean function call auto-using `cpu.abi_id` (Win64 for PE32+, SysV for ELF, ARM64 for AArch64).
+pub fn EmuCpu.prepare_call(mut cpu: EmuCpu, func_va: u64, args: [u64]) {
+    cpu.prepare_call_abi(func_va, cpu.abi_id, args, [])
 }
 
 pub fn EmuCpu.ret_val(cpu: EmuCpu) -> u64 {
@@ -566,26 +1057,42 @@ pub fn EmuCpu.step_one(mut cpu: EmuCpu) -> Option<StopReason> {
         cpu.last_stop = .Some(sr.clone_sr())
         return .Some(sr)
     }
+    if cpu.track_cov_edges && !cpu.cov_entry_recorded {
+        cpu.cov_entry_recorded = true
+        cpu.record_cov_edge(0u64, cur_pc)
+    }
     // Import stub interception
     let imp_idx = cpu.import_stubs.get_or_none(cur_pc)
     if imp_idx != core.NONE {
         let iname = cpu.import_names[imp_idx.to_u64()].clone()
+        let cargs: [u64; 6] = [
+            get_arg(mut cpu, 0u64),
+            get_arg(mut cpu, 1u64),
+            get_arg(mut cpu, 2u64),
+            get_arg(mut cpu, 3u64),
+            get_arg(mut cpu, 4u64),
+            get_arg(mut cpu, 5u64),
+        ]
+        let csite = if cpu.last_call_site != 0u64 { cpu.last_call_site } else { cur_pc }
         if cpu.ret_overrides.lookup(iname) is .Some(ret_v) {
-            if cpu.arch == session.ARCH_ARM64 { cpu.xregs[0] = ret_v; cpu.pc = cpu.xregs[30] }
-            else if cpu.arch == session.ARCH_X86_64 {
-                cpu.xregs[0] = ret_v
-                let ret_pc = cpu.mem.read_u64(cpu.xregs[4]) ?? cpu.ret_sentinel
-                cpu.xregs[4] = cpu.xregs[4] + 8u64
-                cpu.pc = ret_pc
-            } else if cpu.arch == session.ARCH_SPARC32 || cpu.arch == session.ARCH_SPARC64 {
-                cpu.xregs[8] = ret_v
-                cpu.pc = cpu.xregs[15] + 8u64
-                cpu.sparc_has_npc = false
-            }
+            finish_stub_call(mut cpu, ret_v)
+            cpu.call_log.push(CallLogEntry { call_site: csite, target: cur_pc, name: iname, args: cargs, ret: ret_v })
+            cpu.last_call_site = 0u64
             cpu.trace.total_steps = cpu.trace.total_steps + 1u64
             return .None
         }
         if cpu.handle_libc_stubs && try_emulate_libc(mut cpu, iname) {
+            let rv = cpu.ret_val()
+            cpu.call_log.push(CallLogEntry { call_site: csite, target: cur_pc, name: iname, args: cargs, ret: rv })
+            cpu.last_call_site = 0u64
+            cpu.trace.total_steps = cpu.trace.total_steps + 1u64
+            return .None
+        }
+        if cpu.mock_unknown_imports || !cpu.stop_on_unknown_import {
+            let ret_v = cpu.mock_import_ret
+            finish_stub_call(mut cpu, ret_v)
+            cpu.call_log.push(CallLogEntry { call_site: csite, target: cur_pc, name: iname, args: cargs, ret: ret_v })
+            cpu.last_call_site = 0u64
             cpu.trace.total_steps = cpu.trace.total_steps + 1u64
             return .None
         }

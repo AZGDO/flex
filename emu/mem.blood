@@ -27,10 +27,21 @@ pub struct EmuPage {
 
 pub struct PageBackup {
     pub epoch: u32,
+    pub prev_cp_epoch: u32,
     pub page_idx: u64,
+    pub perm: u8,
     pub data: Vec<u8>,
     pub written: bool,
     pub exec_after_write: bool,
+}
+
+pub struct MemEpochSnap {
+    pub epoch: u32,
+    pub pages_len: u64,
+    pub written_pages_len: u64,
+    pub self_mod_pages_len: u64,
+    pub events_len: u64,
+    pub lazy_mapped_count: u32,
 }
 
 pub struct MemEvent {
@@ -54,7 +65,13 @@ pub struct EmuMem {
     pub max_events: u64,
     pub cp_epoch: u32,
     pub backups: Vec<PageBackup>,
+    pub epoch_snaps: Vec<MemEpochSnap>,
     pub strict_perm: bool,
+    pub lazy_ptr_materialize: bool,
+    pub lazy_ptr_min_va: u64,
+    pub lazy_ptr_max_pages: u32,
+    pub lazy_ptr_seed: u64,
+    pub lazy_mapped_count: u32,
 }
 
 pub fn EmuMem.new() -> EmuMem {
@@ -71,7 +88,13 @@ pub fn EmuMem.new() -> EmuMem {
         max_events: 16384u64,
         cp_epoch: 0u32,
         backups: Vec.new<PageBackup>(),
+        epoch_snaps: Vec.new<MemEpochSnap>(),
         strict_perm: false,
+        lazy_ptr_materialize: false,
+        lazy_ptr_min_va: 0x0001_0000u64,
+        lazy_ptr_max_pages: 64u32,
+        lazy_ptr_seed: 0u64,
+        lazy_mapped_count: 0u32,
     }
 }
 
@@ -150,6 +173,7 @@ pub fn EmuMem.protect_region(mut m: EmuMem, start_va: u64, size: u64, perm: u8) 
     let cur = first
     loop {
         if m.find_page_idx(cur) is .Some(idx) {
+            backup_page_if_needed(mut m, idx)
             m.pages[idx].perm = perm
         }
         if cur >= last { break }
@@ -196,10 +220,13 @@ priv fn push_unique_u64(mut v: Vec<u64>, val: u64) {
 
 priv fn backup_page_if_needed(mut m: EmuMem, idx: u64) {
     if m.cp_epoch == 0u32 { return }
-    if m.pages[idx].cp_epoch == m.cp_epoch { return }
+    if m.pages[idx].cp_epoch >= m.cp_epoch { return }
+    let prev_ep = m.pages[idx].cp_epoch
     m.backups.push(PageBackup {
         epoch: m.cp_epoch,
+        prev_cp_epoch: prev_ep,
         page_idx: idx,
+        perm: m.pages[idx].perm,
         data: clone_u8_vec(m.pages[idx].data.view_of()),
         written: m.pages[idx].written,
         exec_after_write: m.pages[idx].exec_after_write,
@@ -209,6 +236,14 @@ priv fn backup_page_if_needed(mut m: EmuMem, idx: u64) {
 
 pub fn EmuMem.checkpoint(mut m: EmuMem) -> u32 {
     m.cp_epoch = m.cp_epoch + 1u32
+    m.epoch_snaps.push(MemEpochSnap {
+        epoch: m.cp_epoch,
+        pages_len: m.pages.len(),
+        written_pages_len: m.written_pages.len(),
+        self_mod_pages_len: m.self_mod_pages.len(),
+        events_len: m.events.len(),
+        lazy_mapped_count: m.lazy_mapped_count,
+    })
     m.cp_epoch
 }
 
@@ -222,16 +257,123 @@ pub fn EmuMem.restore(mut m: EmuMem, epoch: u32) {
         let bk_opt = (try m.backups.pop()).ok()
         if bk_opt is .Some(bk) {
             let pidx = bk.page_idx
-            m.pages[pidx].data = bk.data
-            m.pages[pidx].written = bk.written
-            m.pages[pidx].exec_after_write = bk.exec_after_write
-            m.pages[pidx].cp_epoch = if bk.epoch > 0u32 { bk.epoch - 1u32 } else { 0u32 }
+            if pidx < m.pages.len() {
+                m.pages[pidx].data = bk.data
+                m.pages[pidx].perm = bk.perm
+                m.pages[pidx].written = bk.written
+                m.pages[pidx].exec_after_write = bk.exec_after_write
+                m.pages[pidx].cp_epoch = bk.prev_cp_epoch
+            }
         }
     }
+    // Discard snaps from nested epochs strictly greater than `epoch`,
+    // keeping `epoch`'s own snap so repeated restores of the same checkpoint work cleanly.
+    while m.epoch_snaps.len() > 0u64 {
+        let top = m.epoch_snaps.len() - 1u64
+        if m.epoch_snaps[top].epoch <= epoch {
+            break
+        }
+        let _ = (try m.epoch_snaps.pop()).ok()
+    }
+    if m.epoch_snaps.len() > 0u64 {
+        let snap = m.epoch_snaps[m.epoch_snaps.len() - 1u64]
+        if snap.epoch == epoch {
+            while m.pages.len() > snap.pages_len {
+                if (try m.pages.pop()).ok() is .Some(popped) {
+                    let _ = m.page_map.insert(popped.base_va, core.NONE)
+                }
+            }
+            while m.written_pages.len() > snap.written_pages_len {
+                let _ = (try m.written_pages.pop()).ok()
+            }
+            while m.self_mod_pages.len() > snap.self_mod_pages_len {
+                let _ = (try m.self_mod_pages.pop()).ok()
+            }
+            while m.events.len() > snap.events_len {
+                let _ = (try m.events.pop()).ok()
+            }
+            m.lazy_mapped_count = snap.lazy_mapped_count
+        }
+    }
+    // Keep `cp_epoch` at `epoch` (not `epoch - 1`) so future trials after restoring
+    // this checkpoint continue backing up dirty pages on write.
     if epoch <= m.cp_epoch {
-        m.cp_epoch = if epoch > 0u32 { epoch - 1u32 } else { 0u32 }
+        m.cp_epoch = epoch
     }
     m.tlb_valid = false
+}
+
+// Deterministic SplitMix64 helper for optional seeded lazy pointer pages.
+@overflow(wrap)
+priv fn lazy_seed_mix(x: u64) -> u64 {
+    let z = x + 0x9e37_79b9_7f4a_7c15u64
+    let z1 = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    let z2 = (z1 ^ (z1 >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    z2 ^ (z2 >> 31u64)
+}
+
+// Lazily materialize a valid non-null, non-low-page RW page on demand.
+// Returns true iff a new page was mapped for `va`.
+pub fn EmuMem.try_lazy_map(mut m: EmuMem, va: u64) -> bool {
+    if va < m.lazy_ptr_min_va { return false }
+    if va >= 0xffff_ffff_0000_0000u64 { return false }
+    if m.lazy_mapped_count >= m.lazy_ptr_max_pages { return false }
+    let page_base = va & PAGE_MASK
+    if m.find_page_idx(page_base) is .Some(_) {
+        return false
+    }
+    let idx = m.map_page(page_base, PERM_RW, "[lazy_ptr]")
+    if m.lazy_ptr_seed != 0u64 {
+        let state = m.lazy_ptr_seed ^ page_base
+        let off: u64 = 0u64
+        while off < PAGE_SIZE {
+            state = lazy_seed_mix(state)
+            for k in 0u64..8u64 {
+                m.pages[idx].data[off + k] = ((state >> (k * 8u64)) & 0xffu64).to_u8()
+            }
+            off = off + 8u64
+        }
+    }
+    m.lazy_mapped_count = m.lazy_mapped_count + 1u32
+    true
+}
+
+@overflow(wrap)
+pub fn EmuMem.read_sized_or_lazy(mut m: EmuMem, va: u64, size: u8, allow_lazy: bool) -> Option<u64> {
+    if m.read_sized(va, size) is .Some(v) {
+        return .Some(v)
+    }
+    if !(allow_lazy || m.lazy_ptr_materialize) {
+        return .None
+    }
+    let sz_u64 = if size == 0u8 { 8u64 } else { size.to_u64() }
+    let mapped_any = false
+    if m.try_lazy_map(va) { mapped_any = true }
+    let last_va = va + sz_u64 - 1u64
+    if (last_va & PAGE_MASK) != (va & PAGE_MASK) {
+        if m.try_lazy_map(last_va) { mapped_any = true }
+    }
+    if !mapped_any { return .None }
+    m.read_sized(va, size)
+}
+
+@overflow(wrap)
+pub fn EmuMem.write_sized_or_lazy(mut m: EmuMem, va: u64, size: u8, val: u64, allow_lazy: bool) -> bool {
+    if m.write_sized(va, size, val) {
+        return true
+    }
+    if !(allow_lazy || m.lazy_ptr_materialize) {
+        return false
+    }
+    let sz_u64 = if size == 0u8 { 8u64 } else { size.to_u64() }
+    let mapped_any = false
+    if m.try_lazy_map(va) { mapped_any = true }
+    let last_va = va + sz_u64 - 1u64
+    if (last_va & PAGE_MASK) != (va & PAGE_MASK) {
+        if m.try_lazy_map(last_va) { mapped_any = true }
+    }
+    if !mapped_any { return false }
+    m.write_sized(va, size, val)
 }
 
 pub fn EmuMem.read_u8(mut m: EmuMem, va: u64) -> Option<u8> {
@@ -416,6 +558,7 @@ pub fn EmuMem.check_exec_self_mod(mut m: EmuMem, va: u64) -> bool {
     let page_base = va & PAGE_MASK
     let .Some(idx) = m.find_page_idx(page_base) else { return false }
     if m.pages[idx].written && !m.pages[idx].exec_after_write {
+        backup_page_if_needed(mut m, idx)
         m.pages[idx].exec_after_write = true
         push_unique_u64(mut m.self_mod_pages, page_base)
         return true

@@ -586,11 +586,16 @@ fn fear_gs_store_fn(bits: u16) -> str {
 
 // Returns NONE_U32 if not a direct GS_BASE address, 0xffff_fffe for bare GS_BASE (offset 0),
 // or the instruction id of the offset operand for OP_ADD(GS_BASE, off) / OP_ADD(off, GS_BASE).
+fn is_gs_base_op(op: u8, aux: u32) -> bool {
+    (op == OP_ENTRY_REG && aux.to_u16() == core.RREG_GS_BASE.to_u16())
+        || (op == OP_INTRINSIC && aux == 138u32)
+}
+
 fn gs_base_offset_arg(func: EmitFunc, addr: u32) -> u32 {
     let ai = addr.to_u64()
     if ai >= func.insts.len() { return NONE_U32 }
     let r = func.insts[ai]
-    if r.op == OP_ENTRY_REG && r.aux.to_u16() == core.RREG_GS_BASE.to_u16() {
+    if is_gs_base_op(r.op, r.aux) {
         return 0xffff_fffeu32
     }
     if r.op == OP_ADD && r.arg_len == 2u32 {
@@ -598,10 +603,10 @@ fn gs_base_offset_arg(func: EmitFunc, addr: u32) -> u32 {
         let a1 = func.args[r.arg_start.to_u64() + 1u64]
         let i0 = a0.to_u64()
         let i1 = a1.to_u64()
-        if i0 < func.insts.len() && func.insts[i0].op == OP_ENTRY_REG && func.insts[i0].aux.to_u16() == core.RREG_GS_BASE.to_u16() {
+        if i0 < func.insts.len() && is_gs_base_op(func.insts[i0].op, func.insts[i0].aux) {
             return a1
         }
-        if i1 < func.insts.len() && func.insts[i1].op == OP_ENTRY_REG && func.insts[i1].aux.to_u16() == core.RREG_GS_BASE.to_u16() {
+        if i1 < func.insts.len() && is_gs_base_op(func.insts[i1].op, func.insts[i1].aux) {
             return a0
         }
     }
@@ -5925,22 +5930,142 @@ fn bs_zero_vec(n: u64) -> Vec<u64> {
     v
 }
 
-// Liveness-based graph coloring of VK_LOCAL variables into compact, non-interfering
-// slot numbers (`1..s.next_num-1`), partitioned across scalar (<=64b), 128b, and >=256b
-// pools so wide upper-lane slots never alias scalar variables.
+const CLS_MULTI_BLK: u32 = 0xffff_fffeu32
+
+fn merge_var_blk(vu: u64, blk_tag: u32, mut vblk: Vec<u32>) {
+    if vu >= vblk.len() { return }
+    let cur = vblk[vu]
+    if cur == NONE_U32 {
+        vblk[vu] = blk_tag
+    } else if cur != blk_tag {
+        vblk[vu] = CLS_MULTI_BLK
+    }
+}
+
+fn mark_expr_blk(func: EmitFunc, s: EmitScratch, id: u32, blk_tag: u32, mut vblk: Vec<u32>, depth: u32) {
+    if depth > 16u32 || id == NONE_U32 || id.to_u64() >= func.insts.len() {
+        return
+    }
+    let iu = id.to_u64()
+    let c = s.cls[iu]
+    let v = s.var_of[iu]
+    if v != NONE_U32 && (c == CLS_VAR || c == CLS_PARAM || c == CLS_OUT) {
+        let vu = v.to_u64()
+        if vu < vblk.len() && s.vars[vu].kind == VK_LOCAL {
+            merge_var_blk(vu, blk_tag, mut vblk)
+        }
+        return
+    }
+    if c == CLS_INLINE || c == CLS_LEAF {
+        let rec = func.insts[iu]
+        let a_s = rec.arg_start.to_u64()
+        let a_e = a_s + rec.arg_len.to_u64()
+        for ai in a_s..a_e {
+            mark_expr_blk(func, s, func.args[ai], blk_tag, mut vblk, depth + 1u32)
+        }
+    }
+}
+
+fn alloc_blk_local_slot(
+    vu: u64,
+    pool: u8,
+    mut live_v: Vec<u32>,
+    mut live_p: Vec<u8>,
+    mut live_c: Vec<u32>,
+    mut blk_slot: Vec<u32>,
+    mut blk_max: [u32; 3],
+) {
+    if blk_slot[vu] != NONE_U32 {
+        let vu32 = vu.to_u32()
+        for k in 0u64..live_v.len() {
+            if live_v[k] == vu32 { return }
+        }
+        live_v.push(vu32)
+        live_p.push(pool)
+        live_c.push(blk_slot[vu])
+        return
+    }
+    let cand: u32 = 0u32
+    while true {
+        let clash = false
+        for k in 0u64..live_v.len() {
+            if live_p[k] == pool && live_c[k] == cand {
+                clash = true
+                break
+            }
+        }
+        if !clash { break }
+        cand = cand + 1u32
+    }
+    blk_slot[vu] = cand
+    let pi = pool.to_u64()
+    if cand + 1u32 > blk_max[pi] {
+        blk_max[pi] = cand + 1u32
+    }
+    live_v.push(vu.to_u32())
+    live_p.push(pool)
+    live_c.push(cand)
+}
+
+fn mark_expr_blk_local_uses(
+    func: EmitFunc,
+    s: EmitScratch,
+    id: u32,
+    bi_tag: u32,
+    vblk: [u32],
+    mut live_v: Vec<u32>,
+    mut live_p: Vec<u8>,
+    mut live_c: Vec<u32>,
+    mut blk_slot: Vec<u32>,
+    mut blk_max: [u32; 3],
+    depth: u32,
+) {
+    if depth > 16u32 || id == NONE_U32 || id.to_u64() >= func.insts.len() {
+        return
+    }
+    let iu = id.to_u64()
+    let c = s.cls[iu]
+    let v = s.var_of[iu]
+    if v != NONE_U32 && (c == CLS_VAR || c == CLS_PARAM || c == CLS_OUT) {
+        let vu = v.to_u64()
+        if vu < vblk.len() && vblk[vu] == bi_tag {
+            let b = s.vars[vu].bits
+            let pool: u8 = if b <= 64u16 { 0u8 } else if b <= 128u16 { 1u8 } else { 2u8 }
+            alloc_blk_local_slot(vu, pool, mut live_v, mut live_p, mut live_c, mut blk_slot, mut blk_max)
+        }
+        return
+    }
+    if c == CLS_INLINE || c == CLS_LEAF {
+        let rec = func.insts[iu]
+        let a_s = rec.arg_start.to_u64()
+        let a_e = a_s + rec.arg_len.to_u64()
+        for ai in a_s..a_e {
+            mark_expr_blk_local_uses(func, s, func.args[ai], bi_tag, vblk, mut live_v, mut live_p, mut live_c, mut blk_slot, mut blk_max, depth + 1u32)
+        }
+    }
+}
+
+// Two-tier liveness-based graph coloring of VK_LOCAL variables into compact, non-interfering
+// slot numbers (`1..s.next_num-1`), partitioned across scalar (<=64b), 128b, and >=256b pools:
+//   Tier 1: exact bitset liveness + interference coloring for cross-block / multi-def / edge locals.
+//   Tier 2: fast per-block backward linear coloring for single-def block-private locals,
+//           recycled across all blocks so even 35,000-insn giant functions stay < 300 slots.
 fn compact_local_slots(func: EmitFunc, mut s: EmitScratch) -> bool {
     let n_vars = s.vars.len()
     let nb = func.blocks.len()
     if n_vars == 0u64 || nb == 0u64 {
         return false
     }
-    let used = Vec.with_capacity<u8>(n_vars)
+    let vblk = Vec.with_capacity<u32>(n_vars)
+    let def_cnt = Vec.with_capacity<u32>(n_vars)
     for _ in 0u64..n_vars {
-        used.push(0u8)
+        vblk.push(NONE_U32)
+        def_cnt.push(0u32)
     }
     for bi in 0u64..nb {
         let blk = func.blocks[bi]
         if !blk.live { continue }
+        let bi_tag = bi.to_u32()
         let start = blk.first_inst.to_u64()
         let end = start + blk.num_insts.to_u64()
         for ii in start..end {
@@ -5951,7 +6076,12 @@ fn compact_local_slots(func: EmitFunc, mut s: EmitScratch) -> bool {
             if dv != NONE_U32 && (c == CLS_VAR || c == CLS_OUT || c == CLS_PARAM) {
                 let dvu = dv.to_u64()
                 if dvu < n_vars && s.vars[dvu].kind == VK_LOCAL {
-                    used[dvu] = 1u8
+                    def_cnt[dvu] = def_cnt[dvu] + 1u32
+                    if c == CLS_PARAM {
+                        vblk[dvu] = CLS_MULTI_BLK
+                    } else {
+                        merge_var_blk(dvu, bi_tag, mut vblk)
+                    }
                 }
             }
             if c != CLS_PARAM {
@@ -5959,7 +6089,7 @@ fn compact_local_slots(func: EmitFunc, mut s: EmitScratch) -> bool {
                 let a_s = rec.arg_start.to_u64()
                 let a_e = a_s + rec.arg_len.to_u64()
                 for ai in a_s..a_e {
-                    mark_expr_uses_u8(func, s, func.args[ai], mut used, 0u32)
+                    mark_expr_blk(func, s, func.args[ai], bi_tag, mut vblk, 0u32)
                 }
             }
         }
@@ -5975,286 +6105,405 @@ fn compact_local_slots(func: EmitFunc, mut s: EmitScratch) -> bool {
                 if (s.flg[pid] & FLG_NEEDED) == 0u8 { continue }
                 let pv = s.var_of[pid]
                 if pv != NONE_U32 && pv.to_u64() < n_vars && s.vars[pv.to_u64()].kind == VK_LOCAL {
-                    used[pv.to_u64()] = 1u8
+                    vblk[pv.to_u64()] = CLS_MULTI_BLK
                 }
-                mark_expr_uses_u8(func, s, func.edge_args[ea_s + pi.to_u64()], mut used, 0u32)
+                mark_expr_blk(func, s, func.edge_args[ea_s + pi.to_u64()], CLS_MULTI_BLK, mut vblk, 0u32)
             }
         }
     }
 
+    // Any local with != 1 definition (multi-def or uninitialized use) is promoted to Tier 1.
+    let blk_has_local = std.Vec.zeroed_u8(nb)
     let lidx = Vec.with_capacity<u32>(n_vars)
     let lvid = Vec.new<u32>()
+    let has_any_blk_local = false
     for vi in 0u64..n_vars {
-        if used[vi] != 0u8 {
+        let tb = vblk[vi]
+        if tb == NONE_U32 {
+            lidx.push(NONE_U32)
+            continue
+        }
+        if tb != CLS_MULTI_BLK && def_cnt[vi] == 1u32 && tb.to_u64() < nb {
+            blk_has_local[tb.to_u64()] = 1u8
+            has_any_blk_local = true
+            lidx.push(NONE_U32)
+        } else {
+            vblk[vi] = CLS_MULTI_BLK
             lidx.push(lvid.len().to_u32())
             lvid.push(vi.to_u32())
-        } else {
-            lidx.push(NONE_U32)
         }
     }
     let n_loc = lvid.len()
-    if n_loc == 0u64 || n_loc > 2048u64 {
+    if (n_loc == 0u64 && !has_any_blk_local) || n_loc > 4096u64 {
         return false
     }
-    let words = (n_loc + 63u64) / 64u64
-    let use_bs = bs_zero_vec(nb * words)
-    let def_bs = bs_zero_vec(nb * words)
-    let live_in = bs_zero_vec(nb * words)
-    let live_out = bs_zero_vec(nb * words)
-    let cur = bs_zero_vec(words)
-    let edge_u = bs_zero_vec(words)
-    let adj = bs_zero_vec(n_loc * words)
-    let lidx_v = lidx.view_of()
-    let all_ones: u64 = 0xffff_ffff_ffff_ffffu64
 
-    // 1. Compute per-block use/def sets in backward instruction order.
-    for bi in 0u64..nb {
-        let blk = func.blocks[bi]
-        if !blk.live { continue }
-        let base = bi * words
-        let e_s = blk.first_edge.to_u64()
-        let e_e = e_s + blk.num_edges.to_u64()
-        for ei in e_s..e_e {
-            let edge = func.edges[ei]
-            if edge.arg_len == 0u32 { continue }
-            let tblk = func.blocks[edge.target.to_u64()]
-            let ea_s = edge.arg_start.to_u64()
-            for pi in 0u32..edge.arg_len {
-                let pid = (tblk.first_inst + pi).to_u64()
-                if (s.flg[pid] & FLG_NEEDED) == 0u8 { continue }
-                mark_expr_uses_bs(func, s, func.edge_args[ea_s + pi.to_u64()], lidx_v, mut use_bs, base, 0u32)
-            }
-        }
-        let start = blk.first_inst.to_u64()
-        let rev = blk.num_insts.to_u64()
-        while rev > 0u64 {
-            rev = rev - 1u64
-            let ii = start + rev
-            if (s.flg[ii] & FLG_NEEDED) == 0u8 { continue }
-            let c = s.cls[ii]
-            if c == CLS_INLINE { continue }
-            let dv = s.var_of[ii]
-            if dv != NONE_U32 && (c == CLS_VAR || c == CLS_OUT || c == CLS_PARAM) {
-                let li = lidx_v[dv.to_u64()]
-                if li != NONE_U32 {
-                    let lu = li.to_u64()
-                    let wi = base + (lu >> 6u64)
-                    let bm = 1u64 << (lu & 63u64)
-                    use_bs[wi] = use_bs[wi] & (all_ones ^ bm)
-                    def_bs[wi] = def_bs[wi] | bm
-                }
-            }
-            if c != CLS_PARAM {
-                let rec = func.insts[ii]
-                let a_s = rec.arg_start.to_u64()
-                let a_e = a_s + rec.arg_len.to_u64()
-                for ai in a_s..a_e {
-                    mark_expr_uses_bs(func, s, func.args[ai], lidx_v, mut use_bs, base, 0u32)
-                }
-            }
-        }
+    let cross_cnt: [u32; 3] = [0u32, 0u32, 0u32]
+    let cross_col = Vec.with_capacity<u32>(n_loc)
+    for _ in 0u64..n_loc {
+        cross_col.push(0u32)
     }
+    if n_loc > 0u64 {
+        let words = (n_loc + 63u64) / 64u64
+        let use_bs = bs_zero_vec(nb * words)
+        let def_bs = bs_zero_vec(nb * words)
+        let live_in = bs_zero_vec(nb * words)
+        let live_out = bs_zero_vec(nb * words)
+        let cur = bs_zero_vec(words)
+        let edge_u = bs_zero_vec(words)
+        let adj = bs_zero_vec(n_loc * words)
+        let lidx_v = lidx.view_of()
+        let all_ones: u64 = 0xffff_ffff_ffff_ffffu64
 
-    // 2. Backward liveness fixpoint (reverse RPO).
-    let n_rpo = func.rpo.len()
-    let iter: u32 = 0u32
-    while iter < 256u32 {
-        iter = iter + 1u32
-        let changed = false
-        let ri = n_rpo
-        while ri > 0u64 {
-            ri = ri - 1u64
-            let bi = func.rpo[ri].to_u64()
+        // 1. Compute per-block use/def sets in backward instruction order.
+        for bi in 0u64..nb {
             let blk = func.blocks[bi]
             if !blk.live { continue }
             let base = bi * words
             let e_s = blk.first_edge.to_u64()
             let e_e = e_s + blk.num_edges.to_u64()
-            for w in 0u64..words {
-                let lo_w: u64 = 0u64
-                for ei in e_s..e_e {
-                    let tgt = func.edges[ei].target.to_u64()
-                    lo_w = lo_w | live_in[tgt * words + w]
-                }
-                live_out[base + w] = lo_w
-                let new_in = use_bs[base + w] | (lo_w & (all_ones ^ def_bs[base + w]))
-                if new_in != live_in[base + w] {
-                    live_in[base + w] = new_in
-                    changed = true
+            for ei in e_s..e_e {
+                let edge = func.edges[ei]
+                if edge.arg_len == 0u32 { continue }
+                let tblk = func.blocks[edge.target.to_u64()]
+                let ea_s = edge.arg_start.to_u64()
+                for pi in 0u32..edge.arg_len {
+                    let pid = (tblk.first_inst + pi).to_u64()
+                    if (s.flg[pid] & FLG_NEEDED) == 0u8 { continue }
+                    mark_expr_uses_bs(func, s, func.edge_args[ea_s + pi.to_u64()], lidx_v, mut use_bs, base, 0u32)
                 }
             }
-        }
-        if !changed {
-            break
-        }
-    }
-
-    // 3. Build interference matrix over outgoing parallel copies and block bodies.
-    let edge_ps = Vec.new<u32>()
-    for bi in 0u64..nb {
-        let blk = func.blocks[bi]
-        if !blk.live { continue }
-        let base = bi * words
-        for w in 0u64..words {
-            cur[w] = live_out[base + w]
-        }
-        let e_s = blk.first_edge.to_u64()
-        let e_e = e_s + blk.num_edges.to_u64()
-        for ei in e_s..e_e {
-            let edge = func.edges[ei]
-            if edge.arg_len == 0u32 { continue }
-            let tgt = edge.target.to_u64()
-            let tblk = func.blocks[tgt]
-            let ea_s = edge.arg_start.to_u64()
-            for w in 0u64..words {
-                edge_u[w] = live_in[tgt * words + w]
-            }
-            edge_ps.clear()
-            for pi in 0u32..edge.arg_len {
-                let pid = (tblk.first_inst + pi).to_u64()
-                if (s.flg[pid] & FLG_NEEDED) == 0u8 { continue }
-                let pv = s.var_of[pid]
-                if pv != NONE_U32 {
-                    let pli = lidx_v[pv.to_u64()]
-                    if pli != NONE_U32 {
-                        edge_ps.push(pli)
-                        let plu = pli.to_u64()
-                        edge_u[plu >> 6u64] = edge_u[plu >> 6u64] | (1u64 << (plu & 63u64))
+            let start = blk.first_inst.to_u64()
+            let rev = blk.num_insts.to_u64()
+            while rev > 0u64 {
+                rev = rev - 1u64
+                let ii = start + rev
+                if (s.flg[ii] & FLG_NEEDED) == 0u8 { continue }
+                let c = s.cls[ii]
+                if c == CLS_INLINE { continue }
+                let dv = s.var_of[ii]
+                if dv != NONE_U32 && (c == CLS_VAR || c == CLS_OUT || c == CLS_PARAM) {
+                    let li = lidx_v[dv.to_u64()]
+                    if li != NONE_U32 {
+                        let lu = li.to_u64()
+                        let wi = base + (lu >> 6u64)
+                        let bm = 1u64 << (lu & 63u64)
+                        use_bs[wi] = use_bs[wi] & (all_ones ^ bm)
+                        def_bs[wi] = def_bs[wi] | bm
                     }
                 }
-                mark_expr_uses_bs(func, s, func.edge_args[ea_s + pi.to_u64()], lidx_v, mut edge_u, 0u64, 0u32)
-            }
-            for p_idx in edge_ps {
-                let pu = p_idx.to_u64()
-                let abase = pu * words
-                let pw = pu >> 6u64
-                let pbm = 1u64 << (pu & 63u64)
-                for w in 0u64..words {
-                    let mask = if w == pw { edge_u[w] & (all_ones ^ pbm) } else { edge_u[w] }
-                    adj[abase + w] = adj[abase + w] | mask
+                if c != CLS_PARAM {
+                    let rec = func.insts[ii]
+                    let a_s = rec.arg_start.to_u64()
+                    let a_e = a_s + rec.arg_len.to_u64()
+                    for ai in a_s..a_e {
+                        mark_expr_uses_bs(func, s, func.args[ai], lidx_v, mut use_bs, base, 0u32)
+                    }
                 }
             }
-            for pi in 0u32..edge.arg_len {
-                let pid = (tblk.first_inst + pi).to_u64()
-                if (s.flg[pid] & FLG_NEEDED) == 0u8 { continue }
-                mark_expr_uses_bs(func, s, func.edge_args[ea_s + pi.to_u64()], lidx_v, mut cur, 0u64, 0u32)
+        }
+
+        // 2. Backward liveness fixpoint (reverse RPO).
+        let n_rpo = func.rpo.len()
+        let iter: u32 = 0u32
+        while iter < 256u32 {
+            iter = iter + 1u32
+            let changed = false
+            let ri = n_rpo
+            while ri > 0u64 {
+                ri = ri - 1u64
+                let bi = func.rpo[ri].to_u64()
+                let blk = func.blocks[bi]
+                if !blk.live { continue }
+                let base = bi * words
+                let e_s = blk.first_edge.to_u64()
+                let e_e = e_s + blk.num_edges.to_u64()
+                for w in 0u64..words {
+                    let lo_w: u64 = 0u64
+                    for ei in e_s..e_e {
+                        let tgt = func.edges[ei].target.to_u64()
+                        lo_w = lo_w | live_in[tgt * words + w]
+                    }
+                    live_out[base + w] = lo_w
+                    let new_in = use_bs[base + w] | (lo_w & (all_ones ^ def_bs[base + w]))
+                    if new_in != live_in[base + w] {
+                        live_in[base + w] = new_in
+                        changed = true
+                    }
+                }
+            }
+            if !changed {
+                break
             }
         }
-        let start = blk.first_inst.to_u64()
-        let rev = blk.num_insts.to_u64()
-        while rev > 0u64 {
-            rev = rev - 1u64
-            let ii = start + rev
-            if (s.flg[ii] & FLG_NEEDED) == 0u8 { continue }
-            let c = s.cls[ii]
-            if c == CLS_INLINE { continue }
-            let dv = s.var_of[ii]
-            if dv != NONE_U32 && (c == CLS_VAR || c == CLS_OUT || c == CLS_PARAM) {
-                let dvu = dv.to_u64()
-                let li = lidx_v[dvu]
-                if li != NONE_U32 {
-                    // Wide (>=128b) defs may emit multiple lane assignments reading args across lanes,
-                    // so force wide dst to interfere with its own operands to prevent cross-lane clobber.
-                    if c != CLS_PARAM && s.vars[dvu].bits >= 128u16 {
-                        let rec_w = func.insts[ii]
-                        let wa_s = rec_w.arg_start.to_u64()
-                        let wa_e = wa_s + rec_w.arg_len.to_u64()
-                        for ai in wa_s..wa_e {
-                            mark_expr_uses_bs(func, s, func.args[ai], lidx_v, mut cur, 0u64, 0u32)
+
+        // 3. Build interference matrix over outgoing parallel copies and block bodies.
+        let edge_ps = Vec.new<u32>()
+        for bi in 0u64..nb {
+            let blk = func.blocks[bi]
+            if !blk.live { continue }
+            let base = bi * words
+            for w in 0u64..words {
+                cur[w] = live_out[base + w]
+            }
+            let e_s = blk.first_edge.to_u64()
+            let e_e = e_s + blk.num_edges.to_u64()
+            for ei in e_s..e_e {
+                let edge = func.edges[ei]
+                if edge.arg_len == 0u32 { continue }
+                let tgt = edge.target.to_u64()
+                let tblk = func.blocks[tgt]
+                let ea_s = edge.arg_start.to_u64()
+                for w in 0u64..words {
+                    edge_u[w] = live_in[tgt * words + w]
+                }
+                edge_ps.clear()
+                for pi in 0u32..edge.arg_len {
+                    let pid = (tblk.first_inst + pi).to_u64()
+                    if (s.flg[pid] & FLG_NEEDED) == 0u8 { continue }
+                    let pv = s.var_of[pid]
+                    if pv != NONE_U32 {
+                        let pli = lidx_v[pv.to_u64()]
+                        if pli != NONE_U32 {
+                            edge_ps.push(pli)
+                            let plu = pli.to_u64()
+                            edge_u[plu >> 6u64] = edge_u[plu >> 6u64] | (1u64 << (plu & 63u64))
                         }
                     }
-                    let lu = li.to_u64()
-                    let abase = lu * words
-                    let lw = lu >> 6u64
-                    let lbm = 1u64 << (lu & 63u64)
+                    mark_expr_uses_bs(func, s, func.edge_args[ea_s + pi.to_u64()], lidx_v, mut edge_u, 0u64, 0u32)
+                }
+                for p_idx in edge_ps {
+                    let pu = p_idx.to_u64()
+                    let abase = pu * words
+                    let pw = pu >> 6u64
+                    let pbm = 1u64 << (pu & 63u64)
                     for w in 0u64..words {
-                        let mask = if w == lw { cur[w] & (all_ones ^ lbm) } else { cur[w] }
+                        let mask = if w == pw { edge_u[w] & (all_ones ^ pbm) } else { edge_u[w] }
                         adj[abase + w] = adj[abase + w] | mask
                     }
-                    cur[lw] = cur[lw] & (all_ones ^ lbm)
+                }
+                for pi in 0u32..edge.arg_len {
+                    let pid = (tblk.first_inst + pi).to_u64()
+                    if (s.flg[pid] & FLG_NEEDED) == 0u8 { continue }
+                    mark_expr_uses_bs(func, s, func.edge_args[ea_s + pi.to_u64()], lidx_v, mut cur, 0u64, 0u32)
                 }
             }
-            if c != CLS_PARAM {
-                let rec = func.insts[ii]
-                let a_s = rec.arg_start.to_u64()
-                let a_e = a_s + rec.arg_len.to_u64()
-                for ai in a_s..a_e {
-                    mark_expr_uses_bs(func, s, func.args[ai], lidx_v, mut cur, 0u64, 0u32)
+            let start = blk.first_inst.to_u64()
+            let rev = blk.num_insts.to_u64()
+            while rev > 0u64 {
+                rev = rev - 1u64
+                let ii = start + rev
+                if (s.flg[ii] & FLG_NEEDED) == 0u8 { continue }
+                let c = s.cls[ii]
+                if c == CLS_INLINE { continue }
+                let dv = s.var_of[ii]
+                if dv != NONE_U32 && (c == CLS_VAR || c == CLS_OUT || c == CLS_PARAM) {
+                    let dvu = dv.to_u64()
+                    let li = lidx_v[dvu]
+                    if li != NONE_U32 {
+                        if c != CLS_PARAM && s.vars[dvu].bits >= 128u16 {
+                            let rec_w = func.insts[ii]
+                            let wa_s = rec_w.arg_start.to_u64()
+                            let wa_e = wa_s + rec_w.arg_len.to_u64()
+                            for ai in wa_s..wa_e {
+                                mark_expr_uses_bs(func, s, func.args[ai], lidx_v, mut cur, 0u64, 0u32)
+                            }
+                        }
+                        let lu = li.to_u64()
+                        let abase = lu * words
+                        let lw = lu >> 6u64
+                        let lbm = 1u64 << (lu & 63u64)
+                        for w in 0u64..words {
+                            let mask = if w == lw { cur[w] & (all_ones ^ lbm) } else { cur[w] }
+                            adj[abase + w] = adj[abase + w] | mask
+                        }
+                        cur[lw] = cur[lw] & (all_ones ^ lbm)
+                    }
                 }
-            }
-        }
-    }
-
-    // Symmetrize interference matrix.
-    for a in 0u64..n_loc {
-        let abase = a * words
-        let aw = a >> 6u64
-        let abm = 1u64 << (a & 63u64)
-        for w in 0u64..words {
-            let bits = adj[abase + w]
-            if bits == 0u64 { continue }
-            for b in 0u64..64u64 {
-                if (bits & (1u64 << b)) != 0u64 {
-                    let nb_idx = (w << 6u64) + b
-                    if nb_idx < n_loc {
-                        adj[nb_idx * words + aw] = adj[nb_idx * words + aw] | abm
+                if c != CLS_PARAM {
+                    let rec = func.insts[ii]
+                    let a_s = rec.arg_start.to_u64()
+                    let a_e = a_s + rec.arg_len.to_u64()
+                    for ai in a_s..a_e {
+                        mark_expr_uses_bs(func, s, func.args[ai], lidx_v, mut cur, 0u64, 0u32)
                     }
                 }
             }
         }
-    }
 
-    // 4. Greedy coloring into 3 disjoint pools: <=64b (0), <=128b (1), >=256b (2).
-    let colors = Vec.with_capacity<u32>(n_loc)
-    for _ in 0u64..n_loc {
-        colors.push(0u32)
-    }
-    let next_color: u32 = 1u32
-    let used_c = Vec.new<u8>()
-    for pool in 0u8..3u8 {
-        let pool_start = next_color
-        for i in 0u64..n_loc {
-            let b = s.vars[lvid[i].to_u64()].bits
-            let p: u8 = if b <= 64u16 { 0u8 } else if b <= 128u16 { 1u8 } else { 2u8 }
-            if p != pool { continue }
-            let n_cur = (next_color - pool_start).to_u64()
-            used_c.clear()
-            for _ in 0u64..n_cur {
-                used_c.push(0u8)
-            }
-            let abase = i * words
+        // Symmetrize interference matrix.
+        for a in 0u64..n_loc {
+            let abase = a * words
+            let aw = a >> 6u64
+            let abm = 1u64 << (a & 63u64)
             for w in 0u64..words {
                 let bits = adj[abase + w]
                 if bits == 0u64 { continue }
-                for bit in 0u64..64u64 {
-                    if (bits & (1u64 << bit)) != 0u64 {
-                        let j = (w << 6u64) + bit
-                        if j < n_loc {
-                            let cj = colors[j]
-                            if cj >= pool_start && cj < next_color {
-                                used_c[(cj - pool_start).to_u64()] = 1u8
+                for b in 0u64..64u64 {
+                    if (bits & (1u64 << b)) != 0u64 {
+                        let nb_idx = (w << 6u64) + b
+                        if nb_idx < n_loc {
+                            adj[nb_idx * words + aw] = adj[nb_idx * words + aw] | abm
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Greedy coloring per pool (0-based within each pool).
+        let used_c = Vec.new<u8>()
+        for pool in 0u8..3u8 {
+            let pool_cnt: u32 = 0u32
+            for i in 0u64..n_loc {
+                let b = s.vars[lvid[i].to_u64()].bits
+                let p: u8 = if b <= 64u16 { 0u8 } else if b <= 128u16 { 1u8 } else { 2u8 }
+                if p != pool { continue }
+                let n_cur = pool_cnt.to_u64()
+                used_c.clear()
+                for _ in 0u64..n_cur {
+                    used_c.push(0u8)
+                }
+                let abase = i * words
+                for w in 0u64..words {
+                    let bits = adj[abase + w]
+                    if bits == 0u64 { continue }
+                    for bit in 0u64..64u64 {
+                        if (bits & (1u64 << bit)) != 0u64 {
+                            let j = (w << 6u64) + bit
+                            if j < i {
+                                let jb = s.vars[lvid[j].to_u64()].bits
+                                let jp: u8 = if jb <= 64u16 { 0u8 } else if jb <= 128u16 { 1u8 } else { 2u8 }
+                                if jp == pool {
+                                    let cj = cross_col[j].to_u64()
+                                    if cj < n_cur {
+                                        used_c[cj] = 1u8
+                                    }
+                                }
                             }
                         }
                     }
                 }
-            }
-            let chosen: u32 = 0u32
-            for ci in 0u64..n_cur {
-                if used_c[ci] == 0u8 {
-                    chosen = pool_start + ci.to_u32()
-                    break
+                let chosen = pool_cnt
+                for ci in 0u64..n_cur {
+                    if used_c[ci] == 0u8 {
+                        chosen = ci.to_u32()
+                        break
+                    }
                 }
+                if chosen == pool_cnt {
+                    pool_cnt = pool_cnt + 1u32
+                }
+                cross_col[i] = chosen
             }
-            if chosen == 0u32 {
-                chosen = next_color
-                next_color = next_color + 1u32
-            }
-            colors[i] = chosen
+            cross_cnt[pool.to_u64()] = pool_cnt
         }
     }
 
+    // 5. Tier 2: per-block linear coloring for single-def block-private locals (recycled per block).
+    let max_blk_cnt: [u32; 3] = [0u32, 0u32, 0u32]
+    let blk_slot = Vec.with_capacity<u32>(n_vars)
+    for _ in 0u64..n_vars {
+        blk_slot.push(NONE_U32)
+    }
+    if has_any_blk_local {
+        let vblk_v = vblk.view_of()
+        let live_v = Vec.new<u32>()
+        let live_p = Vec.new<u8>()
+        let live_c = Vec.new<u32>()
+        for bi in 0u64..nb {
+            if blk_has_local[bi] == 0u8 { continue }
+            let blk = func.blocks[bi]
+            if !blk.live { continue }
+            let bi_tag = bi.to_u32()
+            live_v.clear()
+            live_p.clear()
+            live_c.clear()
+            let blk_max: [u32; 3] = [0u32, 0u32, 0u32]
+            let start = blk.first_inst.to_u64()
+            let rev = blk.num_insts.to_u64()
+            while rev > 0u64 {
+                rev = rev - 1u64
+                let ii = start + rev
+                if (s.flg[ii] & FLG_NEEDED) == 0u8 { continue }
+                let c = s.cls[ii]
+                if c == CLS_INLINE { continue }
+                let dv = s.var_of[ii]
+                if dv != NONE_U32 && (c == CLS_VAR || c == CLS_OUT) {
+                    let dvu = dv.to_u64()
+                    if dvu < n_vars && vblk_v[dvu] == bi_tag {
+                        let b = s.vars[dvu].bits
+                        let pool: u8 = if b <= 64u16 { 0u8 } else if b <= 128u16 { 1u8 } else { 2u8 }
+                        if b >= 128u16 {
+                            let rec_w = func.insts[ii]
+                            let wa_s = rec_w.arg_start.to_u64()
+                            let wa_e = wa_s + rec_w.arg_len.to_u64()
+                            for ai in wa_s..wa_e {
+                                mark_expr_blk_local_uses(func, s, func.args[ai], bi_tag, vblk_v, mut live_v, mut live_p, mut live_c, mut blk_slot, mut blk_max, 0u32)
+                            }
+                        }
+                        if blk_slot[dvu] == NONE_U32 {
+                            alloc_blk_local_slot(dvu, pool, mut live_v, mut live_p, mut live_c, mut blk_slot, mut blk_max)
+                        }
+                        // Remove single-def `dv` from live set on its defining instruction.
+                        let rm_k = live_v.len()
+                        for k in 0u64..live_v.len() {
+                            if live_v[k] == dv {
+                                rm_k = k
+                                break
+                            }
+                        }
+                        if rm_k < live_v.len() {
+                            let last = live_v.len() - 1u64
+                            if rm_k != last {
+                                live_v[rm_k] = live_v[last]
+                                live_p[rm_k] = live_p[last]
+                                live_c[rm_k] = live_c[last]
+                            }
+                            let _ = live_v.pop() ?? 0u32
+                            let _ = live_p.pop() ?? 0u8
+                            let _ = live_c.pop() ?? 0u32
+                        }
+                    }
+                }
+                if c != CLS_PARAM {
+                    let rec = func.insts[ii]
+                    let a_s = rec.arg_start.to_u64()
+                    let a_e = a_s + rec.arg_len.to_u64()
+                    for ai in a_s..a_e {
+                        mark_expr_blk_local_uses(func, s, func.args[ai], bi_tag, vblk_v, mut live_v, mut live_p, mut live_c, mut blk_slot, mut blk_max, 0u32)
+                    }
+                }
+            }
+            for pi in 0u64..3u64 {
+                if blk_max[pi] > max_blk_cnt[pi] {
+                    max_blk_cnt[pi] = blk_max[pi]
+                }
+            }
+        }
+    }
+
+    // 6. Finalize disjoint pool bases: [cross | block-local] for each of pools 0, 1, 2.
+    let base0: u32 = 1u32
+    let base1: u32 = base0 + cross_cnt[0u64] + max_blk_cnt[0u64]
+    let base2: u32 = base1 + cross_cnt[1u64] + max_blk_cnt[1u64]
+    let next_color: u32 = base2 + cross_cnt[2u64] + max_blk_cnt[2u64]
     for i in 0u64..n_loc {
-        s.var_num[lvid[i].to_u64()] = colors[i]
+        let vu = lvid[i].to_u64()
+        let b = s.vars[vu].bits
+        let pbase: u32 = if b <= 64u16 { base0 } else if b <= 128u16 { base1 } else { base2 }
+        s.var_num[vu] = pbase + cross_col[i]
+    }
+    if has_any_blk_local {
+        for vi in 0u64..n_vars {
+            let bs = blk_slot[vi]
+            if bs != NONE_U32 {
+                let b = s.vars[vi].bits
+                let pbase: u32 = if b <= 64u16 { base0 + cross_cnt[0u64] }
+                    else if b <= 128u16 { base1 + cross_cnt[1u64] }
+                    else { base2 + cross_cnt[2u64] }
+                s.var_num[vi] = pbase + bs
+            }
+        }
     }
     s.locals.clear()
     s.next_num = next_color

@@ -48,6 +48,14 @@ pub const NF_SEH_EXCEPT1: u32 = 134217728u32
 pub const NF_READS_RDFLAGS: u32 = 268435456u32
 pub const NF_SEG_RD: u32 = 536870912u32
 pub const NF_STACK_ARGS_17_24: u32 = 1073741824u32
+pub const NF_STACK_ARGS_25_32: u32 = 2147483648u32
+
+fn flag_for_sarg_off(off: i64) -> u32 {
+    if off > 192i64 { NF_STACK_ARGS_25_32 }
+    else if off > 128i64 { NF_STACK_ARGS_17_24 }
+    else if off >= 72i64 { NF_STACK_ARGS_9_16 }
+    else { NF_USES_STACK_ARGS }
+}
 
 fn is_volatile_custom_gpr(reg: u32) -> bool {
     reg == core.RREG_RAX || reg == core.RREG_R10 || reg == core.RREG_R11
@@ -210,8 +218,6 @@ pub fn classify_native_ir_flags(g: core.FuncGraph, f: ir.Function, abi_id: u8, c
             || op == x86.OP_SYSRET
             || op == x86.OP_SYSRETQ
             || op == x86.OP_SWAPGS
-            || op == x86.OP_LGDT
-            || op == x86.OP_LIDT
             || op == x86.OP_LLDT
             || op == x86.OP_LTR
             || op == x86.OP_HLT
@@ -221,7 +227,6 @@ pub fn classify_native_ir_flags(g: core.FuncGraph, f: ir.Function, abi_id: u8, c
             || op == x86.OP_SYSEXIT
             || op == x86.OP_SYSEXITQ
             || op == x86.OP_WRGSBASE
-            || op == x86.OP_WRFSBASE
             || op == x86.OP_XSAVE
             || op == x86.OP_XSAVE64
             || op == x86.OP_XSAVEC
@@ -267,6 +272,7 @@ pub fn classify_native_ir_flags(g: core.FuncGraph, f: ir.Function, abi_id: u8, c
     let ni = f.num_insts()
     let has_ctrl_exit = false
     let has_trap_bp = false
+    let seg_rd_count: u32 = 0u32
     for i in 0u64..ni {
         let op = f.inst_op[i]
         if op == ir.OP_RETURN || op == ir.OP_TAIL_CALL || op == ir.OP_INDIRECT_JUMP || op == ir.OP_CALL {
@@ -285,13 +291,10 @@ pub fn classify_native_ir_flags(g: core.FuncGraph, f: ir.Function, abi_id: u8, c
                 || intr == ir.INTR_SYS_LTR
                 || intr == ir.INTR_SYS_SEG_WR
                 || intr == ir.INTR_SYS_WRGSBASE
-                || intr == ir.INTR_SYS_WRFSBASE
                 || intr == ir.INTR_SYS_XSAVE
                 || intr == ir.INTR_SYS_XRSTOR
                 || intr == ir.INTR_SYS_CET
             {
-                flags = flags | NF_PRIV_CTX_ASM
-            } else if intr == ir.INTR_SYS_DT && (sub == 1u8 || sub == 3u8) {
                 flags = flags | NF_PRIV_CTX_ASM
             } else if intr == ir.INTR_SYS_WRCR && sub != 0u8 && sub != 2u8 && sub != 3u8 && sub != 4u8 && sub != 8u8 && !(sub >= 16u8 && sub <= 23u8) {
                 flags = flags | NF_PRIV_CTX_ASM
@@ -300,7 +303,8 @@ pub fn classify_native_ir_flags(g: core.FuncGraph, f: ir.Function, abi_id: u8, c
             } else if intr == ir.INTR_SYS_RDFSBASE {
                 flags = flags | NF_USES_FS
             } else if intr == ir.INTR_SYS_SEG_RD {
-                flags = flags | NF_PRIV_CTX_ASM | NF_SEG_RD
+                seg_rd_count = seg_rd_count + 1u32
+                flags = flags | NF_SEG_RD
             } else if intr == ir.INTR_SYS_RDFLAGS {
                 flags = flags | NF_READS_RDFLAGS
             }
@@ -321,6 +325,11 @@ pub fn classify_native_ir_flags(g: core.FuncGraph, f: ir.Function, abi_id: u8, c
                 has_trap_bp = true
             }
         }
+    }
+    // Preserve context-capture stubs (reading >= 3 seg regs or tiny <= 128 B stubs like 0x4fe09a)
+    // as NF_PRIV_CTX_ASM while allowing isolated `mov ax, cs/ds/ss` queries via `fear_sys_seg_rd`.
+    if seg_rd_count >= 3u32 || (seg_rd_count > 0u32 && code_size <= 128u64) {
+        flags = flags | NF_PRIV_CTX_ASM
     }
     if has_trap_bp && !has_ctrl_exit {
         flags = flags | NF_DATA_NOT_CODE
@@ -436,11 +445,83 @@ pub fn classify_native_ir_flags(g: core.FuncGraph, f: ir.Function, abi_id: u8, c
                 }
             }
             let ek = entry_kind.view_of()
+            // Fix 4B: Identify pure callee-saved prologue spill slices (`OP_EXTRACT`/`OP_TRUNC`
+            // of callee-saved GPR `ek==2` or callee-saved XMM `ek==4`) whose ONLY consumers are
+            // `OP_STORE` value operands (`b`) or `OP_RETURN`, preventing false `NF_XMM_ABI`/`NF_CUSTOM_ABI`.
+            let pure_spill = std.Vec.zeroed_u8(ni)
+            let has_pure_spill = false
+            for i in 0u64..ni {
+                let op = f.inst_op[i]
+                if op == ir.OP_EXTRACT || op == ir.OP_TRUNC {
+                    let a_id = f.inst_a[i].to_u64()
+                    if a_id < ni && (ek[a_id] == 2u8 || ek[a_id] == 4u8) {
+                        pure_spill[i] = 1u8
+                        has_pure_spill = true
+                    }
+                }
+            }
+            if has_pure_spill {
+                for i in 0u64..ni {
+                    let op = f.inst_op[i]
+                    if op == ir.OP_NOP || op == ir.OP_CONST || op == ir.OP_CONST_WIDE
+                        || op == ir.OP_UNDEF || op == ir.OP_PARAM || op == ir.OP_GET_REG
+                        || op == ir.OP_SET_REG || op == ir.OP_ENTRY_REG || op == ir.OP_CALL_DEF
+                        || op == ir.OP_EFFECT_DEF || op == ir.OP_RESULT || op == ir.OP_JUMP
+                        || op == ir.OP_RETURN || op == ir.OP_TRAP || op == ir.OP_UNREACHABLE
+                    {
+                        continue
+                    }
+                    if op == ir.OP_STORE {
+                        let a_u = f.inst_a[i].to_u64()
+                        if a_u < ni { pure_spill[a_u] = 0u8 }
+                        continue
+                    }
+                    if op == ir.OP_CALL || op == ir.OP_TAIL_CALL || op == ir.OP_INDIRECT_JUMP
+                        || op == ir.OP_INTRINSIC || op == ir.OP_UNKNOWN
+                    {
+                        let ps = f.inst_a[i].to_u64()
+                        let pl = f.inst_b[i].to_u64()
+                        if ps + pl <= f.pool.len() {
+                            for k in ps..(ps + pl) {
+                                let arg = f.pool[k].to_u64()
+                                if arg < ni { pure_spill[arg] = 0u8 }
+                            }
+                        }
+                        continue
+                    }
+                    let a_u = f.inst_a[i].to_u64()
+                    let b_u = f.inst_b[i].to_u64()
+                    if a_u < ni { pure_spill[a_u] = 0u8 }
+                    if op != ir.OP_LOAD && op != ir.OP_TRAP_IF
+                        && op != ir.OP_BRANCH && op != ir.OP_SWITCH
+                        && !(op >= ir.OP_NOT && op <= ir.OP_PARITY)
+                        && !(op >= ir.OP_ZEXT && op <= ir.OP_EXTRACT)
+                        && op != ir.OP_FSQRT && op != ir.OP_FNEG && op != ir.OP_FABS
+                        && !(op >= ir.OP_FROUND && op <= ir.OP_FTOUI)
+                    {
+                        if b_u < ni { pure_spill[b_u] = 0u8 }
+                    }
+                    if op == ir.OP_SELECT || op == ir.OP_FMULADD {
+                        let c_u = f.inst_c[i].to_u64()
+                        if c_u < ni { pure_spill[c_u] = 0u8 }
+                    }
+                }
+                let ne_ps = f.edge_arg_start.len()
+                for eid in 0u64..ne_ps {
+                    let eargs = f.edge_args_view(eid.to_u32())
+                    for j in 0u64..eargs.len() {
+                        let arg = eargs[j].to_u64()
+                        if arg < ni { pure_spill[arg] = 0u8 }
+                    }
+                }
+            }
             for i in 0u64..ni {
                 let op = f.inst_op[i]
                 let a_id = f.inst_a[i].to_u64()
                 let b_id = f.inst_b[i].to_u64()
-                if op == ir.OP_TRUNC && skip_bsr_trunc[i] != 0u8 {
+                if (op == ir.OP_TRUNC && skip_bsr_trunc[i] != 0u8)
+                    || ((op == ir.OP_EXTRACT || op == ir.OP_TRUNC) && pure_spill[i] != 0u8)
+                {
                     continue
                 }
 
@@ -504,9 +585,14 @@ pub fn classify_native_ir_flags(g: core.FuncGraph, f: ir.Function, abi_id: u8, c
                     let ps = a_id
                     let pl = b_id
                     if ps + pl <= f.pool.len() {
-                        // Ignore vector self-xor zeroing idiom (`pxor xmm0, xmm0` / `xorps xmm0, xmm0`).
-                        if op == ir.OP_INTRINSIC && f.inst_c[i] == ir.INTR_VEC_XOR && pl == 2u64
-                            && f.pool[ps] == f.pool[ps + 1u64]
+                        // Ignore vector self-materializing idioms (`pxor/xorps/pandn/psub*/pcmpeq*/pcmpgt* xmm, xmm`).
+                        let iv = f.inst_c[i]
+                        if op == ir.OP_INTRINSIC && pl == 2u64 && f.pool[ps] == f.pool[ps + 1u64]
+                            && (iv == ir.INTR_VEC_XOR
+                                || iv == ir.INTR_VEC_ANDN
+                                || iv == ir.INTR_VEC_ISUB
+                                || iv == ir.INTR_VEC_ICMPEQ
+                                || iv == ir.INTR_VEC_ICMPGT)
                         {
                             continue
                         }
@@ -775,8 +861,8 @@ fn detect_stack_args_and_retaddr(f: ir.Function) -> u32 {
     // to 0 or `EVENT_DATA_DESCRIPTOR`) is never a `va_list` base; home-space `va_start` requires
     // the full contiguous trailing register suffix (`16: rdx+r8+r9`, `24: r8+r9`, `32: r9`).
     let home_reg_mask: u32 = 0u32
-    let non_entry_wr_mask: u32 = 0u32
-    let etw_desc_mask: u32 = 0u32
+    let non_entry_wr_mask: u64 = 0u64
+    let etw_desc_mask: u64 = 0u64
     for i in 0u64..ni {
         if f.inst_op[i] == ir.OP_STORE {
             let a = f.inst_a[i].to_u64()
@@ -797,14 +883,14 @@ fn detect_stack_args_and_retaddr(f: ir.Function) -> u32 {
                         is_home_spill = true
                     }
                 }
-                if !is_home_spill && off_s >= 8i64 && off_s <= 199i64 {
-                    let sbit = (off_s / 8i64).to_u32()
-                    if sbit < 25u32 {
-                        non_entry_wr_mask = non_entry_wr_mask | (1u32 << sbit)
+                if !is_home_spill && off_s >= 8i64 && off_s <= 263i64 {
+                    let sbit = (off_s / 8i64).to_u64()
+                    if sbit < 33u64 {
+                        non_entry_wr_mask = non_entry_wr_mask | (1u64 << sbit)
                     }
                 }
             }
-            if b < ni && has_rsp[b] && rsp_off[b] >= 40i64 && rsp_off[b] <= 192i64 && (rsp_off[b] & 7i64) == 0i64 {
+            if b < ni && has_rsp[b] && rsp_off[b] >= 40i64 && rsp_off[b] <= 256i64 && (rsp_off[b] & 7i64) == 0i64 {
                 // `EVENT_DATA_DESCRIPTOR`: `*(ptr*)(a) = &entry_rsp[+off]; *(u32|u64*)(a + 8) = 1|2|4|8|16;`
                 // Proves `&entry_rsp[+off]` is a fixed-width scalar param slot, never a `va_list`.
                 // Handles both heap/array descriptors (`OP_ADD(a, 8)`) and stack descriptors (`rsp_off[a] + 8`).
@@ -837,9 +923,9 @@ fn detect_stack_args_and_retaddr(f: ir.Function) -> u32 {
                     }
                 }
                 if found_len {
-                    let sbit = (rsp_off[b] / 8i64).to_u32()
-                    if sbit < 25u32 {
-                        etw_desc_mask = etw_desc_mask | (1u32 << sbit)
+                    let sbit = (rsp_off[b] / 8i64).to_u64()
+                    if sbit < 33u64 {
+                        etw_desc_mask = etw_desc_mask | (1u64 << sbit)
                     }
                 }
             }
@@ -853,10 +939,8 @@ fn detect_stack_args_and_retaddr(f: ir.Function) -> u32 {
             if a < ni && has_rsp[a] {
                 out = out | NF_USES_SP
                 if rsp_off[a] >= 72i64 && rsp_off[a] < 4096i64 {
-                    if rsp_off[a] <= 128i64 {
-                        out = out | NF_STACK_ARGS_9_16
-                    } else if rsp_off[a] <= 192i64 {
-                        out = out | NF_STACK_ARGS_17_24
+                    if rsp_off[a] <= 256i64 {
+                        out = out | flag_for_sarg_off(rsp_off[a])
                     } else {
                         out = out | NF_STACK_ARGS_GT8
                     }
@@ -872,10 +956,8 @@ fn detect_stack_args_and_retaddr(f: ir.Function) -> u32 {
             if a < ni && has_rsp[a] {
                 out = out | NF_USES_SP
                 if rsp_off[a] >= 72i64 && rsp_off[a] < 4096i64 {
-                    if rsp_off[a] <= 128i64 {
-                        out = out | NF_STACK_ARGS_9_16
-                    } else if rsp_off[a] <= 192i64 {
-                        out = out | NF_STACK_ARGS_17_24
+                    if rsp_off[a] <= 256i64 {
+                        out = out | flag_for_sarg_off(rsp_off[a])
                     } else {
                         out = out | NF_STACK_ARGS_GT8
                     }
@@ -885,16 +967,13 @@ fn detect_stack_args_and_retaddr(f: ir.Function) -> u32 {
             }
             if b < ni && has_rsp[b] && rsp_off[b] < 4096i64 {
                 let off_b = rsp_off[b]
-                let is_local_slot = off_b >= 40i64 && off_b <= 199i64
-                    && (((non_entry_wr_mask | etw_desc_mask) & (1u32 << (off_b / 8i64).to_u32())) != 0u32)
-                let is_va_home = (off_b == 16i64 && (home_reg_mask & 7u32) == 7u32 && (non_entry_wr_mask & 4u32) == 0u32)
-                    || (off_b == 24i64 && (home_reg_mask & 6u32) == 6u32 && (non_entry_wr_mask & 8u32) == 0u32)
-                    || (off_b == 32i64 && (home_reg_mask & 4u32) == 4u32 && (non_entry_wr_mask & 16u32) == 0u32)
+                let is_local_slot = off_b >= 40i64 && off_b <= 263i64
+                    && (((non_entry_wr_mask | etw_desc_mask) & (1u64 << (off_b / 8i64).to_u64())) != 0u64)
+                let is_va_home = (off_b == 16i64 && (home_reg_mask & 7u32) == 7u32 && (non_entry_wr_mask & 4u64) == 0u64)
+                    || (off_b == 24i64 && (home_reg_mask & 6u32) == 6u32 && (non_entry_wr_mask & 8u64) == 0u64)
+                    || (off_b == 32i64 && (home_reg_mask & 4u32) == 4u32 && (non_entry_wr_mask & 16u64) == 0u64)
                 if is_local_slot {
-                    out = out | NF_USES_SP
-                    if off_b > 128i64 { out = out | NF_STACK_ARGS_17_24 }
-                    else if off_b >= 72i64 { out = out | NF_STACK_ARGS_9_16 }
-                    else { out = out | NF_USES_STACK_ARGS }
+                    out = out | NF_USES_SP | flag_for_sarg_off(off_b)
                 } else if off_b >= 40i64 || is_va_home {
                     out = out | NF_USES_SP | NF_STACK_ARGS_GT8
                 }
@@ -904,26 +983,32 @@ fn detect_stack_args_and_retaddr(f: ir.Function) -> u32 {
             let b = f.inst_b[i].to_u64()
             let a_va = a < ni && has_rsp[a] && rsp_off[a] < 4096i64
                 && (rsp_off[a] >= 40i64
-                    || (rsp_off[a] == 16i64 && (home_reg_mask & 7u32) == 7u32 && (non_entry_wr_mask & 4u32) == 0u32)
-                    || (rsp_off[a] == 24i64 && (home_reg_mask & 6u32) == 6u32 && (non_entry_wr_mask & 8u32) == 0u32)
-                    || (rsp_off[a] == 32i64 && (home_reg_mask & 4u32) == 4u32 && (non_entry_wr_mask & 16u32) == 0u32))
+                    || (rsp_off[a] == 16i64 && (home_reg_mask & 7u32) == 7u32 && (non_entry_wr_mask & 4u64) == 0u64)
+                    || (rsp_off[a] == 24i64 && (home_reg_mask & 6u32) == 6u32 && (non_entry_wr_mask & 8u64) == 0u64)
+                    || (rsp_off[a] == 32i64 && (home_reg_mask & 4u32) == 4u32 && (non_entry_wr_mask & 16u64) == 0u64))
             let b_va = b < ni && has_rsp[b] && rsp_off[b] < 4096i64
                 && (rsp_off[b] >= 40i64
-                    || (rsp_off[b] == 16i64 && (home_reg_mask & 7u32) == 7u32 && (non_entry_wr_mask & 4u32) == 0u32)
-                    || (rsp_off[b] == 24i64 && (home_reg_mask & 6u32) == 6u32 && (non_entry_wr_mask & 8u32) == 0u32)
-                    || (rsp_off[b] == 32i64 && (home_reg_mask & 4u32) == 4u32 && (non_entry_wr_mask & 16u32) == 0u32))
+                    || (rsp_off[b] == 16i64 && (home_reg_mask & 7u32) == 7u32 && (non_entry_wr_mask & 4u64) == 0u64)
+                    || (rsp_off[b] == 24i64 && (home_reg_mask & 6u32) == 6u32 && (non_entry_wr_mask & 8u64) == 0u64)
+                    || (rsp_off[b] == 32i64 && (home_reg_mask & 4u32) == 4u32 && (non_entry_wr_mask & 16u64) == 0u64))
             if (a_va && !(b < ni && f.inst_op[b] == ir.OP_CONST))
                 || (b_va && !(a < ni && f.inst_op[a] == ir.OP_CONST))
             {
                 out = out | NF_USES_SP | NF_STACK_ARGS_GT8
             }
         } else if op == ir.OP_CALL || op == ir.OP_TAIL_CALL || op == ir.OP_INDIRECT_JUMP || op == ir.OP_INTRINSIC {
-            if op == ir.OP_TAIL_CALL {
-                // Tail call passes caller's [entry_sp+40..+72) (or +136 for sargs16) through untouched.
-                out = out | NF_USES_STACK_ARGS | NF_HAS_TAIL_CALL
-            }
             let ps = f.inst_a[i].to_u64()
             let pl = f.inst_b[i].to_u64()
+            if op == ir.OP_TAIL_CALL {
+                // Direct tail-call stack-arg requirements are propagated across exact `is_tail()` edges;
+                // indirect tail-calls conservatively set NF_USES_STACK_ARGS.
+                out = out | NF_HAS_TAIL_CALL
+                let is_direct_tail = pl > 0u64 && ps < f.pool.len()
+                    && f.pool[ps].to_u64() < ni && f.inst_op[f.pool[ps].to_u64()] == ir.OP_CONST
+                if !is_direct_tail {
+                    out = out | NF_USES_STACK_ARGS
+                }
+            }
             let is_byte_nz_intr = op == ir.OP_INTRINSIC && (f.inst_c[i] == ir.INTR_SEH_ENTER_BYTE_NZ || f.inst_c[i] == ir.INTR_SEH_ENTER_PTR_BYTE_EQ1 || f.inst_c[i] == ir.INTR_SEH_ENTER_BC135 || f.inst_c[i] == ir.INTR_SEH_ENTER_STATUS_NORM || f.inst_c[i] == ir.INTR_SEH_ENTER_43E3E0 || f.inst_c[i] == ir.INTR_SEH_ENTER_BYTE_EQ1)
             if ps + pl <= f.pool.len() {
                 for k in ps..(ps + pl) {
@@ -932,19 +1017,15 @@ fn detect_stack_args_and_retaddr(f: ir.Function) -> u32 {
                         out = out | NF_USES_SP
                         let off_a = rsp_off[arg]
                         if off_a < 4096i64 {
-                            let is_local_slot = off_a >= 40i64 && off_a <= 199i64
-                                && (non_entry_wr_mask & (1u32 << (off_a / 8i64).to_u32())) != 0u32
-                            let is_va_home = (off_a == 16i64 && (home_reg_mask & 7u32) == 7u32 && (non_entry_wr_mask & 4u32) == 0u32)
-                                || (off_a == 24i64 && (home_reg_mask & 6u32) == 6u32 && (non_entry_wr_mask & 8u32) == 0u32)
-                                || (off_a == 32i64 && (home_reg_mask & 4u32) == 4u32 && (non_entry_wr_mask & 16u32) == 0u32)
-                            if is_byte_nz_intr && off_a >= 40i64 && off_a <= 192i64 {
-                                if off_a > 128i64 { out = out | NF_STACK_ARGS_17_24 }
-                                else if off_a >= 72i64 { out = out | NF_STACK_ARGS_9_16 }
-                                else { out = out | NF_USES_STACK_ARGS }
+                            let is_local_slot = off_a >= 40i64 && off_a <= 263i64
+                                && (((non_entry_wr_mask | etw_desc_mask) & (1u64 << (off_a / 8i64).to_u64())) != 0u64)
+                            let is_va_home = (off_a == 16i64 && (home_reg_mask & 7u32) == 7u32 && (non_entry_wr_mask & 4u64) == 0u64)
+                                || (off_a == 24i64 && (home_reg_mask & 6u32) == 6u32 && (non_entry_wr_mask & 8u64) == 0u64)
+                                || (off_a == 32i64 && (home_reg_mask & 4u32) == 4u32 && (non_entry_wr_mask & 16u64) == 0u64)
+                            if is_byte_nz_intr && off_a >= 40i64 && off_a <= 256i64 {
+                                out = out | flag_for_sarg_off(off_a)
                             } else if is_local_slot {
-                                if off_a > 128i64 { out = out | NF_STACK_ARGS_17_24 }
-                                else if off_a >= 72i64 { out = out | NF_STACK_ARGS_9_16 }
-                                else { out = out | NF_USES_STACK_ARGS }
+                                out = out | flag_for_sarg_off(off_a)
                             } else if off_a >= 40i64 || is_va_home {
                                 out = out | NF_STACK_ARGS_GT8
                             }
@@ -984,17 +1065,14 @@ fn detect_stack_args_and_retaddr(f: ir.Function) -> u32 {
             let arg = eargs[j].to_u64()
             if arg < ni && has_rsp[arg] && rsp_off[arg] < 4096i64 {
                 let off_e = rsp_off[arg]
-                let is_local_slot = off_e >= 40i64 && off_e <= 199i64
-                    && (non_entry_wr_mask & (1u32 << (off_e / 8i64).to_u32())) != 0u32
+                let is_local_slot = off_e >= 40i64 && off_e <= 263i64
+                    && (((non_entry_wr_mask | etw_desc_mask) & (1u64 << (off_e / 8i64).to_u64())) != 0u64)
                 let needs_check = !is_local_slot && (off_e >= 40i64
-                    || (off_e == 16i64 && (home_reg_mask & 7u32) == 7u32 && (non_entry_wr_mask & 4u32) == 0u32)
-                    || (off_e == 24i64 && (home_reg_mask & 6u32) == 6u32 && (non_entry_wr_mask & 8u32) == 0u32)
-                    || (off_e == 32i64 && (home_reg_mask & 4u32) == 4u32 && (non_entry_wr_mask & 16u32) == 0u32))
+                    || (off_e == 16i64 && (home_reg_mask & 7u32) == 7u32 && (non_entry_wr_mask & 4u64) == 0u64)
+                    || (off_e == 24i64 && (home_reg_mask & 6u32) == 6u32 && (non_entry_wr_mask & 8u64) == 0u64)
+                    || (off_e == 32i64 && (home_reg_mask & 4u32) == 4u32 && (non_entry_wr_mask & 16u64) == 0u64))
                 if is_local_slot {
-                    out = out | NF_USES_SP
-                    if off_e > 128i64 { out = out | NF_STACK_ARGS_17_24 }
-                    else if off_e >= 72i64 { out = out | NF_STACK_ARGS_9_16 }
-                    else { out = out | NF_USES_STACK_ARGS }
+                    out = out | NF_USES_SP | flag_for_sarg_off(off_e)
                 } else if needs_check {
                     let tracked = param_ok && !rsp_conflict[ci] && has_rsp[ci] && rsp_off[ci] == off_e
                     if !tracked {
@@ -1305,7 +1383,7 @@ pub fn classify_native_stack_bytes(g: core.FuncGraph) -> (u32, bool) {
 // Rounds a required downward `mem.sp` budget (+top_slack headroom) into a tight word-count
 // bucket for stack-local `let kframe: [u64; W]`.
 // Callers that already add top slack (e.g. `_inject_local_kframe`'s +96 B) pass `top_slack = 16`.
-pub fn native_kframe_words_ex(chain_bytes: u32, has_indirect: bool, has_dyn_sp: bool, is_large_root: bool, top_slack: u32) -> u32 {
+pub fn native_kframe_words_cap(chain_bytes: u32, has_indirect: bool, has_dyn_sp: bool, is_large_root: bool, top_slack: u32, max_words: u32) -> u32 {
     if is_large_root {
         return 1024u32
     }
@@ -1324,8 +1402,12 @@ pub fn native_kframe_words_ex(chain_bytes: u32, has_indirect: bool, has_dyn_sp: 
     // kernel stack when deep pure-Blood call chains execute together).
     let words: u32 = ((total_bytes + 15u32) / 16u32) * 2u32
     if words < 16u32 { 16u32 }
-    else if words > 1024u32 { 1024u32 }
+    else if words > max_words { max_words }
     else { words }
+}
+
+pub fn native_kframe_words_ex(chain_bytes: u32, has_indirect: bool, has_dyn_sp: bool, is_large_root: bool, top_slack: u32) -> u32 {
+    native_kframe_words_cap(chain_bytes, has_indirect, has_dyn_sp, is_large_root, top_slack, 1024u32)
 }
 
 pub fn native_kframe_words(chain_bytes: u32, has_indirect: bool, has_dyn_sp: bool, is_large_root: bool) -> u32 {
@@ -1338,6 +1420,8 @@ pub struct NativePlan {
     pub bridge_to_native: Vec<u8>,
     pub dispatch_rax_stub: Vec<u8>,
     pub wrapper_frame_words: Vec<u32>,
+    pub no_entry_sp: Vec<u8>,
+    pub reads_retaddr: Vec<u8>,
     pub manifest: Vec<u8>,
     pub wrappers: Vec<u8>,
 }
@@ -1363,12 +1447,16 @@ pub fn build_native_plan(
     let disp_rax_vec = std.Vec.zeroed_u8(nf)
     let frame_words_vec = Vec.with_capacity<u32>(nf)
     for _ in 0u64..nf { frame_words_vec.push(512u32) }
-    emit_fear_native_artifacts_inner(img, prog, bnames, slice, metas, export_prefix, mut manifest_out, mut wrappers_out, mut is_safe_vec, mut bridge_vec, mut disp_rax_vec, mut frame_words_vec)
+    let no_entry_sp_vec = std.Vec.zeroed_u8(nf)
+    let reads_retaddr_vec = std.Vec.zeroed_u8(nf)
+    emit_fear_native_artifacts_inner(img, prog, bnames, slice, metas, export_prefix, mut manifest_out, mut wrappers_out, mut is_safe_vec, mut bridge_vec, mut disp_rax_vec, mut frame_words_vec, mut no_entry_sp_vec, mut reads_retaddr_vec)
     NativePlan {
         is_safe: move is_safe_vec,
         bridge_to_native: move bridge_vec,
         dispatch_rax_stub: move disp_rax_vec,
         wrapper_frame_words: move frame_words_vec,
+        no_entry_sp: move no_entry_sp_vec,
+        reads_retaddr: move reads_retaddr_vec,
         manifest: std.bytes.Bytes.into_vec(move manifest_out),
         wrappers: std.bytes.Bytes.into_vec(move wrappers_out),
     }
@@ -1393,7 +1481,9 @@ pub fn emit_fear_native_artifacts(
     let disp_rax_vec = std.Vec.zeroed_u8(nf)
     let frame_words_vec = Vec.with_capacity<u32>(nf)
     for _ in 0u64..nf { frame_words_vec.push(512u32) }
-    emit_fear_native_artifacts_inner(img, prog, bnames, slice, metas, export_prefix, mut manifest_out, mut wrappers_out, mut is_safe_vec, mut bridge_vec, mut disp_rax_vec, mut frame_words_vec)
+    let no_entry_sp_vec = std.Vec.zeroed_u8(nf)
+    let reads_retaddr_vec = std.Vec.zeroed_u8(nf)
+    emit_fear_native_artifacts_inner(img, prog, bnames, slice, metas, export_prefix, mut manifest_out, mut wrappers_out, mut is_safe_vec, mut bridge_vec, mut disp_rax_vec, mut frame_words_vec, mut no_entry_sp_vec, mut reads_retaddr_vec)
 }
 
 fn is_pure_gs_handler_check(img: image.Image, handler_va: u64) -> bool {
@@ -1429,6 +1519,8 @@ fn emit_fear_native_artifacts_inner(
     mut bridge_out: Vec<u8>,
     mut dispatch_rax_out: Vec<u8>,
     mut frame_words_out: Vec<u32>,
+    mut no_entry_sp_out: Vec<u8>,
+    mut reads_retaddr_out: Vec<u8>,
 ) {
     let nf = prog.num_functions()
     let base = prog.image_base
@@ -1920,7 +2012,7 @@ fn emit_fear_native_artifacts_inner(
         let has_large_var_bank = (meta.native_flags & NF_LARGE_VAR_BANK) != 0u32
         let has_stack_gt8 = (meta.native_flags & NF_STACK_ARGS_GT8) != 0u32
         let has_returns_sp = (meta.native_flags & NF_RETURNS_STACK_PTR) != 0u32
-        let has_kframe_ovf = meta.stack_bytes > 7936u32
+        let has_kframe_ovf = meta.stack_bytes > 12288u32
         let has_seh_handler = (meta.native_flags & NF_SEH_EXCEPT1) == 0u32
             && (seh_map.get_or_none(rva) != core.NONE
                 || sorted_has_in_range(seh_rvas_v, rva, rva + eff_sz))
@@ -2080,18 +2172,33 @@ fn emit_fear_native_artifacts_inner(
         let su = safe_sched.scc_of[id].to_u64()
         scc_sz[su] = scc_sz[su] + 1u32
     }
-    // Propagate `SARGS16`/`SARGS24` across tail-call edges BEFORE `use_local_kf` so every
-    // `SARGS16`/`SARGS24` function (and its tail callers) always receives a local kframe
-    // (`flex_lkf_enter_s16`/`flex_lkf_enter_s24`) and never enters `direct_enter` bucket 1.
+    // Propagate `SARGS8`/`SARGS16`/`SARGS24`/`SARGS32` & `READS_RETADDR` across exact `is_tail()` edges
+    // BEFORE `use_local_kf` so every `SARGS16`/`24`/`32` function (and its tail callers) always receives
+    // a local kframe (`flex_lkf_enter_s16/s24/s32`) and never enters `direct_enter` bucket 1.
+    let sargs8_mark = std.Vec.zeroed_u8(nf)
     let sargs16_mark = std.Vec.zeroed_u8(nf)
     let sargs24_mark = std.Vec.zeroed_u8(nf)
+    let sargs32_mark = std.Vec.zeroed_u8(nf)
     for id in 0u64..nf {
         if id < metas.len() {
-            if (metas[id].native_flags & NF_STACK_ARGS_17_24) != 0u32 {
+            let nf_i = metas[id].native_flags
+            if (nf_i & NF_READS_RETADDR) != 0u32 {
+                reads_retaddr_out[id] = 1u8
+            }
+            if (nf_i & NF_STACK_ARGS_25_32) != 0u32 {
+                sargs32_mark[id] = 1u8
                 sargs24_mark[id] = 1u8
                 sargs16_mark[id] = 1u8
-            } else if (metas[id].native_flags & NF_STACK_ARGS_9_16) != 0u32 {
+                sargs8_mark[id] = 1u8
+            } else if (nf_i & NF_STACK_ARGS_17_24) != 0u32 {
+                sargs24_mark[id] = 1u8
                 sargs16_mark[id] = 1u8
+                sargs8_mark[id] = 1u8
+            } else if (nf_i & NF_STACK_ARGS_9_16) != 0u32 {
+                sargs16_mark[id] = 1u8
+                sargs8_mark[id] = 1u8
+            } else if (nf_i & NF_USES_STACK_ARGS) != 0u32 {
+                sargs8_mark[id] = 1u8
             }
         }
     }
@@ -2103,14 +2210,31 @@ fn emit_fear_native_artifacts_inner(
             let cs = prog.callee_start[id].to_u64()
             let ce = prog.callee_start[id + 1u64].to_u64()
             for k in cs..ce {
-                let cid = prog.callees[k].function_id().to_u64()
+                let edge = prog.callees[k]
+                if !edge.is_tail() { continue }
+                let cid = edge.function_id().to_u64()
                 if cid < nf {
-                    if sargs24_mark[cid] != 0u8 && sargs24_mark[id] == 0u8 {
+                    if reads_retaddr_out[cid] != 0u8 && reads_retaddr_out[id] == 0u8 {
+                        reads_retaddr_out[id] = 1u8
+                        ch_s16 = true
+                    }
+                    if sargs32_mark[cid] != 0u8 && sargs32_mark[id] == 0u8 {
+                        sargs32_mark[id] = 1u8
                         sargs24_mark[id] = 1u8
                         sargs16_mark[id] = 1u8
+                        sargs8_mark[id] = 1u8
+                        ch_s16 = true
+                    } else if sargs24_mark[cid] != 0u8 && sargs24_mark[id] == 0u8 {
+                        sargs24_mark[id] = 1u8
+                        sargs16_mark[id] = 1u8
+                        sargs8_mark[id] = 1u8
                         ch_s16 = true
                     } else if sargs16_mark[cid] != 0u8 && sargs16_mark[id] == 0u8 {
                         sargs16_mark[id] = 1u8
+                        sargs8_mark[id] = 1u8
+                        ch_s16 = true
+                    } else if (sargs8_mark[cid] != 0u8 || bridge_out[cid] != 0u8 || dispatch_rax_out[cid] != 0u8) && sargs8_mark[id] == 0u8 {
+                        sargs8_mark[id] = 1u8
                         ch_s16 = true
                     }
                 }
@@ -2127,7 +2251,7 @@ fn emit_fear_native_artifacts_inner(
         let ra_idx = root_alias_by_fid.get_or_none(id)
         let is_p0 = is_phase0_large_stack_root(fn_raw)
             || (ra_idx != core.NONE && is_phase0_large_stack_root(root_alias_names[ra_idx.to_u64()]))
-        if is_p0 { continue }
+        if is_p0 && sargs16_mark[id] == 0u8 && meta.stack_bytes <= 7936u32 { continue }
         let su = safe_sched.scc_of[id].to_u64()
         if sargs16_mark[id] != 0u8 || meta.stack_bytes >= 192u32 || (meta.stack_bytes > 0u32 && (scc_sz[su] > 1u32 || has_self_edge[id] != 0u8)) {
             use_local_kf[id] = 1u8
@@ -2215,7 +2339,7 @@ fn emit_fear_native_artifacts_inner(
         if (meta.native_flags & NF_USES_SP) != 0u32 || meta.stack_bytes > 0u32 || meta.calls > 0u32 {
             chain_sp[id] = 1u8
         }
-        if (meta.native_flags & (NF_USES_STACK_ARGS | NF_STACK_ARGS_9_16 | NF_STACK_ARGS_17_24)) != 0u32 {
+        if sargs8_mark[id] != 0u8 {
             chain_sargs[id] = 1u8
             chain_sp[id] = 1u8
         }
@@ -2298,15 +2422,58 @@ fn emit_fear_native_artifacts_inner(
         let is_p0 = is_phase0_large_stack_root(fn_raw)
             || (ra_idx != core.NONE && is_phase0_large_stack_root(root_alias_names[ra_idx.to_u64()]))
         if use_local_kf[id] != 0u8 {
-            // `_inject_local_kframe` already adds +96 B top slack (64 B shadow/sargs + 32 B pad),
-            // so pass `top_slack = 16` instead of double-counting +104 B on every local kframe.
-            let lwords = native_kframe_words_ex(local_kf_chain[id], chain_ind[id] != 0u8, chain_dyn[id] != 0u8, false, 16u32)
+            // `_inject_local_kframe` already adds top slack, so pass `top_slack = 16` with 16 KiB cap.
+            let lwords = native_kframe_words_cap(local_kf_chain[id], chain_ind[id] != 0u8, chain_dyn[id] != 0u8, false, 16u32, 2048u32)
             lkf_bytes.push(lwords * 8u32)
             frame_words_out[id] = 16u32
         } else {
             lkf_bytes.push(0u32)
             frame_words_out[id] = native_kframe_words(chain_stack[id], chain_ind[id] != 0u8, chain_dyn[id] != 0u8, is_p0)
         }
+    }
+
+    // 4c. Compute exact `no_entry_sp_out`: safe=1 functions whose callers NEVER need to emit
+    //     `__sp = mem.sp; mem.sp = fear_sub(...); mem.sp = __sp` because the callee allocates its
+    //     own `%__lkf` frame (guaranteed via `// NO_ENTRY_SP`) and reads neither incoming stack
+    //     args nor `[entry_sp+0]` retaddr, and any `is_tail()` callee is also `no_entry_sp`.
+    let no_entry_sp_forbid: u32 = NF_USES_STACK_ARGS | NF_STACK_ARGS_9_16 | NF_STACK_ARGS_17_24
+        | NF_STACK_ARGS_25_32 | NF_STACK_ARGS_GT8 | NF_READS_RETADDR | NF_RETURNS_STACK_PTR
+        | NF_DYN_SP | NF_SEH_EXCEPT1 | NF_IS_THUNK | NF_IS_CHKSTK | NF_LARGE_VAR_BANK
+    for id in 0u64..nf {
+        if is_safe_out[id] == 0u8 || bridge_out[id] != 0u8 || dispatch_rax_out[id] != 0u8 { continue }
+        if sargs8_mark[id] != 0u8 || reads_retaddr_out[id] != 0u8 { continue }
+        let meta = if id < metas.len() { metas[id] } else { FearFuncMeta.zero() }
+        if (meta.native_flags & no_entry_sp_forbid) != 0u32 { continue }
+        let fn_raw = prog.func_name_bytes(id)
+        let ra_idx = root_alias_by_fid.get_or_none(id)
+        let is_p0 = is_phase0_large_stack_root(fn_raw)
+            || (ra_idx != core.NONE && is_phase0_large_stack_root(root_alias_names[ra_idx.to_u64()]))
+        if is_p0 { continue }
+        let rva_n = prog.funcs[id].entry.to_u64()
+        if meta.stack_bytes >= 16u32 && pdata_begin_map.get_or_none(rva_n) != core.NONE {
+            no_entry_sp_out[id] = 1u8
+        }
+    }
+    for _tp in 0u64..8u64 {
+        let ch_nes = false
+        for id in 0u64..nf {
+            if no_entry_sp_out[id] == 0u8 { continue }
+            let meta = if id < metas.len() { metas[id] } else { FearFuncMeta.zero() }
+            if (meta.native_flags & NF_HAS_TAIL_CALL) == 0u32 { continue }
+            let cs = prog.callee_start[id].to_u64()
+            let ce = prog.callee_start[id + 1u64].to_u64()
+            for k in cs..ce {
+                let edge = prog.callees[k]
+                if !edge.is_tail() { continue }
+                let cid = edge.function_id().to_u64()
+                if cid >= nf || no_entry_sp_out[cid] == 0u8 {
+                    no_entry_sp_out[id] = 0u8
+                    ch_nes = true
+                    break
+                }
+            }
+        }
+        if !ch_nes { break }
     }
 
     // Emit grouped wrappers + chunked `fear_native_root_g<G>()` (256 wrappers per group)
@@ -2400,12 +2567,21 @@ fn emit_fear_native_artifacts_inner(
             wrappers_out.push_u64(lb.to_u64())
             wrappers_out.push_str("\n")
         }
-        if lfid < metas.len() && (metas[lfid].native_flags & NF_READS_RETADDR) != 0u32 {
+        if lfid < nf && reads_retaddr_out[lfid] != 0u8 {
             wrappers_out.push_str("// READS_RETADDR ")
             bnames.push_name(lfid, mut wrappers_out)
             wrappers_out.push_str("\n")
         }
-        if lfid < nf && sargs24_mark[lfid] != 0u8 {
+        if lfid < nf && no_entry_sp_out[lfid] != 0u8 {
+            wrappers_out.push_str("// NO_ENTRY_SP ")
+            bnames.push_name(lfid, mut wrappers_out)
+            wrappers_out.push_str("\n")
+        }
+        if lfid < nf && sargs32_mark[lfid] != 0u8 {
+            wrappers_out.push_str("// SARGS32 ")
+            bnames.push_name(lfid, mut wrappers_out)
+            wrappers_out.push_str("\n")
+        } else if lfid < nf && sargs24_mark[lfid] != 0u8 {
             wrappers_out.push_str("// SARGS24 ")
             bnames.push_name(lfid, mut wrappers_out)
             wrappers_out.push_str("\n")

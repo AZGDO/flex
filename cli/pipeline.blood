@@ -1988,6 +1988,20 @@ pub fn run_all_fear_functions_sliced(
     run_all_fear_functions_sliced_seh(maps, data, prog, names, bnames, abi_id, sched, opts, jobs, slice, empty)
 }
 
+struct FearPass1State {
+    summaries: Vec<ir.Summary>,
+    metas: Vec<FearFuncMeta>,
+    locs: Vec<TextLoc>,
+    wave_of: Vec<u32>,
+    blobs: Vec<Vec<u8>>,
+    raw_str_refs: Vec<FearStringRef>,
+    dvrt_va_vec: Vec<u64>,
+    pdata_vec: Vec<u64>,
+    retaddr_mark: Vec<u8>,
+    no_sp_mark: Vec<u8>,
+    total_bytes: u64,
+}
+
 pub fn run_all_fear_functions_sliced_seh(
     maps: [FlatMap],
     data: [u8],
@@ -2001,6 +2015,54 @@ pub fn run_all_fear_functions_sliced_seh(
     slice: SlicePlan,
     seh_scopes: [image.SehScope],
 ) -> FearExportData needs { std.tasks.Tasks } {
+    let st = run_fear_pass1(maps, data, prog, names, bnames, abi_id, sched, opts, jobs, slice, seh_scopes)
+    run_fear_pass2(move st, maps, data, prog, names, bnames, abi_id, opts, jobs, slice, seh_scopes)
+}
+
+pub fn run_all_fear_functions_sliced_seh_img(
+    img: image.Image,
+    maps: [FlatMap],
+    data: [u8],
+    prog: discover.Program,
+    names: emit.NameTable,
+    bnames: BloodNameMap,
+    abi_id: u8,
+    sched: Schedule,
+    opts: emit.FearOptions,
+    jobs: u64,
+    slice: SlicePlan,
+    seh_scopes: [image.SehScope],
+    export_prefix: view str,
+) -> FearExportData needs { std.tasks.Tasks } {
+    let st = run_fear_pass1(maps, data, prog, names, bnames, abi_id, sched, opts, jobs, slice, seh_scopes)
+    if opts.native_x64 {
+        let nf = prog.num_functions()
+        let pre_plan = build_native_plan(img, prog, bnames, slice, st.metas.view_of(), export_prefix)
+        for id in 0u64..nf {
+            if slice.is_kept(id) && pre_plan.reads_retaddr[id] != 0u8 {
+                st.retaddr_mark[id] = 1u8
+            }
+            if slice.is_kept(id) && pre_plan.no_entry_sp[id] != 0u8 && st.retaddr_mark[id] == 0u8 {
+                st.no_sp_mark[id] = 1u8
+            }
+        }
+    }
+    run_fear_pass2(move st, maps, data, prog, names, bnames, abi_id, opts, jobs, slice, seh_scopes)
+}
+
+fn run_fear_pass1(
+    maps: [FlatMap],
+    data: [u8],
+    prog: discover.Program,
+    names: emit.NameTable,
+    bnames: BloodNameMap,
+    abi_id: u8,
+    sched: Schedule,
+    opts: emit.FearOptions,
+    jobs: u64,
+    slice: SlicePlan,
+    seh_scopes: [image.SehScope],
+) -> FearPass1State needs { std.tasks.Tasks } {
     let nf = prog.num_functions()
     let summaries = Vec.with_capacity<ir.Summary>(nf)
     let unk = ir.Summary.unknown(abi_id)
@@ -2209,27 +2271,13 @@ pub fn run_all_fear_functions_sliced_seh(
         }
     }
 
-    // Collect sorted VAs of `NF_READS_RETADDR` functions so pass-2 emits exact `ret_va` stores
-    // into `[mem.sp]` at Blood->Blood call sites targeting them (`v25b`).
-    let retaddr_va_vec = Vec.new<u64>()
-    if opts.native_x64 {
-        for id in 0u64..nf {
-            if slice.is_kept(id) && (metas[id].native_flags & NF_READS_RETADDR) != 0u32 {
-                retaddr_va_vec.push(prog.image_base + prog.funcs[id].entry.to_u64())
-            }
-        }
-        sort_u64_vec(mut retaddr_va_vec)
-    }
-    let retaddr_va_v = retaddr_va_vec.view_of()
-
-    // Compute greatest-fixed-point set of proven `no_sp` native_x64 callees (zero stack frame,
-    // zero incoming stack args/retaddr, zero indirects, zero native bridges) so pass-2 omits
-    // dead `__sp = mem.sp; mem.sp = fear_sub(...); mem.sp = __sp` boilerplate at source.
+    // Collect sorted VAs of `READS_RETADDR` functions (including tail-call propagated) so pass-2
+    // emits exact `ret_va` stores into `[mem.sp]` at Blood->Blood call sites targeting them (`v25b`).
+    let retaddr_mark = std.Vec.zeroed_u8(nf)
     let no_sp_mark = std.Vec.zeroed_u8(nf)
-    let no_sp_va_vec = Vec.new<u64>()
     if opts.native_x64 {
         let sp_forbid: u32 = NF_USES_SP | NF_USES_STACK_ARGS | NF_STACK_ARGS_9_16
-            | NF_STACK_ARGS_17_24 | NF_STACK_ARGS_GT8 | NF_READS_RETADDR | NF_HAS_TAIL_CALL | NF_RETURNS_STACK_PTR
+            | NF_STACK_ARGS_17_24 | NF_STACK_ARGS_25_32 | NF_STACK_ARGS_GT8 | NF_READS_RETADDR | NF_HAS_TAIL_CALL | NF_RETURNS_STACK_PTR
             | NF_DYN_SP | NF_LARGE_VAR_BANK | NF_IS_THUNK | NF_IS_CHKSTK | NF_IS_CFG_DISPATCH
             | NF_IS_RETPOLINE_RAX | NF_PRIV_CTX_ASM | NF_PRIV_UNMODELLED | NF_INT29_STUB
             | NF_DATA_NOT_CODE | NF_SEH_EXCEPT1
@@ -2264,12 +2312,82 @@ pub fn run_all_fear_functions_sliced_seh(
             }
         }
         for id in 0u64..nf {
+            if slice.is_kept(id) && (metas[id].native_flags & NF_READS_RETADDR) != 0u32 {
+                retaddr_mark[id] = 1u8
+            }
+        }
+    }
+    FearPass1State {
+        summaries: move summaries,
+        metas: move metas,
+        locs: move locs,
+        wave_of: move wave_of,
+        blobs: move blobs,
+        raw_str_refs: move raw_str_refs,
+        dvrt_va_vec: move dvrt_va_vec,
+        pdata_vec: move pdata_vec,
+        retaddr_mark: move retaddr_mark,
+        no_sp_mark: move no_sp_mark,
+        total_bytes,
+    }
+}
+
+fn run_fear_pass2(
+    move st: FearPass1State,
+    maps: [FlatMap],
+    data: [u8],
+    prog: discover.Program,
+    names: emit.NameTable,
+    bnames: BloodNameMap,
+    abi_id: u8,
+    opts: emit.FearOptions,
+    jobs: u64,
+    slice: SlicePlan,
+    seh_scopes: [image.SehScope],
+) -> FearExportData needs { std.tasks.Tasks } {
+    let nf = prog.num_functions()
+    let summaries = move st.summaries
+    let metas = move st.metas
+    let locs = move st.locs
+    let wave_of = move st.wave_of
+    let blobs = move st.blobs
+    let raw_str_refs = move st.raw_str_refs
+    let dvrt_va_vec = move st.dvrt_va_vec
+    let pdata_vec = move st.pdata_vec
+    let retaddr_mark = move st.retaddr_mark
+    let no_sp_mark = move st.no_sp_mark
+    let total_bytes = st.total_bytes
+    let dvrt_va_v = dvrt_va_vec.view_of()
+    let pdata_v = pdata_vec.view_of()
+    let use_par = jobs != 1u64
+    let nthreads: u64 = if jobs > 0u64 { jobs } else { std.tasks.Tasks.width() }
+    let n_buckets: u64 = if nthreads > 0u64 { nthreads } else { 1u64 }
+    let spans = Vec.with_capacity<ChunkSpan>(n_buckets)
+    let w = Worker.new()
+    if dvrt_va_v.len() > 0u64 {
+        w.lift_s.set_dvrt_va_rvas(dvrt_va_v)
+    }
+    if pdata_v.len() > 0u64 {
+        w.set_pdata_ranges(pdata_v)
+    }
+    let tmp = std.bytes.Bytes.with_capacity(8192u64)
+    let tmp_srefs = Vec.new<u64>()
+    let seq_blob = std.bytes.Bytes.with_capacity(65536u64)
+    let retaddr_va_vec = Vec.new<u64>()
+    let no_sp_va_vec = Vec.new<u64>()
+    if opts.native_x64 {
+        for id in 0u64..nf {
+            if retaddr_mark[id] != 0u8 {
+                retaddr_va_vec.push(prog.image_base + prog.funcs[id].entry.to_u64())
+            }
             if no_sp_mark[id] != 0u8 {
                 no_sp_va_vec.push(prog.image_base + prog.funcs[id].entry.to_u64())
             }
         }
+        sort_u64_vec(mut retaddr_va_vec)
         sort_u64_vec(mut no_sp_va_vec)
     }
+    let retaddr_va_v = retaddr_va_vec.view_of()
     let no_sp_va_v = no_sp_va_vec.view_of()
 
     // Second-pass re-emit for kept callers in SCC cycles or earlier waves whose callees
@@ -2287,7 +2405,7 @@ pub fn run_all_fear_functions_sliced_seh(
         for k in cs..ce {
             let cid = prog.callees[k].function_id().to_u64()
             if cid < nf && slice.is_kept(cid) && (
-                (opts.native_x64 && ((metas[cid].native_flags & NF_READS_RETADDR) != 0u32 || no_sp_mark[cid] != 0u8))
+                (opts.native_x64 && (retaddr_mark[cid] != 0u8 || no_sp_mark[cid] != 0u8))
                 || (wave_of[cid] >= my_wave && (summaries[cid].known || (opts.native_x64 && !summaries[cid].reads.has(core.RREG_XMM0))))
             ) {
                 needs_reemit = true

@@ -991,3 +991,238 @@ test "session_types_dedup_and_remove_zero_duplicates" {
     assert s.types.enums.len() == n_en0 - 1u64
     s.close()
 }
+
+test "session_wide_strings_min_len2_and_wave_callee_map_zero_phantom_clobbers" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // 1. Unit test UTF-16LE wide strings (is_wide == true) + min_len=2 short strings ("COM", "%lX", "ok")
+        let blob: Vec<u8> = [
+            // ASCII: "ok\0" @ 0x2000
+            111u8, 107u8, 0u8, 0u8,
+            // ASCII: "COM\0" @ 0x2004
+            67u8, 79u8, 77u8, 0u8,
+            // ASCII: "%lX\0" @ 0x2008
+            37u8, 108u8, 88u8, 0u8,
+            // UTF-16LE: "WideMsg!\0" @ 0x200c
+            87u8, 0u8, 105u8, 0u8, 100u8, 0u8, 101u8, 0u8,
+            77u8, 0u8, 115u8, 0u8, 103u8, 0u8, 33u8, 0u8, 0u8, 0u8,
+        ]
+        let segs: Vec<SessionSegment> = [
+            SessionSegment {
+                name: ".rdata", start_va: 0x2000u64, end_va: 0x2000u64 + blob.len(),
+                file_off: 0u64, file_size: blob.len(), perm: 1u8, seg_class: "RODATA",
+            },
+        ]
+        let strs = extract_strings(blob.view_of(), segs.view_of(), 2u64, 64u64)
+        let saw_ok = false
+        let saw_com = false
+        let saw_fmt = false
+        let saw_wide = false
+        for st in strs {
+            if !st.is_wide && st.text == "ok" { saw_ok = true }
+            if !st.is_wide && st.text == "COM" { saw_com = true }
+            if !st.is_wide && st.text == "%lX" { saw_fmt = true }
+            if st.is_wide && st.text == "WideMsg!" { saw_wide = true }
+        }
+        assert saw_ok
+        assert saw_com
+        assert saw_fmt
+        assert saw_wide
+
+        // 2. Compiled native binary: verify wave-propagated CalleeMap populates in Session.decompile_func
+        //    and eliminates phantom `__clobbered_*` lines across leaf helper calls!
+        let base = "/tmp/flex-sess-wave-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base)?
+        let c_path = "${base}/wave_test.c"
+        let bin_path = "${base}/wave_test"
+        defer {
+            let _ = try std.sys.Fs.remove(c_path)
+            let _ = try std.sys.Fs.remove(bin_path)
+            let _ = try std.sys.Fs.remove(base)
+        }
+        let c_src = "#include <stdint.h>\n__attribute__((noinline)) uint64_t leaf_mix(uint64_t a, uint64_t b) { return (a * 33ULL) ^ (b + 7ULL); }\n__attribute__((noinline)) uint64_t caller_combo(uint64_t x, uint64_t y, uint64_t z) {\n  uint64_t r1 = leaf_mix(x, y);\n  uint64_t r2 = leaf_mix(r1, z);\n  return r1 + r2 + x + y + z;\n}\nint main(int argc, char **argv) { (void)argv; return (int)(caller_combo((uint64_t)argc, 5ULL, 9ULL) & 0xffULL); }\n"
+        std.sys.Fs.write_atomic(c_path, std.bytes.of_str(c_src))?
+        let cc = std.sys.command("cc")
+        cc.args.push("-O2")
+        cc.args.push("-o")
+        cc.args.push(bin_path.clone())
+        cc.args.push(c_path.clone())
+        let cco = std.sys.run_bytes(cc, 65536u64)?
+        assert cco.status is .Code { code: 0u8 }
+
+        let s = Session.open_file(bin_path)?
+        defer { s.close() }
+        let caller_fid = core.NONE
+        for fi in 0u64..s.funcs.len() {
+            let nm = s.funcs[fi].name
+            if nm == "caller_combo" || nm == "_caller_combo" {
+                caller_fid = fi.to_u32()
+                break
+            }
+        }
+        assert caller_fid != core.NONE
+        let .Some(fv) = s.decompile_func(caller_fid) else {
+            assert false
+            return
+        }
+        // Wave-propagated CalleeMap MUST be non-empty (fixes empty CalleeMap L7 bug!)
+        assert s.sem.callee_map.summaries.len() > 0u64
+        assert fv.c_text.len() > 0u64
+        assert !fv.c_text.contains("__clobbered_")
+
+        // Dossier C helper also returns compact clean C
+        let dos = s.decompile_func_dossier(caller_fid) ?? ""
+        assert dos.len() > 0u64 && !dos.contains("__clobbered_")
+
+        // 3. Optional real PE32+ corpus check (`/tmp/flex-corpus/kdcom.dll` if present)
+        if (try std.sys.Fs.exists("/tmp/flex-corpus/kdcom.dll")) is .Ok(true) {
+            let sk = Session.open_file("/tmp/flex-corpus/kdcom.dll")?
+            defer { sk.close() }
+            let wide_cnt: u64 = 0u64
+            let short_ref = false
+            for si in sk.strings {
+                if si.is_wide { wide_cnt += 1u64 }
+                if si.text == "COM" || si.text == "%lX" || si.text.len() <= 3u64 {
+                    short_ref = true
+                }
+            }
+            assert wide_cnt > 0u64
+            assert short_ref
+            if sk.funcs.len() > 0u64 {
+                let .Some(kf) = sk.decompile_func(0u32) else {
+                    assert false
+                    return
+                }
+                assert sk.sem.callee_map.summaries.len() > 0u64
+                assert kf.c_text.len() > 0u64
+            }
+        }
+    }
+}
+
+test "session_arm64_unified_ssa_pipeline_and_bzip2" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        // 1. Raw ARM64 function with prologue/epilogue + arithmetic:
+        //    stp x29, x30, [sp, #-16]! (fd 7b bf a9)
+        //    mov x29, sp               (fd 03 00 91)
+        //    add w0, w0, w1            (00 00 01 0b)
+        //    ldp x29, x30, [sp], #16   (fd 7b c1 a8)
+        //    ret                       (c0 03 5f d6)
+        let code: Vec<u8> = [
+            0xfdu8, 0x7bu8, 0xbfu8, 0xa9u8,
+            0xfdu8, 0x03u8, 0x00u8, 0x91u8,
+            0x00u8, 0x00u8, 0x01u8, 0x0bu8,
+            0xfdu8, 0x7bu8, 0xc1u8, 0xa8u8,
+            0xc0u8, 0x03u8, 0x5fu8, 0xd6u8,
+        ]
+        let s = Session.open_raw(move code, ARCH_ARM64, true, false, 0x10000u64, 0x10000u64, "arm64_ssa.bin")
+        defer { s.close() }
+        let .Some(fv) = s.decompile_func(0u32) else {
+            assert false
+            return
+        }
+        // Must route through Unified ARM64 SSA pipeline (NOT legacy fallback!)
+        assert !fv.ir_text.contains("Multi-arch structured lift")
+        assert fv.c_text.contains("return")
+        assert !fv.c_text.contains("uint64_t a7")
+        assert !fv.c_text.contains("match __pc")
+        assert fv.fear_text.len() > 0u64
+
+        // 2. Real ARM64 Mach-O corpus binary (`/usr/bin/bzip2` if present on host)
+        if (try std.sys.Fs.exists("/usr/bin/bzip2")) is .Ok(true) {
+            let sb = Session.open_file("/usr/bin/bzip2")?
+            defer { sb.close() }
+            if sb.arch == ARCH_ARM64 {
+                let target_fid = core.NONE
+                for fi in 0u64..sb.funcs.len() {
+                    let f = sb.funcs[fi]
+                    if (f.flags & 0x8000u16) == 0u16 && f.size >= 32u32 && f.size <= 512u32 {
+                        target_fid = fi.to_u32()
+                        break
+                    }
+                }
+                assert target_fid != core.NONE
+                let .Some(bfv) = sb.decompile_func(target_fid) else {
+                    assert false
+                    return
+                }
+                assert !bfv.ir_text.contains("Multi-arch structured lift")
+                assert bfv.c_text.len() > 0u64
+                assert !bfv.c_text.contains("uint64_t a7")
+            }
+        }
+    }
+}
+
+test "session_semantic_index_context_pack_and_auto_map_non_overwrite" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let base = "/tmp/flex-sess-sem-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base)?
+        let c_path = "${base}/sem_test.c"
+        let bin_path = "${base}/sem_test"
+        defer {
+            let _ = try std.sys.Fs.remove(c_path)
+            let _ = try std.sys.Fs.remove(bin_path)
+            let _ = try std.sys.Fs.remove(base)
+        }
+        let c_src = "#include <stdint.h>\n#include <stdio.h>\ntypedef struct Node { uint64_t a; uint64_t b; uint32_t tag; } Node;\n__attribute__((noinline)) uint64_t sum_node(Node *n) { return n->a + n->b + (uint64_t)n->tag; }\nint main(int argc, char **argv) { (void)argv; Node nd = { (uint64_t)argc, 12ULL, 3u }; printf(\"sum=%llu\\n\", (unsigned long long)sum_node(&nd)); return 0; }\n"
+        std.sys.Fs.write_atomic(c_path, std.bytes.of_str(c_src))?
+        let cc = std.sys.command("cc")
+        cc.args.push("-O2")
+        cc.args.push("-o")
+        cc.args.push(bin_path.clone())
+        cc.args.push(c_path.clone())
+        let cco = std.sys.run_bytes(cc, 65536u64)?
+        assert cco.status is .Code { code: 0u8 }
+
+        let s = Session.open_file(bin_path)?
+        defer { s.close() }
+        s.ensure_semantic_index()
+        assert s.sem.full_built
+        assert s.sem.clusters.len() >= 1u64
+
+        // Find sum_node and main
+        let sum_fid = core.NONE
+        let main_fid = core.NONE
+        for fi in 0u64..s.funcs.len() {
+            let nm = s.funcs[fi].name
+            if nm == "sum_node" || nm == "_sum_node" { sum_fid = fi.to_u32() }
+            if nm == "main" || nm == "_main" { main_fid = fi.to_u32() }
+        }
+        assert sum_fid != core.NONE && main_fid != core.NONE
+        let sum_va = s.funcs[sum_fid.to_u64()].entry_va
+        let main_va = s.funcs[main_fid.to_u64()].entry_va
+        let orig_main_name = s.display_name_at(main_va)
+
+        // User-assigned name MUST NEVER be overwritten by auto_map_session
+        s.rename_at(sum_va, "user_locked_sum")
+
+        // Dry run must make ZERO mutations
+        let dry_opts = AutoMapOptions.default()
+        dry_opts.min_confidence = 1u8
+        dry_opts.dry_run = true
+        let dry_res = auto_map_session(mut s, dry_opts)
+        assert dry_res.funcs_renamed == 0u64
+        assert dry_res.structs_registered == 0u64
+        assert s.display_name_at(sum_va) == "user_locked_sum"
+
+        // Apply run must preserve BOTH user-named function and real symbol `main`!
+        let app_opts = AutoMapOptions.default()
+        app_opts.min_confidence = 1u8
+        app_opts.dry_run = false
+        let app_res = auto_map_session(mut s, app_opts)
+        assert app_res.clusters_found >= 1u64
+        assert s.display_name_at(sum_va) == "user_locked_sum"
+        assert s.display_name_at(main_va) == orig_main_name
+
+        // ContextPack respects budget and includes dossier C + struct decls
+        let popts = ContextPackOptions.default()
+        popts.mode = "function"
+        popts.target_fids.push(sum_fid)
+        popts.budget_tokens = 2500u64
+        let pack = build_context_pack(mut s, popts)
+        assert pack.included_fids.len() >= 1u64
+        assert pack.dossier_text.len() > 0u64
+        assert pack.estimated_tokens > 0u64
+        assert pack.estimated_tokens <= popts.budget_tokens + 256u64
+    }
+}

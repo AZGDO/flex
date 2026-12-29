@@ -1043,3 +1043,348 @@ pub fn tool_vm(
 
     .Err("unknown flex_vm action '${action}'")
 }
+
+// ---- Micro-Oracle Boundary Vector Synthesis & Cross-ISA Dual-EMU Equivalence Verification ----
+
+@overflow(wrap)
+fn oracle_synth_cache_key(func_va: u64, max_vectors: u32) -> u64 {
+    let h = core.fx_hash_u64(0x9e37_79b9_7f4a_7c15u64, func_va)
+    h = core.fx_hash_u64(h, max_vectors.to_u64())
+    core.fx_mix64(h)
+}
+
+@overflow(wrap)
+fn oracle_verify_cache_key(
+    code_rev: u64,
+    func_va: u64,
+    c_source: str,
+    obj_path: str,
+    sym: str,
+    max_vectors: u32,
+    check_call_log: bool,
+    check_tier0_ir: bool,
+    ret_void: bool,
+    check_fp_ret: bool,
+    ret_bits: u16,
+) -> u64 {
+    let h = core.fx_hash_u64(0x51a7_9e37_79b9_7f4au64, code_rev)
+    h = core.fx_hash_u64(h, func_va)
+    h = core.fx_hash_u64(h, core.fx_hash_bytes(std.bytes.of_str(c_source).view_of()))
+    h = core.fx_hash_u64(h, core.fx_hash_bytes(std.bytes.of_str(obj_path).view_of()))
+    h = core.fx_hash_u64(h, core.fx_hash_bytes(std.bytes.of_str(sym).view_of()))
+    let flags: u64 = (ret_bits.to_u64() << 24u64)
+        | (max_vectors.to_u64() << 8u64)
+        | (if check_call_log { 1u64 } else { 0u64 })
+        | (if check_tier0_ir { 2u64 } else { 0u64 })
+        | (if ret_void { 4u64 } else { 0u64 })
+        | (if check_fp_ret { 8u64 } else { 0u64 })
+    h = core.fx_hash_u64(h, flags)
+    core.fx_mix64(h)
+}
+
+fn write_synth_report_json(
+    rep: emu.SynthReport,
+    func_name: str,
+    cached: bool,
+    harness_kind: str,
+    harness_code: str,
+    mut w: std.json.Writer,
+) {
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_bool("cached", cached)
+    w.field_str("func_va", format_hex_va(rep.func_va))
+    w.field_str("func_name", func_name)
+    w.field_u64("arg_count", rep.arg_count.to_u64())
+    w.field_u64("ptr_arg_mask", rep.ptr_arg_mask.to_u64())
+    w.field_u64("vector_count", rep.vectors.len())
+    w.field_u64("cov_edges_hit", rep.cov_edges_hit)
+    w.field_u64("total_cfg_blocks", rep.total_cfg_blocks.to_u64())
+    w.field_u64("covered_blocks", rep.covered_blocks.to_u64())
+    w.key("vectors")
+    w.begin_array()
+    for v in rep.vectors {
+        w.begin_object()
+        w.field_u64("id", v.id.to_u64())
+        w.field_str("source", emu.vector_source_name(v.source))
+        w.field_str("label", v.label)
+        w.key("args")
+        w.begin_array()
+        let na = if rep.arg_count > 0u8 && rep.arg_count <= 8u8 { rep.arg_count.to_u64() } else { 4u64 }
+        let lim = if na < v.int_args.len() { na } else { v.int_args.len() }
+        for ai in 0u64..lim {
+            w.str(format_hex_va(v.int_args[ai]))
+        }
+        w.end_array()
+        if v.ptr_args.len() > 0u64 {
+            w.key("ptrs")
+            w.begin_array()
+            for p in v.ptr_args {
+                w.begin_object()
+                w.field_u64("arg_idx", p.arg_idx.to_u64())
+                w.field_str("kind", emu.ptr_kind_name(p.kind))
+                w.field_u64("buf_len", p.buf_len)
+                if p.kind == emu.PTR_KIND_CSTR {
+                    w.field_str("preview", format_ascii_preview(p.init_bytes.view_of()))
+                }
+                w.end_object()
+            }
+            w.end_array()
+        }
+        w.end_object()
+    }
+    w.end_array()
+    if harness_code.len() > 0u64 {
+        w.field_str("harness", harness_kind)
+        w.field_str("harness_code", harness_code)
+    }
+    w.end_object()
+}
+
+pub fn tool_synthesize_tests(
+    mut st: McpServerState,
+    args: std.json.Value,
+    mut w: std.json.Writer,
+) -> Result<(), str> needs { std.sys.Clock } {
+    let idx = st.resolve_idx_from_args(args)?
+    let .Some(fid) = resolve_slot_func_id(st.slots[idx], args) else {
+        return .Err("function not found for given 'func' / 'target'")
+    }
+    st.slots[idx].sync_oracle_cache()
+
+    let req_max = opt_u64(args, "max_vectors", 32u64)
+    let max_vecs: u32 = if req_max == 0u64 { 32u32 } else if req_max > 128u64 { 128u32 } else { req_max.to_u32() }
+    let harness = to_lower(opt_str(args, "harness", "none"))
+    let func_va = st.slots[idx].sess.funcs[fid.to_u64()].entry_va
+    let func_name = st.slots[idx].sess.display_name_at(func_va)
+    let ckey = oracle_synth_cache_key(func_va, max_vecs)
+
+    let cached = false
+    if st.slots[idx].oracle_synth_cache.get_view(ckey) is .Some(_) {
+        cached = true
+    } else {
+        let scfg = emu.SynthConfig.default()
+        scfg.max_vectors = max_vecs
+        let srep = emu.synth_vectors_for_session(mut st.slots[idx].sess, fid, scfg)
+        st.slots[idx].oracle_synth_cache.insert(ckey, move srep)
+    }
+
+    let harness_code = ""
+    if harness == "c" || harness == "blood" {
+        let ret_bits_u64 = opt_u64(args, "ret_bits", 0u64)
+        let ret_bits: u16 = if ret_bits_u64 == 8u64 || ret_bits_u64 == 16u64 || ret_bits_u64 == 32u64 || ret_bits_u64 == 64u64 {
+            ret_bits_u64.to_u16()
+        } else {
+            let inferred = 64u16
+            if st.slots[idx].sess.sem.callee_map.lookup(func_va) is .Some(sm) {
+                if sm.ret_bits > 0u16 && sm.ret_bits <= 64u16 {
+                    inferred = sm.ret_bits
+                }
+            }
+            inferred
+        }
+        if st.slots[idx].oracle_synth_cache.get_view(ckey) is .Some(srep_v) {
+            let expected: Vec<u64> = []
+            if srep_v.vectors.len() > 0u64 {
+                let vecs_copy: Vec<emu.TestVector> = Vec.with_capacity(srep_v.vectors.len())
+                for v in srep_v.vectors { vecs_copy.push(emu.TestVector.clone_vec(v)) }
+                let cpu = emu.EmuCpu.load_from_session(mut st.slots[idx].sess)
+                let ocfg = emu.OracleConfig.default()
+                ocfg.ret_bits = ret_bits
+                expected = emu.collect_ground_truth_rets(mut cpu, func_va, vecs_copy.view_of(), ocfg)
+            }
+            if st.slots[idx].oracle_synth_cache.get_view(ckey) is .Some(srep_v2) {
+                if harness == "c" {
+                    harness_code = emu.emit_c_test_harness_with_expected(srep_v2, func_name, expected.view_of(), ret_bits)
+                } else {
+                    harness_code = emu.emit_blood_test_harness_with_expected(srep_v2, func_name, expected.view_of(), ret_bits)
+                }
+            }
+        }
+    }
+
+    let .Some(final_rep) = st.slots[idx].oracle_synth_cache.get_view(ckey) else {
+        return .Err("failed to synthesize test vectors")
+    }
+    write_synth_report_json(final_rep, func_name, cached, harness, harness_code, mut w)
+    .Ok(())
+}
+
+fn write_oracle_report_json(
+    rep: emu.OracleReport,
+    cached: bool,
+    check_tier0_ir: bool,
+    flxm_verified: bool,
+    mut w: std.json.Writer,
+) {
+    let eff_ok = rep.ok && rep.equivalent && (!check_tier0_ir || !rep.ir_checked || rep.ir_verified)
+    w.begin_object()
+    w.field_bool("ok", eff_ok)
+    w.field_bool("equivalent", rep.equivalent)
+    w.field_bool("cached", cached)
+    w.field_bool("compile_ok", rep.compile_ok)
+    w.field_u64("compile_ms", rep.compile_ms)
+    w.field_u64("verify_ms", rep.verify_ms)
+    w.field_u64("verify_us", rep.verify_us)
+    if rep.compiler_output.len() > 0u64 {
+        w.field_str("compiler_output", rep.compiler_output)
+    }
+    w.field_str("orig_arch", rep.orig_arch)
+    w.field_str("cand_arch", rep.cand_arch)
+    w.field_str("orig_va", format_hex_va(rep.orig_va))
+    w.field_str("cand_va", format_hex_va(rep.cand_va))
+    w.field_str("cand_sym", rep.cand_sym)
+    w.field_u64("vectors_total", rep.vectors_total.to_u64())
+    w.field_u64("vectors_tested", rep.vectors_tested.to_u64())
+    w.field_u64("vectors_passed", rep.vectors_passed.to_u64())
+    w.field_u64("vectors_failed", rep.vectors_failed.to_u64())
+    w.field_u64("vectors_skipped", rep.vectors_skipped.to_u64())
+    w.field_u64("orig_steps_total", rep.orig_steps_total)
+    w.field_u64("cand_steps_total", rep.cand_steps_total)
+    w.field_u64("cov_edges_hit", rep.cov_edges_hit)
+    w.field_u64("total_cfg_blocks", rep.total_cfg_blocks.to_u64())
+    w.field_u64("covered_blocks", rep.covered_blocks.to_u64())
+    w.field_bool("ir_checked", rep.ir_checked)
+    w.field_bool("ir_verified", rep.ir_verified)
+    if flxm_verified {
+        w.field_str("flxm_status", "verified")
+    }
+    if rep.error.len() > 0u64 {
+        w.field_str("error", rep.error)
+    }
+    if rep.mismatches.len() > 0u64 {
+        let m0 = rep.mismatches[0u64]
+        w.key("first_counterexample")
+        w.begin_object()
+        w.field_u64("vector_id", m0.vector_id.to_u64())
+        w.field_str("vector_label", m0.vector_label)
+        w.field_str("vector_source", emu.vector_source_name(m0.vector_source))
+        w.field_str("kind", emu.mismatch_kind_name(m0.kind))
+        w.field_str("orig_ret", format_hex_va(m0.orig_ret))
+        w.field_str("cand_ret", format_hex_va(m0.cand_ret))
+        w.field_str("orig_stop", m0.orig_stop)
+        w.field_str("cand_stop", m0.cand_stop)
+        w.field_str("inputs", m0.inputs_summary)
+        w.field_str("detail", m0.detail)
+        w.end_object()
+    }
+    w.key("mismatches")
+    w.begin_array()
+    for m in rep.mismatches {
+        w.begin_object()
+        w.field_u64("vector_id", m.vector_id.to_u64())
+        w.field_str("vector_label", m.vector_label)
+        w.field_str("vector_source", emu.vector_source_name(m.vector_source))
+        w.field_str("kind", emu.mismatch_kind_name(m.kind))
+        w.field_str("orig_ret", format_hex_va(m.orig_ret))
+        w.field_str("cand_ret", format_hex_va(m.cand_ret))
+        if m.kind == emu.MISMATCH_FP_RET {
+            w.field_str("orig_fp_ret", format_hex_va(m.orig_fp_ret))
+            w.field_str("cand_fp_ret", format_hex_va(m.cand_fp_ret))
+        }
+        w.field_str("orig_stop", m.orig_stop)
+        w.field_str("cand_stop", m.cand_stop)
+        w.field_u64("orig_steps", m.orig_steps)
+        w.field_u64("cand_steps", m.cand_steps)
+        if m.buf_arg_idx < 255u8 {
+            w.field_u64("buf_arg_idx", m.buf_arg_idx.to_u64())
+            w.field_u64("buf_offset", m.buf_offset)
+            w.field_u64("orig_byte", m.orig_byte.to_u64())
+            w.field_u64("cand_byte", m.cand_byte.to_u64())
+        }
+        w.field_str("inputs", m.inputs_summary)
+        w.field_str("detail", m.detail)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn tool_verify_fn(
+    mut st: McpServerState,
+    args: std.json.Value,
+    mut w: std.json.Writer,
+) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let idx = st.resolve_idx_from_args(args)?
+    let .Some(fid) = resolve_slot_func_id(st.slots[idx], args) else {
+        return .Err("function not found for given 'func' / 'target'")
+    }
+    st.slots[idx].sync_oracle_cache()
+
+    let c_source = opt_str(args, "c_source", "")
+    if c_source.len() == 0u64 {
+        c_source = opt_str(args, "code", "")
+    }
+    let obj_path = opt_str(args, "object_path", "")
+    if c_source.len() == 0u64 && obj_path.len() == 0u64 {
+        return .Err("provide either 'c_source' (or 'code') or 'object_path'")
+    }
+    let sym = opt_str(args, "symbol", "")
+    let req_max = opt_u64(args, "max_vectors", 32u64)
+    let max_vecs: u32 = if req_max == 0u64 { 32u32 } else if req_max > 128u64 { 128u32 } else { req_max.to_u32() }
+    let check_call_log = opt_bool(args, "check_call_log", false)
+    let check_tier0_ir = opt_bool(args, "check_tier0_ir", true)
+    let ret_void = opt_bool(args, "ret_void", false)
+    let check_fp_ret = opt_bool(args, "check_fp_ret", false)
+    let req_rb = opt_u64(args, "ret_bits", 0u64)
+    let ret_bits: u16 = if req_rb == 8u64 || req_rb == 16u64 || req_rb == 32u64 || req_rb == 64u64 { req_rb.to_u16() } else { 0u16 }
+    let auto_mark = opt_bool(args, "auto_mark_verified", true)
+
+    let func_va = st.slots[idx].sess.funcs[fid.to_u64()].entry_va
+    let ckey = oracle_verify_cache_key(
+        st.slots[idx].sess.code_rev, func_va, c_source, obj_path, sym,
+        max_vecs, check_call_log, check_tier0_ir, ret_void, check_fp_ret, ret_bits,
+    )
+
+    let cached = false
+    if st.slots[idx].oracle_verify_cache.get_view(ckey) is .Some(_) {
+        cached = true
+    } else {
+        let ocfg = emu.OracleConfig.default()
+        ocfg.synth.max_vectors = max_vecs
+        ocfg.check_call_log = check_call_log
+        ocfg.ret_void = ret_void
+        ocfg.check_fp_ret = check_fp_ret
+        ocfg.ret_bits = ret_bits
+        let rep = if c_source.len() > 0u64 {
+            emu.verify_session_c_candidate(mut st.slots[idx].sess, fid, c_source.clone(), sym.clone(), ocfg)
+        } else {
+            emu.verify_session_object_candidate(mut st.slots[idx].sess, fid, obj_path.clone(), sym.clone(), ocfg)
+        }
+        st.slots[idx].oracle_verify_cache.insert(ckey, move rep)
+    }
+
+    let flxm_verified = false
+    let passed_all = false
+    if st.slots[idx].oracle_verify_cache.get_view(ckey) is .Some(rv) {
+        passed_all = rv.ok && rv.equivalent && (!check_tier0_ir || !rv.ir_checked || rv.ir_verified)
+    }
+    if passed_all && auto_mark {
+        if st.slots[idx].fmap.get_func_by_va(func_va) is .Some(existing) {
+            let upd = db.FuncMapRec {
+                entry_va: existing.entry_va,
+                end_va: existing.end_va,
+                flags: existing.flags,
+                status: db.STATUS_VERIFIED,
+                lang: if c_source.len() > 0u64 { db.LANG_C } else { existing.lang },
+                confidence: 100u8,
+                scc_id: existing.scc_id,
+                wave: existing.wave,
+                orig_name: existing.orig_name.clone(),
+                mapped_name: if existing.mapped_name.len() > 0u64 { existing.mapped_name.clone() } else if sym.len() > 0u64 { sym.clone() } else { existing.orig_name.clone() },
+                proto: existing.proto.clone(),
+                module: existing.module.clone(),
+                clean_code: if c_source.len() > 0u64 && existing.clean_code.len() == 0u64 { c_source.clone() } else { existing.clean_code.clone() },
+                notes: if existing.notes.len() > 0u64 { existing.notes.clone() } else { "verified via Micro-Oracle Dual-EMU" },
+            }
+            let _ = try st.slots[idx].fmap.put_func(upd)
+            flxm_verified = true
+        }
+    }
+
+    let .Some(final_rep) = st.slots[idx].oracle_verify_cache.get_view(ckey) else {
+        return .Err("failed to execute Dual-EMU verification")
+    }
+    write_oracle_report_json(final_rep, cached, check_tier0_ir, flxm_verified, mut w)
+    .Ok(())
+}

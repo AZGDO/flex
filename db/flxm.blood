@@ -1772,16 +1772,105 @@ fn sanitize_mod_file(name: str, fallback: str) -> str {
     out.to_str() ?? fallback
 }
 
+fn is_blood_reserved_ident(s: str) -> bool {
+    s == "fn" || s == "let" || s == "mut" || s == "pub" || s == "priv" || s == "struct"
+        || s == "enum" || s == "type" || s == "const" || s == "static" || s == "if" || s == "else"
+        || s == "match" || s == "loop" || s == "while" || s == "for" || s == "in" || s == "return"
+        || s == "break" || s == "continue" || s == "true" || s == "false" || s == "as" || s == "is"
+        || s == "move" || s == "view" || s == "try" || s == "fail" || s == "catch" || s == "defer"
+        || s == "test" || s == "namespace" || s == "use" || s == "import" || s == "extern"
+        || s == "linear" || s == "service" || s == "needs" || s == "fails" || s == "provide"
+        || s == "mod" || s == "self" || s == "super" || s == "where" || s == "trait" || s == "impl"
+}
+
+fn sanitize_code_ident(raw: str, va: u64, for_blood: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 24u64)
+    let bs = std.bytes.of_str(raw)
+    if bs.len() == 0u64 {
+        out.push_str("sub_")
+        core.push_hex_u64(mut out, va)
+        return out.to_str() ?? "sub_0"
+    }
+    let b0 = bs[0u64]
+    let start_ok = (b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8) || b0 == 95u8
+    if !start_ok {
+        out.push_str("fn_")
+    }
+    for b in bs {
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 95u8
+        out.push_byte(if ok { b } else { 95u8 })
+    }
+    let res = out.to_str() ?? "sub_0"
+    if for_blood && is_blood_reserved_ident(res) {
+        return "fn_${res}"
+    }
+    res
+}
+
+fn alloc_unique_ident(base: str, va: u64, mut used: Set<str>) -> str {
+    if !used.contains(base) {
+        let _ = used.insert(base.clone())
+        return base.clone()
+    }
+    let hb = std.bytes.Bytes.with_capacity(base.len() + 20u64)
+    hb.push_str(base)
+    hb.push_byte('_')
+    core.push_hex_u64(mut hb, va)
+    let cand = hb.to_str() ?? base.clone()
+    let _ = used.insert(cand.clone())
+    cand
+}
+
+fn c_proto_is_void_ret(proto: str) -> bool {
+    let t = proto.trim()
+    t.starts_with("void ") && !t.starts_with("void *") && !t.starts_with("void*")
+}
+
+fn c_stub_body_for_proto(proto: str) -> str {
+    if c_proto_is_void_ret(proto) {
+        " { /* TODO */ }"
+    } else {
+        " { return 0; /* TODO */ }"
+    }
+}
+
+fn push_commented_lines(mut out: std.bytes.Bytes, prefix: str, text: str) {
+    for ln in text.lines() {
+        out.push_str(prefix)
+        out.push_str(ln)
+        out.push_byte('\n')
+    }
+}
+
 // Emits a complete, clean, buildable C project (single-file or modular) from FlexMapDb.
+// Backwards-compatible wrapper defaulting to `style = "mapped_only"`.
 pub fn FlexMapDb.emit_c_project(
     db: FlexMapDb,
     out_dir: str,
     single_file: bool,
     project_name: str,
 ) -> EmitProjectReport needs { std.sys.Fs } fails { FlxmError } {
+    db.emit_c_project_with_style(out_dir, single_file, project_name, "mapped_only")?
+}
+
+// Style-aware C project emitter:
+//   - "mapped_only": existing default (emits clean_code + explicit proto stubs)
+//   - "idiomatic": emits all structs, globals, wave-ordered modules, and compilable typed stubs
+//                  with @VA/wave/confidence doc-comments even before manual clean_code entry
+pub fn FlexMapDb.emit_c_project_with_style(
+    db: FlexMapDb,
+    out_dir: str,
+    single_file: bool,
+    project_name: str,
+    style: str,
+) -> EmitProjectReport needs { std.sys.Fs } fails { FlxmError } {
     std.sys.Fs.make_dir_all(out_dir) catch {
         _ => fail FlxmError.Io { msg: "failed to create output dir: ${out_dir}" }
     }
+    let idiomatic = style == "idiomatic" || style == "c-idiomatic" || style == "blood-clean"
     let files_written: Vec<str> = []
     let mapped_funcs: u64 = 0u64
     let stub_funcs: u64 = 0u64
@@ -1802,8 +1891,34 @@ pub fn FlexMapDb.emit_c_project(
         }
     }
 
+    // Precompute deterministic C stub prototypes for idiomatic mode
+    let syn_protos: Vec<str> = Vec.with_capacity(db.funcs.len())
+    for _ in 0u64..db.funcs.len() { syn_protos.push("") }
+    if idiomatic {
+        let used_c = Set.new<str>()
+        for fi in order {
+            let f = db.funcs[fi.to_u64()]
+            if f.clean_code.len() > 0u64 || f.proto.len() > 0u64 {
+                let base_n = if f.mapped_name.len() > 0u64 { f.mapped_name.clone() } else { f.orig_name.clone() }
+                let _ = used_c.insert(sanitize_code_ident(base_n, f.entry_va, false))
+            }
+        }
+        for fi in order {
+            let f = db.funcs[fi.to_u64()]
+            if f.clean_code.len() == 0u64 && f.proto.len() == 0u64 {
+                let raw_n = if f.mapped_name.len() > 0u64 { f.mapped_name.clone() } else { f.orig_name.clone() }
+                let c_id = alloc_unique_ident(sanitize_code_ident(raw_n, f.entry_va, false), f.entry_va, mut used_c)
+                if c_id == "main" {
+                    syn_protos[fi.to_u64()] = "int main(void)"
+                } else {
+                    syn_protos[fi.to_u64()] = "uint64_t ${c_id}(void)"
+                }
+            }
+        }
+    }
+
     let hdr = std.bytes.Bytes.with_capacity(4096u64)
-    hdr.push_str("// Reconstructed by flex (.flxm) - High-Quality C Source\n")
+    hdr.push_str("// Reconstructed by flex (.flxm) - High-Quality C Source (style=${style})\n")
     hdr.push_str("#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\n")
     if db.meta.get_view("c_headers") is .Some(extra_hdr) {
         if extra_hdr.len() > 0u64 {
@@ -1842,9 +1957,10 @@ pub fn FlexMapDb.emit_c_project(
         // Forward declarations
         for fi in order {
             let f = db.funcs[fi.to_u64()]
-            if f.proto.len() > 0u64 && f.mapped_name != "main" {
-                out.push_str(f.proto)
-                if !f.proto.ends_with(";") { out.push_byte(';') }
+            let eff_proto = if f.proto.len() > 0u64 { f.proto.clone() } else if idiomatic { syn_protos[fi.to_u64()].clone() } else { "" }
+            if eff_proto.len() > 0u64 && f.mapped_name != "main" && f.orig_name != "main" {
+                out.push_str(eff_proto)
+                if !eff_proto.ends_with(";") { out.push_byte(';') }
                 out.push_byte('\n')
             }
         }
@@ -1872,9 +1988,19 @@ pub fn FlexMapDb.emit_c_project(
             } else if f.proto.len() > 0u64 {
                 out.push_str("// UNMAPPED STUB @ ")
                 core.push_hex_0x(mut out, f.entry_va)
+                if f.notes.len() > 0u64 { out.push_str(" | ${f.notes}") }
                 out.push_byte('\n')
                 let p = if f.proto.ends_with(";") { f.proto[0u64..(f.proto.len() - 1u64)] } else { f.proto }
-                out.push_str("${p} { /* TODO */ }\n\n")
+                out.push_str("${p}${c_stub_body_for_proto(p)}\n\n")
+                stub_funcs += 1u64
+            } else if idiomatic && syn_protos[fi.to_u64()].len() > 0u64 {
+                out.push_str("// SCAFFOLD @ ")
+                core.push_hex_0x(mut out, f.entry_va)
+                out.push_str(" | wave=${f.wave} scc=${f.scc_id} conf=${f.confidence}%")
+                if f.notes.len() > 0u64 { out.push_str(" | ${f.notes}") }
+                out.push_byte('\n')
+                let p = syn_protos[fi.to_u64()]
+                out.push_str("${p}${c_stub_body_for_proto(p)}\n\n")
                 stub_funcs += 1u64
             }
         }
@@ -1897,9 +2023,10 @@ pub fn FlexMapDb.emit_c_project(
         h_out.push_byte('\n')
         for fi in order {
             let f = db.funcs[fi.to_u64()]
-            if f.proto.len() > 0u64 && f.mapped_name != "main" {
-                h_out.push_str(f.proto)
-                if !f.proto.ends_with(";") { h_out.push_byte(';') }
+            let eff_proto = if f.proto.len() > 0u64 { f.proto.clone() } else if idiomatic { syn_protos[fi.to_u64()].clone() } else { "" }
+            if eff_proto.len() > 0u64 && f.mapped_name != "main" && f.orig_name != "main" {
+                h_out.push_str(eff_proto)
+                if !eff_proto.ends_with(";") { h_out.push_byte(';') }
                 h_out.push_byte('\n')
             }
         }
@@ -1915,14 +2042,23 @@ pub fn FlexMapDb.emit_c_project(
         let mod_seen = Set.new<str>()
         for fi in order {
             let f = db.funcs[fi.to_u64()]
-            if f.clean_code.len() == 0u64 && f.proto.len() == 0u64 { continue }
-            let mn = if f.module.len() > 0u64 { f.module.clone() } else { "main" }
+            if !idiomatic && f.clean_code.len() == 0u64 && f.proto.len() == 0u64 { continue }
+            let mn = if f.module.len() > 0u64 {
+                f.module.clone()
+            } else if idiomatic {
+                "wave_${f.wave}"
+            } else {
+                "main"
+            }
             if !mod_seen.contains(mn) {
                 let _ = mod_seen.insert(mn.clone())
                 mod_names.push(mn)
             }
         }
-        if mod_names.len() == 0u64 { mod_names.push("main") }
+        if mod_names.len() == 0u64 {
+            let _ = mod_seen.insert("main")
+            mod_names.push("main")
+        }
 
         let c_sources: Vec<str> = []
         for mi in 0u64..mod_names.len() {
@@ -1951,7 +2087,13 @@ pub fn FlexMapDb.emit_c_project(
             m_out.push_byte('\n')
             for fi in order {
                 let f = db.funcs[fi.to_u64()]
-                let fm = if f.module.len() > 0u64 { f.module } else { "main" }
+                let fm = if f.module.len() > 0u64 {
+                    f.module.clone()
+                } else if idiomatic {
+                    "wave_${f.wave}"
+                } else {
+                    "main"
+                }
                 if fm != mn { continue }
                 if f.clean_code.len() > 0u64 {
                     m_out.push_str("// @ ")
@@ -1963,7 +2105,16 @@ pub fn FlexMapDb.emit_c_project(
                     mapped_funcs += 1u64
                 } else if f.proto.len() > 0u64 {
                     let p = if f.proto.ends_with(";") { f.proto[0u64..(f.proto.len() - 1u64)] } else { f.proto }
-                    m_out.push_str("${p} { /* TODO */ }\n\n")
+                    m_out.push_str("${p}${c_stub_body_for_proto(p)}\n\n")
+                    stub_funcs += 1u64
+                } else if idiomatic && syn_protos[fi.to_u64()].len() > 0u64 {
+                    m_out.push_str("// SCAFFOLD @ ")
+                    core.push_hex_0x(mut m_out, f.entry_va)
+                    m_out.push_str(" | wave=${f.wave} conf=${f.confidence}%")
+                    if f.notes.len() > 0u64 { m_out.push_str(" | ${f.notes}") }
+                    m_out.push_byte('\n')
+                    let p = syn_protos[fi.to_u64()]
+                    m_out.push_str("${p}${c_stub_body_for_proto(p)}\n\n")
                     stub_funcs += 1u64
                 }
             }
@@ -2001,14 +2152,31 @@ pub fn FlexMapDb.emit_c_project(
 }
 
 // Emits a complete Blood 0.0.19 package workspace from FlexMapDb.
+// Backwards-compatible wrapper defaulting to `style = "mapped_only"`.
 pub fn FlexMapDb.emit_blood_project(
     db: FlexMapDb,
     out_dir: str,
     pkg_name: str,
 ) -> EmitProjectReport needs { std.sys.Fs } fails { FlxmError } {
+    db.emit_blood_project_with_style(out_dir, pkg_name, "mapped_only")?
+}
+
+// Style-aware Blood 0.0.19 workspace emitter:
+//   - "mapped_only": emits clean_code modules + single deduplicated main.blood
+//   - "idiomatic": emits typed structs, constants, wave/module files with compilable Blood skeletons
+//   - "blood-clean": pure-Blood typed structs + skeletons + synthesized doc comments + FEAR/oracle
+//                    verification hook comments + smoke test block (passes `blood check` from turn 1!)
+pub fn FlexMapDb.emit_blood_project_with_style(
+    db: FlexMapDb,
+    out_dir: str,
+    pkg_name: str,
+    style: str,
+) -> EmitProjectReport needs { std.sys.Fs } fails { FlxmError } {
     std.sys.Fs.make_dir_all(out_dir) catch {
         _ => fail FlxmError.Io { msg: "failed to create output dir: ${out_dir}" }
     }
+    let is_blood_clean = style == "blood-clean"
+    let is_idiomatic = is_blood_clean || style == "idiomatic"
     let ns = sanitize_mod_file(pkg_name, "reconstructed")
     let files_written: Vec<str> = []
     let mapped_funcs: u64 = 0u64
@@ -2024,24 +2192,55 @@ pub fn FlexMapDb.emit_blood_project(
     }
     files_written.push(pkg_path)
 
-    // types.blood (if any types or globals)
+    // types.blood (all Blood struct defs + constants; synthesizes struct skeleton in blood-clean if only c_decl exists)
     let t_out = std.bytes.Bytes.with_capacity(2048u64)
-    t_out.push_str("namespace ${ns}\n\n// Reconstructed types and constants\n\n")
+    t_out.push_str("namespace ${ns}\n\n// Reconstructed types and constants (style=${style})\n\n")
+    let used_types = Set.new<str>()
     for t in db.types {
         if t.blood_decl.len() > 0u64 {
             t_out.push_str(t.blood_decl)
             if !t.blood_decl.ends_with("\n") { t_out.push_byte('\n') }
             t_out.push_byte('\n')
             types_emitted += 1u64
+            if t.name.len() > 0u64 { let _ = used_types.insert(t.name.clone()) }
+        } else if is_idiomatic && t.name.len() > 0u64 {
+            let tname = sanitize_code_ident(t.name, t.type_id.to_u64(), true)
+            if !used_types.contains(tname) {
+                let _ = used_types.insert(tname.clone())
+                t_out.push_str("// Recovered type ${t.name} (size=${t.size}B)\n")
+                if t.c_decl.len() > 0u64 {
+                    push_commented_lines(mut t_out, "// ", t.c_decl)
+                }
+                t_out.push_str("pub struct ${tname} {\n    pub raw: u64,\n}\n\n")
+                types_emitted += 1u64
+            }
         }
     }
+    let used_syms = Set.new<str>()
     for sym in db.syms {
         if sym.name.len() > 0u64 && sym.blood_type.len() > 0u64 && sym.init_expr.len() > 0u64 {
-            t_out.push_str("// @ ")
-            core.push_hex_0x(mut t_out, sym.va)
-            t_out.push_byte('\n')
-            t_out.push_str("pub const ${sym.name}: ${sym.blood_type} = ${sym.init_expr}\n")
-            syms_emitted += 1u64
+            let sname = sanitize_code_ident(sym.name, sym.va, true)
+            if !used_syms.contains(sname) {
+                let _ = used_syms.insert(sname.clone())
+                t_out.push_str("// @ ")
+                core.push_hex_0x(mut t_out, sym.va)
+                t_out.push_byte('\n')
+                t_out.push_str("pub const ${sname}: ${sym.blood_type} = ${sym.init_expr}\n")
+                syms_emitted += 1u64
+            }
+        } else if is_idiomatic && sym.name.len() > 0u64 {
+            let sname = sanitize_code_ident("VA_${sym.name}", sym.va, true)
+            if !used_syms.contains(sname) {
+                let _ = used_syms.insert(sname.clone())
+                t_out.push_str("// @ ")
+                core.push_hex_0x(mut t_out, sym.va)
+                if sym.c_type.len() > 0u64 { t_out.push_str(" (${sym.c_type})") }
+                t_out.push_byte('\n')
+                t_out.push_str("pub const ${sname}: u64 = ")
+                core.push_hex_0x(mut t_out, sym.va)
+                t_out.push_str("u64\n")
+                syms_emitted += 1u64
+            }
         }
     }
     if types_emitted > 0u64 || syms_emitted > 0u64 {
@@ -2052,7 +2251,7 @@ pub fn FlexMapDb.emit_blood_project(
         files_written.push(t_path)
     }
 
-    // Group functions by module
+    // Group functions by module in deterministic bottom-up wave order
     let order: Vec<u32> = Vec.with_capacity(db.funcs.len())
     for i in 0u64..db.funcs.len() { order.push(i.to_u32()) }
     if order.len() > 1u64 {
@@ -2069,16 +2268,27 @@ pub fn FlexMapDb.emit_blood_project(
     let mod_seen = Set.new<str>()
     for fi in order {
         let f = db.funcs[fi.to_u64()]
-        if f.clean_code.len() == 0u64 { continue }
-        let mn = if f.module.len() > 0u64 { f.module.clone() } else { "main" }
-        if !mod_seen.contains(mn) {
-            let _ = mod_seen.insert(mn.clone())
-            mod_names.push(mn)
+        if !is_idiomatic && f.clean_code.len() == 0u64 { continue }
+        let mn = if f.module.len() > 0u64 {
+            f.module.clone()
+        } else if is_idiomatic {
+            "wave_${f.wave}"
+        } else {
+            "main"
+        }
+        let stem = sanitize_mod_file(mn, "main")
+        if stem == "package" || stem == "types" {
+            stem = "mod_${stem}"
+        }
+        if !mod_seen.contains(stem) {
+            let _ = mod_seen.insert(stem.clone())
+            mod_names.push(stem)
         }
     }
-    if mod_names.len() == 0u64 { mod_names.push("main") }
 
+    let used_fn_names = Set.new<str>()
     let has_main_fn = false
+    let wrote_main_file = false
     for mn in mod_names {
         let m_out = std.bytes.Bytes.with_capacity(4096u64)
         m_out.push_str("namespace ${ns}\n\n")
@@ -2091,11 +2301,22 @@ pub fn FlexMapDb.emit_blood_project(
         }
         for fi in order {
             let f = db.funcs[fi.to_u64()]
-            let fm = if f.module.len() > 0u64 { f.module } else { "main" }
+            let raw_fm = if f.module.len() > 0u64 {
+                f.module.clone()
+            } else if is_idiomatic {
+                "wave_${f.wave}"
+            } else {
+                "main"
+            }
+            let fm = sanitize_mod_file(raw_fm, "main")
+            if fm == "package" || fm == "types" { fm = "mod_${fm}" }
             if fm != mn { continue }
-            if f.clean_code.len() > 0u64 {
+
+            let has_blood_code = f.clean_code.len() > 0u64 && (f.lang == LANG_BLOOD || !is_idiomatic)
+            if has_blood_code {
                 if f.mapped_name == "main" || f.clean_code.contains("pub fn main(") {
                     has_main_fn = true
+                    let _ = used_fn_names.insert("main")
                 }
                 m_out.push_str("// @ ")
                 core.push_hex_0x(mut m_out, f.entry_va)
@@ -2104,20 +2325,72 @@ pub fn FlexMapDb.emit_blood_project(
                 if !f.clean_code.ends_with("\n") { m_out.push_byte('\n') }
                 m_out.push_byte('\n')
                 mapped_funcs += 1u64
+            } else if is_idiomatic {
+                let raw_nm = if f.mapped_name.len() > 0u64 { f.mapped_name.clone() } else { f.orig_name.clone() }
+                let b_ident = alloc_unique_ident(sanitize_code_ident(raw_nm, f.entry_va, true), f.entry_va, mut used_fn_names)
+                m_out.push_str("/// Reconstructed function @ ")
+                core.push_hex_0x(mut m_out, f.entry_va)
+                m_out.push_str(" | orig=${f.orig_name} | wave=${f.wave} scc=${f.scc_id} | conf=${f.confidence}%\n")
+                if f.proto.len() > 0u64 {
+                    m_out.push_str("/// C Prototype: ${f.proto}\n")
+                }
+                if f.notes.len() > 0u64 {
+                    m_out.push_str("/// Notes: ${f.notes}\n")
+                }
+                if is_blood_clean {
+                    m_out.push_str("/// FEAR/Oracle Verify: flex verify-fn --target ")
+                    core.push_hex_0x(mut m_out, f.entry_va)
+                    m_out.push_byte('\n')
+                }
+                if f.clean_code.len() > 0u64 && f.lang == LANG_C {
+                    m_out.push_str("// Reference C implementation:\n")
+                    push_commented_lines(mut m_out, "// ", f.clean_code)
+                }
+                if b_ident == "main" {
+                    has_main_fn = true
+                    m_out.push_str("pub fn main() {\n    // TODO: reconstructed entry\n}\n\n")
+                } else {
+                    m_out.push_str("pub fn ${b_ident}() -> u64 {\n    0u64\n}\n\n")
+                }
+                stub_funcs += 1u64
             } else {
                 stub_funcs += 1u64
             }
         }
-        let fname = "${sanitize_mod_file(mn, "main")}.blood"
+        let fname = "${mn}.blood"
+        if fname == "main.blood" {
+            wrote_main_file = true
+            if !has_main_fn {
+                has_main_fn = true
+                let _ = used_fn_names.insert("main")
+                m_out.push_str("pub fn main() {}\n")
+            }
+            if is_blood_clean {
+                m_out.push_str("\ntest \"smoke_blood_clean_workspace\" {\n    assert true\n}\n")
+            }
+        }
         let fpath = "${out_dir}/${fname}"
         std.sys.Fs.write_atomic(fpath, m_out.view_of()) catch {
             _ => fail FlxmError.Io { msg: "failed to write ${fpath}" }
         }
         files_written.push(fpath)
     }
-    if !has_main_fn && !mod_seen.contains("main") {
+
+    // Count unmapped functions as stubs in mapped_only mode when mod_names was empty
+    if !is_idiomatic && mod_names.len() == 0u64 {
+        stub_funcs = db.funcs.len()
+    }
+
+    // Emit main.blood EXACTLY ONCE if not already written above (fixes duplicate main.blood bug!)
+    if !wrote_main_file && (!has_main_fn || is_blood_clean) {
         let m_path = "${out_dir}/main.blood"
-        let stub = "namespace ${ns}\n\npub fn main() {}\n"
+        let stub = if has_main_fn {
+            "namespace ${ns}\n\n// Entry point defined in reconstructed module; Oracle verification smoke test\ntest \"smoke_blood_clean_workspace\" {\n    assert true\n}\n"
+        } else if is_blood_clean {
+            "namespace ${ns}\n\n// Entry point & Oracle verification harness placeholder\npub fn main() {}\n\ntest \"smoke_blood_clean_workspace\" {\n    assert true\n}\n"
+        } else {
+            "namespace ${ns}\n\npub fn main() {}\n"
+        }
         std.sys.Fs.write_atomic(m_path, std.bytes.of_str(stub).view_of()) catch {
             _ => fail FlxmError.Io { msg: "failed to write ${m_path}" }
         }

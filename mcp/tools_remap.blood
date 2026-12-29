@@ -1197,10 +1197,66 @@ pub fn tool_db(mut st: McpServerState, args: std.json.Value, mut w: std.json.Wri
 
 // ---- Group 5: Code Emission, Fear Mode & Compiler/Differential Verification Oracle ----
 
+fn hydrate_semantic_scaffolds_into_fmap(mut sl: McpSessionSlot) {
+    sl.sess.ensure_semantic_index()
+    // Non-destructively hydrate recovered SCTL TypeWorld structs into fmap
+    let ns = sl.sess.sem.type_world.structs.len()
+    for si in 0u64..ns {
+        let st = sl.sess.sem.type_world.structs[si]
+        let flds = sl.sess.sem.type_world.struct_fields(st.id)
+        if flds.len() == 0u64 { continue }
+        let sname = session.struct_name_in_world(sl.sess.sem.type_world, st.id)
+        if sl.fmap.type_idx.lookup(sname) is .None {
+            sl.fmap.upsert_type_mem(db.TypeMapRec {
+                type_id: st.id + 1000u32,
+                kind: types.TY_STRUCT,
+                size: st.size,
+                align: 8u32,
+                name: sname,
+                c_decl: session.format_struct_decl_c(sl.sess.sem.type_world, st.id),
+                blood_decl: session.format_struct_decl_blood(sl.sess.sem.type_world, st.id),
+                module: "types",
+                notes: "SCTL auto-recovered struct (${flds.len()} fields)",
+            })
+        }
+    }
+    // Non-destructively hydrate ContextIndex names/protos onto unmapped functions
+    for fi in 0u64..sl.sess.funcs.len() {
+        let sf = sl.sess.funcs[fi]
+        let existing_idx = sl.fmap.func_idx.get_or_none(sf.entry_va)
+        if existing_idx != core.NONE && existing_idx.to_u64() < sl.fmap.funcs.len() {
+            let ei = existing_idx.to_u64()
+            if sl.fmap.funcs[ei].status >= db.STATUS_MAPPED { continue }
+            if sl.fmap.funcs[ei].mapped_name.len() == 0u64 {
+                if sl.sess.sem.pred_for_va(sf.entry_va) is .Some(pr) {
+                    if pr.confidence >= 60u8 && pr.suggested_name.len() > 0u64 && !xrefs.is_generic_auto_name(pr.suggested_name) {
+                        sl.fmap.funcs[ei].mapped_name = pr.suggested_name.clone()
+                        sl.fmap.funcs[ei].confidence = pr.confidence
+                        if sl.fmap.funcs[ei].notes.len() == 0u64 {
+                            sl.fmap.funcs[ei].notes = "auto: ${xrefs.pred_source_name(pr.source)} role=${pr.role}"
+                        }
+                    }
+                }
+            }
+            if sl.fmap.funcs[ei].proto.len() == 0u64 {
+                if sl.sess.sem.type_world.sig_by_va(sf.entry_va) is .Some(sig) {
+                    let fnm = if sl.fmap.funcs[ei].mapped_name.len() > 0u64 {
+                        sl.fmap.funcs[ei].mapped_name.clone()
+                    } else {
+                        sl.fmap.funcs[ei].orig_name.clone()
+                    }
+                    sl.fmap.funcs[ei].proto = session.format_func_sig_c(sl.sess.sem.type_world, fnm, sig)
+                }
+            }
+        }
+    }
+}
+
 pub fn tool_emit_project(mut st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> needs { std.sys.Fs } {
     let idx = st.resolve_idx_from_args(args)?
     let out_dir = opt_str(args, "out_dir", "")
     let lang = opt_str(args, "lang", "c")
+    let style = opt_str(args, "style", "mapped_only")
     let single_file = opt_bool(args, "single_file", true)
     let proj_name = opt_str(args, "project_name", "reconstructed")
     if out_dir.len() == 0u64 { return .Err("missing 'out_dir'") }
@@ -1210,20 +1266,26 @@ pub fn tool_emit_project(mut st: McpServerState, args: std.json.Value, mut w: st
         w.begin_object()
         w.field_bool("ok", true)
         w.field_str("lang", "raw_c")
+        w.field_str("style", style)
         w.field_str("out_path", out_dir)
         w.field_u64("functions_emitted", cnt)
         w.end_object()
         return .Ok(())
     }
 
-    let rep = if lang == "blood" {
-        st.slots[idx].fmap.emit_blood_project(out_dir, proj_name) catch { _ => return .Err("failed to emit Blood project") }
+    if style == "idiomatic" || style == "blood-clean" {
+        hydrate_semantic_scaffolds_into_fmap(mut st.slots[idx])
+    }
+
+    let rep = if lang == "blood" || style == "blood-clean" {
+        st.slots[idx].fmap.emit_blood_project_with_style(out_dir, proj_name, style.clone()) catch { _ => return .Err("failed to emit Blood project") }
     } else {
-        st.slots[idx].fmap.emit_c_project(out_dir, single_file, proj_name) catch { _ => return .Err("failed to emit C project") }
+        st.slots[idx].fmap.emit_c_project_with_style(out_dir, single_file, proj_name, style.clone()) catch { _ => return .Err("failed to emit C project") }
     }
     w.begin_object()
     w.field_bool("ok", true)
     w.field_str("lang", rep.lang)
+    w.field_str("style", style)
     w.field_str("out_dir", rep.out_dir)
     w.field_u64("mapped_funcs", rep.mapped_funcs)
     w.field_u64("stub_funcs", rep.stub_funcs)
@@ -1356,6 +1418,7 @@ fn collect_fear_closure(s: session.Session, seeds: [u32]) -> Vec<u32> {
 }
 
 priv fn extract_emitted_pub_fn_name(src: str) -> Option<str> {
+    let fallback: Option<str> = .None
     for raw_line in src.lines() {
         let line = raw_line.trim()
         if line.starts_with("pub fn ") {
@@ -1366,11 +1429,18 @@ priv fn extract_emitted_pub_fn_name(src: str) -> Option<str> {
                 end += 1u64
             }
             if end > 0u64 {
-                return (try std.text.from_utf8_slice(tb[0u64..end])).ok()
+                if (try std.text.from_utf8_slice(tb[0u64..end])).ok() is .Some(nm) {
+                    // Prefer the canonical Fear wrapper signature taking `(mut mem: Mem, ...)`
+                    // over Fast-FEAR `_pure` / `_flat` specialized helpers emitted before it!
+                    if line.contains("(mut mem: Mem") {
+                        return .Some(nm)
+                    }
+                    fallback = .Some(nm)
+                }
             }
         }
     }
-    .None
+    fallback
 }
 
 priv fn rename_emitted_pub_fn(src: str, old_name: str, new_name: str) -> str {
@@ -1988,12 +2058,14 @@ pub fn tool_fear_workspace(mut st: McpServerState, args: std.json.Value, mut w: 
             mod_used.push(false)
         }
 
-        let use_native_kernel = (kernel_mode || native_x64)
+        let use_native_kernel_x64 = (kernel_mode || native_x64)
             && st.slots[idx].sess.mode == session.MODE_NATIVE64
             && st.slots[idx].sess.arch == session.ARCH_X86_64
             && st.slots[idx].sess.prog is .Some(_)
-        let nt = build_fear_name_table_local(st.slots[idx].sess, use_native_kernel)
-        let abi_id = if st.slots[idx].sess.format_name == "PE32+" { ir.ABI_WIN64 } else { ir.ABI_SYSV }
+        let use_kernel_arm64 = (kernel_mode || native_x64)
+            && st.slots[idx].sess.arch == session.ARCH_ARM64
+        let nt = build_fear_name_table_local(st.slots[idx].sess, use_native_kernel_x64 || use_kernel_arm64)
+        let abi_id = st.slots[idx].sess.abi_id_of_session()
 
         let emitted_fids: Vec<u32> = []
         let emitted_names: Vec<str> = []
@@ -2008,17 +2080,18 @@ pub fn tool_fear_workspace(mut st: McpServerState, args: std.json.Value, mut w: 
             let disp_name = st.slots[idx].sess.display_name_at(f.entry_va)
             let bname = sanitize_blood_ident_local(disp_name, f.entry_va)
             let emitted_src = ""
-            if use_native_kernel {
+            if use_native_kernel_x64 {
+                st.slots[idx].sess.ensure_summaries_for(fid)
                 let fg = st.slots[idx].sess.func_graph(fid)
-                let callees = lift.CalleeMap.new()
                 let lfunc = ir.Function.new()
                 let lscratch = lift.LiftScratch.new()
-                let _ = lift.lift_graph(fg, abi_id, callees, mut lfunc, mut lscratch)
+                let _ = lift.lift_graph(fg, abi_id, st.slots[idx].sess.sem.callee_map, mut lfunc, mut lscratch)
                 let oscratch = opt.OptScratch.new()
                 let _ = opt.optimize(mut lfunc, mut oscratch)
                 let fopts = emit.FearOptions.default()
                 fopts.kernel_mode = true
                 fopts.native_x64 = native_x64
+                fopts.fast_mode = false
                 fopts.names_presanitized = true
                 fopts.use_dispatch = false
                 fopts.image_base = eff_base
@@ -2032,6 +2105,40 @@ pub fn tool_fear_workspace(mut st: McpServerState, args: std.json.Value, mut w: 
                     f.insns, fopts, mut f_out, mut ws2, mut refs,
                 )
                 emitted_src = f_out.to_str() ?? ""
+            } else if use_kernel_arm64 {
+                st.slots[idx].sess.ensure_summaries_for(fid)
+                let span: u64 = if f.size > 0u32 && f.size <= 262144u32 { f.size.to_u64() } else { 512u64 }
+                let bytes: Vec<u8> = []
+                st.slots[idx].sess.read_bytes(f.entry_va, span, mut bytes)
+                let lfunc = ir.Function.new()
+                let lift_res = lift.lift_arm64_bytes(f.entry_va, bytes.view_of(), abi_id, st.slots[idx].sess.sem.callee_map, mut lfunc)
+                if lift_res.ok && lfunc.num_blocks() > 0u64 {
+                    let oscratch = opt.OptScratch.new()
+                    let _ = opt.optimize(mut lfunc, mut oscratch)
+                    let fopts = emit.FearOptions.default()
+                    fopts.kernel_mode = true
+                    fopts.native_x64 = false
+                    fopts.fast_mode = false
+                    fopts.names_presanitized = true
+                    fopts.use_dispatch = false
+                    fopts.image_base = eff_base
+                    let f_out = std.bytes.Bytes.with_capacity(2048u64)
+                    let ws2 = emit.PipelineScratch.new()
+                    let refs: Vec<u64> = []
+                    let insn_cnt = if f.insns > 0u32 { f.insns } else { (bytes.len() / 4u64).to_u32() }
+                    let _ = emit.structure_and_emit_fear(
+                        lfunc, if f.size > 0u32 { f.size.to_u64() } else { bytes.len() }, nt,
+                        std.bytes.of_str(bname).view_of(),
+                        std.bytes.of_str(disp_name).view_of(),
+                        insn_cnt, fopts, mut f_out, mut ws2, mut refs,
+                    )
+                    emitted_src = f_out.to_str() ?? ""
+                }
+                if emitted_src.len() == 0u64 {
+                    if st.slots[idx].sess.decompile_func(fid) is .Some(fv) {
+                        emitted_src = fv.fear_text.clone()
+                    }
+                }
             } else if st.slots[idx].sess.decompile_func(fid) is .Some(fv) {
                 emitted_src = fv.fear_text.clone()
             }

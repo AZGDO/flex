@@ -88,8 +88,10 @@ pub linear struct Session {
     pub dirty_funcs: Set<u32>,
     pub progress: AnalysisProgress,
     pub data_rev: u64,
+    pub code_rev: u64,
     pub cursor_rev: u64,
     pub fear: FearOracle,
+    pub sem: SemanticIndex,
 }
 
 pub fn Session.new() -> Session {
@@ -133,8 +135,10 @@ pub fn Session.new() -> Session {
         dirty_funcs: Set.new<u32>(),
         progress: AnalysisProgress.idle(),
         data_rev: 1u64,
+        code_rev: 1u64,
         cursor_rev: 0u64,
         fear: FearOracle.new(""),
+        sem: SemanticIndex.empty(),
     }
 }
 
@@ -280,10 +284,16 @@ fn populate_from_native_image(mut s: Session) needs { std.tasks.Tasks } {
             s.progress.gap_funcs = gap_c
             s.progress.total_funcs = nf.to_u32()
 
-            // Stage: Xrefs + Fear SCC Wave Plan
+            // Stage: Xrefs + Table-Family Call Graph Lifting + Referenced Short/Wide Strings + Fear SCC Wave Plan
             s.progress.phase = PHASE_XREFS
             s.progress.progress_01 = 0.85
             s.xrefs = xrefs.build_xrefs(ref_img, prog)
+            let x64_tfs = xrefs.lift_func_ptr_tables(ref_img, s.va_to_func, s.xrefs)
+            if x64_tfs.len() > 0u64 {
+                xrefs.apply_table_family_xrefs(x64_tfs.view_of(), mut s.xrefs, nf, s.va_to_func)
+            }
+            extract_referenced_strings(ref_img, s.xrefs, mut s.strings)
+            s.progress.strings_count = s.strings.len().to_u32()
             s.progress.xrefs_count = s.xrefs.len().to_u32()
 
             let callee_flat: Vec<u32> = Vec.with_capacity(prog.callees.len())
@@ -433,13 +443,17 @@ fn populate_from_native_image(mut s: Session) needs { std.tasks.Tasks } {
         }
         s.progress.entry_funcs = s.funcs.len().to_u32()
         s.progress.total_funcs = s.funcs.len().to_u32()
-        // Populate real AArch64 call/branch/ADRP+ADD/LDR/STR + pointer/vtable xrefs
+        // Populate real AArch64 call/branch/ADRP+ADD/LDR/STR + UTF-16LE/CallArgHint + pointer/vtable xrefs
         let xr = xrefs.XrefIndex.empty()
+        let a64_ro = xrefs.collect_ro_data_ranges(ref_img)
+        let a64_all = xrefs.collect_all_data_ranges(ref_img)
+        let a64_ro_v = a64_ro.view_of()
+        let a64_all_v = a64_all.view_of()
         for fi in 0u64..nf_a64 {
             let f = s.funcs[fi]
             let span: u64 = if f.size > 0u32 && f.size <= 262144u32 { f.size.to_u64() } else { 256u64 }
             if ref_img.bytes_at(f.entry_va, span) is .Mapped(bbytes) {
-                scan_arm64_xrefs(ref_img, f.entry_va, bbytes, fi.to_u32(), s.va_to_func, mut xr)
+                scan_arm64_xrefs_with_ranges(ref_img, f.entry_va, bbytes, fi.to_u32(), s.va_to_func, a64_ro_v, a64_all_v, mut xr)
             }
         }
         for ps in ref_img.pointer_slots() {
@@ -449,7 +463,13 @@ fn populate_from_native_image(mut s: Session) needs { std.tasks.Tasks } {
             })
         }
         xr.finalize(nf_a64, s.va_to_func)
+        let a64_tfs = xrefs.lift_func_ptr_tables(ref_img, s.va_to_func, xr)
+        if a64_tfs.len() > 0u64 {
+            xrefs.apply_table_family_xrefs(a64_tfs.view_of(), mut xr, nf_a64, s.va_to_func)
+        }
         s.xrefs = move xr
+        extract_referenced_strings(ref_img, s.xrefs, mut s.strings)
+        s.progress.strings_count = s.strings.len().to_u32()
         s.progress.xrefs_count = s.xrefs.len().to_u32()
 
         // Build Tarjan SCC bottom-up waves for AArch64 from recovered call graph
@@ -477,6 +497,7 @@ fn populate_from_native_image(mut s: Session) needs { std.tasks.Tasks } {
     s.progress.phase = PHASE_READY
     s.progress.progress_01 = 1.0
     s.data_rev += 1u64
+    s.code_rev += 1u64
 }
 
 fn populate_from_multi(mut s: Session, move m: image.MultiImage) {
@@ -620,6 +641,7 @@ fn populate_from_multi(mut s: Session, move m: image.MultiImage) {
     s.rebuild_name_pool()
     s.rebuild_nav_band(512u64)
     s.data_rev += 1u64
+    s.code_rev += 1u64
 }
 
 fn Session.with_image(path: str, move img: image.Image) -> Session {
@@ -663,8 +685,10 @@ fn Session.with_image(path: str, move img: image.Image) -> Session {
         dirty_funcs: Set.new<u32>(),
         progress: AnalysisProgress.idle(),
         data_rev: 1u64,
+        code_rev: 1u64,
         cursor_rev: 0u64,
         fear: FearOracle.new(""),
+        sem: SemanticIndex.empty(),
     }
     s
 }
@@ -926,6 +950,7 @@ pub fn Session.open_raw(
     s.rebuild_name_pool()
     s.rebuild_nav_band(512u64)
     s.data_rev += 1u64
+    s.code_rev += 1u64
     s
 }
 
@@ -1072,6 +1097,7 @@ fn format_ir_text(func: ir.Function) -> str {
 
 fn build_name_table(s: Session) -> emit.NameTable {
     let nt = emit.NameTable.new()
+    let seen = Set.new<u64>()
     for f in s.funcs {
         let nm = if s.user_names.get_view(f.entry_va) is .Some(un) {
             un.to_owned()
@@ -1080,21 +1106,56 @@ fn build_name_table(s: Session) -> emit.NameTable {
         } else {
             s.display_name_at(f.entry_va)
         }
+        let _ = seen.insert(f.entry_va)
         nt.add_str(f.entry_va, emit.ADDR_CODE, nm)
     }
     for imp in s.imports {
-        if imp.va != 0u64 && imp.name.len() > 0u64 {
+        if imp.va != 0u64 && imp.name.len() > 0u64 && !seen.contains(imp.va) {
+            let _ = seen.insert(imp.va)
             let nm = if s.user_names.get_view(imp.va) is .Some(un) { un.to_owned() } else { imp.name.clone() }
             nt.add_str(imp.va, emit.ADDR_IMPORT, nm)
         }
     }
+    if s.img is .Some(img) {
+        for imp in img.imports() {
+            if imp.name.len() == 0u64 { continue }
+            if imp.stub is .Some(raw_sva) {
+                if raw_sva != 0u64 {
+                    let sva = shift_va_i64(raw_sva, s.rebase_delta)
+                    if !seen.contains(sva) {
+                        let _ = seen.insert(sva)
+                        let nm = if s.user_names.get_view(sva) is .Some(un) { un.to_owned() } else { imp.name.clone() }
+                        nt.add_str(sva, emit.ADDR_IMPORT, nm)
+                    }
+                }
+            }
+            if imp.slot != 0u64 && imp.slot != image.NO_ADDR {
+                let slot_va = shift_va_i64(imp.slot, s.rebase_delta)
+                if !seen.contains(slot_va) {
+                    let _ = seen.insert(slot_va)
+                    let nm = if s.user_names.get_view(slot_va) is .Some(un) { un.to_owned() } else { imp.name.clone() }
+                    nt.add_str(slot_va, emit.ADDR_IMPORT, nm)
+                }
+            }
+        }
+    }
     s.user_names.for_each({ va, nm =>
-        if s.va_to_func.get_or_none(va) == core.NONE && nm.len() > 0u64 {
+        if s.va_to_func.get_or_none(va) == core.NONE && nm.len() > 0u64 && !seen.contains(va) {
+            let _ = seen.insert(va)
             nt.add_str(va, emit.ADDR_DATA, nm.clone())
         }
     })
+    for tm in s.sem.context.rodata_tables {
+        if tm.va != 0u64 && tm.name.len() > 0u64 && !seen.contains(tm.va) {
+            let _ = seen.insert(tm.va)
+            nt.add_str(tm.va, emit.ADDR_RODATA_TABLE, tm.name.clone())
+        }
+    }
     for st in s.strings {
-        nt.add_str(st.va, if st.is_wide { emit.ADDR_WIDE_STRING } else { emit.ADDR_STRING }, st.text)
+        if !seen.contains(st.va) {
+            let _ = seen.insert(st.va)
+            nt.add_str(st.va, if st.is_wide { emit.ADDR_WIDE_STRING } else { emit.ADDR_STRING }, st.text)
+        }
     }
     nt.finalize()
     nt
@@ -1374,6 +1435,17 @@ pub fn Session.func_graph(s: Session, func_id: u32) -> core.FuncGraph {
     g
 }
 
+fn clone_fear_meta_for_func(src: emit.FearFastMeta, abi_id: u8, self_sum: ir.Summary) -> emit.FearFastMeta {
+    let m = emit.FearFastMeta.empty()
+    m.abi_id = abi_id
+    m.has_self_summary = self_sum.known
+    m.self_summary = self_sum
+    for ce in src.callees {
+        m.callees.push(ce)
+    }
+    m
+}
+
 // Decompiles a single function on demand (caching in `func_cache` keyed by `(func_id, data_rev)`).
 pub fn Session.decompile_func(mut s: Session, func_id: u32) -> Option<view FuncView> {
     let fi = func_id.to_u64()
@@ -1383,6 +1455,9 @@ pub fn Session.decompile_func(mut s: Session, func_id: u32) -> Option<view FuncV
             return .Some(cached)
         }
     }
+    // Ensure wave-propagated CalleeMap summaries + ContextIndex + TypeWorld (lazy, cached on code_rev)
+    s.ensure_summaries_for(func_id)
+
     let f = s.funcs[fi]
     let fv = FuncView.empty(func_id, f.entry_va)
     fv.rev = s.data_rev
@@ -1457,24 +1532,27 @@ pub fn Session.decompile_func(mut s: Session, func_id: u32) -> Option<view FuncV
             fv.cfg_blocks.push(move blk_info)
         }
 
-        // Lift -> Optimize -> Emit C + SourceMap & Fear Blood + SourceMap
-        let abi_id = match img.abi() {
-            .Win64 => ir.ABI_WIN64
-            _ => ir.ABI_SYSV
-        }
-        let callees = lift.CalleeMap.new()
+        // Lift (using wave-propagated CalleeMap!) -> Bind Format -> Optimize -> SCTL Typed C & Fast-FEAR Blood
+        let abi_id = s.abi_id_of_session()
         let lfunc = ir.Function.new()
         let lscratch = lift.LiftScratch.new()
-        let _ = lift.lift_graph(fg, abi_id, callees, mut lfunc, mut lscratch)
+        let _ = lift.lift_graph(fg, abi_id, s.sem.callee_map, mut lfunc, mut lscratch)
+        if s.sem.callee_fmt_slots.len() > 0u64 && s.sem.fmt_str_refs.len() > 0u64 {
+            let tmp_h: Vec<opt.FormatBoundHint> = []
+            let _ = opt.bind_format_callsites(
+                mut lfunc, s.sem.callee_fmt_slots, s.sem.fmt_str_idx,
+                s.sem.fmt_str_blob.view_of(), s.sem.fmt_str_refs.view_of(), mut tmp_h,
+            )
+        }
         let oscratch = opt.OptScratch.new()
-        let _ = opt.optimize(mut lfunc, mut oscratch)
+        let f_sum = opt.optimize(mut lfunc, mut oscratch)
         fv.ir_text = format_ir_text(lfunc)
 
         let nt = build_name_table(s)
         let c_out = std.bytes.Bytes.with_capacity(2048u64)
         let ws = emit.PipelineScratch.new()
-        let _ = emit.structure_and_emit_with_map(
-            lfunc, f.size.to_u64(), nt, emit.EmitOptions.default(), mut c_out, mut ws, mut fv.c_map,
+        let _ = emit.structure_and_emit_typed_with_map(
+            lfunc, f.size.to_u64(), nt, s.sem.type_world, emit.EmitOptions.default(), mut c_out, mut ws, mut fv.c_map,
         )
         fv.c_text = c_out.to_str() ?? ""
 
@@ -1483,13 +1561,84 @@ pub fn Session.decompile_func(mut s: Session, func_id: u32) -> Option<view FuncV
         let refs: Vec<u64> = []
         let disp_name = s.display_name_at(f.entry_va)
         let bname = sanitize_blood_name(disp_name, f.entry_va)
-        let _ = emit.structure_and_emit_fear_with_map(
+        let fmeta = clone_fear_meta_for_func(s.sem.fear_meta, abi_id, f_sum)
+        let _ = emit.structure_and_emit_fear_fast_with_map(
             lfunc, f.size.to_u64(), nt, std.bytes.of_str(bname).view_of(), std.bytes.of_str(disp_name).view_of(),
-            f.insns, emit.FearOptions.default(), mut f_out, mut ws2, mut refs, mut fv.fear_map,
+            f.insns, emit.FearOptions.default(), mut fmeta, mut f_out, mut ws2, mut refs, mut fv.fear_map,
         )
         fv.fear_text = f_out.to_str() ?? ""
+    } else if s.arch == ARCH_ARM64 {
+        // Unified ARM64 direct-SSA pipeline (`lift_arm64_function_with_scratch` -> `opt.optimize` -> SCTL Typed C & Fast-FEAR)
+        let span: u64 = if f.size > 0u32 && f.size <= 262144u32 { f.size.to_u64() } else { 512u64 }
+        let end_va = if f.end_va > f.entry_va { f.end_va } else { f.entry_va + span }
+        let bytes: Vec<u8> = []
+        s.read_bytes(f.entry_va, span, mut bytes)
+        let lines = decode_multiarch_lines(ARCH_ARM64, s.is_be, f.entry_va, bytes.view_of())
+        let (blks, _) = split_lines_to_cfg_arch(ARCH_ARM64, f.entry_va, lines.view_of())
+        collect_line_problems(lines.view_of(), func_id, mut fv.problems)
+
+        let abi_id = s.abi_id_of_session()
+        let lfunc = ir.Function.new()
+        let lifted_ok = false
+        if s.img is .Some(img) && s.patches.len() == 0u64 && s.rebase_delta == 0i64 {
+            let a64_s = lift.Arm64LiftScratch.new()
+            let lr = lift.lift_arm64_function_with_scratch(img, f.entry_va, end_va, abi_id, s.sem.callee_map, mut lfunc, mut a64_s)
+            lifted_ok = lr.ok && lfunc.num_blocks() > 0u64
+        } else if bytes.len() >= 4u64 {
+            let lr = lift.lift_arm64_bytes(f.entry_va, bytes.view_of(), abi_id, s.sem.callee_map, mut lfunc)
+            lifted_ok = lr.ok && lfunc.num_blocks() > 0u64
+        }
+
+        if lifted_ok {
+            if s.sem.callee_fmt_slots.len() > 0u64 && s.sem.fmt_str_refs.len() > 0u64 {
+                let tmp_h: Vec<opt.FormatBoundHint> = []
+                let _ = opt.bind_format_callsites(
+                    mut lfunc, s.sem.callee_fmt_slots, s.sem.fmt_str_idx,
+                    s.sem.fmt_str_blob.view_of(), s.sem.fmt_str_refs.view_of(), mut tmp_h,
+                )
+            }
+            let oscratch = opt.OptScratch.new()
+            let f_sum = opt.optimize(mut lfunc, mut oscratch)
+            fv.ir_text = format_ir_text(lfunc)
+
+            let nt = build_name_table(s)
+            let eff_sz = if f.size > 0u32 { f.size.to_u64() } else { bytes.len() }
+            let c_out = std.bytes.Bytes.with_capacity(2048u64)
+            let ws = emit.PipelineScratch.new()
+            let _ = emit.structure_and_emit_typed_with_map(
+                lfunc, eff_sz, nt, s.sem.type_world, emit.EmitOptions.default(), mut c_out, mut ws, mut fv.c_map,
+            )
+            fv.c_text = c_out.to_str() ?? ""
+
+            let f_out = std.bytes.Bytes.with_capacity(2048u64)
+            let ws2 = emit.PipelineScratch.new()
+            let refs: Vec<u64> = []
+            let disp_name = s.display_name_at(f.entry_va)
+            let bname = sanitize_blood_name(disp_name, f.entry_va)
+            let fmeta = clone_fear_meta_for_func(s.sem.fear_meta, abi_id, f_sum)
+            let insn_cnt = if f.insns > 0u32 { f.insns } else { (bytes.len() / 4u64).to_u32() }
+            let _ = emit.structure_and_emit_fear_fast_with_map(
+                lfunc, eff_sz, nt, std.bytes.of_str(bname).view_of(), std.bytes.of_str(disp_name).view_of(),
+                insn_cnt, emit.FearOptions.default(), mut fmeta, mut f_out, mut ws2, mut refs, mut fv.fear_map,
+            )
+            fv.fear_text = f_out.to_str() ?? ""
+        }
+
+        // Clean fallback to legacy ARM64 decompiler ONLY if unified SSA lifting failed
+        if fv.c_text.len() == 0u64 {
+            let msyms = build_multi_syms(s)
+            let disp_name = s.display_name_at(f.entry_va)
+            let (c_txt, f_txt) = build_multiarch_decompile(ARCH_ARM64, s.is_be, f.entry_va, disp_name, bytes.view_of(), msyms.view_of())
+            fv.c_text = c_txt
+            fv.c_map = build_line_source_map(fv.c_text, f.entry_va, func_id)
+            fv.fear_text = f_txt
+            fv.fear_map = build_line_source_map(fv.fear_text, f.entry_va, func_id)
+            fv.ir_text = "// Multi-arch structured lift (AArch64 fallback) @ 0x${f.entry_va}\n"
+        }
+        fv.disasm_lines = move lines
+        fv.cfg_blocks = move blks
     } else {
-        // Unified multi-arch / AArch64 / Raw binary path
+        // Unified multi-arch / Raw binary path (ARM32, RV64, MIPS, SPARC, x86-32, raw x86-64)
         let span: u64 = if f.size > 0u32 && f.size <= 262144u32 { f.size.to_u64() } else { 512u64 }
         let read_va = if s.arch == ARCH_ARM32 { f.entry_va & 0xfffffffffffffffeu64 } else { f.entry_va }
         let bytes: Vec<u8> = []
@@ -1512,6 +1661,66 @@ pub fn Session.decompile_func(mut s: Session, func_id: u32) -> Option<view FuncV
     let _ = s.dirty_funcs.remove(func_id)
     s.func_cache.insert(func_id, move fv)
     s.func_cache.get_view(func_id)
+}
+
+// Emits SCTL-typed C pseudocode for a single function using custom EmitOptions (e.g. dossier_mode).
+fn decompile_func_c_with_opts(mut s: Session, func_id: u32, opts: emit.EmitOptions) -> Option<str> {
+    let fi = func_id.to_u64()
+    if fi >= s.funcs.len() { return .None }
+    s.ensure_summaries_for(func_id)
+    let f = s.funcs[fi]
+    if s.arch == ARCH_X86_64 || s.arch == ARCH_ARM64 {
+        let abi_id = s.abi_id_of_session()
+        let lfunc = ir.Function.new()
+        let x64_s = lift.LiftScratch.new()
+        let a64_s = lift.Arm64LiftScratch.new()
+        let opt_s = opt.OptScratch.new()
+        let fmt_h: Vec<opt.FormatBoundHint> = []
+        let (ok, _) = lift_and_opt_func_with_sem(s, fi, abi_id, mut lfunc, mut x64_s, mut a64_s, mut opt_s, mut fmt_h)
+        if ok {
+            let nt = build_name_table(s)
+            let c_out = std.bytes.Bytes.with_capacity(2048u64)
+            let ws = emit.PipelineScratch.new()
+            let _ = emit.structure_and_emit_typed(
+                lfunc, f.size.to_u64(), nt, s.sem.type_world, opts, mut c_out, mut ws,
+            )
+            let txt = c_out.to_str() ?? ""
+            if txt.len() > 0u64 { return .Some(txt) }
+        }
+    }
+    if s.decompile_func(func_id) is .Some(fv) {
+        return .Some(fv.c_text.clone())
+    }
+    .None
+}
+
+// Typed C decompilation using SCTL TypeWorld + wave-propagated CalleeMap.
+pub fn Session.decompile_func_typed(mut s: Session, func_id: u32) -> Option<str> {
+    let opts = emit.EmitOptions.default()
+    decompile_func_c_with_opts(mut s, func_id, opts)
+}
+
+// Compact token-optimized dossier C (`EmitOptions.dossier_mode = true`: zero double headers / per-func extern spam).
+pub fn Session.decompile_func_dossier(mut s: Session, func_id: u32) -> Option<str> {
+    let opts = emit.EmitOptions.default()
+    opts.dossier_mode = true
+    opts.export_header = false
+    decompile_func_c_with_opts(mut s, func_id, opts)
+}
+
+// Fast-FEAR Blood decompilation with TypeWorld struct offset annotations when available.
+pub fn Session.decompile_func_fear(mut s: Session, func_id: u32) -> Option<str> {
+    let raw = match s.decompile_func(func_id) {
+        .Some(fv) => fv.fear_text.clone()
+        .None => return .None
+    }
+    if s.sem.type_world.structs.len() > 0u64 && raw.len() > 0u64 {
+        let out = std.bytes.Bytes.with_capacity(raw.len() + 256u64)
+        let _ = emit.annotate_fear_offsets_world(std.bytes.of_str(raw).view_of(), s.sem.type_world, mut out)
+        let ann = out.to_str() ?? ""
+        if ann.len() > 0u64 { return .Some(ann) }
+    }
+    .Some(raw)
 }
 
 // ---- Live interactive editing operations ----
@@ -1701,6 +1910,7 @@ pub fn Session.create_func_with_end(mut s: Session, va: u64, end_va: u64, name: 
     s.rebuild_name_pool()
     s.rebuild_nav_band(512u64)
     s.data_rev += 1u64
+    s.code_rev += 1u64
     .Some(id)
 }
 
@@ -1718,6 +1928,7 @@ pub fn Session.set_func_end(mut s: Session, func_id: u32, end_va: u64) -> bool {
     }
     let _ = s.dirty_funcs.insert(func_id)
     s.data_rev += 1u64
+    s.code_rev += 1u64
     true
 }
 
@@ -1755,6 +1966,7 @@ pub fn Session.merge_func(mut s: Session, keep_va: u64, absorb_va: u64) -> bool 
     let _ = s.dirty_funcs.insert(fid_a)
     let _ = s.dirty_funcs.insert(fid_b)
     s.data_rev += 1u64
+    s.code_rev += 1u64
     true
 }
 
@@ -1783,6 +1995,7 @@ pub fn Session.delete_func(mut s: Session, va: u64) -> bool {
     s.rebuild_name_pool()
     s.rebuild_nav_band(512u64)
     s.data_rev += 1u64
+    s.code_rev += 1u64
     true
 }
 
@@ -1795,6 +2008,7 @@ pub fn Session.toggle_noreturn(mut s: Session, func_id: u32) -> bool {
     let _ = s.undo.push_tx(db.UndoOp.SetFuncFlags { func_id, old_flags: old_fl, new_flags: new_fl }, s.data_rev)
     let _ = s.dirty_funcs.insert(func_id)
     s.data_rev += 1u64
+    s.code_rev += 1u64
     (new_fl & discover.FFLAG_NORETURN) != 0u16
 }
 
@@ -1809,6 +2023,7 @@ pub fn Session.patch_bytes(mut s: Session, va: u64, bytes: [u8], note: str) -> u
     }
     let _ = s.undo.push_tx(db.UndoOp.PatchBytes { va, orig: move orig, patched: move patched, note: note.clone() }, s.data_rev)
     mark_dirty_at(mut s, va)
+    s.code_rev += 1u64
     bytes.len()
 }
 
@@ -1837,6 +2052,7 @@ pub fn Session.revert_patch_at(mut s: Session, va: u64, len: u64) -> u64 {
     }
     if count > 0u64 {
         mark_dirty_at(mut s, va)
+        s.code_rev += 1u64
     }
     count
 }
@@ -1863,6 +2079,7 @@ pub fn Session.revert_all_patches(mut s: Session) -> u64 {
     }
     if count > 0u64 {
         s.data_rev += 1u64
+        s.code_rev += 1u64
     }
     count
 }
@@ -2038,7 +2255,9 @@ pub fn Session.rebase_image(mut s: Session, new_base: u64) -> bool {
     s.rebuild_nav_band(512u64)
     s.func_cache.clear()
     s.dirty_funcs.clear()
+    s.sem.clear()
     s.data_rev += 1u64
+    s.code_rev += 1u64
     true
 }
 
@@ -2208,7 +2427,9 @@ pub fn Session.restore_db_snapshot(mut s: Session, snap_id: i64) -> bool needs {
     let flx = s.flx_path.clone()
     let _ = try s.load_flx(flx)
     s.func_cache.clear()
+    s.sem.clear()
     s.data_rev += 1u64
+    s.code_rev += 1u64
     true
 }
 

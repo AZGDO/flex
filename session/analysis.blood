@@ -353,7 +353,21 @@ pub fn FuzzyNamePool.search(pool: FuzzyNamePool, query: str, max_hits: u64, mut 
     }
 }
 
-// Extracts printable ASCII strings from non-executable data/rodata segments.
+fn is_short_str_plausible(s: view str) -> bool {
+    let bs: [u8] = s
+    if bs.len() < 2u64 { return false }
+    if bs.len() >= 3u64 { return true }
+    for b in bs {
+        let alnum = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 37u8 // '%'
+        if alnum { return true }
+    }
+    false
+}
+
+// Extracts printable ASCII and UTF-16LE wide strings from non-executable data/rodata segments.
 pub fn extract_strings(
     data: [u8],
     segments: [SessionSegment],
@@ -361,7 +375,9 @@ pub fn extract_strings(
     max_count: u64,
 ) -> Vec<StringItem> {
     let out: Vec<StringItem> = []
-    let mlen = if min_len < 3u64 { 3u64 } else { min_len }
+    let seen = Set.new<u64>()
+    let mlen = if min_len < 2u64 { 2u64 } else { min_len }
+    let wide_min = if mlen < 4u64 { 4u64 } else { mlen }
     for seg in segments {
         if (seg.seg_class == "CODE" || ((seg.perm & 4u8) != 0u8 && seg.seg_class != "RODATA")) || seg.file_size == 0u64 {
             continue
@@ -371,6 +387,13 @@ pub fn extract_strings(
         let take = if seg.file_size < avail { seg.file_size } else { avail }
         let start = seg.file_off
         let end = start + take
+
+        // Pass 1: NUL-terminated printable ASCII strings
+        // Track [start, end_incl_nul) byte spans so Pass 2 UTF-16LE never bleeds the final
+        // `<ascii_char>\0` pair of a preceding odd-length ASCII string (e.g. `"%lX\0"`) into
+        // an immediately following UTF-16LE wide string!
+        let ascii_s: Vec<u64> = []
+        let ascii_e: Vec<u64> = []
         let run_start: u64 = 0u64
         let in_run = false
         for pos in start..end {
@@ -384,16 +407,181 @@ pub fn extract_strings(
                 }
             } else {
                 if in_run && b == 0u8 && (pos - run_start) >= mlen {
+                    ascii_s.push(run_start)
+                    ascii_e.push(pos + 1u64)
                     let sl = data[run_start..pos]
                     let txt = std.text.from_utf8_slice(sl) ?? ""
-                    let va = seg.start_va + (run_start - seg.file_off)
-                    out.push(StringItem { va, len: (pos - run_start).to_u32(), text: txt, is_wide: false })
+                    if is_short_str_plausible(txt) {
+                        let va = seg.start_va + (run_start - seg.file_off)
+                        if !seen.contains(va) {
+                            let _ = seen.insert(va)
+                            out.push(StringItem { va, len: (pos - run_start).to_u32(), text: txt, is_wide: false })
+                        }
+                    }
                 }
                 in_run = false
             }
         }
+
+        // Pass 2: NUL-terminated UTF-16LE wide strings (`is_wide = true`)
+        let wpos = start
+        if (wpos & 1u64) != 0u64 && wpos < end { wpos += 1u64 }
+        let sp_idx: u64 = 0u64
+        let wbuf = std.bytes.Bytes.with_capacity(128u64)
+        while wpos + 2u64 <= end {
+            if out.len() >= max_count { break }
+            while sp_idx < ascii_e.len() && ascii_e[sp_idx] <= wpos {
+                sp_idx += 1u64
+            }
+            if sp_idx < ascii_s.len() && wpos >= ascii_s[sp_idx] && wpos < ascii_e[sp_idx] {
+                let next_p = ascii_e[sp_idx]
+                if (next_p & 1u64) != 0u64 { next_p += 1u64 }
+                wpos = next_p
+                continue
+            }
+            let lo = data[wpos]
+            let hi = data[wpos + 1u64]
+            let ok = hi == 0u8 && ((lo >= 32u8 && lo < 127u8) || lo == 9u8 || lo == 10u8)
+            if ok {
+                let wstart = wpos
+                wbuf.clear()
+                let wchars: u64 = 0u64
+                while wpos + 2u64 <= end && wchars < 512u64 {
+                    let clo = data[wpos]
+                    let chi = data[wpos + 1u64]
+                    if chi == 0u8 && clo == 0u8 {
+                        if wchars >= wide_min {
+                            let va = seg.start_va + (wstart - seg.file_off)
+                            if !seen.contains(va) {
+                                let _ = seen.insert(va)
+                                let txt = wbuf.to_str() ?? ""
+                                out.push(StringItem { va, len: (wchars * 2u64).to_u32(), text: txt, is_wide: true })
+                            }
+                        }
+                        wpos += 2u64
+                        break
+                    }
+                    if chi == 0u8 && ((clo >= 32u8 && clo < 127u8) || clo == 9u8 || clo == 10u8) {
+                        wbuf.push_byte(clo)
+                        wchars += 1u64
+                        wpos += 2u64
+                    } else {
+                        wpos += 2u64
+                        break
+                    }
+                }
+            } else {
+                wpos += 2u64
+            }
+        }
+    }
+    if out.len() > 1u64 {
+        std.slice.sort_by(mut out.items.slice_mut(0u64, out.len())) { a, b => a.va.cmp(b.va) }
     }
     out
+}
+
+// Targeted recovery of 2..3 byte referenced ASCII strings (e.g. "COM", "%lX", "one", "two", "six"),
+// UTF-16LE wide strings, and Windows static UNICODE_STRING structs at xref-referenced data VAs.
+pub fn extract_referenced_strings(
+    img: image.Image,
+    xr: xrefs.XrefIndex,
+    mut strings: Vec<StringItem>,
+) {
+    let seen = Set.new<u64>()
+    for st in strings {
+        let _ = seen.insert(st.va)
+    }
+    let ro_ranges = xrefs.collect_ro_data_ranges(img)
+    let all_ranges = xrefs.collect_all_data_ranges(img)
+    let ro_v = ro_ranges.view_of()
+    let all_v = all_ranges.view_of()
+    let added: u64 = 0u64
+
+    // Candidate VAs from xrefs + call arg hints
+    let cand_vas: Vec<u64> = []
+    let cand_wide: Vec<bool> = []
+    let cand_seen = Set.new<u64>()
+    for r in xr.recs {
+        if r.kind == xrefs.XREF_STRING_REF || r.kind == xrefs.XREF_WIDE_STRING_REF || r.kind == xrefs.XREF_OFFSET || r.kind == xrefs.XREF_DATA_READ {
+            if !seen.contains(r.to_va) && !cand_seen.contains(r.to_va) {
+                let _ = cand_seen.insert(r.to_va)
+                cand_vas.push(r.to_va)
+                cand_wide.push(r.kind == xrefs.XREF_WIDE_STRING_REF)
+            }
+        }
+    }
+    for h in xr.arg_hints {
+        if (h.hint_kind == xrefs.ARG_HINT_CSTR || h.hint_kind == xrefs.ARG_HINT_WIDE_STR || h.hint_kind == xrefs.ARG_HINT_FMT_STR) && h.va_or_imm != 0u64 {
+            if !seen.contains(h.va_or_imm) && !cand_seen.contains(h.va_or_imm) {
+                let _ = cand_seen.insert(h.va_or_imm)
+                cand_vas.push(h.va_or_imm)
+                cand_wide.push(h.hint_kind == xrefs.ARG_HINT_WIDE_STR)
+            }
+        }
+    }
+
+    for ci in 0u64..cand_vas.len() {
+        let va = cand_vas[ci]
+        if seen.contains(va) { continue }
+        let prefer_wide = cand_wide[ci]
+        let in_ro = xrefs.va_in_ranges(ro_v, va)
+        let in_data = in_ro || xrefs.va_in_ranges(all_v, va)
+        if !in_data { continue }
+
+        // 1. Check Windows static UNICODE_STRING struct `{u16 len, u16 max, u32 pad, wchar_t *buf}`
+        if xrefs.read_unicode_string_struct(img, va, ro_v) is .Some((buf_va, utxt)) {
+            if utxt.len() >= 2u64 {
+                let _ = seen.insert(va)
+                strings.push(StringItem { va, len: (utxt.len() * 2u64).to_u32(), text: utxt.clone(), is_wide: true })
+                added += 1u64
+                if buf_va != 0u64 && buf_va != va && !seen.contains(buf_va) {
+                    let _ = seen.insert(buf_va)
+                    strings.push(StringItem { va: buf_va, len: (utxt.len() * 2u64).to_u32(), text: utxt, is_wide: true })
+                    added += 1u64
+                }
+                continue
+            }
+        }
+
+        // 2. Prefer UTF-16LE wide string when tagged wide
+        if prefer_wide {
+            if xrefs.read_utf16le_at(img, va, 2u64, 256u64) is .Some(wtxt) {
+                if is_short_str_plausible(wtxt) {
+                    let _ = seen.insert(va)
+                    strings.push(StringItem { va, len: (wtxt.len() * 2u64).to_u32(), text: wtxt, is_wide: true })
+                    added += 1u64
+                    continue
+                }
+            }
+        }
+
+        // 3. Referenced 2+ byte ASCII string (catches "COM", "%lX", "one", "two", "six" with zero noise)
+        if in_ro || !prefer_wide {
+            let min_c: u64 = if in_ro { 2u64 } else { 3u64 }
+            if xrefs.read_cstr_at(img, va, min_c, 256u64) is .Some(ctxt) {
+                if is_short_str_plausible(ctxt) {
+                    let _ = seen.insert(va)
+                    strings.push(StringItem { va, len: ctxt.len().to_u32(), text: ctxt, is_wide: false })
+                    added += 1u64
+                    continue
+                }
+            }
+        }
+
+        // 4. Fallback UTF-16LE wide string at referenced data VA
+        if xrefs.read_utf16le_at(img, va, 3u64, 256u64) is .Some(wtxt2) {
+            if is_short_str_plausible(wtxt2) {
+                let _ = seen.insert(va)
+                strings.push(StringItem { va, len: (wtxt2.len() * 2u64).to_u32(), text: wtxt2, is_wide: true })
+                added += 1u64
+            }
+        }
+    }
+
+    if added > 0u64 && strings.len() > 1u64 {
+        std.slice.sort_by(mut strings.items.slice_mut(0u64, strings.len())) { a, b => a.va.cmp(b.va) }
+    }
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {

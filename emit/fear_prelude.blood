@@ -104,6 +104,14 @@ pub struct Mem {
     pub is_be: bool,
     pub ucrt_argc_addr: u64,
     pub ucrt_argv_addr: u64,
+    pub ucrt_env_addr: u64,
+    pub ucrt_commode_addr: u64,
+    pub ucrt_fmode_addr: u64,
+    pub vfs_paths: Vec<str>,
+    pub vfs_data: Vec<Vec<u8>>,
+    pub vfs_alive: Vec<u8>,
+    pub fd_vfs_idx: Vec<u64>,
+    pub fd_flags: Vec<u64>,
 }
 
 fn default_u64_n(n: u64) -> Vec<u64> {
@@ -129,6 +137,14 @@ fn default_fd_valid() -> Vec<u8> {
 fn default_fd_u64() -> Vec<u64> {
     let v = Vec.with_capacity<u64>(64u64)
     for _i in 0u64..64u64 { v.push(0u64) }
+    v
+}
+
+const FEAR_VFS_NONE: u64 = 0xffff_ffff_ffff_ffffu64
+
+fn default_fd_vfs() -> Vec<u64> {
+    let v = Vec.with_capacity<u64>(64u64)
+    for _i in 0u64..64u64 { v.push(FEAR_VFS_NONE) }
     v
 }
 
@@ -215,6 +231,14 @@ pub fn Mem.new(size: u64) -> Mem {
         is_be: false,
         ucrt_argc_addr: 0u64,
         ucrt_argv_addr: 0u64,
+        ucrt_env_addr: 0u64,
+        ucrt_commode_addr: 0u64,
+        ucrt_fmode_addr: 0u64,
+        vfs_paths: Vec.new<str>(),
+        vfs_data: Vec.new<Vec<u8>>(),
+        vfs_alive: Vec.new<u8>(),
+        fd_vfs_idx: default_fd_vfs(),
+        fd_flags: default_fd_u64(),
     }
 }
 
@@ -307,6 +331,14 @@ pub fn Mem.with_base(base: u64, size: u64) -> Mem {
         is_be: false,
         ucrt_argc_addr: 0u64,
         ucrt_argv_addr: 0u64,
+        ucrt_env_addr: 0u64,
+        ucrt_commode_addr: 0u64,
+        ucrt_fmode_addr: 0u64,
+        vfs_paths: Vec.new<str>(),
+        vfs_data: Vec.new<Vec<u8>>(),
+        vfs_alive: Vec.new<u8>(),
+        fd_vfs_idx: default_fd_vfs(),
+        fd_flags: default_fd_u64(),
     }
 }
 
@@ -1519,6 +1551,8 @@ const FEAR_EBADF: u64 = 0xffff_ffff_ffff_fff7u64  // -9
 const FEAR_EINVAL: u64 = 0xffff_ffff_ffff_ffeau64 // -22
 const FEAR_ENOMEM: u64 = 0xffff_ffff_ffff_fff4u64 // -12
 const FEAR_ENOENT: u64 = 0xffff_ffff_ffff_fffeu64 // -2
+const FEAR_EEXIST: u64 = 0xffff_ffff_ffff_ffefu64 // -17
+const FEAR_ENOTTY: u64 = 0xffff_ffff_ffff_ffe7u64 // -25
 const FEAR_EMFILE: u64 = 0xffff_ffff_ffff_ffe8u64 // -24
 const FEAR_EAGAIN: u64 = 0xffff_ffff_ffff_fff5u64 // -11
 const FEAR_NT_NOT_IMPL: u64 = 0xc000_0002u64
@@ -1542,7 +1576,109 @@ fn fear_sys_store_cstr(mut mem: Mem, addr: u64, s: str, max_len: u64) {
 }
 
 @overflow(wrap)
-fn fear_sys_write_fd(mut mem: Mem, fd: u64, buf: u64, len: u64) -> u64 {
+fn fear_sys_read_cstr(mem: Mem, addr: u64) -> str {
+    if addr == 0u64 { return "" }
+    let buf = Vec.with_capacity<u8>(64u64)
+    for i in 0u64..4096u64 {
+        let b = mem.load_u8(addr + i)
+        if b == 0u8 { break }
+        buf.push(b)
+    }
+    try { std.text.from_utf8_slice(buf.view_of())? } catch { std.Malformed { .. } => "" }
+}
+
+// Normalize a VFS path (strips leading `./` prefixes and trailing `/` on non-root paths).
+fn fear_vfs_norm_path(path: str) -> str {
+    let bs: [u8] = path
+    let s: u64 = 0u64
+    let e = bs.len()
+    while e - s >= 2u64 && bs[s] == 46u8 && bs[s + 1u64] == 47u8 {
+        s = s + 2u64
+    }
+    while e > s + 1u64 && bs[e - 1u64] == 47u8 {
+        e = e - 1u64
+    }
+    if s == 0u64 && e == bs.len() {
+        return path.clone()
+    }
+    try { std.text.from_utf8_slice(bs[s..e])? } catch { std.Malformed { .. } => path.clone() }
+}
+
+fn fear_vfs_find(mem: Mem, path: str) -> u64 {
+    let norm = fear_vfs_norm_path(path)
+    let n = mem.vfs_paths.len()
+    for i in 0u64..n {
+        if mem.vfs_alive[i] != 0u8 && fear_str_eq(mem.vfs_paths[i], norm) {
+            return i
+        }
+    }
+    FEAR_VFS_NONE
+}
+
+// Add or overwrite an in-memory Virtual File System (VFS) file at `path`.
+pub fn fear_vfs_add_file(mut mem: Mem, path: str, data: Vec<u8>) {
+    let norm = fear_vfs_norm_path(path)
+    let copy = Vec.with_capacity<u8>(data.len())
+    for i in 0u64..data.len() {
+        copy.push(data[i])
+    }
+    let idx = fear_vfs_find(mem, norm)
+    if idx != FEAR_VFS_NONE {
+        let dlen = copy.len()
+        mem.vfs_data[idx] = move copy
+        for fd in 3u64..mem.fd_valid.len() {
+            if mem.fd_valid[fd] != 0u8 && mem.fd_vfs_idx[fd] == idx {
+                mem.fd_size[fd] = dlen
+            }
+        }
+        return
+    }
+    mem.vfs_paths.push(move norm)
+    mem.vfs_data.push(move copy)
+    mem.vfs_alive.push(1u8)
+}
+
+// Retrieve a copy of a VFS file's contents (empty Vec if not found).
+pub fn fear_vfs_get_file(mem: Mem, path: str) -> Vec<u8> {
+    let idx = fear_vfs_find(mem, path)
+    if idx == FEAR_VFS_NONE {
+        return Vec.new<u8>()
+    }
+    let n = mem.vfs_data[idx].len()
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0u64..n {
+        out.push(mem.vfs_data[idx][i])
+    }
+    out
+}
+
+// Returns true if an alive file exists at `path` in the VFS.
+pub fn fear_vfs_exists(mem: Mem, path: str) -> bool {
+    fear_vfs_find(mem, path) != FEAR_VFS_NONE
+}
+
+fn fear_os_is_bsd(os_kind: u64) -> bool {
+    os_kind == OS_DARWIN_X64 || os_kind == OS_DARWIN_ARM64 || os_kind == OS_FREEBSD_X64
+}
+
+fn fear_flag_is_creat(os_kind: u64, flags: u64) -> bool {
+    if fear_os_is_bsd(os_kind) { (flags & 0x200u64) != 0u64 } else { (flags & 0x40u64) != 0u64 }
+}
+
+fn fear_flag_is_excl(os_kind: u64, flags: u64) -> bool {
+    if fear_os_is_bsd(os_kind) { (flags & 0x800u64) != 0u64 } else { (flags & 0x80u64) != 0u64 }
+}
+
+fn fear_flag_is_trunc(os_kind: u64, flags: u64) -> bool {
+    if fear_os_is_bsd(os_kind) { (flags & 0x400u64) != 0u64 } else { (flags & 0x200u64) != 0u64 }
+}
+
+fn fear_flag_is_append(os_kind: u64, flags: u64) -> bool {
+    if fear_os_is_bsd(os_kind) { (flags & 0x8u64) != 0u64 } else { (flags & 0x400u64) != 0u64 }
+}
+
+@overflow(wrap)
+fn fear_sys_write_at(mut mem: Mem, fd: u64, buf: u64, len: u64, use_off: bool, off: u64) -> u64 {
     if fd >= mem.fd_valid.len() || mem.fd_valid[fd] == 0u8 {
         return FEAR_EBADF
     }
@@ -1555,13 +1691,45 @@ fn fear_sys_write_fd(mut mem: Mem, fd: u64, buf: u64, len: u64) -> u64 {
         for i in 0u64..cap { mem.stderr_buf.push(mem.load_u8(buf + i)) }
         return cap
     }
-    mem.fd_pos[fd] = mem.fd_pos[fd] + cap
-    if mem.fd_pos[fd] > mem.fd_size[fd] { mem.fd_size[fd] = mem.fd_pos[fd] }
+    let vidx = mem.fd_vfs_idx[fd]
+    if vidx != FEAR_VFS_NONE && vidx < mem.vfs_data.len() {
+        let cur_len = mem.vfs_data[vidx].len()
+        let pos = if use_off {
+            off
+        } else if fear_flag_is_append(mem.os_kind, mem.fd_flags[fd]) {
+            cur_len
+        } else {
+            mem.fd_pos[fd]
+        }
+        let end_pos = pos + cap
+        while mem.vfs_data[vidx].len() < end_pos {
+            mem.vfs_data[vidx].push(0u8)
+        }
+        for i in 0u64..cap {
+            mem.vfs_data[vidx][pos + i] = mem.load_u8(buf + i)
+        }
+        if !use_off {
+            mem.fd_pos[fd] = end_pos
+        }
+        mem.fd_size[fd] = mem.vfs_data[vidx].len()
+        return cap
+    }
+    if !use_off {
+        mem.fd_pos[fd] = mem.fd_pos[fd] + cap
+        if mem.fd_pos[fd] > mem.fd_size[fd] { mem.fd_size[fd] = mem.fd_pos[fd] }
+    } else if off + cap > mem.fd_size[fd] {
+        mem.fd_size[fd] = off + cap
+    }
     cap
 }
 
 @overflow(wrap)
-fn fear_sys_read_fd(mut mem: Mem, fd: u64, buf: u64, len: u64) -> u64 {
+fn fear_sys_write_fd(mut mem: Mem, fd: u64, buf: u64, len: u64) -> u64 {
+    fear_sys_write_at(mut mem, fd, buf, len, false, 0u64)
+}
+
+@overflow(wrap)
+fn fear_sys_read_at(mut mem: Mem, fd: u64, buf: u64, len: u64, use_off: bool, off: u64) -> u64 {
     if fd >= mem.fd_valid.len() || mem.fd_valid[fd] == 0u8 {
         return FEAR_EBADF
     }
@@ -1580,9 +1748,32 @@ fn fear_sys_read_fd(mut mem: Mem, fd: u64, buf: u64, len: u64) -> u64 {
         mem.stdin_pos = pos + n
         return n
     }
+    let vidx = mem.fd_vfs_idx[fd]
+    if vidx != FEAR_VFS_NONE && vidx < mem.vfs_data.len() {
+        let flen = mem.vfs_data[vidx].len()
+        let pos = if use_off { off } else { mem.fd_pos[fd] }
+        if pos >= flen || len == 0u64 {
+            return 0u64
+        }
+        let avail = flen - pos
+        let cap = if len > 1048576u64 { 1048576u64 } else { len }
+        let n = if cap < avail { cap } else { avail }
+        for i in 0u64..n {
+            mem.store_u8(buf + i, mem.vfs_data[vidx][pos + i])
+        }
+        if !use_off {
+            mem.fd_pos[fd] = pos + n
+        }
+        return n
+    }
     let _ = buf
     let _ = len
     0u64 // EOF on unbacked virtual fd
+}
+
+@overflow(wrap)
+fn fear_sys_read_fd(mut mem: Mem, fd: u64, buf: u64, len: u64) -> u64 {
+    fear_sys_read_at(mut mem, fd, buf, len, false, 0u64)
 }
 
 @overflow(wrap)
@@ -1603,11 +1794,6 @@ fn fear_sys_writev(mut mem: Mem, fd: u64, iov: u64, iovcnt: u64) -> u64 {
 @overflow(wrap)
 fn fear_sys_readv(mut mem: Mem, fd: u64, iov: u64, iovcnt: u64) -> u64 {
     if fd >= mem.fd_valid.len() || mem.fd_valid[fd] == 0u8 { return FEAR_EBADF }
-    if fd != 0u64 {
-        let _ = iov
-        let _ = iovcnt
-        return 0u64
-    }
     let cnt = if iovcnt > 1024u64 { 1024u64 } else { iovcnt }
     let total: u64 = 0u64
     for i in 0u64..cnt {
@@ -1628,10 +1814,61 @@ fn fear_sys_open_fd(mut mem: Mem) -> u64 {
             mem.fd_valid[fd] = 1u8
             mem.fd_pos[fd] = 0u64
             mem.fd_size[fd] = 0u64
+            mem.fd_vfs_idx[fd] = FEAR_VFS_NONE
+            mem.fd_flags[fd] = 0u64
             return fd
         }
     }
     FEAR_EMFILE
+}
+
+@overflow(wrap)
+fn fear_sys_open_path(mut mem: Mem, path_addr: u64, flags: u64) -> u64 {
+    if path_addr == 0u64 {
+        return fear_sys_open_fd(mut mem)
+    }
+    let raw = fear_sys_read_cstr(mem, path_addr)
+    let path = fear_vfs_norm_path(raw)
+    if path.len() == 0u64 {
+        return FEAR_ENOENT
+    }
+    if fear_str_eq(path, "/dev/null") {
+        let fd = fear_sys_open_fd(mut mem)
+        if fd < mem.fd_valid.len() {
+            mem.fd_flags[fd] = flags
+        }
+        return fd
+    }
+    let is_creat = fear_flag_is_creat(mem.os_kind, flags)
+    let is_excl = fear_flag_is_excl(mem.os_kind, flags)
+    let is_trunc = fear_flag_is_trunc(mem.os_kind, flags)
+    let is_append = fear_flag_is_append(mem.os_kind, flags)
+    let idx = fear_vfs_find(mem, path)
+    if idx != FEAR_VFS_NONE {
+        if is_creat && is_excl {
+            return FEAR_EEXIST
+        }
+        if is_trunc {
+            mem.vfs_data[idx] = Vec.new<u8>()
+        }
+    } else if is_creat {
+        idx = mem.vfs_paths.len()
+        mem.vfs_paths.push(move path)
+        mem.vfs_data.push(Vec.new<u8>())
+        mem.vfs_alive.push(1u8)
+    } else {
+        return FEAR_ENOENT
+    }
+    let fd = fear_sys_open_fd(mut mem)
+    if fd >= mem.fd_valid.len() {
+        return fd
+    }
+    let flen = mem.vfs_data[idx].len()
+    mem.fd_vfs_idx[fd] = idx
+    mem.fd_flags[fd] = flags
+    mem.fd_size[fd] = flen
+    mem.fd_pos[fd] = if is_append { flen } else { 0u64 }
+    fd
 }
 
 @overflow(wrap)
@@ -1640,19 +1877,53 @@ fn fear_sys_close_fd(mut mem: Mem, fd: u64) -> u64 {
     mem.fd_valid[fd] = 0u8
     mem.fd_pos[fd] = 0u64
     mem.fd_size[fd] = 0u64
+    mem.fd_vfs_idx[fd] = FEAR_VFS_NONE
+    mem.fd_flags[fd] = 0u64
     0u64
 }
 
 @overflow(wrap)
 fn fear_sys_lseek(mut mem: Mem, fd: u64, off: u64, whence: u64) -> u64 {
     if fd >= mem.fd_valid.len() || mem.fd_valid[fd] == 0u8 { return FEAR_EBADF }
+    let vidx = mem.fd_vfs_idx[fd]
+    let cur_sz = if vidx != FEAR_VFS_NONE && vidx < mem.vfs_data.len() {
+        mem.vfs_data[vidx].len()
+    } else {
+        mem.fd_size[fd]
+    }
     let base: u64 = if whence == 0u64 { 0u64 }
         else if whence == 1u64 { mem.fd_pos[fd] }
-        else if whence == 2u64 { mem.fd_size[fd] }
+        else if whence == 2u64 { cur_sz }
         else { return FEAR_EINVAL }
     let np = base + off
+    if (np >> 63u64) != 0u64 {
+        return FEAR_EINVAL
+    }
     mem.fd_pos[fd] = np
     np
+}
+
+@overflow(wrap)
+fn fear_sys_ftruncate(mut mem: Mem, fd: u64, new_len: u64) -> u64 {
+    if fd >= mem.fd_valid.len() || mem.fd_valid[fd] == 0u8 { return FEAR_EBADF }
+    let vidx = mem.fd_vfs_idx[fd]
+    if vidx != FEAR_VFS_NONE && vidx < mem.vfs_data.len() {
+        let cur = mem.vfs_data[vidx].len()
+        if new_len < cur {
+            let trimmed = Vec.with_capacity<u8>(new_len)
+            for i in 0u64..new_len { trimmed.push(mem.vfs_data[vidx][i]) }
+            mem.vfs_data[vidx] = move trimmed
+        } else {
+            let cap = if new_len > 16777216u64 { 16777216u64 } else { new_len }
+            while mem.vfs_data[vidx].len() < cap {
+                mem.vfs_data[vidx].push(0u8)
+            }
+        }
+        mem.fd_size[fd] = mem.vfs_data[vidx].len()
+    } else {
+        mem.fd_size[fd] = new_len
+    }
+    0u64
 }
 
 @overflow(wrap)
@@ -1662,6 +1933,8 @@ fn fear_sys_dup(mut mem: Mem, oldfd: u64) -> u64 {
     if nfd < mem.fd_valid.len() {
         mem.fd_pos[nfd] = mem.fd_pos[oldfd]
         mem.fd_size[nfd] = mem.fd_size[oldfd]
+        mem.fd_vfs_idx[nfd] = mem.fd_vfs_idx[oldfd]
+        mem.fd_flags[nfd] = mem.fd_flags[oldfd]
     }
     nfd
 }
@@ -1673,6 +1946,8 @@ fn fear_sys_dup2(mut mem: Mem, oldfd: u64, newfd: u64) -> u64 {
     mem.fd_valid[newfd] = 1u8
     mem.fd_pos[newfd] = mem.fd_pos[oldfd]
     mem.fd_size[newfd] = mem.fd_size[oldfd]
+    mem.fd_vfs_idx[newfd] = mem.fd_vfs_idx[oldfd]
+    mem.fd_flags[newfd] = mem.fd_flags[oldfd]
     newfd
 }
 
@@ -1701,6 +1976,20 @@ fn fear_sys_mmap(mut mem: Mem, len: u64) -> u64 {
 }
 
 @overflow(wrap)
+fn fear_sys_mremap(mut mem: Mem, old_addr: u64, old_size: u64, new_size: u64) -> u64 {
+    if new_size == 0u64 { return FEAR_EINVAL }
+    let naddr = fear_sys_mmap(mut mem, new_size)
+    if naddr >= 0xffff_ffff_ffff_f000u64 { return naddr }
+    if old_addr != 0u64 && old_size > 0u64 {
+        let copy_n = if old_size < new_size { old_size } else { new_size }
+        for i in 0u64..copy_n {
+            mem.store_u8(naddr + i, mem.load_u8(old_addr + i))
+        }
+    }
+    naddr
+}
+
+@overflow(wrap)
 fn fear_sys_brk(mut mem: Mem, addr: u64) -> u64 {
     let limit = if mem.sp > 4096u64 { mem.sp - 4096u64 } else { mem.base }
     if addr == 0u64 || addr < mem.base || addr > limit {
@@ -1715,19 +2004,133 @@ fn fear_sys_brk(mut mem: Mem, addr: u64) -> u64 {
 }
 
 @overflow(wrap)
+fn fear_sys_fill_stat_fields(mut mem: Mem, st_addr: u64, ino: u64, mode: u64, sz: u64) -> u64 {
+    if st_addr == 0u64 { return FEAR_EINVAL }
+    let zlen: u64 = if mem.os_kind == OS_LINUX_ARM64 { 128u64 } else { 144u64 }
+    for i in 0u64..zlen { mem.store_u8(st_addr + i, 0u8) }
+    if mem.os_kind == OS_LINUX_ARM64 {
+        // Linux asm-generic (ARM64) struct stat layout
+        mem.store_u64(st_addr + 8u64, ino)            // st_ino
+        mem.store_u32(st_addr + 16u64, mode.to_u32()) // st_mode
+        mem.store_u32(st_addr + 20u64, 1u32)          // st_nlink
+        mem.store_u32(st_addr + 24u64, mem.uid.to_u32())
+        mem.store_u32(st_addr + 28u64, mem.gid.to_u32())
+        mem.store_u64(st_addr + 48u64, sz)            // st_size
+        mem.store_u32(st_addr + 56u64, 4096u32)       // st_blksize
+        mem.store_u64(st_addr + 64u64, (sz + 511u64) / 512u64) // st_blocks
+    } else if fear_os_is_bsd(mem.os_kind) {
+        // Darwin / macOS struct stat64 layout
+        mem.store_u16(st_addr + 4u64, mode.to_u16())  // st_mode
+        mem.store_u16(st_addr + 6u64, 1u16)           // st_nlink
+        mem.store_u64(st_addr + 8u64, ino)            // st_ino
+        mem.store_u32(st_addr + 16u64, mem.uid.to_u32())
+        mem.store_u32(st_addr + 20u64, mem.gid.to_u32())
+        mem.store_u64(st_addr + 96u64, sz)            // st_size
+        mem.store_u64(st_addr + 104u64, (sz + 511u64) / 512u64) // st_blocks
+        mem.store_u32(st_addr + 112u64, 4096u32)      // st_blksize
+    } else {
+        // Linux x86-64 struct stat layout
+        mem.store_u64(st_addr + 8u64, ino)            // st_ino
+        mem.store_u64(st_addr + 16u64, 1u64)          // st_nlink
+        mem.store_u32(st_addr + 24u64, mode.to_u32()) // st_mode
+        mem.store_u32(st_addr + 28u64, mem.uid.to_u32())
+        mem.store_u32(st_addr + 32u64, mem.gid.to_u32())
+        mem.store_u64(st_addr + 48u64, sz)            // st_size
+        mem.store_u64(st_addr + 56u64, 4096u64)       // st_blksize
+        mem.store_u64(st_addr + 64u64, (sz + 511u64) / 512u64) // st_blocks
+    }
+    0u64
+}
+
+@overflow(wrap)
 fn fear_sys_fill_stat(mut mem: Mem, fd: u64, st_addr: u64) -> u64 {
     if st_addr == 0u64 { return FEAR_EINVAL }
-    for i in 0u64..144u64 { mem.store_u8(st_addr + i, 0u8) }
+    if fd < mem.fd_vfs_idx.len() && mem.fd_vfs_idx[fd] != FEAR_VFS_NONE {
+        let vidx = mem.fd_vfs_idx[fd]
+        let sz = if vidx < mem.vfs_data.len() { mem.vfs_data[vidx].len() } else { 0u64 }
+        return fear_sys_fill_stat_fields(mut mem, st_addr, vidx + 100u64, 0o100644u64, sz)
+    }
     let mode: u64 = if fd < 3u64 { 0o020666u64 } else { 0o100644u64 }
-    let sz: u64 = if fd < mem.fd_size.len() { mem.fd_size[fd] } else { 0u64 }
-    // Linux x86-64 struct stat layout
-    mem.store_u64(st_addr + 8u64, fd + 1u64) // st_ino
-    mem.store_u64(st_addr + 16u64, 1u64)     // st_nlink
-    mem.store_u32(st_addr + 24u64, mode.to_u32()) // st_mode
-    mem.store_u32(st_addr + 28u64, mem.uid.to_u32())
-    mem.store_u32(st_addr + 32u64, mem.gid.to_u32())
-    mem.store_u64(st_addr + 48u64, sz)       // st_size
-    mem.store_u64(st_addr + 56u64, 4096u64)  // st_blksize
+    let sz: u64 = if fd == 0u64 { mem.stdin_buf.len() } else if fd < mem.fd_size.len() { mem.fd_size[fd] } else { 0u64 }
+    fear_sys_fill_stat_fields(mut mem, st_addr, fd + 1u64, mode, sz)
+}
+
+@overflow(wrap)
+fn fear_sys_stat_path(mut mem: Mem, path_addr: u64, st_addr: u64) -> u64 {
+    if st_addr == 0u64 { return FEAR_EINVAL }
+    if path_addr == 0u64 {
+        return fear_sys_fill_stat(mut mem, 3u64, st_addr)
+    }
+    let path = fear_vfs_norm_path(fear_sys_read_cstr(mem, path_addr))
+    if fear_str_eq(path, "/") || fear_str_eq(path, ".") {
+        return fear_sys_fill_stat_fields(mut mem, st_addr, 2u64, 0o040755u64, 4096u64)
+    }
+    if fear_str_eq(path, "/dev/null") {
+        return fear_sys_fill_stat_fields(mut mem, st_addr, 3u64, 0o020666u64, 0u64)
+    }
+    let idx = fear_vfs_find(mem, path)
+    if idx == FEAR_VFS_NONE {
+        return FEAR_ENOENT
+    }
+    fear_sys_fill_stat_fields(mut mem, st_addr, idx + 100u64, 0o100644u64, mem.vfs_data[idx].len())
+}
+
+@overflow(wrap)
+fn fear_sys_access_path(mem: Mem, path_addr: u64) -> u64 {
+    if path_addr == 0u64 { return 0u64 }
+    let path = fear_vfs_norm_path(fear_sys_read_cstr(mem, path_addr))
+    if fear_str_eq(path, "/") || fear_str_eq(path, ".") || fear_str_eq(path, "/dev/null") {
+        return 0u64
+    }
+    if fear_vfs_find(mem, path) != FEAR_VFS_NONE { 0u64 } else { FEAR_ENOENT }
+}
+
+@overflow(wrap)
+fn fear_sys_unlink_path(mut mem: Mem, path_addr: u64) -> u64 {
+    if path_addr == 0u64 { return 0u64 }
+    let idx = fear_vfs_find(mem, fear_sys_read_cstr(mem, path_addr))
+    if idx == FEAR_VFS_NONE { return FEAR_ENOENT }
+    mem.vfs_alive[idx] = 0u8
+    0u64
+}
+
+@overflow(wrap)
+fn fear_sys_rename_path(mut mem: Mem, old_addr: u64, new_addr: u64) -> u64 {
+    if old_addr == 0u64 || new_addr == 0u64 { return 0u64 }
+    let old_idx = fear_vfs_find(mem, fear_sys_read_cstr(mem, old_addr))
+    if old_idx == FEAR_VFS_NONE { return FEAR_ENOENT }
+    let new_norm = fear_vfs_norm_path(fear_sys_read_cstr(mem, new_addr))
+    let existing = fear_vfs_find(mem, new_norm)
+    if existing != FEAR_VFS_NONE && existing != old_idx {
+        mem.vfs_alive[existing] = 0u8
+    }
+    mem.vfs_paths[old_idx] = move new_norm
+    0u64
+}
+
+@overflow(wrap)
+fn fear_sys_ioctl(mut mem: Mem, fd: u64, req: u64, arg: u64) -> u64 {
+    if fd >= mem.fd_valid.len() || mem.fd_valid[fd] == 0u8 { return FEAR_EBADF }
+    // TIOCGWINSZ (Linux 0x5413 / Darwin 0x40087468)
+    if req == 0x5413u64 || req == 0x4008_7468u64 {
+        if fd >= 3u64 || (fd == 0u64 && mem.stdin_buf.len() > 0u64) {
+            return FEAR_ENOTTY
+        }
+        if arg != 0u64 {
+            mem.store_u16(arg, 24u16)
+            mem.store_u16(arg + 2u64, 80u16)
+            mem.store_u16(arg + 4u64, 0u16)
+            mem.store_u16(arg + 6u64, 0u16)
+        }
+        return 0u64
+    }
+    // TCGETS (0x5401) / TCGETS2 (0x802c542a) / TIOCGETA (0x40487413) — isatty() probe
+    if req == 0x5401u64 || req == 0x802c_542au64 || req == 0x4048_7413u64 {
+        if fd >= 3u64 || (fd == 0u64 && mem.stdin_buf.len() > 0u64) {
+            return FEAR_ENOTTY
+        }
+        return 0u64
+    }
     0u64
 }
 
@@ -1775,9 +2178,9 @@ fn fear_syscall_linux_x64(mut mem: Mem, nr: u64, a0: u64, a1: u64, a2: u64, a3: 
     match nr {
         0u64 => fear_sys_read_fd(mut mem, a0, a1, a2),           // read
         1u64 => fear_sys_write_fd(mut mem, a0, a1, a2),          // write
-        2u64 => fear_sys_open_fd(mut mem),                       // open
+        2u64 => fear_sys_open_path(mut mem, a0, a1),             // open
         3u64 => fear_sys_close_fd(mut mem, a0),                  // close
-        4u64 | 6u64 => fear_sys_fill_stat(mut mem, 3u64, a1),    // stat / lstat
+        4u64 | 6u64 => fear_sys_stat_path(mut mem, a0, a1),      // stat / lstat
         5u64 => {                                                // fstat
             if a0 >= mem.fd_valid.len() || mem.fd_valid[a0] == 0u8 { FEAR_EBADF }
             else { fear_sys_fill_stat(mut mem, a0, a1) }
@@ -1787,24 +2190,25 @@ fn fear_syscall_linux_x64(mut mem: Mem, nr: u64, a0: u64, a1: u64, a2: u64, a3: 
         9u64 => fear_sys_mmap(mut mem, a1),                      // mmap (anonymous)
         10u64 | 11u64 | 28u64 => 0u64,                           // mprotect / munmap / madvise
         12u64 => fear_sys_brk(mut mem, a0),                      // brk
-        13u64 | 14u64 | 127u64 | 131u64 => 0u64,                 // rt_sigaction/procmask/pending/sigaltstack
-        16u64 => {                                               // ioctl
-            if a1 == 0x5413u64 && a2 != 0u64 {                   // TIOCGWINSZ
-                mem.store_u16(a2, 24u16)
-                mem.store_u16(a2 + 2u64, 80u16)
-                mem.store_u16(a2 + 4u64, 0u16)
-                mem.store_u16(a2 + 6u64, 0u16)
-                0u64
-            } else { 0u64 }
+        13u64 => {                                               // rt_sigaction
+            if a2 != 0u64 { for i in 0u64..32u64 { mem.store_u8(a2 + i, 0u8) } }
+            0u64
         },
-        17u64 => fear_sys_read_fd(mut mem, a0, a1, a2),          // pread64
-        18u64 => fear_sys_write_fd(mut mem, a0, a1, a2),         // pwrite64
+        14u64 => {                                               // rt_sigprocmask
+            if a2 != 0u64 { mem.store_u64(a2, 0u64) }
+            0u64
+        },
+        127u64 | 131u64 => 0u64,                                 // rt_sigpending / sigaltstack
+        16u64 => fear_sys_ioctl(mut mem, a0, a1, a2),            // ioctl
+        17u64 => fear_sys_read_at(mut mem, a0, a1, a2, true, a3),  // pread64
+        18u64 => fear_sys_write_at(mut mem, a0, a1, a2, true, a3), // pwrite64
         19u64 => fear_sys_readv(mut mem, a0, a1, a2),            // readv
         20u64 => fear_sys_writev(mut mem, a0, a1, a2),           // writev
-        21u64 | 269u64 => 0u64,                                  // access / faccessat
+        21u64 => fear_sys_access_path(mem, a0),                  // access
+        269u64 => fear_sys_access_path(mem, a1),                 // faccessat
         22u64 | 293u64 => fear_sys_pipe(mut mem, a0),            // pipe / pipe2
         24u64 | 35u64 | 230u64 => 0u64,                          // sched_yield / nanosleep / clock_nanosleep
-        25u64 => fear_sys_mmap(mut mem, a2),                     // mremap
+        25u64 => fear_sys_mremap(mut mem, a0, a1, a2),           // mremap
         32u64 => fear_sys_dup(mut mem, a0),                      // dup
         33u64 | 292u64 => fear_sys_dup2(mut mem, a0, a1),        // dup2 / dup3
         39u64 => mem.pid,                                        // getpid
@@ -1815,15 +2219,27 @@ fn fear_syscall_linux_x64(mut mem: Mem, nr: u64, a0: u64, a1: u64, a2: u64, a3: 
         },
         62u64 | 200u64 | 234u64 => 0u64,                         // kill / tkill / tgkill
         63u64 => fear_sys_uname(mut mem, a0, "Linux"),           // uname
-        72u64 => 0u64,                                           // fcntl
-        74u64 | 75u64 | 76u64 | 77u64 | 162u64 => 0u64,          // fsync/fdatasync/truncate/ftruncate/sync
+        72u64 => {                                               // fcntl
+            if a0 >= mem.fd_valid.len() || mem.fd_valid[a0] == 0u8 { FEAR_EBADF }
+            else if a1 == 0u64 || a1 == 1030u64 { fear_sys_dup(mut mem, a0) } // F_DUPFD / F_DUPFD_CLOEXEC
+            else if a1 == 3u64 { mem.fd_flags[a0] }              // F_GETFL
+            else { 0u64 }
+        },
+        74u64 | 75u64 | 162u64 => 0u64,                          // fsync / fdatasync / sync
+        76u64 => 0u64,                                           // truncate
+        77u64 => fear_sys_ftruncate(mut mem, a0, a1),            // ftruncate
         79u64 => {                                               // getcwd
             if a0 != 0u64 && a1 >= 2u64 {
                 fear_sys_store_cstr(mut mem, a0, "/", a1)
                 a0
             } else { FEAR_EINVAL }
         },
-        80u64 | 82u64 | 83u64 | 84u64 | 87u64 | 263u64 => 0u64,  // chdir/rename/mkdir/rmdir/unlink/unlinkat
+        80u64 | 83u64 | 84u64 => 0u64,                           // chdir / mkdir / rmdir
+        82u64 => fear_sys_rename_path(mut mem, a0, a1),          // rename
+        85u64 => fear_sys_open_path(mut mem, a0, 0x241u64),      // creat (O_WRONLY|O_CREAT|O_TRUNC)
+        264u64 => fear_sys_rename_path(mut mem, a1, a3),         // renameat
+        87u64 => fear_sys_unlink_path(mut mem, a0),              // unlink
+        263u64 => fear_sys_unlink_path(mut mem, a1),             // unlinkat
         89u64 => FEAR_ENOENT,                                    // readlink
         95u64 => { let prev = mem.umask_val; mem.umask_val = a0 & 0o777u64; prev }, // umask
         96u64 => {                                               // gettimeofday
@@ -1872,8 +2288,15 @@ fn fear_syscall_linux_x64(mut mem: Mem, nr: u64, a0: u64, a1: u64, a2: u64, a3: 
             0u64
         },
         232u64 | 233u64 => 0u64,                                 // epoll_wait / epoll_ctl
-        257u64 => fear_sys_open_fd(mut mem),                     // openat
-        262u64 => fear_sys_fill_stat(mut mem, 3u64, a2),         // newfstatat
+        257u64 => fear_sys_open_path(mut mem, a1, a2),           // openat
+        262u64 => {                                              // newfstatat
+            if (a3 & 0x1000u64) != 0u64 { // AT_EMPTY_PATH
+                if a0 >= mem.fd_valid.len() || mem.fd_valid[a0] == 0u8 { FEAR_EBADF }
+                else { fear_sys_fill_stat(mut mem, a0, a2) }
+            } else {
+                fear_sys_stat_path(mut mem, a1, a2)
+            }
+        },
         273u64 => 0u64,                                          // set_robust_list
         318u64 => fear_sys_getrandom(mut mem, a0, a1),           // getrandom
         _ => FEAR_ENOSYS,
@@ -1887,15 +2310,18 @@ fn fear_syscall_linux_i386(mut mem: Mem, nr: u64, a0: u64, a1: u64, a2: u64, a3:
         1u64 | 252u64 => { mem.record_halt(mem.trace_recent(0u64), "exit"); mem.exit_code = a0 & 0xffu64; 0u64 },
         3u64 => fear_sys_read_fd(mut mem, a0, a1, a2),
         4u64 => fear_sys_write_fd(mut mem, a0, a1, a2),
-        5u64 => fear_sys_open_fd(mut mem),
+        5u64 => fear_sys_open_path(mut mem, a0, a1),
         6u64 => fear_sys_close_fd(mut mem, a0),
+        10u64 => fear_sys_unlink_path(mut mem, a0),
         13u64 => { let s = mem.clock_ns / 1_000_000_000u64; if a0 != 0u64 { mem.store_u32(a0, s.to_u32()) }; s },
         19u64 => fear_sys_lseek(mut mem, a0, a1, a2),
         20u64 | 224u64 => mem.pid,
         24u64 | 49u64 | 199u64 | 201u64 => mem.uid,
+        33u64 => fear_sys_access_path(mem, a0),
         41u64 => fear_sys_dup(mut mem, a0),
         45u64 => fear_sys_brk(mut mem, a0),
         47u64 | 50u64 | 200u64 | 202u64 => mem.gid,
+        54u64 => fear_sys_ioctl(mut mem, a0, a1, a2),
         63u64 => fear_sys_dup2(mut mem, a0, a1),
         64u64 => 1u64,
         78u64 => {
@@ -1910,9 +2336,11 @@ fn fear_syscall_linux_i386(mut mem: Mem, nr: u64, a0: u64, a1: u64, a2: u64, a3:
         122u64 => fear_sys_uname(mut mem, a0, "Linux"),
         145u64 => fear_sys_readv(mut mem, a0, a1, a2),
         146u64 => fear_sys_writev(mut mem, a0, a1, a2),
+        163u64 => fear_sys_mremap(mut mem, a0, a1, a2),
         183u64 => { if a0 != 0u64 && a1 >= 2u64 { fear_sys_store_cstr(mut mem, a0, "/", a1); a0 } else { FEAR_EINVAL } },
         192u64 => fear_sys_mmap(mut mem, a1),
         265u64 => fear_sys_clock_gettime(mut mem, a1),
+        295u64 => fear_sys_open_path(mut mem, a1, a2),
         355u64 => fear_sys_getrandom(mut mem, a0, a1),
         _ => FEAR_ENOSYS,
     }
@@ -1920,7 +2348,7 @@ fn fear_syscall_linux_i386(mut mem: Mem, nr: u64, a0: u64, a1: u64, a2: u64, a3:
 
 @overflow(wrap)
 fn fear_syscall_darwin_x64(mut mem: Mem, nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
-    let _ = a3; let _ = a4; let _ = a5
+    let _ = a4; let _ = a5
     // Mach traps (x86-64 class 1: 0x0100_0000; ARM64 negative x16: 0xffff_ffff_ffff_ffxx)
     if (nr & 0xff00_0000u64) == 0x0100_0000u64 || (nr & 0xffff_ffff_0000_0000u64) == 0xffff_ffff_0000_0000u64 {
         let trap = if (nr & 0xffff_ffff_0000_0000u64) == 0xffff_ffff_0000_0000u64 {
@@ -1940,23 +2368,37 @@ fn fear_syscall_darwin_x64(mut mem: Mem, nr: u64, a0: u64, a1: u64, a2: u64, a3:
         1u64 => { mem.record_halt(mem.trace_recent(0u64), "exit"); mem.exit_code = a0 & 0xffu64; 0u64 },     // exit
         3u64 => fear_sys_read_fd(mut mem, a0, a1, a2),                         // read
         4u64 => fear_sys_write_fd(mut mem, a0, a1, a2),                        // write
-        5u64 | 463u64 => fear_sys_open_fd(mut mem),                            // open / openat
+        5u64 => fear_sys_open_path(mut mem, a0, a1),                           // open
+        463u64 => fear_sys_open_path(mut mem, a1, a2),                         // openat
         6u64 => fear_sys_close_fd(mut mem, a0),                                // close
+        10u64 => fear_sys_unlink_path(mut mem, a0),                            // unlink
+        472u64 => fear_sys_unlink_path(mut mem, a1),                           // unlinkat
         20u64 | 286u64 => mem.pid,                                             // getpid / thread_selfid
         24u64 | 25u64 => mem.uid,                                              // getuid / geteuid
+        33u64 => fear_sys_access_path(mem, a0),                                // access
+        466u64 => fear_sys_access_path(mem, a1),                               // faccessat
         39u64 => 1u64,                                                         // getppid
         41u64 => fear_sys_dup(mut mem, a0),                                    // dup
         42u64 => fear_sys_pipe(mut mem, a0),                                   // pipe
         43u64 | 47u64 => mem.gid,                                              // getegid / getgid
-        54u64 | 73u64 | 74u64 | 75u64 | 92u64 | 95u64 | 201u64 => 0u64,        // ioctl/munmap/mprotect/madvise/fcntl/fsync/ftruncate
+        54u64 => fear_sys_ioctl(mut mem, a0, a1, a2),                          // ioctl
+        73u64 | 74u64 | 75u64 | 92u64 | 95u64 => 0u64,                         // munmap/mprotect/madvise/fcntl/fsync
+        201u64 => fear_sys_ftruncate(mut mem, a0, a1),                         // ftruncate
         90u64 => fear_sys_dup2(mut mem, a0, a1),                               // dup2
         116u64 => fear_sys_clock_gettime(mut mem, a0),                         // gettimeofday
         120u64 => fear_sys_readv(mut mem, a0, a1, a2),                         // readv
         121u64 => fear_sys_writev(mut mem, a0, a1, a2),                        // writev
+        128u64 => fear_sys_rename_path(mut mem, a0, a1),                       // rename
+        153u64 => fear_sys_read_at(mut mem, a0, a1, a2, true, a3),             // pread
+        154u64 => fear_sys_write_at(mut mem, a0, a1, a2, true, a3),            // pwrite
         197u64 => fear_sys_mmap(mut mem, a1),                                  // mmap
         199u64 => fear_sys_lseek(mut mem, a0, a1, a2),                         // lseek
-        338u64 | 340u64 => fear_sys_fill_stat(mut mem, 3u64, a1),              // stat64 / lstat64
-        339u64 => fear_sys_fill_stat(mut mem, a0, a1),                         // fstat64
+        338u64 | 340u64 => fear_sys_stat_path(mut mem, a0, a1),                // stat64 / lstat64
+        339u64 => {                                                            // fstat64
+            if a0 >= mem.fd_valid.len() || mem.fd_valid[a0] == 0u8 { FEAR_EBADF }
+            else { fear_sys_fill_stat(mut mem, a0, a1) }
+        },
+        469u64 => fear_sys_stat_path(mut mem, a1, a2),                         // fstatat64
         500u64 => { let _ = fear_sys_getrandom(mut mem, a0, a1); 0u64 },       // getentropy
         _ => FEAR_ENOSYS,
     }
@@ -1969,24 +2411,32 @@ fn fear_syscall_freebsd_x64(mut mem: Mem, nr: u64, a0: u64, a1: u64, a2: u64, a3
         1u64 => { mem.record_halt(mem.trace_recent(0u64), "exit"); mem.exit_code = a0 & 0xffu64; 0u64 },
         3u64 => fear_sys_read_fd(mut mem, a0, a1, a2),
         4u64 => fear_sys_write_fd(mut mem, a0, a1, a2),
-        5u64 | 499u64 => fear_sys_open_fd(mut mem),
+        5u64 => fear_sys_open_path(mut mem, a0, a1),
+        499u64 => fear_sys_open_path(mut mem, a1, a2),
         6u64 => fear_sys_close_fd(mut mem, a0),
+        10u64 => fear_sys_unlink_path(mut mem, a0),
         20u64 => mem.pid,
         24u64 | 25u64 => mem.uid,
+        33u64 => fear_sys_access_path(mem, a0),
         39u64 => 1u64,
         41u64 => fear_sys_dup(mut mem, a0),
         42u64 => fear_sys_pipe(mut mem, a0),
         43u64 | 47u64 => mem.gid,
-        54u64 | 73u64 | 74u64 | 75u64 | 92u64 | 95u64 => 0u64,
+        54u64 => fear_sys_ioctl(mut mem, a0, a1, a2),
+        73u64 | 74u64 | 75u64 | 92u64 | 95u64 => 0u64,
         90u64 => fear_sys_dup2(mut mem, a0, a1),
         116u64 | 232u64 => fear_sys_clock_gettime(mut mem, a1),
         120u64 => fear_sys_readv(mut mem, a0, a1, a2),
         121u64 => fear_sys_writev(mut mem, a0, a1, a2),
+        128u64 => fear_sys_rename_path(mut mem, a0, a1),
         432u64 => { if a0 != 0u64 { mem.store_u64(a0, mem.pid) }; 0u64 },
         477u64 => fear_sys_mmap(mut mem, a1),
         478u64 => fear_sys_lseek(mut mem, a0, a1, a2),
-        551u64 => fear_sys_fill_stat(mut mem, a0, a1),
-        552u64 => fear_sys_fill_stat(mut mem, 3u64, a1),
+        551u64 => {
+            if a0 >= mem.fd_valid.len() || mem.fd_valid[a0] == 0u8 { FEAR_EBADF }
+            else { fear_sys_fill_stat(mut mem, a0, a1) }
+        },
+        552u64 => fear_sys_stat_path(mut mem, a1, a2),
         571u64 => fear_sys_getrandom(mut mem, a0, a1),
         _ => FEAR_ENOSYS,
     }
@@ -2036,7 +2486,7 @@ fn fear_syscall_windows_nt(mut mem: Mem, nr: u64, a0: u64, a1: u64, a2: u64, a3:
 
 @overflow(wrap)
 fn fear_syscall_linux_arm64(mut mem: Mem, nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
-    let _ = a3; let _ = a4; let _ = a5
+    let _ = a4; let _ = a5
     match nr {
         17u64 => {                                               // getcwd
             if a0 != 0u64 && a1 >= 2u64 {
@@ -2046,18 +2496,18 @@ fn fear_syscall_linux_arm64(mut mem: Mem, nr: u64, a0: u64, a1: u64, a2: u64, a3
         },
         23u64 => fear_sys_dup(mut mem, a0),                      // dup
         24u64 => fear_sys_dup2(mut mem, a0, a1),                 // dup3
-        25u64 => 0u64,                                           // fcntl
-        29u64 => {                                               // ioctl
-            if a1 == 0x5413u64 && a2 != 0u64 {                   // TIOCGWINSZ
-                mem.store_u16(a2, 24u16)
-                mem.store_u16(a2 + 2u64, 80u16)
-                mem.store_u16(a2 + 4u64, 0u16)
-                mem.store_u16(a2 + 6u64, 0u16)
-                0u64
-            } else { 0u64 }
+        25u64 => {                                               // fcntl
+            if a0 >= mem.fd_valid.len() || mem.fd_valid[a0] == 0u8 { FEAR_EBADF }
+            else if a1 == 0u64 || a1 == 1030u64 { fear_sys_dup(mut mem, a0) }
+            else if a1 == 3u64 { mem.fd_flags[a0] }
+            else { 0u64 }
         },
-        48u64 => 0u64,                                           // faccessat
-        56u64 => fear_sys_open_fd(mut mem),                      // openat
+        29u64 => fear_sys_ioctl(mut mem, a0, a1, a2),            // ioctl
+        35u64 => fear_sys_unlink_path(mut mem, a1),              // unlinkat
+        38u64 => fear_sys_rename_path(mut mem, a1, a3),          // renameat
+        46u64 => fear_sys_ftruncate(mut mem, a0, a1),            // ftruncate
+        48u64 => fear_sys_access_path(mem, a1),                  // faccessat
+        56u64 => fear_sys_open_path(mut mem, a1, a2),            // openat
         57u64 => fear_sys_close_fd(mut mem, a0),                 // close
         59u64 => fear_sys_pipe(mut mem, a0),                     // pipe2
         62u64 => fear_sys_lseek(mut mem, a0, a1, a2),            // lseek
@@ -2065,9 +2515,16 @@ fn fear_syscall_linux_arm64(mut mem: Mem, nr: u64, a0: u64, a1: u64, a2: u64, a3
         64u64 => fear_sys_write_fd(mut mem, a0, a1, a2),         // write
         65u64 => fear_sys_readv(mut mem, a0, a1, a2),            // readv
         66u64 => fear_sys_writev(mut mem, a0, a1, a2),           // writev
-        67u64 => fear_sys_read_fd(mut mem, a0, a1, a2),          // pread64
-        68u64 => fear_sys_write_fd(mut mem, a0, a1, a2),         // pwrite64
-        79u64 => fear_sys_fill_stat(mut mem, 3u64, a2),          // newfstatat
+        67u64 => fear_sys_read_at(mut mem, a0, a1, a2, true, a3),  // pread64
+        68u64 => fear_sys_write_at(mut mem, a0, a1, a2, true, a3), // pwrite64
+        79u64 => {                                               // newfstatat
+            if (a3 & 0x1000u64) != 0u64 {
+                if a0 >= mem.fd_valid.len() || mem.fd_valid[a0] == 0u8 { FEAR_EBADF }
+                else { fear_sys_fill_stat(mut mem, a0, a2) }
+            } else {
+                fear_sys_stat_path(mut mem, a1, a2)
+            }
+        },
         80u64 => {                                               // fstat
             if a0 >= mem.fd_valid.len() || mem.fd_valid[a0] == 0u8 { FEAR_EBADF }
             else { fear_sys_fill_stat(mut mem, a0, a1) }
@@ -2091,7 +2548,15 @@ fn fear_syscall_linux_arm64(mut mem: Mem, nr: u64, a0: u64, a1: u64, a2: u64, a3
             if a1 != 0u64 { mem.store_u64(a1, 0u64); mem.store_u64(a1 + 8u64, 1u64) }
             0u64
         },
-        132u64 | 134u64 | 135u64 | 136u64 => 0u64,               // sigaltstack / rt_sigaction / rt_sigprocmask / rt_sigpending
+        134u64 => {                                              // rt_sigaction
+            if a2 != 0u64 { for i in 0u64..32u64 { mem.store_u8(a2 + i, 0u8) } }
+            0u64
+        },
+        135u64 => {                                              // rt_sigprocmask
+            if a2 != 0u64 { mem.store_u64(a2, 0u64) }
+            0u64
+        },
+        132u64 | 136u64 => 0u64,                                 // sigaltstack / rt_sigpending
         160u64 => fear_sys_uname(mut mem, a0, "Linux"),          // uname
         166u64 => { let prev = mem.umask_val; mem.umask_val = a0 & 0o777u64; prev }, // umask
         169u64 => {                                              // gettimeofday
@@ -2109,7 +2574,7 @@ fn fear_syscall_linux_arm64(mut mem: Mem, nr: u64, a0: u64, a1: u64, a2: u64, a3
         176u64 | 177u64 => mem.gid,                              // getgid / getegid
         214u64 => fear_sys_brk(mut mem, a0),                     // brk
         215u64 | 226u64 | 233u64 | 261u64 => 0u64,               // munmap / mprotect / madvise / prlimit64
-        216u64 => fear_sys_mmap(mut mem, a2),                    // mremap
+        216u64 => fear_sys_mremap(mut mem, a0, a1, a2),          // mremap
         222u64 => fear_sys_mmap(mut mem, a1),                    // mmap
         278u64 => fear_sys_getrandom(mut mem, a0, a1),           // getrandom
         _ => FEAR_ENOSYS,
@@ -2157,7 +2622,30 @@ fn fear_str_eq(a: str, b: str) -> bool {
 pub fn fear_import_stub(mut mem: Mem, name: str) -> u64 {
     if fear_str_eq(name, "__p___argc") { return fear_ucrt_p_argc(mut mem) }
     if fear_str_eq(name, "__p___argv") { return fear_ucrt_p_argv(mut mem) }
+    if fear_str_eq(name, "__p__environ") {
+        if mem.ucrt_env_addr == 0u64 {
+            let p = fear_libc_calloc(mut mem, 1u64, 32u64)
+            if p != 0u64 {
+                mem.store_u64(p, p + 8u64) // *__p__environ -> empty NULL-terminated envp[]
+                mem.ucrt_env_addr = p
+            }
+        }
+        return mem.ucrt_env_addr
+    }
+    if fear_str_eq(name, "__p__commode") {
+        if mem.ucrt_commode_addr == 0u64 {
+            mem.ucrt_commode_addr = fear_libc_calloc(mut mem, 1u64, 16u64)
+        }
+        return mem.ucrt_commode_addr
+    }
+    if fear_str_eq(name, "__p__fmode") {
+        if mem.ucrt_fmode_addr == 0u64 {
+            mem.ucrt_fmode_addr = fear_libc_calloc(mut mem, 1u64, 16u64)
+        }
+        return mem.ucrt_fmode_addr
+    }
     if fear_str_eq(name, "__acrt_iob_func") { return fear_ucrt_iob_func(1u64) }
+    if fear_str_eq(name, "VirtualProtect") { return 1u64 }
     if fear_str_eq(name, "exit") || fear_str_eq(name, "_exit") {
         return fear_win32_exit_process(mut mem, 0u64)
     }

@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import argparse
 import os
+import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -736,9 +738,19 @@ def run_test(
     driver_c.write_text(spec["driver"])
 
     # 1. Compile original shared object (keep symbols in an unstripped copy for driver, strip copy for flex).
+    is_darwin = platform.system() == "Darwin"
+    if is_darwin:
+        elf_cc = shutil.which("x86_64-linux-musl-gcc") or shutil.which("x86_64-elf-gcc") or "clang"
+        elf_nm = shutil.which("x86_64-linux-musl-nm") or shutil.which("llvm-nm") or "nm"
+        elf_strip = shutil.which("x86_64-linux-musl-strip") or shutil.which("llvm-strip") or "strip"
+    else:
+        elf_cc = "clang"
+        elf_nm = "nm"
+        elf_strip = shutil.which("llvm-strip") or "strip"
+
     unstripped_so = tdir / "funcs_sym.so"
     r = subprocess.run(
-        ["clang", f"-{opt}", "-fPIC", "-shared", "-fno-stack-protector", "-fno-semantic-interposition", str(funcs_c), "-o", str(unstripped_so)],
+        [elf_cc, f"-{opt}", "-fPIC", "-shared", "-fno-stack-protector", "-fno-semantic-interposition", str(funcs_c), "-o", str(unstripped_so)],
         capture_output=True, text=True,
     )
     if r.returncode != 0:
@@ -746,7 +758,7 @@ def run_test(
         return res
 
     # Map original function names -> VAs via nm (before stripping) so we can alias decompiled sub_VA -> name.
-    nm_r = subprocess.run(["nm", "--defined-only", "-g", str(unstripped_so)], capture_output=True, text=True)
+    nm_r = subprocess.run([elf_nm, "--defined-only", "-g", str(unstripped_so)], capture_output=True, text=True)
     sym_to_va: dict[str, int] = {}
     for line in nm_r.stdout.splitlines():
         parts = line.split()
@@ -754,18 +766,20 @@ def run_test(
             sym_to_va[parts[2]] = int(parts[0], 16)
 
     # Strip the binary so flex sees a realistic stripped ELF.
-    subprocess.run(["cp", str(unstripped_so), str(funcs_so)], check=True)
-    strip_cmd = subprocess.run(["which", "llvm-strip"], capture_output=True, text=True)
-    if strip_cmd.returncode == 0:
-        subprocess.run([strip_cmd.stdout.strip(), "--strip-all", str(funcs_so)], check=False)
-    else:
-        subprocess.run(["strip", "--strip-all", str(funcs_so)], check=False)
+    shutil.copy2(unstripped_so, funcs_so)
+    subprocess.run([elf_strip, "--strip-all", str(funcs_so)], check=False, capture_output=True)
 
     # Build & run original binary.
-    r = subprocess.run(
-        ["clang", "-O0", str(driver_c), str(unstripped_so), f"-Wl,-rpath,{tdir}", "-o", str(orig_bin)],
-        capture_output=True, text=True,
-    )
+    if is_darwin:
+        r = subprocess.run(
+            ["clang", "-arch", "x86_64", f"-{opt}", "-fno-stack-protector", str(funcs_c), str(driver_c), "-lm", "-o", str(orig_bin)],
+            capture_output=True, text=True,
+        )
+    else:
+        r = subprocess.run(
+            ["clang", "-O0", str(driver_c), str(unstripped_so), f"-Wl,-rpath,{tdir}", "-o", str(orig_bin)],
+            capture_output=True, text=True,
+        )
     if r.returncode != 0:
         res.errors.append(f"orig link failed: {r.stderr.strip()}")
         return res
@@ -874,7 +888,7 @@ DEF_CLOB(uint128_t, xmm12) DEF_CLOB(uint128_t, xmm13) DEF_CLOB(uint128_t, xmm14)
         res.errors.append(f"decomp obj compile failed: {c_r.stderr.splitlines()[:3]}")
         return res
 
-    # Map fn -> sub_<va> using --defsym where needed (avoid re-aliasing if flex already used fn).
+    # Map fn -> sub_<va> using linker symbol aliases where needed (avoid re-aliasing if flex already used fn).
     link_cmd = [
         "clang", "-O0", str(driver_c), str(decomp_obj), str(stubs_c), "-lm",
         "-o", str(decomp_bin),
@@ -883,7 +897,10 @@ DEF_CLOB(uint128_t, xmm12) DEF_CLOB(uint128_t, xmm13) DEF_CLOB(uint128_t, xmm14)
         va = sym_to_va[fn]
         hex_name = f"sub_{va:x}"
         if not re.search(rf'^\s*(?:void|uint\w+_t|int\w+_t|float|double|bool|__regs_t)\s+{re.escape(fn)}\s*\(', decomp_text, re.M):
-            link_cmd.append(f"-Wl,--defsym={fn}={hex_name}")
+            if is_darwin:
+                link_cmd.append(f"-Wl,-alias,_{hex_name},_{fn}")
+            else:
+                link_cmd.append(f"-Wl,--defsym={fn}={hex_name}")
 
     l_r = subprocess.run(link_cmd, capture_output=True, text=True)
     if l_r.returncode != 0:

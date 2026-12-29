@@ -15,7 +15,9 @@ For each test program (C and C++):
 from __future__ import annotations
 
 import argparse
+import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -486,8 +488,10 @@ int main(void) {
     mem.xmm1 = std.f64.to_bits(1.5)
     mem.xmm2 = std.f64.to_bits(-0.5)
     mem.xmm3 = std.f64.to_bits(3.0)
-    let pb = {poly_eval}(mut mem, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
-    let db = {vec_dot}(mut mem, a_addr, b_addr, 4u64, 0u64, 0u64, 0u64)
+    let _ = {poly_eval}(mut mem, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let pb = mem.xmm0
+    let _ = {vec_dot}(mut mem, a_addr, b_addr, 4u64, 0u64, 0u64, 0u64)
+    let db = mem.xmm0
     mem.xmm0 = pb
     mem.xmm1 = db
     let c1 = fear_trunc({float_cmp}(mut mem, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64), 32u64)
@@ -1062,7 +1066,7 @@ int main(void) {
     },
     "avx_maskmov_sse4a_strings": {
         "lang": "c",
-        "cflags": ["-mavx2", "-msse4a"],
+        "cflags": ["-mavx2", "-msse4a", "-mno-red-zone"],
         "funcs": r"""
 #include <stdint.h>
 #include <immintrin.h>
@@ -1212,7 +1216,7 @@ uint64_t gs_base_read(void) {
 int main(void) {
     // Compare against the deterministic Fear Mode architectural CPUID leaf 0 ("GenuineIntel")
     // and gs_base = 0x20000 -> *(u64*)(0x20018) = 0xfeedfacecafebabeull.
-    uint64_t a = (0xdull << 32) ^ 0x756e6547ull ^ (0x6c65746eull * 31ull) ^ (0x49656e69ull * 17ull);
+    uint64_t a = (0x16ull << 32) ^ 0x756e6547ull ^ (0x6c65746eull * 31ull) ^ (0x49656e69ull * 17ull);
     uint64_t b = 0xfeedfacecafebabeull;
     printf("%016llx\n", (unsigned long long)(a ^ b));
     return 0;
@@ -1314,6 +1318,105 @@ def resolve_blood_names(ws_dir: Path, sym_to_va: dict[str, int], names: list[str
     return out
 
 
+# Exact Intel SDM software SHA-NI reference shim used ONLY for compiling the
+# macOS Rosetta 2 native reference (`orig`) when `-msha` is requested, since
+# Rosetta 2 lacks hardware SHA-NI execution. The ELF `funcs.so` fed to `flex`
+# is ALWAYS compiled with real `-msha` so flex/FEAR executes genuine SHA-NI ops.
+DARWIN_ROSETTA_SHA_SHIM = r"""
+#include <string.h>
+static inline uint32_t _rt_ror32(uint32_t x, unsigned n) { return (x >> n) | (x << (32u - n)); }
+static inline __m128i _rt_sha256msg1(__m128i a, __m128i b) {
+    uint32_t w[4], bw[4], out[4];
+    memcpy(w, &a, 16); memcpy(bw, &b, 16);
+    uint32_t w4 = bw[0];
+    uint32_t s0 = _rt_ror32(w[1], 7) ^ _rt_ror32(w[1], 18) ^ (w[1] >> 3);
+    uint32_t s1 = _rt_ror32(w[2], 7) ^ _rt_ror32(w[2], 18) ^ (w[2] >> 3);
+    uint32_t s2 = _rt_ror32(w[3], 7) ^ _rt_ror32(w[3], 18) ^ (w[3] >> 3);
+    uint32_t s3 = _rt_ror32(w4,   7) ^ _rt_ror32(w4,   18) ^ (w4   >> 3);
+    out[0] = w[0] + s0; out[1] = w[1] + s1; out[2] = w[2] + s2; out[3] = w[3] + s3;
+    __m128i r; memcpy(&r, out, 16); return r;
+}
+static inline __m128i _rt_sha256msg2(__m128i a, __m128i b) {
+    uint32_t av[4], bv[4], out[4];
+    memcpy(av, &a, 16); memcpy(bv, &b, 16);
+    uint32_t w14 = bv[2], w15 = bv[3];
+    uint32_t w16 = av[0] + (_rt_ror32(w14, 17) ^ _rt_ror32(w14, 19) ^ (w14 >> 10));
+    uint32_t w17 = av[1] + (_rt_ror32(w15, 17) ^ _rt_ror32(w15, 19) ^ (w15 >> 10));
+    uint32_t w18 = av[2] + (_rt_ror32(w16, 17) ^ _rt_ror32(w16, 19) ^ (w16 >> 10));
+    uint32_t w19 = av[3] + (_rt_ror32(w17, 17) ^ _rt_ror32(w17, 19) ^ (w17 >> 10));
+    out[0] = w16; out[1] = w17; out[2] = w18; out[3] = w19;
+    __m128i r; memcpy(&r, out, 16); return r;
+}
+static inline __m128i _rt_sha256rnds2(__m128i cdgh, __m128i abef, __m128i wk) {
+    uint32_t s1[4], s2[4], k[4], out[4];
+    memcpy(s1, &cdgh, 16); memcpy(s2, &abef, 16); memcpy(k, &wk, 16);
+    uint32_t c0 = s1[3], d0 = s1[2], g0 = s1[1], h0 = s1[0];
+    uint32_t a0 = s2[3], b0 = s2[2], e0 = s2[1], f0 = s2[0];
+    uint32_t ch0 = (e0 & f0) ^ (~e0 & g0);
+    uint32_t maj0 = (a0 & b0) ^ (a0 & c0) ^ (b0 & c0);
+    uint32_t sig1_0 = _rt_ror32(e0, 6) ^ _rt_ror32(e0, 11) ^ _rt_ror32(e0, 25);
+    uint32_t sig0_0 = _rt_ror32(a0, 2) ^ _rt_ror32(a0, 13) ^ _rt_ror32(a0, 22);
+    uint32_t t1 = ch0 + sig1_0 + k[0] + h0;
+    uint32_t a1 = t1 + maj0 + sig0_0, b1 = a0, c1 = b0, d1 = c0;
+    uint32_t e1 = t1 + d0, f1 = e0, g1 = f0, h1 = g0;
+    uint32_t ch1 = (e1 & f1) ^ (~e1 & g1);
+    uint32_t maj1 = (a1 & b1) ^ (a1 & c1) ^ (b1 & c1);
+    uint32_t sig1_1 = _rt_ror32(e1, 6) ^ _rt_ror32(e1, 11) ^ _rt_ror32(e1, 25);
+    uint32_t sig0_1 = _rt_ror32(a1, 2) ^ _rt_ror32(a1, 13) ^ _rt_ror32(a1, 22);
+    uint32_t t2 = ch1 + sig1_1 + k[1] + h1;
+    uint32_t a2 = t2 + maj1 + sig0_1, b2 = a1, e2 = t2 + d1, f2 = e1;
+    out[0] = f2; out[1] = e2; out[2] = b2; out[3] = a2;
+    __m128i r; memcpy(&r, out, 16); return r;
+}
+#define _mm_sha256msg1_epu32(a, b) _rt_sha256msg1((a), (b))
+#define _mm_sha256msg2_epu32(a, b) _rt_sha256msg2((a), (b))
+#define _mm_sha256rnds2_epu32(a, b, k) _rt_sha256rnds2((a), (b), (k))
+"""
+
+# Exact AMD64 APM software SSE4a reference shim used ONLY for compiling the
+# macOS Rosetta 2 native reference (`orig`) when `-msse4a` is requested, since
+# Rosetta 2 lacks AMD SSE4a (`extrq`/`insertq`). The ELF `funcs.so` fed to `flex`
+# is ALWAYS compiled with real `-msse4a` so flex/FEAR executes genuine SSE4a ops.
+DARWIN_ROSETTA_SSE4A_SHIM = r"""
+#include <string.h>
+static inline __m128i _rt_extracti_si64(__m128i x, int len, int idx) {
+    uint64_t v[2]; memcpy(v, &x, 16);
+    unsigned l = (unsigned)(len & 63), i = (unsigned)(idx & 63);
+    uint64_t mask = (l == 0u) ? ~0ull : ((1ull << l) - 1ull);
+    v[0] = (v[0] >> i) & mask;
+    __m128i r; memcpy(&r, v, 16); return r;
+}
+static inline __m128i _rt_inserti_si64(__m128i y, __m128i x, int len, int idx) {
+    uint64_t yv[2], xv[2]; memcpy(yv, &y, 16); memcpy(xv, &x, 16);
+    unsigned l = (unsigned)(len & 63), i = (unsigned)(idx & 63);
+    uint64_t mask = (l == 0u) ? ~0ull : ((1ull << l) - 1ull);
+    uint64_t shifted_mask = (i < 64u) ? (mask << i) : 0ull;
+    uint64_t ins = (i < 64u) ? ((xv[0] & mask) << i) : 0ull;
+    yv[0] = (yv[0] & ~shifted_mask) | ins;
+    __m128i r; memcpy(&r, yv, 16); return r;
+}
+#define _mm_extracti_si64(x, len, idx) _rt_extracti_si64((x), (len), (idx))
+#define _mm_inserti_si64(y, x, len, idx) _rt_inserti_si64((y), (x), (len), (idx))
+"""
+
+
+def detect_toolchains(is_cpp: bool) -> tuple[str, str, str, list[str], str]:
+    """Return (elf_cc, elf_nm, elf_strip, host_cc_cmd, blood_bin)."""
+    blood_bin = shutil.which("blood") or str(Path.home() / ".blood" / "bin" / "blood")
+    if platform.system() == "Darwin":
+        elf_cc = (
+            shutil.which("x86_64-linux-musl-g++" if is_cpp else "x86_64-linux-musl-gcc")
+            or shutil.which("x86_64-elf-g++" if is_cpp else "x86_64-elf-gcc")
+            or ("clang++" if is_cpp else "clang")
+        )
+        elf_nm = shutil.which("x86_64-linux-musl-nm") or shutil.which("llvm-nm") or "nm"
+        elf_strip = shutil.which("x86_64-linux-musl-strip") or shutil.which("llvm-strip") or "strip"
+        host_cc = ["clang++" if is_cpp else "clang", "-arch", "x86_64"]
+        return elf_cc, elf_nm, elf_strip, host_cc, blood_bin
+    cc = "clang++" if is_cpp else "clang"
+    return cc, "nm", (shutil.which("llvm-strip") or "strip"), [cc], blood_bin
+
+
 def run_test(flex_bin: Path, name: str, spec: dict, opt: str, workdir: Path, verbose: bool) -> FearResult:
     res = FearResult(name=name, opt=opt)
     tdir = workdir / f"{name}_{opt}"
@@ -1321,7 +1424,8 @@ def run_test(flex_bin: Path, name: str, spec: dict, opt: str, workdir: Path, ver
     ws_dir = tdir / "ws"
 
     is_cpp = spec["lang"] == "cpp"
-    cc = "clang++" if is_cpp else "clang"
+    is_darwin = platform.system() == "Darwin"
+    elf_cc, elf_nm, elf_strip, host_cc, blood_bin = detect_toolchains(is_cpp)
     ext = ".cpp" if is_cpp else ".c"
     funcs_src = tdir / f"funcs{ext}"
     driver_src = tdir / f"driver{ext}"
@@ -1332,9 +1436,9 @@ def run_test(flex_bin: Path, name: str, spec: dict, opt: str, workdir: Path, ver
     funcs_src.write_text(spec["funcs"])
     driver_src.write_text(spec["c_driver"])
 
-    extra_flags = spec.get("cflags", [])
+    extra_flags = list(spec.get("cflags", []))
     r = subprocess.run(
-        [cc, f"-{opt}", *extra_flags, "-fPIC", "-shared", "-fno-stack-protector", "-fno-semantic-interposition",
+        [elf_cc, f"-{opt}", *extra_flags, "-fPIC", "-shared", "-fno-stack-protector", "-fno-semantic-interposition",
          str(funcs_src), "-o", str(unstripped_so)],
         capture_output=True, text=True,
     )
@@ -1342,20 +1446,45 @@ def run_test(flex_bin: Path, name: str, spec: dict, opt: str, workdir: Path, ver
         res.errors.append(f"orig compile failed: {r.stderr.strip()[:120]}")
         return res
 
-    nm_r = subprocess.run(["nm", "--defined-only", "-g", str(unstripped_so)], capture_output=True, text=True)
+    nm_r = subprocess.run([elf_nm, "--defined-only", "-g", str(unstripped_so)], capture_output=True, text=True)
     sym_to_va: dict[str, int] = {}
     for line in nm_r.stdout.splitlines():
         parts = line.split()
         if len(parts) == 3 and parts[1] in ("T", "t"):
             sym_to_va[parts[2]] = int(parts[0], 16)
 
-    subprocess.run(["cp", str(unstripped_so), str(stripped_so)], check=True)
-    subprocess.run(["strip", "--strip-all", str(stripped_so)], check=True)
+    shutil.copy2(unstripped_so, stripped_so)
+    sr = subprocess.run([elf_strip, "--strip-all", str(stripped_so)], capture_output=True, text=True)
+    if sr.returncode != 0:
+        res.errors.append(f"strip failed: {sr.stderr.strip()[:120]}")
+        return res
 
-    r = subprocess.run(
-        [cc, "-O0", str(driver_src), str(unstripped_so), f"-Wl,-rpath,{tdir}", "-o", str(orig_bin)],
-        capture_output=True, text=True,
-    )
+    if is_darwin:
+        # Compile native x86_64 reference binary (runs via Rosetta 2 on Apple Silicon).
+        host_flags = [f for f in extra_flags if f not in ("-msha", "-msse4a")]
+        host_funcs_src = funcs_src
+        if "-msha" in extra_flags or "-msse4a" in extra_flags:
+            host_funcs_src = tdir / f"funcs_host{ext}"
+            txt = spec["funcs"]
+            if "-msha" in extra_flags:
+                anchor = "#include <wmmintrin.h>"
+                if anchor in txt:
+                    txt = txt.replace(anchor, anchor + "\n" + DARWIN_ROSETTA_SHA_SHIM, 1)
+                else:
+                    txt = DARWIN_ROSETTA_SHA_SHIM + "\n" + txt
+            if "-msse4a" in extra_flags:
+                txt = txt.replace("#include <ammintrin.h>", DARWIN_ROSETTA_SSE4A_SHIM, 1)
+            host_funcs_src.write_text(txt)
+        r = subprocess.run(
+            [*host_cc, f"-{opt}", *host_flags, "-fno-stack-protector",
+             str(host_funcs_src), str(driver_src), "-o", str(orig_bin)],
+            capture_output=True, text=True,
+        )
+    else:
+        r = subprocess.run(
+            [*host_cc, "-O0", str(driver_src), str(unstripped_so), f"-Wl,-rpath,{tdir}", "-o", str(orig_bin)],
+            capture_output=True, text=True,
+        )
     if r.returncode != 0:
         res.errors.append(f"orig link failed: {r.stderr.strip()[:120]}")
         return res
@@ -1374,7 +1503,7 @@ def run_test(flex_bin: Path, name: str, spec: dict, opt: str, workdir: Path, ver
         return res
     res.flex_ok = True
 
-    ck = subprocess.run(["blood", "check"], cwd=str(ws_dir), capture_output=True, text=True, timeout=60)
+    ck = subprocess.run([blood_bin, "check"], cwd=str(ws_dir), capture_output=True, text=True, timeout=60)
     if ck.returncode != 0:
         err = (ck.stdout + ck.stderr).strip().splitlines()[:3]
         res.errors.append("blood check failed: " + " | ".join(err))
@@ -1399,7 +1528,7 @@ def run_test(flex_bin: Path, name: str, spec: dict, opt: str, workdir: Path, ver
 
     out_bin = tdir / "fear_bin"
     bd = subprocess.run(
-        ["blood", "build", "fear_out.main", "--release", "-o", str(out_bin)],
+        [blood_bin, "build", "fear_out.main", "--release", "-o", str(out_bin)],
         cwd=str(ws_dir), capture_output=True, text=True, timeout=90,
     )
     if bd.returncode != 0:

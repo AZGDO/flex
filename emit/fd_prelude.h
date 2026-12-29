@@ -96,6 +96,14 @@ FD_CLOBBERED_XMM(FD_CLOBBERED)
     X(uint64_t, x24) X(uint64_t, x25) X(uint64_t, x26) X(uint64_t, x27) \
     X(uint64_t, x28) X(uint64_t, x29) X(uint64_t, x30) X(uint64_t, sp) \
     X(bool, nzcv_n) X(bool, nzcv_z) X(bool, nzcv_c) X(bool, nzcv_v) \
+    X(uint128_t, q0) X(uint128_t, q1) X(uint128_t, q2) X(uint128_t, q3) \
+    X(uint128_t, q4) X(uint128_t, q5) X(uint128_t, q6) X(uint128_t, q7) \
+    X(uint128_t, q8) X(uint128_t, q9) X(uint128_t, q10) X(uint128_t, q11) \
+    X(uint128_t, q12) X(uint128_t, q13) X(uint128_t, q14) X(uint128_t, q15) \
+    X(uint128_t, q16) X(uint128_t, q17) X(uint128_t, q18) X(uint128_t, q19) \
+    X(uint128_t, q20) X(uint128_t, q21) X(uint128_t, q22) X(uint128_t, q23) \
+    X(uint128_t, q24) X(uint128_t, q25) X(uint128_t, q26) X(uint128_t, q27) \
+    X(uint128_t, q28) X(uint128_t, q29) X(uint128_t, q30) X(uint128_t, q31) \
     X(uint128_t, v0) X(uint128_t, v1) X(uint128_t, v2) X(uint128_t, v3) \
     X(uint128_t, v4) X(uint128_t, v5) X(uint128_t, v6) X(uint128_t, v7) \
     X(uint128_t, v8) X(uint128_t, v9) X(uint128_t, v10) X(uint128_t, v11) \

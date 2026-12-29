@@ -1296,3 +1296,74 @@ test "trampoline thread_empty_blocks refuses to bypass block whose OP_PARAM is u
     inp2.set_gp_arg(ir.ABI_SYSV, 1u32, 50u64)
     assert eval_function_ir(f, inp2).ret_val == 57u64
 }
+
+test "OptScratch reuse truncates fwd across large-to-small functions and folds 0|img_va" {
+    // 1. Reproduces exact `lua` is_const OOB: large OptScratch.simp.fwd / delower.fwd
+    //    holding stale target IDs (e.g. 208) reused on a small function that calls
+    //    `f.insert_const_before` (reassociation `(rdi + 4) + 8`) and `dl_insert_const`.
+    let sc = OptScratch.new()
+    for _i in 0u32..250u32 {
+        sc.simp.fwd.push(208u32)
+        sc.delower.fwd.push(208u32)
+        sc.stack.fwd.push(208u32)
+    }
+
+    let f = ir.Function.new()
+    f.abi_id = ir.ABI_SYSV
+    f.image_base = 0x100000u64
+    f.image_end = 0x200000u64
+    let b0 = f.add_block(0x101000u64)
+    let rdi = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RDI, 0x101000u64)
+    let rsp = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x101000u64)
+    let c4 = f.push_const(b0, ir.TY_I64, 4u64, 0x101004u64)
+    let c8 = f.push_const(b0, ir.TY_I64, 8u64, 0x101004u64)
+    let t1 = f.push_inst(b0, ir.OP_ADD, 0u8, ir.TY_I64, rdi, c4, 0u32, 0x101008u64)
+    let t2 = f.push_inst(b0, ir.OP_ADD, 0u8, ir.TY_I64, t1, c8, 0u32, 0x10100cu64)
+    // Also trigger delower bit-inversion / constant insertion: `(t2 & 0xffffffff) | 0`
+    let c0 = f.push_const(b0, ir.TY_I64, 0u64, 0x101010u64)
+    let t3 = f.push_inst(b0, ir.OP_OR, 0u8, ir.TY_I64, t2, c0, 0u32, 0x101014u64)
+    let rr: [u16; 2] = [core.RREG_RAX.to_u16(), core.RREG_RSP.to_u16()]
+    let rs = f.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_NONE, ir.UNK_OTHER, false, rr)
+    let _rt = f.push_variadic(b0, ir.OP_RETURN, 0u8, ir.TY_VOID, [t3, rsp], rs, 0x101018u64)
+
+    let _sum = optimize(mut f, mut sc)
+    assert ir.verify(f, sc.simp.cfg) is .None
+    assert !is_const(f, 208u32)
+    assert !is_const(f, core.NONE)
+    let inp = EvalIrInput.new(ir.ABI_SYSV)
+    inp.set_gp_arg(ir.ABI_SYSV, 0u32, 30u64)
+    assert eval_function_ir(f, inp).ret_val == 42u64
+
+    // 2. Algebraic identities `0 | img_va`, `img_va | 0`, `0 + img_va`, `0 ^ img_va`, `img_va - 0`
+    //    must all fold to `img_va` even when `img_va` is in `[image_base, image_end)`!
+    let f2 = ir.Function.new()
+    f2.abi_id = ir.ABI_ARM64_DARWIN
+    f2.image_base = 0x100000000u64
+    f2.image_end = 0x100020000u64
+    let b2 = f2.add_block(0x100001000u64)
+    let sp2 = f2.push_inst(b2, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.A64_SP, 0x100001000u64)
+    let z = f2.push_const(b2, ir.TY_I64, 0u64, 0x100001000u64)
+    let va = f2.push_const(b2, ir.TY_I64, 0x100008420u64, 0x100001000u64)
+    let o1 = f2.push_inst(b2, ir.OP_OR, 0u8, ir.TY_I64, z, va, 0u32, 0x100001004u64)
+    let o2 = f2.push_inst(b2, ir.OP_ADD, 0u8, ir.TY_I64, z, o1, 0u32, 0x100001008u64)
+    let o3 = f2.push_inst(b2, ir.OP_XOR, 0u8, ir.TY_I64, z, o2, 0u32, 0x10000100cu64)
+    let o4 = f2.push_inst(b2, ir.OP_SUB, 0u8, ir.TY_I64, o3, z, 0u32, 0x100001010u64)
+    let rr2: [u16; 2] = [core.A64_X0.to_u16(), core.A64_SP.to_u16()]
+    let rs2 = f2.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_NONE, ir.UNK_OTHER, false, rr2)
+    let _rt2 = f2.push_variadic(b2, ir.OP_RETURN, 0u8, ir.TY_VOID, [o4, sp2], rs2, 0x100001014u64)
+
+    let _sum2 = optimize(mut f2, mut sc)
+    assert ir.verify(f2, sc.simp.cfg) is .None
+    let binops: u32 = 0u32
+    let cur = f2.blk_first[b2.to_u64()]
+    while cur != core.NONE {
+        let op = f2.inst_op[cur.to_u64()]
+        if op == ir.OP_OR || op == ir.OP_ADD || op == ir.OP_XOR || op == ir.OP_SUB {
+            binops = binops + 1u32
+        }
+        cur = f2.inst_next[cur.to_u64()]
+    }
+    assert binops == 0u32
+    let inp2 = EvalIrInput.new(ir.ABI_ARM64_DARWIN)
+    assert eval_function_ir(f2, inp2).ret_val == 0x100008420u64
+}

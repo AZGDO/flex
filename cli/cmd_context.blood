@@ -1,0 +1,1034 @@
+namespace cli
+
+// CLI Parity Subcommands:
+//   - `flex context <binary> <func_or_va> [--depth N] [--budget N] [--json]`
+//   - `flex auto-map <binary> [--min-confidence N] [--json]`
+// Powered directly by Wave A+B `xrefs.build_context_index`, `xrefs.scan_rodata_tables`,
+// SCTL `opt.solve_type_world_with_seeds`, `emit.structure_and_emit_typed` (dossier mode),
+// and the Unified ARM64 Direct-SSA pipeline.
+
+fn ctx_resolve_x64_func(prog: discover.Program, query: str) -> Option<u64> {
+    let q = query.trim()
+    if q.len() == 0u64 { return .None }
+    let a = CliArgs.empty()
+    if wb_parse_u64(q) is .Some(va) {
+        a.has_address = true
+        a.address = va
+    } else if parse_hex_va_token(std.bytes.of_str(q).view_of()) is .Some(va2) {
+        a.has_address = true
+        a.address = va2
+    } else {
+        a.has_func_name = true
+        a.func_name = q.clone()
+    }
+    if select_function(prog, a) is .Some(fid) {
+        return .Some(fid)
+    }
+    // Fallback: containing function for interior VA
+    if a.has_address && a.address >= prog.image_base {
+        let rva = a.address - prog.image_base
+        let nf = prog.num_functions()
+        for id in 0u64..nf {
+            let (bs, be) = prog.func_blocks_range(id)
+            for bi in bs..be {
+                let blk = prog.blocks[bi]
+                if rva >= blk.start.to_u64() && rva < blk.end().to_u64() {
+                    return .Some(id)
+                }
+            }
+        }
+    }
+    // Fallback: strip/add leading underscore match
+    if a.has_func_name {
+        let alt = if q.starts_with("_") { q[1u64..q.len()].clone() } else { "_${q}" }
+        let a2 = CliArgs.empty()
+        a2.has_func_name = true
+        a2.func_name = alt
+        return select_function(prog, a2)
+    }
+    .None
+}
+
+fn ctx_func_display_name(prog: discover.Program, names: emit.NameTable, id: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    push_func_name_resolved(prog, names, id, mut buf)
+    buf.to_str() ?? "sub"
+}
+
+fn ctx_func_orig_name(prog: discover.Program, id: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    push_func_name(prog, id, mut buf)
+    buf.to_str() ?? "sub"
+}
+
+fn ctx_append_budgeted(mut dst: std.bytes.Bytes, chunk: [u8], budget: u64, mut truncated: bool) {
+    if budget == 0u64 {
+        dst.push_bytes(chunk)
+        return
+    }
+    if dst.len() >= budget {
+        truncated = true
+        return
+    }
+    let rem = budget - dst.len()
+    if chunk.len() <= rem {
+        dst.push_bytes(chunk)
+    } else {
+        dst.push_bytes(chunk[0u64..rem])
+        truncated = true
+    }
+}
+
+fn ctx_append_str_budgeted(mut dst: std.bytes.Bytes, s: str, budget: u64, mut truncated: bool) {
+    let bs: [u8] = s
+    ctx_append_budgeted(mut dst, bs, budget, mut truncated)
+}
+
+fn ctx_collect_x64_neighborhood(
+    prog: discover.Program,
+    xidx: xrefs.XrefIndex,
+    root_fid: u64,
+    depth: u64,
+    max_nodes: u64,
+) -> Vec<u64> {
+    let nf = prog.num_functions()
+    let seen = std.Vec.zeroed_u8(nf)
+    let order = Vec.new<u64>()
+    let frontier = Vec.new<u64>()
+    if root_fid >= nf { return order }
+    seen[root_fid] = 1u8
+    order.push(root_fid)
+    frontier.push(root_fid)
+
+    let callers = Vec.new<u32>()
+    let callees = Vec.new<u32>()
+    let d_lim = if depth > 3u64 { 3u64 } else { depth }
+    for _d in 0u64..d_lim {
+        if order.len() >= max_nodes || frontier.len() == 0u64 { break }
+        let next_front = Vec.new<u64>()
+        for cur in frontier {
+            // Direct callees first (bottom-up semantic dependency)
+            let cs = prog.callee_start[cur].to_u64()
+            let ce = prog.callee_start[cur + 1u64].to_u64()
+            for k in cs..ce {
+                let cid = prog.callees[k].function_id().to_u64()
+                if cid < nf && seen[cid] == 0u8 && order.len() < max_nodes {
+                    seen[cid] = 1u8
+                    order.push(cid)
+                    next_front.push(cid)
+                }
+            }
+            callees.clear()
+            xidx.callees_of(cur.to_u32(), mut callees)
+            for c32 in callees {
+                let cid = c32.to_u64()
+                if cid < nf && seen[cid] == 0u8 && order.len() < max_nodes {
+                    seen[cid] = 1u8
+                    order.push(cid)
+                    next_front.push(cid)
+                }
+            }
+            // Direct callers
+            callers.clear()
+            xidx.callers_of(cur.to_u32(), mut callers)
+            for p32 in callers {
+                let pid = p32.to_u64()
+                if pid < nf && seen[pid] == 0u8 && order.len() < max_nodes {
+                    seen[pid] = 1u8
+                    order.push(pid)
+                    next_front.push(pid)
+                }
+            }
+        }
+        frontier = move next_front
+    }
+    order
+}
+
+struct CtxStrHit {
+    va: u64,
+    is_wide: bool,
+    text: str,
+}
+
+fn ctx_collect_func_refs(
+    prog: discover.Program,
+    xidx: xrefs.XrefIndex,
+    names: emit.NameTable,
+    ctx: xrefs.ContextIndex,
+    fid: u64,
+    mut str_hits: Vec<CtxStrHit>,
+    mut tbl_hits: Vec<u64>,
+) {
+    let seen_va = core.U64Map.with_capacity(32u64)
+    let xbuf = Vec.new<xrefs.XrefRec>()
+    let (bs, be) = prog.func_blocks_range(fid)
+    for bi in bs..be {
+        let blk = prog.blocks[bi]
+        let s_va = prog.image_base + blk.start.to_u64()
+        let e_va = prog.image_base + blk.end().to_u64()
+        xbuf.clear()
+        xidx.xrefs_from_range(s_va, e_va, mut xbuf)
+        for xr in xbuf {
+            if seen_va.contains(xr.to_va) { continue }
+            let tidx = ctx.rodata_table_index_at(xr.to_va)
+            if tidx != core.NONE && tidx.to_u64() < ctx.rodata_tables.len() {
+                let _ = seen_va.insert(xr.to_va, 1u32)
+                tbl_hits.push(tidx.to_u64())
+                continue
+            }
+            if xr.kind == xrefs.XREF_STRING_REF || xr.kind == xrefs.XREF_WIDE_STRING_REF {
+                if names.lookup(xr.to_va) is .Some(ne) {
+                    if ne.kind == emit.ADDR_STRING || ne.kind == emit.ADDR_WIDE_STRING {
+                        let _ = seen_va.insert(xr.to_va, 2u32)
+                        let sb = names.bytes_of(ne)
+                        let sbuf = std.bytes.Bytes.with_capacity(sb.len())
+                        sbuf.push_bytes(sb)
+                        let txt = sbuf.to_str() ?? ""
+                        str_hits.push(CtxStrHit {
+                            va: xr.to_va,
+                            is_wide: ne.kind == emit.ADDR_WIDE_STRING,
+                            text: txt,
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run_context_x64(
+    img: image.Image,
+    file_path: str,
+    target_q: str,
+    depth: u64,
+    budget: u64,
+    no_types: bool,
+    want_json: bool,
+) -> i64 needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let .Some(prog) = discover.discover(img, discover.Options.default()) else {
+        std.sys.Stdio.eprintln("flex context: ${file_path}: failed to discover functions")
+        return 2i64
+    }
+    let .Some(root_fid) = ctx_resolve_x64_func(prog, target_q) else {
+        std.sys.Stdio.eprintln("flex context: ${file_path}: function '${target_q}' not found")
+        return 2i64
+    }
+
+    let abi_id = abi_id_of(img)
+    let maps = build_flat_maps(img)
+    let img_data = img.data()
+    let xidx = xrefs.build_xrefs(img, prog)
+    let ctx = xrefs.build_context_index(img, prog, xidx)
+    let names = build_name_table(img, prog)
+    let _renamed = apply_auto_names(prog, ctx, mut names, 45u8)
+    dedup_c_code_names(mut names)
+    let fmt_env = build_format_bind_env_ctx(names, ctx)
+    let seeds = build_sctl_seeds(names)
+
+    let nf = prog.num_functions()
+    let root_va = prog.image_base + prog.funcs[root_fid].entry.to_u64()
+    let root_sz = prog.func_code_size(root_fid)
+    let orig_name = ctx_func_orig_name(prog, root_fid)
+    let disp_name = ctx_func_display_name(prog, names, root_fid)
+
+    // Build neighborhood & solve local SCTL TypeWorld over target + callees/callers
+    let neigh = ctx_collect_x64_neighborhood(prog, xidx, root_fid, depth, 24u64)
+    let summaries = Vec.with_capacity<ir.Summary>(nf)
+    let unk = ir.Summary.unknown(abi_id)
+    for _ in 0u64..nf { summaries.push(unk) }
+    let seeded = seed_security_cookie_summaries(maps.view_of(), img_data, prog, abi_id, mut summaries)
+
+    let w = Worker.new()
+    let arena = ir.SketchArena.new()
+    // Analyze non-root neighbors first (reverse order approximates bottom-up) then root
+    let n_neigh = neigh.len()
+    let k = n_neigh
+    while k > 0u64 {
+        k -= 1u64
+        let id = neigh[k]
+        if id == root_fid { continue }
+        let (sum, _h) = analyze_func_phase1(
+            maps.view_of(), img_data, prog, names, abi_id, id, summaries.view_of(), fmt_env, mut arena, mut w,
+        )
+        if seeded[id] == 0u8 { summaries[id] = sum }
+    }
+    let (rsum, _rh) = analyze_func_phase1(
+        maps.view_of(), img_data, prog, names, abi_id, root_fid, summaries.view_of(), fmt_env, mut arena, mut w,
+    )
+    if seeded[root_fid] == 0u8 { summaries[root_fid] = rsum }
+
+    let world = ir.TypeWorld.empty()
+    if !no_types && arena.funcs.len() > 0u64 {
+        let _ = opt.solve_type_world_with_seeds(arena, seeds.view_of(), mut world)
+    }
+
+    let struct_buf = std.bytes.Bytes.with_capacity(512u64)
+    if !no_types && world.structs.len() > 0u64 {
+        emit.emit_struct_decls(world, mut struct_buf)
+    }
+    let structs_str = struct_buf.to_str() ?? ""
+
+    // Emit dossier C for root + (when depth > 0) immediate callees up to 4
+    let eopts = emit.EmitOptions.default()
+    eopts.dossier_mode = true
+    eopts.emit_struct_decls = false
+
+    let code_buf = std.bytes.Bytes.with_capacity(4096u64)
+    push_auto_name_provenance_comment_ctx(root_va, ctx, mut code_buf)
+    if !no_types {
+        emit_func_phase3_typed(
+            maps.view_of(), img_data, prog, names, abi_id, root_fid, summaries.view_of(),
+            fmt_env, world, eopts, false, .None, mut code_buf, mut w,
+        )
+    } else {
+        let _ = decompile_func_raw(maps.view_of(), img_data, prog, names, abi_id, root_fid, summaries.view_of(), eopts, mut code_buf, mut w)
+    }
+
+    let callers = Vec.new<u32>()
+    let callees = Vec.new<u32>()
+    xidx.callers_of(root_fid.to_u32(), mut callers)
+    xidx.callees_of(root_fid.to_u32(), mut callees)
+    // Merge direct prog.callees in case xrefs missed any
+    let pcs = prog.callee_start[root_fid].to_u64()
+    let pce = prog.callee_start[root_fid + 1u64].to_u64()
+    for ci in pcs..pce {
+        let cid = prog.callees[ci].function_id()
+        if cid.to_u64() >= nf { continue }
+        let dup = false
+        for ex in callees { if ex == cid { dup = true; break } }
+        if !dup { callees.push(cid) }
+    }
+
+    // Optional depth >= 1 compact callee bodies (up to 4 small direct callees)
+    let callee_code_buf = std.bytes.Bytes.with_capacity(2048u64)
+    if depth >= 1u64 {
+        let shown: u64 = 0u64
+        for c32 in callees {
+            let cid = c32.to_u64()
+            if cid == root_fid || cid >= nf || shown >= 4u64 { continue }
+            if prog.funcs[cid].thunk != core.NONE { continue }
+            let cva = prog.image_base + prog.funcs[cid].entry.to_u64()
+            push_auto_name_provenance_comment_ctx(cva, ctx, mut callee_code_buf)
+            if !no_types {
+                emit_func_phase3_typed(
+                    maps.view_of(), img_data, prog, names, abi_id, cid, summaries.view_of(),
+                    fmt_env, world, eopts, false, .None, mut callee_code_buf, mut w,
+                )
+            } else {
+                let _ = decompile_func_raw(maps.view_of(), img_data, prog, names, abi_id, cid, summaries.view_of(), eopts, mut callee_code_buf, mut w)
+            }
+            shown += 1u64
+        }
+    }
+
+    let str_hits = Vec.new<CtxStrHit>()
+    let tbl_hits = Vec.new<u64>()
+    ctx_collect_func_refs(prog, xidx, names, ctx, root_fid, mut str_hits, mut tbl_hits)
+
+    let caller_args = Vec.new<xrefs.CallArgHint>()
+    xidx.arg_hints_by_callee(root_va, mut caller_args)
+
+    let has_pred = root_fid < ctx.preds.len()
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+
+    let code_str = code_buf.to_str() ?? ""
+    let callee_code_str = callee_code_buf.to_str() ?? ""
+
+    if want_json {
+        let truncated = false
+        let eff_code = if budget > 0u64 && code_str.len() > budget {
+            truncated = true
+            code_str[0u64..budget].clone()
+        } else {
+            code_str.clone()
+        }
+        let jw = std.json.Writer.with_capacity(4096u64)
+        jw.begin_object()
+        jw.field_bool("ok", true)
+        jw.field_str("file", file_path)
+        jw.field_str("format", format_name(img))
+        jw.field_str("arch", "x86_64")
+        jw.field_u64("elapsed_ms", elapsed_ms)
+        jw.field_u64("depth", depth)
+        jw.field_u64("budget", budget)
+        jw.field_bool("truncated", truncated)
+        jw.key("target")
+        jw.begin_object()
+        jw.field_u64("func_id", root_fid)
+        jw.field_str("va", wb_format_hex_va(root_va))
+        jw.field_u64("size", root_sz)
+        jw.field_u64("insns", prog.funcs[root_fid].insns.to_u64())
+        jw.field_str("orig_name", orig_name)
+        jw.field_str("display_name", disp_name)
+        jw.end_object()
+
+        jw.key("prediction")
+        jw.begin_object()
+        if has_pred {
+            let pr = ctx.preds[root_fid]
+            jw.field_str("suggested_name", pr.suggested_name)
+            jw.field_u64("confidence", pr.confidence.to_u64())
+            jw.field_str("source", xrefs.pred_source_name(pr.source))
+            jw.field_str("role", pr.role)
+            jw.field_bool("has_real_symbol", pr.has_real_symbol)
+            if pr.fmt_arg_slot != xrefs.FMT_SLOT_NONE {
+                jw.field_u64("fmt_arg_slot", pr.fmt_arg_slot.to_u64())
+            }
+            if pr.table_family.len() > 0u64 {
+                jw.field_str("table_family", pr.table_family)
+            }
+            jw.key("evidence"); jw.begin_array()
+            for ev in pr.evidence { jw.str(ev) }
+            jw.end_array()
+        } else {
+            jw.field_str("suggested_name", "")
+            jw.field_u64("confidence", 0u64)
+            jw.field_str("source", "none")
+        }
+        jw.end_object()
+
+        jw.field_u64("structs_recovered", world.structs.len())
+        jw.field_str("struct_decls", structs_str)
+
+        jw.key("callers"); jw.begin_array()
+        let max_c = if callers.len() < 32u64 { callers.len() } else { 32u64 }
+        for i in 0u64..max_c {
+            let pid = callers[i].to_u64()
+            if pid >= nf { continue }
+            let pva = prog.image_base + prog.funcs[pid].entry.to_u64()
+            jw.begin_object()
+            jw.field_str("va", wb_format_hex_va(pva))
+            jw.field_str("name", ctx_func_display_name(prog, names, pid))
+            if pid < ctx.preds.len() {
+                jw.field_u64("confidence", ctx.preds[pid].confidence.to_u64())
+                jw.field_str("role", ctx.preds[pid].role)
+            }
+            jw.end_object()
+        }
+        jw.end_array()
+
+        jw.key("callees"); jw.begin_array()
+        let max_ce = if callees.len() < 32u64 { callees.len() } else { 32u64 }
+        for i in 0u64..max_ce {
+            let cid = callees[i].to_u64()
+            if cid >= nf { continue }
+            let cva = prog.image_base + prog.funcs[cid].entry.to_u64()
+            jw.begin_object()
+            jw.field_str("va", wb_format_hex_va(cva))
+            jw.field_str("name", ctx_func_display_name(prog, names, cid))
+            if cid < ctx.preds.len() {
+                jw.field_u64("confidence", ctx.preds[cid].confidence.to_u64())
+                jw.field_str("role", ctx.preds[cid].role)
+            }
+            jw.end_object()
+        }
+        jw.end_array()
+
+        jw.key("strings"); jw.begin_array()
+        for sh in str_hits {
+            jw.begin_object()
+            jw.field_str("va", wb_format_hex_va(sh.va))
+            jw.field_bool("wide", sh.is_wide)
+            jw.field_str("text", sh.text)
+            jw.end_object()
+        }
+        jw.end_array()
+
+        jw.key("rodata_tables"); jw.begin_array()
+        for ti in tbl_hits {
+            let tm = ctx.rodata_tables[ti]
+            jw.begin_object()
+            jw.field_str("va", wb_format_hex_va(tm.va))
+            jw.field_str("name", tm.name)
+            jw.field_str("algo", tm.algo)
+            jw.field_u64("byte_len", tm.byte_len)
+            jw.field_u64("confidence", tm.confidence.to_u64())
+            jw.end_object()
+        }
+        jw.end_array()
+
+        jw.key("caller_args"); jw.begin_array()
+        let max_ca = if caller_args.len() < 16u64 { caller_args.len() } else { 16u64 }
+        for i in 0u64..max_ca {
+            let h = caller_args[i]
+            jw.begin_object()
+            jw.field_str("caller_va", wb_format_hex_va(h.caller_va))
+            jw.field_str("call_va", wb_format_hex_va(h.call_va))
+            jw.field_u64("slot", h.arg_slot.to_u64())
+            jw.field_str("kind", xrefs.arg_hint_kind_name(h.hint_kind))
+            jw.field_str("value", wb_format_hex_va(h.va_or_imm))
+            if h.text.len() > 0u64 { jw.field_str("text", h.text) }
+            jw.end_object()
+        }
+        jw.end_array()
+
+        jw.field_str("code", eff_code)
+        if callee_code_str.len() > 0u64 && !truncated {
+            let rem = if budget > 0u64 && eff_code.len() < budget { budget - eff_code.len() } else { callee_code_str.len() }
+            let eff_cc = if callee_code_str.len() > rem { callee_code_str[0u64..rem].clone() } else { callee_code_str.clone() }
+            jw.field_str("callee_code", eff_cc)
+        }
+        jw.end_object()
+        wb_write_json_out(move jw)
+        return 0i64
+    }
+
+    // Human/Agent dense Markdown-C dossier text
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let truncated = false
+    ctx_append_str_budgeted(mut out, "=== FLEX CONTEXT PACK: ${disp_name} @ ${wb_format_hex_va(root_va)} (${format_name(img)} x86_64 | ${root_sz}B, ${prog.funcs[root_fid].insns} insns | ${elapsed_ms}ms) ===\n", budget, mut truncated)
+    if has_pred {
+        let pr = ctx.preds[root_fid]
+        if pr.suggested_name.len() > 0u64 || pr.role.len() > 0u64 {
+            let fmt_s = if pr.fmt_arg_slot != xrefs.FMT_SLOT_NONE { " fmt_slot=a${pr.fmt_arg_slot}" } else { "" }
+            ctx_append_str_budgeted(mut out, "PREDICTION: name=${pr.suggested_name} conf=${pr.confidence}% src=${xrefs.pred_source_name(pr.source)} role=${pr.role}${fmt_s}\n", budget, mut truncated)
+        }
+        if pr.evidence.len() > 0u64 {
+            let ev_b = std.bytes.Bytes.with_capacity(128u64)
+            ev_b.push_str("EVIDENCE: ")
+            for ei in 0u64..pr.evidence.len() {
+                if ei > 0u64 { ev_b.push_str("; ") }
+                ev_b.push_str(pr.evidence[ei])
+            }
+            ev_b.push_byte('\n')
+            ctx_append_budgeted(mut out, ev_b.view_of(), budget, mut truncated)
+        }
+    }
+
+    if callers.len() > 0u64 {
+        let cb = std.bytes.Bytes.with_capacity(256u64)
+        cb.push_str("\n## CALLERS (${callers.len()})\n")
+        let lim = if callers.len() < 16u64 { callers.len() } else { 16u64 }
+        for i in 0u64..lim {
+            let pid = callers[i].to_u64()
+            if pid >= nf { continue }
+            let pva = prog.image_base + prog.funcs[pid].entry.to_u64()
+            cb.push_str("  - ${wb_format_hex_va(pva)} ${ctx_func_display_name(prog, names, pid)}\n")
+        }
+        ctx_append_budgeted(mut out, cb.view_of(), budget, mut truncated)
+    }
+
+    if callees.len() > 0u64 {
+        let cb = std.bytes.Bytes.with_capacity(256u64)
+        cb.push_str("\n## CALLEES (${callees.len()})\n")
+        let lim = if callees.len() < 16u64 { callees.len() } else { 16u64 }
+        for i in 0u64..lim {
+            let cid = callees[i].to_u64()
+            if cid >= nf { continue }
+            let cva = prog.image_base + prog.funcs[cid].entry.to_u64()
+            cb.push_str("  - ${wb_format_hex_va(cva)} ${ctx_func_display_name(prog, names, cid)}\n")
+        }
+        ctx_append_budgeted(mut out, cb.view_of(), budget, mut truncated)
+    }
+
+    if caller_args.len() > 0u64 {
+        let ab = std.bytes.Bytes.with_capacity(256u64)
+        ab.push_str("\n## CALL-SITE ARGUMENTS (${caller_args.len()})\n")
+        let lim = if caller_args.len() < 12u64 { caller_args.len() } else { 12u64 }
+        for i in 0u64..lim {
+            let h = caller_args[i]
+            ab.push_str("  - from ${wb_format_hex_va(h.caller_va)} @ ${wb_format_hex_va(h.call_va)}: a${h.arg_slot} [${xrefs.arg_hint_kind_name(h.hint_kind)}] = ${wb_format_hex_va(h.va_or_imm)}")
+            if h.text.len() > 0u64 { ab.push_str(" \"${h.text}\"") }
+            ab.push_byte('\n')
+        }
+        ctx_append_budgeted(mut out, ab.view_of(), budget, mut truncated)
+    }
+
+    if str_hits.len() > 0u64 || tbl_hits.len() > 0u64 {
+        let rb = std.bytes.Bytes.with_capacity(256u64)
+        rb.push_str("\n## STRINGS & RODATA TABLES\n")
+        for sh in str_hits {
+            let pfx = if sh.is_wide { "L" } else { "" }
+            rb.push_str("  - ${wb_format_hex_va(sh.va)} ${pfx}\"${sh.text}\"\n")
+        }
+        for ti in tbl_hits {
+            let tm = ctx.rodata_tables[ti]
+            rb.push_str("  - ${wb_format_hex_va(tm.va)} [table:${tm.algo}] ${tm.name} (${tm.byte_len}B, conf=${tm.confidence}%)\n")
+        }
+        ctx_append_budgeted(mut out, rb.view_of(), budget, mut truncated)
+    }
+
+    if structs_str.len() > 0u64 {
+        ctx_append_str_budgeted(mut out, "\n## RECOVERED STRUCTS (${world.structs.len()})\n", budget, mut truncated)
+        ctx_append_str_budgeted(mut out, structs_str, budget, mut truncated)
+    }
+
+    ctx_append_str_budgeted(mut out, "\n## TARGET DECOMPILED C\n", budget, mut truncated)
+    ctx_append_str_budgeted(mut out, code_str, budget, mut truncated)
+
+    if callee_code_str.len() > 0u64 && !truncated {
+        ctx_append_str_budgeted(mut out, "\n## DIRECT CALLEES\n", budget, mut truncated)
+        ctx_append_str_budgeted(mut out, callee_code_str, budget, mut truncated)
+    }
+
+    if truncated {
+        out.push_str("\n/* [truncated at budget=")
+        out.push_u64(budget)
+        out.push_str(" chars; pass --budget N to expand] */\n")
+    }
+    write_stdout(out.view_of())
+    0i64
+}
+
+fn run_context_arm64(
+    img: image.Image,
+    file_path: str,
+    target_q: str,
+    depth: u64,
+    budget: u64,
+    no_types: bool,
+    want_json: bool,
+) -> i64 needs { std.sys.Clock, std.sys.Stdio } {
+    let t0 = std.sys.Clock.now()
+    let funcs = build_arm64_functions(img, image.PdbInfo.empty())
+    let a = CliArgs.empty()
+    if wb_parse_u64(target_q) is .Some(va) {
+        a.has_address = true
+        a.address = va
+    } else if parse_hex_va_token(std.bytes.of_str(target_q).view_of()) is .Some(va2) {
+        a.has_address = true
+        a.address = va2
+    } else {
+        a.has_func_name = true
+        a.func_name = target_q.clone()
+    }
+    let .Some(idx) = find_arm64_func(funcs.view_of(), a) else {
+        std.sys.Stdio.eprintln("flex context: ${file_path}: AArch64 function '${target_q}' not found")
+        return 2i64
+    }
+    let f = funcs[idx]
+    let eopts = emit.EmitOptions.default()
+    eopts.dossier_mode = true
+    eopts.emit_struct_decls = !no_types
+    let fopts = emit.FearOptions.default()
+
+    let code_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let ok = decompile_arm64_ssa_one(img, funcs.view_of(), idx, false, eopts, fopts, no_types, mut code_buf)
+    if !ok {
+        if img.bytes_at(f.va, f.size) is .Mapped(bytes) {
+            let arm_syms = Vec.with_capacity<arm64.ArmSym>(funcs.len())
+            for x in funcs.view_of() { arm_syms.push(arm64.ArmSym { va: x.va, blood_name: x.blood_name.clone(), raw_name: x.raw_name.clone() }) }
+            let cname = if f.raw_name.len() > 0u64 { f.raw_name } else { f.blood_name }
+            let _ = arm64.decompile_arm64_c(f.va, cname, f.raw_name, f.demangled, bytes, arm_syms.view_of(), mut code_buf)
+        }
+    }
+    let rodata_tbls = xrefs.scan_rodata_tables(img)
+    let code_str = code_buf.to_str() ?? ""
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    let truncated = false
+    let eff_code = if budget > 0u64 && code_str.len() > budget {
+        truncated = true
+        code_str[0u64..budget].clone()
+    } else {
+        code_str.clone()
+    }
+
+    if want_json {
+        let jw = std.json.Writer.with_capacity(2048u64)
+        jw.begin_object()
+        jw.field_bool("ok", true)
+        jw.field_str("file", file_path)
+        jw.field_str("format", format_name(img))
+        jw.field_str("arch", "aarch64")
+        jw.field_u64("elapsed_ms", elapsed_ms)
+        jw.field_u64("depth", depth)
+        jw.field_u64("budget", budget)
+        jw.field_bool("truncated", truncated)
+        jw.key("target")
+        jw.begin_object()
+        jw.field_u64("func_id", idx)
+        jw.field_str("va", wb_format_hex_va(f.va))
+        jw.field_u64("size", f.size)
+        jw.field_str("orig_name", f.raw_name)
+        jw.field_str("display_name", if f.demangled.len() > 0u64 { f.demangled } else { f.raw_name })
+        jw.end_object()
+        jw.key("rodata_tables"); jw.begin_array()
+        for tm in rodata_tbls {
+            jw.begin_object()
+            jw.field_str("va", wb_format_hex_va(tm.va))
+            jw.field_str("name", tm.name)
+            jw.field_str("algo", tm.algo)
+            jw.field_u64("byte_len", tm.byte_len)
+            jw.end_object()
+        }
+        jw.end_array()
+        jw.field_str("code", eff_code)
+        jw.end_object()
+        wb_write_json_out(move jw)
+        return 0i64
+    }
+
+    let out = std.bytes.Bytes.with_capacity(eff_code.len() + 512u64)
+    out.push_str("=== FLEX CONTEXT PACK: ${f.raw_name} @ ${wb_format_hex_va(f.va)} (${format_name(img)} AArch64 Direct-SSA | ${f.size}B | ${elapsed_ms}ms) ===\n")
+    if rodata_tbls.len() > 0u64 {
+        out.push_str("\n## RODATA CRYPTO/LOOKUP TABLES (${rodata_tbls.len()})\n")
+        for tm in rodata_tbls {
+            out.push_str("  - ${wb_format_hex_va(tm.va)} [${tm.algo}] ${tm.name} (${tm.byte_len}B)\n")
+        }
+    }
+    out.push_str("\n## TARGET DECOMPILED C\n")
+    out.push_str(eff_code)
+    if truncated {
+        out.push_str("\n/* [truncated at budget=${budget} chars] */\n")
+    }
+    write_stdout(out.view_of())
+    0i64
+}
+
+pub fn run_context_cmd(argv: [str]) -> i64 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let opts = match WbOpts.parse(argv, 1u64) {
+        .Ok(_v) => _v,
+        .Err(e) => { std.sys.Stdio.eprintln("flex context: ${e}"); return 2i64 },
+    }
+    if opts.has("help") || argv.len() < 2u64 {
+        wb_write_stdout_str("usage: flex context <binary> <func_or_va> [--depth N] [--budget N] [--no-types] [--base VA] [--json]\n")
+        return 0i64
+    }
+    let file_path = opts.pos_or(0u64, "")
+    let target_q = opts.str_any("target", "function", opts.str_or("address", opts.pos_or(1u64, "")))
+    if file_path.len() == 0u64 || target_q.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: flex context <binary> <func_or_va> [--depth N] [--budget N] [--json]")
+        return 2i64
+    }
+    let depth = opts.u64_or("depth", 1u64)
+    let budget = if opts.u64_opt("budget") is .Some(b) {
+        b
+    } else if opts.u64_opt("max_tokens") is .Some(t) {
+        t * 4u64
+    } else {
+        16000u64
+    }
+    let no_types = opts.has("no_types")
+    let want_json = opts.has("json")
+
+    let img_res = try {
+        if opts.u64_opt("base") is .Some(bva) {
+            image.Image.open_with_base(file_path, bva)?
+        } else {
+            image.Image.open(file_path)?
+        }
+    } catch {
+        _ => {
+            // Fallback to generic Session for non-x64/ARM64 multiarch binaries
+            let cs = match wb_open_session(file_path.clone(), opts) {
+                .Ok(_v) => _v,
+                .Err(e) => { std.sys.Stdio.eprintln("flex context: ${e}"); return 2i64 },
+            }
+            let .Some(fid) = wb_resolve_func_id(cs, target_q) else {
+                cs.close()
+                std.sys.Stdio.eprintln("flex context: function '${target_q}' not found")
+                return 2i64
+            }
+            let f = cs.sess.funcs[fid.to_u64()]
+            let raw_code = match cs.sess.decompile_func(fid) {
+                .Some(fv) => fv.c_text.clone(),
+                .None => "",
+            }
+            let code = if budget > 0u64 && raw_code.len() > budget { raw_code[0u64..budget].clone() } else { raw_code.clone() }
+            if want_json {
+                let jw = std.json.Writer.with_capacity(1024u64)
+                jw.begin_object()
+                jw.field_bool("ok", true)
+                jw.field_str("file", file_path)
+                jw.field_str("arch", session.arch_display_name(cs.sess.arch))
+                jw.field_str("va", wb_format_hex_va(f.entry_va))
+                jw.field_str("name", cs.sess.display_name_at(f.entry_va))
+                jw.field_str("code", code)
+                jw.end_object()
+                wb_write_json_out(move jw)
+            } else {
+                wb_write_stdout_str("=== FLEX CONTEXT PACK: ${cs.sess.display_name_at(f.entry_va)} @ ${wb_format_hex_va(f.entry_va)} ===\n\n${code}\n")
+            }
+            cs.close()
+            return 0i64
+        }
+    }
+
+    let code = if img_res.arch() is .X86_64 {
+        run_context_x64(img_res, file_path, target_q, depth, budget, no_types, want_json)
+    } else if img_res.arch() is .Aarch64 {
+        run_context_arm64(img_res, file_path, target_q, depth, budget, no_types, want_json)
+    } else {
+        std.sys.Stdio.eprintln("flex context: unsupported architecture")
+        2i64
+    }
+    img_res.close_quiet()
+    code
+}
+
+// `flex auto-map <binary> [--min-confidence N] [--json]`
+pub fn run_auto_map_cmd(argv: [str]) -> i64 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let opts = match WbOpts.parse(argv, 1u64) {
+        .Ok(_v) => _v,
+        .Err(e) => { std.sys.Stdio.eprintln("flex auto-map: ${e}"); return 2i64 },
+    }
+    if opts.has("help") || argv.len() < 2u64 {
+        wb_write_stdout_str("usage: flex auto-map <binary> [--min-confidence N] [--limit N] [--no-types] [--base VA] [--json]\n")
+        return 0i64
+    }
+    let file_path = opts.pos_or(0u64, "")
+    if file_path.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: flex auto-map <binary> [--min-confidence N] [--json]")
+        return 2i64
+    }
+    let min_conf_u64 = opts.u64_or("min_confidence", 45u64)
+    let min_conf: u8 = if min_conf_u64 > 100u64 { 100u8 } else { min_conf_u64.to_u8() }
+    let limit = opts.u64_or("limit", 500u64)
+    let no_types = opts.has("no_types")
+    let want_json = opts.has("json")
+    let jobs = opts.u64_or("jobs", 0u64)
+    let t0 = std.sys.Clock.now()
+
+    let img = try {
+        if opts.u64_opt("base") is .Some(bva) {
+            image.Image.open_with_base(file_path, bva)?
+        } else {
+            image.Image.open(file_path)?
+        }
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("flex auto-map: failed to load '${file_path}'")
+            return 2i64
+        }
+    }
+
+    if img.arch() is .Aarch64 {
+        let funcs = build_arm64_functions(img, image.PdbInfo.empty())
+        let rodata_tbls = xrefs.scan_rodata_tables(img)
+        let real_syms: u64 = 0u64
+        for f in funcs {
+            if f.raw_name.len() > 0u64 && !f.raw_name.starts_with("sub_") { real_syms += 1u64 }
+        }
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        if want_json {
+            let jw = std.json.Writer.with_capacity(1024u64)
+            jw.begin_object()
+            jw.field_bool("ok", true)
+            jw.field_str("file", file_path)
+            jw.field_str("format", format_name(img))
+            jw.field_str("arch", "aarch64")
+            jw.field_u64("elapsed_ms", elapsed_ms)
+            jw.field_u64("total_functions", funcs.len())
+            jw.field_u64("real_symbols", real_syms)
+            jw.field_u64("predicted_unnamed", 0u64)
+            jw.field_u64("min_confidence", min_conf.to_u64())
+            jw.key("rodata_tables"); jw.begin_array()
+            for tm in rodata_tbls {
+                jw.begin_object()
+                jw.field_str("va", wb_format_hex_va(tm.va))
+                jw.field_str("name", tm.name)
+                jw.field_str("algo", tm.algo)
+                jw.field_u64("byte_len", tm.byte_len)
+                jw.field_u64("confidence", tm.confidence.to_u64())
+                jw.end_object()
+            }
+            jw.end_array()
+            jw.key("predictions"); jw.begin_array(); jw.end_array()
+            jw.end_object()
+            wb_write_json_out(move jw)
+        } else {
+            let out = std.bytes.Bytes.with_capacity(512u64)
+            out.push_str("flex auto-map: ${file_path} (${format_name(img)} AArch64 | ${elapsed_ms}ms)\n")
+            out.push_str("  functions: ${funcs.len()}  real_symbols: ${real_syms}  rodata_tables: ${rodata_tbls.len()}\n")
+            for tm in rodata_tbls {
+                out.push_str("  table ${wb_format_hex_va(tm.va)}\t${tm.name}\t${tm.algo}\t${tm.byte_len}B\n")
+            }
+            write_stdout(out.view_of())
+        }
+        img.close_quiet()
+        return 0i64
+    }
+
+    if !(img.arch() is .X86_64) {
+        img.close_quiet()
+        std.sys.Stdio.eprintln("flex auto-map: unsupported architecture")
+        return 2i64
+    }
+
+    let .Some(prog) = discover.discover(img, discover.Options.default()) else {
+        img.close_quiet()
+        std.sys.Stdio.eprintln("flex auto-map: ${file_path}: failed to discover functions")
+        return 2i64
+    }
+    let abi_id = abi_id_of(img)
+    let xidx = xrefs.build_xrefs(img, prog)
+    let ctx = xrefs.build_context_index(img, prog, xidx)
+    let names = build_name_table(img, prog)
+    let _applied = apply_auto_names(prog, ctx, mut names, min_conf)
+
+    // Optional SCTL structural recovery pass (phase 1+2 only, zero C emission overhead!)
+    let world = ir.TypeWorld.empty()
+    let struct_decls = ""
+    if !no_types && prog.num_functions() <= 8000u64 {
+        let maps = build_flat_maps(img)
+        let sched = build_schedule(prog)
+        let fmt_env = build_format_bind_env_ctx(names, ctx)
+        let seeds = build_sctl_seeds(names)
+        let eopts = emit.EmitOptions.default()
+        let dummy_out = std.bytes.Bytes.new()
+        let (_tb, solved_w) = run_all_functions_sctl(
+            maps.view_of(), img.data(), prog, names, abi_id, sched, eopts, false, jobs,
+            fmt_env, seeds.view_of(), false, .None, mut dummy_out,
+        )
+        world = move solved_w
+        if world.structs.len() > 0u64 {
+            let sb = std.bytes.Bytes.with_capacity(512u64)
+            emit.emit_struct_decls(world, mut sb)
+            struct_decls = sb.to_str() ?? ""
+        }
+    }
+
+    let nf = prog.num_functions()
+    let real_syms: u64 = 0u64
+    let pred_unnamed: u64 = 0u64
+    let kept_preds = Vec.new<u64>()
+    for id in 0u64..ctx.preds.len() {
+        let pr = ctx.preds[id]
+        if pr.has_real_symbol {
+            real_syms += 1u64
+        } else if pr.suggested_name.len() > 0u64 && pr.confidence >= min_conf {
+            pred_unnamed += 1u64
+            kept_preds.push(id)
+        }
+    }
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+
+    if want_json {
+        let jw = std.json.Writer.with_capacity(4096u64)
+        jw.begin_object()
+        jw.field_bool("ok", true)
+        jw.field_str("file", file_path)
+        jw.field_str("format", format_name(img))
+        jw.field_str("arch", "x86_64")
+        jw.field_u64("elapsed_ms", elapsed_ms)
+        jw.field_u64("total_functions", nf)
+        jw.field_u64("real_symbols", real_syms)
+        jw.field_u64("predicted_unnamed", pred_unnamed)
+        jw.field_u64("total_named", real_syms + pred_unnamed)
+        jw.field_u64("min_confidence", min_conf.to_u64())
+        jw.field_u64("wave0_named", ctx.num_wave0_named.to_u64())
+        jw.field_u64("prop_named", ctx.num_prop_named.to_u64())
+        jw.field_u64("leaf_named", ctx.num_leaf_named.to_u64())
+        jw.field_u64("structs_recovered", world.structs.len())
+        if struct_decls.len() > 0u64 {
+            jw.field_str("struct_decls", struct_decls)
+        }
+
+        jw.key("format_sinks"); jw.begin_array()
+        for fs in ctx.fmt_sinks {
+            jw.begin_object()
+            jw.field_str("va", wb_format_hex_va(fs.callee_va))
+            jw.field_u64("func_id", fs.callee_fid.to_u64())
+            jw.field_u64("fmt_arg_slot", fs.fmt_arg_slot.to_u64())
+            jw.field_u64("distinct_callers", fs.distinct_fmt_callers.to_u64())
+            jw.field_bool("has_error_fmt", fs.has_error_fmt)
+            jw.end_object()
+        }
+        jw.end_array()
+
+        jw.key("descriptor_tables"); jw.begin_array()
+        for dt in ctx.descriptor_tables {
+            jw.begin_object()
+            jw.field_str("table_va", wb_format_hex_va(dt.table_va))
+            jw.field_u64("stride", dt.stride.to_u64())
+            jw.field_u64("count", dt.count.to_u64())
+            jw.field_bool("frame_proven", dt.frame_proven)
+            jw.end_object()
+        }
+        jw.end_array()
+
+        jw.key("table_families"); jw.begin_array()
+        for tf in ctx.table_families {
+            jw.begin_object()
+            jw.field_str("table_va", wb_format_hex_va(tf.table_va))
+            jw.field_u64("entry_count", tf.entry_count.to_u64())
+            jw.field_u64("dispatchers", tf.dispatcher_fids.len())
+            jw.end_object()
+        }
+        jw.end_array()
+
+        jw.key("rodata_tables"); jw.begin_array()
+        for tm in ctx.rodata_tables {
+            jw.begin_object()
+            jw.field_str("va", wb_format_hex_va(tm.va))
+            jw.field_str("name", tm.name)
+            jw.field_str("algo", tm.algo)
+            jw.field_u64("byte_len", tm.byte_len)
+            jw.field_u64("confidence", tm.confidence.to_u64())
+            jw.end_object()
+        }
+        jw.end_array()
+
+        jw.key("predictions"); jw.begin_array()
+        let show_n = if kept_preds.len() < limit { kept_preds.len() } else { limit }
+        for i in 0u64..show_n {
+            let id = kept_preds[i]
+            let pr = ctx.preds[id]
+            jw.begin_object()
+            jw.field_u64("func_id", id)
+            jw.field_str("va", wb_format_hex_va(pr.va))
+            jw.field_str("orig_name", ctx_func_orig_name(prog, id))
+            jw.field_str("predicted_name", pr.suggested_name)
+            jw.field_u64("confidence", pr.confidence.to_u64())
+            jw.field_str("source", xrefs.pred_source_name(pr.source))
+            jw.field_str("role", pr.role)
+            if pr.fmt_arg_slot != xrefs.FMT_SLOT_NONE {
+                jw.field_u64("fmt_arg_slot", pr.fmt_arg_slot.to_u64())
+            }
+            if pr.table_family.len() > 0u64 {
+                jw.field_str("table_family", pr.table_family)
+            }
+            jw.end_object()
+        }
+        jw.end_array()
+        jw.end_object()
+        wb_write_json_out(move jw)
+        img.close_quiet()
+        return 0i64
+    }
+
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("flex auto-map: ${file_path} (${format_name(img)} x86_64 | ${elapsed_ms}ms)\n")
+    out.push_str("  functions: ${nf}  real_symbols: ${real_syms}  predicted_unnamed (>=${min_conf}%): ${pred_unnamed}  wave0=${ctx.num_wave0_named} prop=${ctx.num_prop_named} leaf=${ctx.num_leaf_named}\n")
+    out.push_str("  format_sinks: ${ctx.fmt_sinks.len()}  descriptor_tables: ${ctx.descriptor_tables.len()}  table_families: ${ctx.table_families.len()}  rodata_tables: ${ctx.rodata_tables.len()}  sctl_structs: ${world.structs.len()}\n")
+
+    if ctx.fmt_sinks.len() > 0u64 {
+        out.push_str("\n# Format Sinks\nva\tfunc_id\tslot\tcallers\terror_fmt\n")
+        for fs in ctx.fmt_sinks {
+            out.push_str("${wb_format_hex_va(fs.callee_va)}\t${fs.callee_fid}\ta${fs.fmt_arg_slot}\t${fs.distinct_fmt_callers}\t${fs.has_error_fmt}\n")
+        }
+    }
+    if ctx.rodata_tables.len() > 0u64 {
+        out.push_str("\n# Rodata Crypto/Lookup Tables\nva\tname\talgo\tbytes\tconf\n")
+        for tm in ctx.rodata_tables {
+            out.push_str("${wb_format_hex_va(tm.va)}\t${tm.name}\t${tm.algo}\t${tm.byte_len}\t${tm.confidence}%\n")
+        }
+    }
+    if ctx.descriptor_tables.len() > 0u64 {
+        out.push_str("\n# Descriptor Tables\ntable_va\tstride\tcount\tframe_proven\n")
+        for dt in ctx.descriptor_tables {
+            out.push_str("${wb_format_hex_va(dt.table_va)}\t${dt.stride}\t${dt.count}\t${dt.frame_proven}\n")
+        }
+    }
+    if kept_preds.len() > 0u64 {
+        out.push_str("\n# Predicted Functions (min_confidence=${min_conf}%)\nva\torig\tpredicted\tconf\tsource\trole\n")
+        let show_n = if kept_preds.len() < limit { kept_preds.len() } else { limit }
+        for i in 0u64..show_n {
+            let id = kept_preds[i]
+            let pr = ctx.preds[id]
+            out.push_str("${wb_format_hex_va(pr.va)}\t${ctx_func_orig_name(prog, id)}\t${pr.suggested_name}\t${pr.confidence}%\t${xrefs.pred_source_name(pr.source)}\t${pr.role}\n")
+        }
+        if kept_preds.len() > show_n {
+            out.push_str("... (+${kept_preds.len() - show_n} more; pass --limit N)\n")
+        }
+    }
+    if struct_decls.len() > 0u64 {
+        out.push_str("\n# Recovered SCTL Structs\n")
+        out.push_str(struct_decls)
+    }
+    write_stdout(out.view_of())
+    img.close_quiet()
+    0i64
+}

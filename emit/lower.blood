@@ -17,9 +17,12 @@ pub const CLS_STMT: u8 = 8u8
 pub const FLG_NEEDED: u8 = 1u8
 pub const FLG_ONCE: u8 = 2u8
 pub const FLG_CALL: u8 = 4u8
+pub const FLG_PARAM_COPY: u8 = 8u8
 
 pub const MAX_EXPR_DEPTH: u8 = 12u8
 pub const NO_SENS: u32 = 4294967295u32
+pub const FRAME_OFF_FUEL: u32 = 12u32
+pub const MAX_LIVE_CANDS: u64 = 512u64
 
 @derive(Copy)
 pub struct VarRec {
@@ -103,6 +106,32 @@ pub struct EmitScratch {
     pub retaddr_vas_sorted: Vec<u64>,
     // Sorted target VAs of proven `no_sp` native_x64 callees (never read/write `mem.sp`).
     pub no_sp_vas_sorted: Vec<u64>,
+    // LFCS Clobber-Taint Lattice: per-inst clobbered reg (NO_REG = not clobber-tainted)
+    pub clob_reg: Vec<u16>,
+    pub clob_real: Vec<bool>,
+    // LFCS Interference-Aware CSSA Coalescing reusable buffers (zero steady-state alloc)
+    pub cand_idx: Vec<u32>,
+    pub cand_inst: Vec<u32>,
+    pub cand_float: Vec<bool>,
+    pub live_before: Vec<u64>,
+    pub live_out: Vec<u64>,
+    pub live_cur: Vec<u64>,
+    pub interf: Vec<u64>,
+    pub rpo_vis: Vec<u8>,
+    pub rpo_blk: Vec<u32>,
+    pub rpo_edge: Vec<u32>,
+    // SCTL TypeWorld attachment (parallel to s.vars & func.insts)
+    pub has_type_world: bool,
+    pub ret_type: ir.TypeAtom,
+    pub var_types: Vec<ir.TypeAtom>,
+    pub ptr_base: Vec<u32>,
+    pub ptr_off: Vec<i32>,
+    pub empty_world: ir.TypeWorld,
+    // Tier-2 Stack-Canary folding state (C mode only; disabled in --raw / Fear Mode)
+    pub canary_skip: Vec<bool>,
+    pub canary_frame_off: i64,
+    pub has_canary: bool,
+    pub canary_comment_inst: u32,
 }
 
 pub fn EmitScratch.new() -> EmitScratch {
@@ -144,6 +173,28 @@ pub fn EmitScratch.new() -> EmitScratch {
         ret_float_bits: 0u16,
         retaddr_vas_sorted: Vec.new<u64>(),
         no_sp_vas_sorted: Vec.new<u64>(),
+        clob_reg: Vec.new<u16>(),
+        clob_real: Vec.new<bool>(),
+        cand_idx: Vec.new<u32>(),
+        cand_inst: Vec.new<u32>(),
+        cand_float: Vec.new<bool>(),
+        live_before: Vec.new<u64>(),
+        live_out: Vec.new<u64>(),
+        live_cur: Vec.new<u64>(),
+        interf: Vec.new<u64>(),
+        rpo_vis: Vec.new<u8>(),
+        rpo_blk: Vec.new<u32>(),
+        rpo_edge: Vec.new<u32>(),
+        has_type_world: false,
+        ret_type: ir.TypeAtom.top(),
+        var_types: Vec.new<ir.TypeAtom>(),
+        ptr_base: Vec.new<u32>(),
+        ptr_off: Vec.new<i32>(),
+        empty_world: ir.TypeWorld.empty(),
+        canary_skip: Vec.new<bool>(),
+        canary_frame_off: 0i64,
+        has_canary: false,
+        canary_comment_inst: NONE_U32,
     }
 }
 
@@ -237,7 +288,152 @@ fn reset_bool(mut v: Vec<bool>, n: u64, val: bool) {
     }
 }
 
-// Compute frame offset if inst is EntryReg(sp) +/- const chain (up to depth 3).
+@overflow(wrap)
+fn reset_u64(mut v: Vec<u64>, n: u64, val: u64) {
+    let cur = v.len()
+    let keep = if cur < n { cur } else { n }
+    if keep > 0u64 {
+        let sl = v.slice_mut(0u64, keep)
+        for i in 0u64..keep {
+            sl[i] = val
+        }
+    }
+    if cur > n {
+        v.truncate(n)
+    } else {
+        for _ in cur..n {
+            v.push(val)
+        }
+    }
+}
+
+@overflow(wrap)
+fn reset_i32(mut v: Vec<i32>, n: u64, val: i32) {
+    let cur = v.len()
+    let keep = if cur < n { cur } else { n }
+    if keep > 0u64 {
+        let sl = v.slice_mut(0u64, keep)
+        for i in 0u64..keep {
+            sl[i] = val
+        }
+    }
+    if cur > n {
+        v.truncate(n)
+    } else {
+        for _ in cur..n {
+            v.push(val)
+        }
+    }
+}
+
+@overflow(wrap)
+fn reset_type_atom(mut v: Vec<ir.TypeAtom>, n: u64, val: ir.TypeAtom) {
+    let cur = v.len()
+    let keep = if cur < n { cur } else { n }
+    for i in 0u64..keep {
+        v[i] = val
+    }
+    if cur > n {
+        v.truncate(n)
+    } else {
+        for _ in cur..n {
+            v.push(val)
+        }
+    }
+}
+
+// Compute RPO directly on EmitFunc (used by LFCS Phase Inversion before structuring).
+pub fn compute_emit_rpo(mut func: EmitFunc, mut s: EmitScratch) {
+    func.rpo.clear()
+    let nb = func.blocks.len()
+    if nb == 0u64 {
+        return
+    }
+    let entry = if func.entry.to_u64() < nb { func.entry } else { 0u32 }
+    if !func.blocks[entry.to_u64()].live {
+        return
+    }
+    reset_u8(mut s.rpo_vis, nb, 0u8)
+    s.rpo_blk.clear()
+    s.rpo_edge.clear()
+    s.rpo_vis[entry.to_u64()] = 1u8
+    s.rpo_blk.push(entry)
+    s.rpo_edge.push(0u32)
+    loop {
+        let sl = s.rpo_blk.len()
+        if sl == 0u64 {
+            break
+        }
+        let top = sl - 1u64
+        let b = s.rpo_blk[top]
+        let ei_off = s.rpo_edge[top]
+        let blk = func.blocks[b.to_u64()]
+        if ei_off < blk.num_edges {
+            s.rpo_edge[top] = ei_off + 1u32
+            let eidx = (blk.first_edge + ei_off).to_u64()
+            if eidx < func.edges.len() {
+                let tgt = func.edges[eidx].target
+                let ti = tgt.to_u64()
+                if ti < nb && func.blocks[ti].live && s.rpo_vis[ti] == 0u8 {
+                    s.rpo_vis[ti] = 1u8
+                    s.rpo_blk.push(tgt)
+                    s.rpo_edge.push(0u32)
+                }
+            }
+        } else {
+            s.rpo_blk.truncate(top)
+            s.rpo_edge.truncate(top)
+            s.rpo_vis[b.to_u64()] = 2u8
+            func.rpo.push(b)
+        }
+    }
+    // Reverse postorder in place.
+    let nr = func.rpo.len()
+    let half = nr >> 1u64
+    for i in 0u64..half {
+        let j = nr - 1u64 - i
+        let tmp = func.rpo[i]
+        func.rpo[i] = func.rpo[j]
+        func.rpo[j] = tmp
+    }
+}
+
+// Non-trapping constant divisor check: constant nonzero udiv/urem or sdiv/srem (d != 0, d != -1) cannot trap.
+@overflow(wrap)
+pub fn is_trapping_inst(func: EmitFunc, inst_id: u32) -> bool {
+    let ii = inst_id.to_u64()
+    if ii >= func.insts.len() {
+        return false
+    }
+    let rec = func.insts[ii]
+    let op = rec.op
+    if op == OP_TRAPIF {
+        return true
+    }
+    if op != OP_UDIV && op != OP_UREM && op != OP_SDIV && op != OP_SREM {
+        return false
+    }
+    if rec.arg_len >= 2u32 {
+        let b = func.args[rec.arg_start.to_u64() + 1u64]
+        let bi = b.to_u64()
+        if bi < func.insts.len() && func.insts[bi].op == OP_CONST {
+            let bits = rec.bits
+            let mask: u64 = if bits >= 64u16 || bits == 0u16 {
+                0xffff_ffff_ffff_ffffu64
+            } else {
+                (1u64 << bits.to_u64()) - 1u64
+            }
+            let dv = func.insts[bi].imm & mask
+            if op == OP_UDIV || op == OP_UREM {
+                return dv == 0u64
+            }
+            return dv == 0u64 || dv == mask
+        }
+    }
+    true
+}
+
+// Compute frame offset if inst is EntryReg(sp) +/- const chain (up to depth FRAME_OFF_FUEL).
 @overflow(wrap)
 pub fn frame_offset(func: EmitFunc, inst: u32, fuel: u32) -> Option<i64> {
     if inst.to_u64() >= func.insts.len() {
@@ -312,7 +508,7 @@ pub fn entry_shown(func: EmitFunc, inst_id: u32, idx: u32, raw: bool) -> bool {
         return true
     }
     if reg == func.sp_reg {
-        if frame_offset(func, val_id, 3u32) is .Some(off) {
+        if frame_offset(func, val_id, FRAME_OFF_FUEL) is .Some(off) {
             if op == OP_RETURN {
                 return off != func.ret_addr_bytes.to_i64()
             } else if op == OP_TAILCALL {
@@ -340,10 +536,10 @@ fn is_barrier(op: u8) -> bool {
 }
 
 fn is_side_effect_intr(intr: u32, sub: u8) -> bool {
-    intr == 126u32 || intr == 142u32 || intr == 146u32
+    intr == 126u32 || intr == 127u32 || intr == 142u32 || intr == 146u32
         || (intr >= 164u32 && intr <= 169u32)
         || (intr == 170u32 && sub == 0u8)
-        || intr == 173u32 || intr == 174u32
+        || (intr >= 173u32 && intr <= 203u32)
 }
 
 fn is_leaf_op(op: u8) -> bool {
@@ -443,7 +639,7 @@ fn can_inline(func: EmitFunc, s: EmitScratch, val: u32, user: u32) -> bool {
         }
     }
     // Never inline into a different block if it's a load or trapping division.
-    if (op == OP_LOAD || op_may_trap(op)) && vrec.block != urec.block {
+    if (op == OP_LOAD || is_trapping_inst(func, val)) && vrec.block != urec.block {
         return false
     }
     true
@@ -860,7 +1056,7 @@ fn run_dce_pass(func: EmitFunc, opts: EmitOptions, mut s: EmitScratch, filter_re
             let is_root = op == OP_STORE || op == OP_CALL || op == OP_UNKNOWN
                 || (op == OP_INTRINSIC && (rec.bits == 0u16 || is_side_effect_intr(rec.aux, rec.sub)))
                 || (op == OP_LOAD && in_seh_depth > 0u32)
-                || op == OP_TRAPIF || op_may_trap(op) || op_is_terminator(op)
+                || is_trapping_inst(func, ii.to_u32()) || op_is_terminator(op)
             if is_root {
                 mark_needed(mut s, ii.to_u32())
             }
@@ -898,7 +1094,7 @@ fn run_dce_pass(func: EmitFunc, opts: EmitOptions, mut s: EmitScratch, filter_re
                             let reg = func.site_reads[site.read_start.to_u64() + r_idx.to_u64()]
                             let val_id = args_v[a_s + ai.to_u64()]
                             if op == OP_CALL && reg == func.sp_reg {
-                                if frame_offset(func, val_id, 3u32) is .Some(off) {
+                                if frame_offset(func, val_id, FRAME_OFF_FUEL) is .Some(off) {
                                     keep_arg = off != 0i64
                                 }
                             } else if val_id.to_u64() < func.insts.len() {
@@ -1207,7 +1403,702 @@ fn select_return_shape(func: EmitFunc, opts: EmitOptions, mut s: EmitScratch) ->
     false
 }
 
-pub fn lower(func: EmitFunc, regions: EmitRegions, opts: EmitOptions, mut s: EmitScratch, mut stats: EmitStats) {
+// ---- LFCS Clobber-Taint Lattice ----
+// Traces UNDEF_CLOBBER and secondary OP_CALLDEF/OP_EFFECTDEF outputs through OP_PARAM phis.
+// Pure clobber-tainted instructions with zero real (non-same-reg-passthrough) uses are demoted
+// to CLS_LEAF so dead clobbered outputs never materialize `vX = __clobbered_R;` or phi copies.
+@overflow(wrap)
+fn compute_clobber_taint(func: EmitFunc, opts: EmitOptions, mut s: EmitScratch) {
+    let n_insts = func.insts.len()
+    let n_blocks = func.blocks.len()
+    reset_u16(mut s.clob_reg, n_insts, NO_REG)
+    reset_bool(mut s.clob_real, n_insts, false)
+    if opts.show_call_sp || opts.raw || n_insts == 0u64 {
+        return
+    }
+    let insts_v = func.insts.view_of()
+    let args_v = func.args.view_of()
+    let blocks_v = func.blocks.view_of()
+    let edges_v = func.edges.view_of()
+    let edge_args_v = func.edge_args.view_of()
+    let prim_int: u16 = if func.int_results.len() > 0u64 { func.int_results[0u64] } else { NO_REG }
+    let prim_vec: u16 = if func.vec_results.len() > 0u64 { func.vec_results[0u64] } else { NO_REG }
+
+    // 1. Seed clobber sources: OP_UNDEF(UNDEF_CLOBBER), secondary OP_CALLDEF, secondary syscall OP_EFFECTDEF.
+    for bi in 0u64..n_blocks {
+        let blk = blocks_v[bi]
+        if !blk.live { continue }
+        let start = blk.first_inst.to_u64()
+        let end = start + blk.num_insts.to_u64()
+        for ii in start..end {
+            if (s.flg[ii] & FLG_NEEDED) == 0u8 { continue }
+            let rec = insts_v[ii]
+            let op = rec.op
+            if op == OP_UNDEF && rec.sub == UNDEF_CLOBBER {
+                s.clob_reg[ii] = rec.aux.to_u16()
+            } else if op == OP_CALL {
+                let site = func.sites[rec.aux.to_u64()]
+                let is_void_callee = (site.mem & 0x80u8) != 0u8
+                let site_ret = func.site_ret_reg_of(rec.aux)
+                let has_prim_int = false
+                let has_prim_vec = false
+                let last_def = ii + 1u64
+                loop (di: u64 = ii + 1u64) {
+                    if di >= end || insts_v[di].op != OP_CALLDEF {
+                        last_def = di
+                        break
+                    }
+                    if (s.flg[di] & FLG_NEEDED) != 0u8 {
+                        let dreg = insts_v[di].aux.to_u16()
+                        if dreg == prim_int { has_prim_int = true }
+                        else if dreg == prim_vec { has_prim_vec = true }
+                    }
+                    continue(di + 1u64)
+                }
+                let chosen_reg: u16 = if is_void_callee {
+                    NO_REG
+                } else if site_ret == prim_vec && prim_vec != NO_REG && has_prim_vec {
+                    prim_vec
+                } else if has_prim_int {
+                    prim_int
+                } else if has_prim_vec {
+                    prim_vec
+                } else {
+                    NO_REG
+                }
+                for di in (ii + 1u64)..last_def {
+                    if (s.flg[di] & FLG_NEEDED) == 0u8 { continue }
+                    let dreg = insts_v[di].aux.to_u16()
+                    if dreg != chosen_reg {
+                        s.clob_reg[di] = dreg
+                    }
+                }
+            } else if op == OP_UNKNOWN {
+                let site = func.sites[rec.aux.to_u64()]
+                let is_sys = site.reason == UNK_SYSCALL || site.reason == UNK_SYSCALL_INT80 || site.reason == UNK_SYSCALL_INT2E
+                if is_sys {
+                    let sys_ret = if prim_int != NO_REG { prim_int } else { 0u16 }
+                    loop (di: u64 = ii + 1u64) {
+                        if di >= end || insts_v[di].op != OP_EFFECTDEF { break }
+                        if (s.flg[di] & FLG_NEEDED) != 0u8 {
+                            let dreg = insts_v[di].aux.to_u16()
+                            if dreg != sys_ret {
+                                s.clob_reg[di] = dreg
+                            }
+                        }
+                        continue(di + 1u64)
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Bounded RPO forward fixpoint propagating clobber taint through OP_PARAMs.
+    let n_ab = s.arg_blocks.len()
+    if n_ab > 0u64 {
+        for _iter in 0u32..4u32 {
+            let changed = false
+            for bi in 0u64..n_blocks {
+                let blk = blocks_v[bi]
+                if !blk.live || blk.num_params == 0u32 { continue }
+                let p_start = blk.first_inst.to_u64()
+                let p_end = p_start + blk.num_params.to_u64()
+                for pi_u in p_start..p_end {
+                    if (s.flg[pi_u] & FLG_NEEDED) == 0u8 || s.clob_reg[pi_u] != NO_REG { continue }
+                    let p_slot = (pi_u - p_start).to_u32()
+                    let p_id = pi_u.to_u32()
+                    let cand_r: u16 = NO_REG
+                    let has_clob = false
+                    let ok = true
+                    for abi in 0u64..n_ab {
+                        let sbi = s.arg_blocks[abi].to_u64()
+                        let sblk = blocks_v[sbi]
+                        let e_start = sblk.first_edge.to_u64()
+                        let e_end = e_start + sblk.num_edges.to_u64()
+                        for ei in e_start..e_end {
+                            let edge = edges_v[ei]
+                            if edge.target.to_u64() != bi || p_slot >= edge.arg_len { continue }
+                            let av = edge_args_v[edge.arg_start.to_u64() + p_slot.to_u64()]
+                            if av == p_id || av == NONE_U32 || av.to_u64() >= n_insts { continue }
+                            let ac = s.clob_reg[av.to_u64()]
+                            if ac != NO_REG {
+                                if cand_r == NO_REG { cand_r = ac }
+                                else if cand_r != ac { ok = false; break }
+                                has_clob = true
+                            } else if insts_v[av.to_u64()].op == OP_ENTRY_REG {
+                                let er = insts_v[av.to_u64()].aux.to_u16()
+                                if cand_r == NO_REG { cand_r = er }
+                                else if cand_r != er { ok = false; break }
+                            } else {
+                                ok = false
+                                break
+                            }
+                        }
+                        if !ok { break }
+                    }
+                    if ok && has_clob && cand_r != NO_REG {
+                        s.clob_reg[pi_u] = cand_r
+                        changed = true
+                    }
+                }
+            }
+            if !changed { break }
+        }
+    }
+
+    // 3. Protect any clobber-tainted instruction that has a real non-same-register use.
+    for bi in 0u64..n_blocks {
+        let blk = blocks_v[bi]
+        if !blk.live { continue }
+        let start = blk.first_inst.to_u64()
+        let end = start + blk.num_insts.to_u64()
+        for ii in start..end {
+            if (s.flg[ii] & FLG_NEEDED) == 0u8 { continue }
+            let rec = insts_v[ii]
+            let op = rec.op
+            if op == OP_PARAM || op == OP_UNDEF || op == OP_ENTRY_REG || op == OP_CONST || op == OP_CONST_WIDE {
+                continue
+            }
+            let a_s = rec.arg_start.to_u64()
+            let is_call_like = op == OP_CALL || op == OP_TAILCALL || op == OP_IJUMP
+            let is_ret = op == OP_RETURN
+            for ai in 0u32..rec.arg_len {
+                let v = args_v[a_s + ai.to_u64()]
+                let vi = v.to_u64()
+                if vi >= n_insts || s.clob_reg[vi] == NO_REG { continue }
+                let cr = s.clob_reg[vi]
+                let phantom = false
+                if is_call_like && ai >= 1u32 {
+                    let site = func.sites[rec.aux.to_u64()]
+                    let r_idx = ai - 1u32
+                    if r_idx < site.read_len && func.site_reads[site.read_start.to_u64() + r_idx.to_u64()] == cr {
+                        phantom = true
+                    }
+                } else if is_ret {
+                    let site = func.sites[rec.aux.to_u64()]
+                    if ai < site.read_len && func.site_reads[site.read_start.to_u64() + ai.to_u64()] == cr {
+                        phantom = true
+                    }
+                }
+                if !phantom {
+                    s.clob_real[vi] = true
+                }
+            }
+        }
+    }
+
+    // Propagate clob_real backward along OP_PARAM edges.
+    if n_ab > 0u64 {
+        for _iter in 0u32..4u32 {
+            let changed = false
+            for abi in 0u64..n_ab {
+                let sbi = s.arg_blocks[abi].to_u64()
+                let sblk = blocks_v[sbi]
+                let e_start = sblk.first_edge.to_u64()
+                let e_end = e_start + sblk.num_edges.to_u64()
+                for ei in e_start..e_end {
+                    let edge = edges_v[ei]
+                    if edge.arg_len == 0u32 { continue }
+                    let tblk = blocks_v[edge.target.to_u64()]
+                    let ea_s = edge.arg_start.to_u64()
+                    for pi in 0u32..edge.arg_len {
+                        let p_u = (tblk.first_inst + pi).to_u64()
+                        if p_u >= n_insts || !s.clob_real[p_u] { continue }
+                        let av = edge_args_v[ea_s + pi.to_u64()].to_u64()
+                        if av < n_insts && s.clob_reg[av] != NO_REG && !s.clob_real[av] {
+                            s.clob_real[av] = true
+                            changed = true
+                        }
+                    }
+                }
+            }
+            if !changed { break }
+        }
+    }
+
+    for ii in 0u64..n_insts {
+        if s.clob_real[ii] {
+            s.clob_reg[ii] = NO_REG
+        }
+    }
+
+    // 4. Release edge-argument uses consumed ONLY by pure clobber-tainted OP_PARAMs so dead
+    //    clobber-only OP_ENTRY_REG inputs drop cleanly from the function signature.
+    if n_ab > 0u64 {
+        for abi in 0u64..n_ab {
+            let sbi = s.arg_blocks[abi].to_u64()
+            let sblk = blocks_v[sbi]
+            let e_start = sblk.first_edge.to_u64()
+            let e_end = e_start + sblk.num_edges.to_u64()
+            for ei in e_start..e_end {
+                let edge = edges_v[ei]
+                if edge.arg_len == 0u32 { continue }
+                let tblk = blocks_v[edge.target.to_u64()]
+                let ea_s = edge.arg_start.to_u64()
+                for pi in 0u32..edge.arg_len {
+                    let p_u = (tblk.first_inst + pi).to_u64()
+                    if p_u < n_insts && s.clob_reg[p_u] != NO_REG {
+                        let av = edge_args_v[ea_s + pi.to_u64()].to_u64()
+                        if av < n_insts && s.uses[av] > 0u32 {
+                            s.uses[av] = s.uses[av] - 1u32
+                        }
+                    }
+                }
+            }
+        }
+        // Drop OP_ENTRY_REG inputs whose sole uses were pure clobber-tainted OP_PARAMs.
+        for ii in 0u64..n_insts {
+            if insts_v[ii].op == OP_ENTRY_REG && (s.flg[ii] & FLG_NEEDED) != 0u8 && s.uses[ii] == 0u32 {
+                s.flg[ii] = s.flg[ii] & (0xffu8 ^ FLG_NEEDED)
+            }
+        }
+    }
+}
+
+// ---- Interference-Aware Multi-Edge CSSA Coalescing ----
+@overflow(wrap)
+fn mark_expr_cands(func: EmitFunc, cand_idx: [u32], cls: [u8], inst: u32, mut bs: Vec<u64>, base: u64, depth: u32) {
+    if depth > 16u32 || inst == NONE_U32 { return }
+    let ii = inst.to_u64()
+    if ii >= cand_idx.len() { return }
+    let ci = cand_idx[ii]
+    if ci != NONE_U32 {
+        let cu = ci.to_u64()
+        let w = cu >> 6u64
+        let b = cu & 63u64
+        bs[base + w] = bs[base + w] | (1u64 << b)
+        return
+    }
+    if cls[ii] == CLS_INLINE {
+        let rec = func.insts[ii]
+        let a_s = rec.arg_start.to_u64()
+        for ai in 0u32..rec.arg_len {
+            mark_expr_cands(func, cand_idx, cls, func.args[a_s + ai.to_u64()], mut bs, base, depth + 1u32)
+        }
+    }
+}
+
+@overflow(wrap)
+fn bs_remove(mut bs: Vec<u64>, base: u64, ci: u32) {
+    let cu = ci.to_u64()
+    let w = cu >> 6u64
+    let b = cu & 63u64
+    bs[base + w] = bs[base + w] & (0xffff_ffff_ffff_ffffu64 ^ (1u64 << b))
+}
+
+@overflow(wrap)
+fn interf_set_sym(mut interf: Vec<u64>, stride: u64, a: u32, b: u32) {
+    if a == b { return }
+    let au = a.to_u64()
+    let bu = b.to_u64()
+    interf[au * stride + (bu >> 6u64)] = interf[au * stride + (bu >> 6u64)] | (1u64 << (bu & 63u64))
+    interf[bu * stride + (au >> 6u64)] = interf[bu * stride + (au >> 6u64)] | (1u64 << (au & 63u64))
+}
+
+@overflow(wrap)
+fn interf_add_live_set(mut interf: Vec<u64>, stride: u64, d: u32, live: Vec<u64>) {
+    let du = d.to_u64()
+    let dw = du >> 6u64
+    let dbit = 1u64 << (du & 63u64)
+    let drow = du * stride
+    for w in 0u64..stride {
+        let mut_bits = live[w]
+        if w == dw { mut_bits = mut_bits & (0xffff_ffff_ffff_ffffu64 ^ dbit) }
+        if mut_bits == 0u64 { continue }
+        interf[drow + w] = interf[drow + w] | mut_bits
+        let base_c = w << 6u64
+        loop (bits: u64 = mut_bits) {
+            if bits == 0u64 { break }
+            let low = bits & (0u64 - bits)
+            // Find bit index via trailing zeros loop (portable Blood 0.0.19)
+            let tz: u64 = 0u64
+            let tmp = low
+            if (tmp & 0xffff_ffffu64) == 0u64 { tz = tz + 32u64; tmp = tmp >> 32u64 }
+            if (tmp & 0xffffu64) == 0u64 { tz = tz + 16u64; tmp = tmp >> 16u64 }
+            if (tmp & 0xffu64) == 0u64 { tz = tz + 8u64; tmp = tmp >> 8u64 }
+            if (tmp & 0xfu64) == 0u64 { tz = tz + 4u64; tmp = tmp >> 4u64 }
+            if (tmp & 0x3u64) == 0u64 { tz = tz + 2u64; tmp = tmp >> 2u64 }
+            if (tmp & 0x1u64) == 0u64 { tz = tz + 1u64 }
+            let k = base_c + tz
+            interf[k * stride + dw] = interf[k * stride + dw] | dbit
+            continue(bits ^ low)
+        }
+    }
+}
+
+@overflow(wrap)
+fn interf_has(interf: Vec<u64>, stride: u64, a: u32, b: u32) -> bool {
+    let au = a.to_u64()
+    let bu = b.to_u64()
+    ((interf[au * stride + (bu >> 6u64)] >> (bu & 63u64)) & 1u64) != 0u64
+}
+
+@overflow(wrap)
+fn interf_merge_rows(mut interf: Vec<u64>, stride: u64, dst: u32, src: u32) {
+    let du = dst.to_u64()
+    let su = src.to_u64()
+    let dw = du >> 6u64
+    let dbit = 1u64 << (du & 63u64)
+    let drow = du * stride
+    let srow = su * stride
+    for w in 0u64..stride {
+        let bits0 = interf[srow + w]
+        if bits0 == 0u64 { continue }
+        interf[drow + w] = interf[drow + w] | bits0
+        let base_c = w << 6u64
+        loop (bits: u64 = bits0) {
+            if bits == 0u64 { break }
+            let low = bits & (0u64 - bits)
+            let tz: u64 = 0u64
+            let tmp = low
+            if (tmp & 0xffff_ffffu64) == 0u64 { tz = tz + 32u64; tmp = tmp >> 32u64 }
+            if (tmp & 0xffffu64) == 0u64 { tz = tz + 16u64; tmp = tmp >> 16u64 }
+            if (tmp & 0xffu64) == 0u64 { tz = tz + 8u64; tmp = tmp >> 8u64 }
+            if (tmp & 0xfu64) == 0u64 { tz = tz + 4u64; tmp = tmp >> 4u64 }
+            if (tmp & 0x3u64) == 0u64 { tz = tz + 2u64; tmp = tmp >> 2u64 }
+            if (tmp & 0x1u64) == 0u64 { tz = tz + 1u64 }
+            let k = base_c + tz
+            if k != du {
+                interf[k * stride + dw] = interf[k * stride + dw] | dbit
+            }
+            continue(bits ^ low)
+        }
+    }
+    // Clear self-bit on dst row.
+    interf[drow + dw] = interf[drow + dw] & (0xffff_ffff_ffff_ffffu64 ^ dbit)
+}
+
+@overflow(wrap)
+fn inst_arg_is_live_operand(func: EmitFunc, opts: EmitOptions, s: EmitScratch, inst_id: u32, ai: u32) -> bool {
+    let rec = func.insts[inst_id.to_u64()]
+    let op = rec.op
+    if op == OP_RETURN && !opts.show_call_sp && !opts.raw && s.ret_kind == 1u8 {
+        let site = func.sites[rec.aux.to_u64()]
+        if ai >= site.read_len || func.site_reads[site.read_start.to_u64() + ai.to_u64()] != s.ret_reg {
+            return false
+        }
+    }
+    if op_has_site(op) && !entry_shown(func, inst_id, ai, opts.raw) {
+        if opts.show_call_sp && (op == OP_CALL || op == OP_TAILCALL) && ai >= 1u32 {
+            let site = func.sites[rec.aux.to_u64()]
+            let r_idx = ai - 1u32
+            if r_idx < site.read_len {
+                let reg = func.site_reads[site.read_start.to_u64() + r_idx.to_u64()]
+                let val_id = func.args[rec.arg_start.to_u64() + ai.to_u64()]
+                if op == OP_CALL && reg == func.sp_reg {
+                    if frame_offset(func, val_id, FRAME_OFF_FUEL) is .Some(off) {
+                        return off != 0i64
+                    }
+                } else if val_id.to_u64() < func.insts.len() {
+                    let vrec = func.insts[val_id.to_u64()]
+                    if vrec.op == OP_UNDEF && vrec.sub == UNDEF_CLOBBER && vrec.aux.to_u16() == reg {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+    true
+}
+
+@overflow(wrap)
+fn run_cssa_coalesce(func: EmitFunc, opts: EmitOptions, mut s: EmitScratch, mut stats: EmitStats) {
+    let n_insts = func.insts.len()
+    let n_blocks = func.blocks.len()
+    let cur_uf = s.uf_parent.len()
+    let keep_uf = if cur_uf < n_insts { cur_uf } else { n_insts }
+    if keep_uf > 0u64 {
+        let p_sl = s.uf_parent.slice_mut(0u64, keep_uf)
+        let sz_sl = s.uf_size.slice_mut(0u64, keep_uf)
+        let cv_sl = s.class_var.slice_mut(0u64, keep_uf)
+        for ii in 0u64..keep_uf {
+            p_sl[ii] = ii.to_u32()
+            sz_sl[ii] = 1u32
+            cv_sl[ii] = NONE_U32
+        }
+    }
+    if cur_uf > n_insts {
+        s.uf_parent.truncate(n_insts)
+        s.uf_size.truncate(n_insts)
+        s.class_var.truncate(n_insts)
+    } else {
+        for ii in cur_uf..n_insts {
+            s.uf_parent.push(ii.to_u32())
+            s.uf_size.push(1u32)
+            s.class_var.push(NONE_U32)
+        }
+    }
+
+    // Assign dense candidate IDs to variable-like needed instructions (CLS_PARAM / CLS_VAR / CLS_OUT).
+    reset_u32(mut s.cand_idx, n_insts, NONE_U32)
+    s.cand_inst.clear()
+    s.cand_float.clear()
+    let n_rpo = func.rpo.len()
+    let use_rpo = n_rpo > 0u64
+    let loop_len = if use_rpo { n_rpo } else { n_blocks }
+    for ri in 0u64..loop_len {
+        let bi = if use_rpo { func.rpo[ri].to_u64() } else { ri }
+        let blk = func.blocks[bi]
+        if !blk.live { continue }
+        let start = blk.first_inst.to_u64()
+        let end = start + blk.num_insts.to_u64()
+        for ii in start..end {
+            let c = s.cls[ii]
+            if c == CLS_PARAM || c == CLS_VAR || c == CLS_OUT {
+                let cid = s.cand_inst.len().to_u32()
+                s.cand_idx[ii] = cid
+                s.cand_inst.push(ii.to_u32())
+                let rec = func.insts[ii]
+                let is_flt = (rec.bits == 32u16 || rec.bits == 64u16)
+                    && ((rec.op >= OP_FADD && rec.op <= OP_FROUND) || rec.op == OP_FCONVERT || rec.op == OP_SITOF || rec.op == OP_UITOF)
+                s.cand_float.push(is_flt)
+            }
+        }
+    }
+    let n_cands = s.cand_inst.len()
+    if n_cands == 0u64 {
+        return
+    }
+
+    // Huge functions (>512 variable candidates): fall back to O(N) conservative coalescing.
+    if n_cands > MAX_LIVE_CANDS {
+        for bi in 0u64..n_blocks {
+            let blk = func.blocks[bi]
+            if !blk.live { continue }
+            let e_start = blk.first_edge.to_u64()
+            let e_end = e_start + blk.num_edges.to_u64()
+            for ei in e_start..e_end {
+                let edge = func.edges[ei]
+                let tblk = func.blocks[edge.target.to_u64()]
+                let a_start = edge.arg_start.to_u64()
+                for pi in 0u32..edge.arg_len {
+                    let param_id = tblk.first_inst + pi
+                    let arg_id = func.edge_args[a_start + pi.to_u64()]
+                    let p_u = param_id.to_u64()
+                    let a_u = arg_id.to_u64()
+                    if param_id == NONE_U32 || p_u >= n_insts || arg_id == NONE_U32 || a_u >= n_insts { continue }
+                    if s.cls[p_u] != CLS_PARAM { continue }
+                    let ac = s.cls[a_u]
+                    if ac != CLS_VAR && ac != CLS_PARAM && ac != CLS_OUT { continue }
+                    if func.insts[p_u].bits != func.insts[a_u].bits { continue }
+                    if uf_can_merge_param_arg(func, mut s, bi, edge, pi, param_id, arg_id) {
+                        if uf_union(mut s, param_id, arg_id) {
+                            stats.coalesced = stats.coalesced + 1u32
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    // Exact bitset backward liveness over candidates 0..n_cands-1.
+    let stride = (n_cands + 63u64) >> 6u64
+    reset_u64(mut s.live_before, n_blocks * stride, 0u64)
+    reset_u64(mut s.live_out, n_blocks * stride, 0u64)
+    reset_u64(mut s.live_cur, stride, 0u64)
+    reset_u64(mut s.interf, n_cands * stride, 0u64)
+
+    for _iter in 0u32..32u32 {
+        let changed = false
+        loop (rev: u64 = loop_len) {
+            if rev == 0u64 { break }
+            let ri = rev - 1u64
+            let bi = if use_rpo { func.rpo[ri].to_u64() } else { ri }
+            let blk = func.blocks[bi]
+            if !blk.live { continue(ri) }
+
+            for w in 0u64..stride { s.live_cur[w] = 0u64 }
+            let e_start = blk.first_edge.to_u64()
+            let e_end = e_start + blk.num_edges.to_u64()
+            for ei in e_start..e_end {
+                let edge = func.edges[ei]
+                let ti = edge.target.to_u64()
+                if ti >= n_blocks || !func.blocks[ti].live { continue }
+                let tbase = ti * stride
+                for w in 0u64..stride {
+                    s.live_cur[w] = s.live_cur[w] | s.live_before[tbase + w]
+                }
+                if edge.arg_len > 0u32 {
+                    let tblk = func.blocks[ti]
+                    let ea_s = edge.arg_start.to_u64()
+                    for pi in 0u32..edge.arg_len {
+                        let p_id = tblk.first_inst + pi
+                        let p_u = p_id.to_u64()
+                        if p_u < n_insts && s.cls[p_u] == CLS_PARAM {
+                            let av = func.edge_args[ea_s + pi.to_u64()]
+                            mark_expr_cands(func, s.cand_idx.view_of(), s.cls.view_of(), av, mut s.live_cur, 0u64, 0u32)
+                        }
+                    }
+                }
+            }
+            let obase = bi * stride
+            for w in 0u64..stride { s.live_out[obase + w] = s.live_cur[w] }
+
+            // Walk body + terminator backwards.
+            let body_start = blk.first_inst.to_u64() + blk.num_params.to_u64()
+            let body_end = blk.first_inst.to_u64() + blk.num_insts.to_u64()
+            loop (pos: u64 = body_end) {
+                if pos <= body_start { break }
+                let ii = pos - 1u64
+                if (s.flg[ii] & FLG_NEEDED) == 0u8 { continue(ii) }
+                let c = s.cls[ii]
+                let rec = func.insts[ii]
+                if c == CLS_INLINE || c == CLS_LEAF || (c == CLS_NONE && !op_is_terminator(rec.op)) {
+                    continue(ii)
+                }
+                let dc = s.cand_idx[ii]
+                if dc != NONE_U32 {
+                    bs_remove(mut s.live_cur, 0u64, dc)
+                }
+                let a_s = rec.arg_start.to_u64()
+                for ai in 0u32..rec.arg_len {
+                    if !inst_arg_is_live_operand(func, opts, s, ii.to_u32(), ai) { continue }
+                    mark_expr_cands(func, s.cand_idx.view_of(), s.cls.view_of(), func.args[a_s + ai.to_u64()], mut s.live_cur, 0u64, 0u32)
+                }
+                continue(ii)
+            }
+
+            // Remove block's own OP_PARAMs to obtain live_before[bi].
+            let p_start = blk.first_inst.to_u64()
+            let p_end = p_start + blk.num_params.to_u64()
+            for pi_u in p_start..p_end {
+                let pc = s.cand_idx[pi_u]
+                if pc != NONE_U32 {
+                    bs_remove(mut s.live_cur, 0u64, pc)
+                }
+            }
+            for w in 0u64..stride {
+                if s.live_before[obase + w] != s.live_cur[w] {
+                    s.live_before[obase + w] = s.live_cur[w]
+                    changed = true
+                }
+            }
+            continue(ri)
+        }
+        if !changed { break }
+    }
+
+    // Build exact symmetric interference matrix from converged liveness.
+    for ri in 0u64..loop_len {
+        let bi = if use_rpo { func.rpo[ri].to_u64() } else { ri }
+        let blk = func.blocks[bi]
+        if !blk.live { continue }
+        let obase = bi * stride
+        for w in 0u64..stride { s.live_cur[w] = s.live_out[obase + w] }
+
+        let body_start = blk.first_inst.to_u64() + blk.num_params.to_u64()
+        let body_end = blk.first_inst.to_u64() + blk.num_insts.to_u64()
+        loop (pos: u64 = body_end) {
+            if pos <= body_start { break }
+            let ii = pos - 1u64
+            if (s.flg[ii] & FLG_NEEDED) == 0u8 { continue(ii) }
+            let c = s.cls[ii]
+            let rec = func.insts[ii]
+            if c == CLS_INLINE || c == CLS_LEAF || (c == CLS_NONE && !op_is_terminator(rec.op)) {
+                continue(ii)
+            }
+            let dc = s.cand_idx[ii]
+            if dc != NONE_U32 {
+                // Defined candidate interferes with everything live strictly after it (even if dc is dead!).
+                interf_add_live_set(mut s.interf, stride, dc, s.live_cur)
+                bs_remove(mut s.live_cur, 0u64, dc)
+            }
+            if rec.op == OP_CALL {
+                // Pairwise interference among sibling CLS_OUT CALLDEFs of the same call.
+                let last_d = ii + 1u64
+                loop (di: u64 = ii + 1u64) {
+                    if di >= body_end || func.insts[di].op != OP_CALLDEF {
+                        last_d = di
+                        break
+                    }
+                    continue(di + 1u64)
+                }
+                for d1 in (ii + 1u64)..last_d {
+                    let c1 = s.cand_idx[d1]
+                    if c1 == NONE_U32 { continue }
+                    for d2 in (d1 + 1u64)..last_d {
+                        let c2 = s.cand_idx[d2]
+                        if c2 != NONE_U32 {
+                            interf_set_sym(mut s.interf, stride, c1, c2)
+                        }
+                    }
+                }
+            }
+            let a_s = rec.arg_start.to_u64()
+            for ai in 0u32..rec.arg_len {
+                if !inst_arg_is_live_operand(func, opts, s, ii.to_u32(), ai) { continue }
+                mark_expr_cands(func, s.cand_idx.view_of(), s.cls.view_of(), func.args[a_s + ai.to_u64()], mut s.live_cur, 0u64, 0u32)
+            }
+            continue(ii)
+        }
+
+        // At block entry: all OP_PARAMs are defined simultaneously -> interfere with live_before[bi]
+        // and pairwise with every other OP_PARAM of the same block.
+        let p_start = blk.first_inst.to_u64()
+        let p_end = p_start + blk.num_params.to_u64()
+        for w in 0u64..stride { s.live_cur[w] = s.live_before[obase + w] }
+        for pi_u in p_start..p_end {
+            let pc = s.cand_idx[pi_u]
+            if pc == NONE_U32 { continue }
+            interf_add_live_set(mut s.interf, stride, pc, s.live_cur)
+            for pj_u in (pi_u + 1u64)..p_end {
+                let qc = s.cand_idx[pj_u]
+                if qc != NONE_U32 {
+                    interf_set_sym(mut s.interf, stride, pc, qc)
+                }
+            }
+        }
+    }
+
+    // Greedy deterministic multi-edge CSSA coalescing (allows conditional latches, switch cases, and multi-pred phis!).
+    for ri in 0u64..loop_len {
+        let bi = if use_rpo { func.rpo[ri].to_u64() } else { ri }
+        let blk = func.blocks[bi]
+        if !blk.live { continue }
+        let e_start = blk.first_edge.to_u64()
+        let e_end = e_start + blk.num_edges.to_u64()
+        for ei in e_start..e_end {
+            let edge = func.edges[ei]
+            if edge.arg_len == 0u32 { continue }
+            let tblk = func.blocks[edge.target.to_u64()]
+            let a_start = edge.arg_start.to_u64()
+            for pi in 0u32..edge.arg_len {
+                let param_id = tblk.first_inst + pi
+                let arg_id = func.edge_args[a_start + pi.to_u64()]
+                let p_u = param_id.to_u64()
+                let a_u = arg_id.to_u64()
+                if param_id == NONE_U32 || p_u >= n_insts || arg_id == NONE_U32 || a_u >= n_insts { continue }
+                if s.cls[p_u] != CLS_PARAM { continue }
+                let cp_raw = s.cand_idx[p_u]
+                let ca_raw = s.cand_idx[a_u]
+                if cp_raw == NONE_U32 || ca_raw == NONE_U32 { continue }
+                if func.insts[p_u].bits != func.insts[a_u].bits { continue }
+                if s.cand_float[cp_raw.to_u64()] != s.cand_float[ca_raw.to_u64()] { continue }
+                let rp = uf_find(mut s, param_id)
+                let ra = uf_find(mut s, arg_id)
+                if rp == ra { continue }
+                if s.uf_size[rp.to_u64()] + s.uf_size[ra.to_u64()] > 256u32 { continue }
+                let crp = s.cand_idx[rp.to_u64()]
+                let cra = s.cand_idx[ra.to_u64()]
+                if crp == NONE_U32 || cra == NONE_U32 { continue }
+                if interf_has(s.interf, stride, crp, cra) { continue }
+                if uf_union(mut s, rp, ra) {
+                    let new_r = uf_find(mut s, rp)
+                    let old_r = if new_r == rp { ra } else { rp }
+                    let c_new = s.cand_idx[new_r.to_u64()]
+                    let c_old = s.cand_idx[old_r.to_u64()]
+                    interf_merge_rows(mut s.interf, stride, c_new, c_old)
+                    stats.coalesced = stats.coalesced + 1u32
+                }
+            }
+        }
+    }
+}
+
+// ---- LFCS Phase 1: Lower BEFORE structuring ----
+pub fn lower_pre_structure(func: EmitFunc, opts: EmitOptions, mut s: EmitScratch, mut stats: EmitStats) {
     let n_insts = func.insts.len()
     let n_blocks = func.blocks.len()
     let n_regs = func.reg_names.len()
@@ -1237,6 +2128,12 @@ pub fn lower(func: EmitFunc, regions: EmitRegions, opts: EmitOptions, mut s: Emi
     s.labels.clear()
     s.arg_blocks.clear()
     s.next_num = 1u32
+    s.has_type_world = false
+    s.ret_type = ir.TypeAtom.top()
+    s.has_canary = false
+    s.canary_frame_off = 0i64
+    s.canary_comment_inst = NONE_U32
+    reset_bool(mut s.canary_skip, n_insts, false)
     reset_bool(mut s.label_used, n_blocks, false)
     reset_bool(mut s.label_dup, n_blocks, false)
     reset_u8(mut s.label_kind, n_blocks, 0u8)
@@ -1289,10 +2186,15 @@ pub fn lower(func: EmitFunc, regions: EmitRegions, opts: EmitOptions, mut s: Emi
         run_dce_pass(func, opts, mut s, s.ret_reg)
     }
 
+    // 2b. LFCS Clobber-Taint Lattice (C mode only).
+    compute_clobber_taint(func, opts, mut s)
+
     // 3. Classify needed instructions in RPO order and determine inlineability.
     let n_rpo = rpo_v.len()
-    for ri in 0u64..n_rpo {
-        let bi = rpo_v[ri].to_u64()
+    let use_rpo = n_rpo > 0u64
+    let loop_len = if use_rpo { n_rpo } else { n_blocks }
+    for ri in 0u64..loop_len {
+        let bi = if use_rpo { rpo_v[ri].to_u64() } else { ri }
         let blk = blocks_v[bi]
         if !blk.live {
             continue
@@ -1306,7 +2208,9 @@ pub fn lower(func: EmitFunc, regions: EmitRegions, opts: EmitOptions, mut s: Emi
             }
             let rec = insts_v[ii]
             let op = rec.op
-            if op == OP_PARAM {
+            if s.clob_reg[ii] != NO_REG && (op == OP_PARAM || op == OP_CALLDEF || op == OP_EFFECTDEF || op == OP_UNDEF) {
+                s.cls[ii] = CLS_LEAF
+            } else if op == OP_PARAM {
                 s.cls[ii] = CLS_PARAM
             } else if op == OP_ENTRY_REG {
                 let r = rec.aux.to_u64()
@@ -1326,13 +2230,14 @@ pub fn lower(func: EmitFunc, regions: EmitRegions, opts: EmitOptions, mut s: Emi
                 s.cls[ii] = CLS_NONE
             } else if is_leaf_op(op) {
                 s.cls[ii] = CLS_LEAF
-            } else if (op == OP_ADD || op == OP_SUB) && rec.arg_len == 2u32 && frame_offset(func, id, 3u32) is .Some(_) {
+            } else if (op == OP_ADD || op == OP_SUB) && rec.arg_len == 2u32 && frame_offset(func, id, FRAME_OFF_FUEL) is .Some(_) {
                 s.cls[ii] = CLS_LEAF
             } else {
                 // Track expression depth & sensitivity (load/div epoch).
                 let max_d: u8 = 0u8
-                let sens: u32 = if op == OP_LOAD || op_may_trap(op) { s.epoch[ii] } else { NO_SENS }
-                let once: u8 = if op_may_trap(op) { FLG_ONCE } else { 0u8 }
+                let traps = is_trapping_inst(func, id)
+                let sens: u32 = if op == OP_LOAD || traps { s.epoch[ii] } else { NO_SENS }
+                let once: u8 = if traps { FLG_ONCE } else { 0u8 }
                 let a_s = rec.arg_start.to_u64()
                 for ai in 0u32..rec.arg_len {
                     let arg = args_v[a_s + ai.to_u64()]
@@ -1361,78 +2266,15 @@ pub fn lower(func: EmitFunc, regions: EmitRegions, opts: EmitOptions, mut s: Emi
         }
     }
 
-    // 4. Coalesce block parameters with their edge arguments via union-find (fast conservative pass).
+    // 4. Interference-aware multi-edge CSSA coalescing via union-find.
     let has_edge_args = !opts.no_coalesce && func.edge_args.len() > 0u64
     if has_edge_args {
-        let cur_uf = s.uf_parent.len()
-        let keep_uf = if cur_uf < n_insts { cur_uf } else { n_insts }
-        if keep_uf > 0u64 {
-            let p_sl = s.uf_parent.slice_mut(0u64, keep_uf)
-            let sz_sl = s.uf_size.slice_mut(0u64, keep_uf)
-            let cv_sl = s.class_var.slice_mut(0u64, keep_uf)
-            for ii in 0u64..keep_uf {
-                p_sl[ii] = ii.to_u32()
-                sz_sl[ii] = 1u32
-                cv_sl[ii] = NONE_U32
-            }
-        }
-        if cur_uf > n_insts {
-            s.uf_parent.truncate(n_insts)
-            s.uf_size.truncate(n_insts)
-            s.class_var.truncate(n_insts)
-        } else {
-            for ii in cur_uf..n_insts {
-                s.uf_parent.push(ii.to_u32())
-                s.uf_size.push(1u32)
-                s.class_var.push(NONE_U32)
-            }
-        }
-        // Merge params with variable-like args when arg is only used in this edge or same block.
-        for bi in 0u64..n_blocks {
-            let blk = func.blocks[bi]
-            if !blk.live {
-                continue
-            }
-            let e_start = blk.first_edge.to_u64()
-            let e_end = e_start + blk.num_edges.to_u64()
-            for ei in e_start..e_end {
-                let edge = func.edges[ei]
-                let tblk = func.blocks[edge.target.to_u64()]
-                let a_start = edge.arg_start.to_u64()
-                for pi in 0u32..edge.arg_len {
-                    let param_id = tblk.first_inst + pi
-                    let arg_id = func.edge_args[a_start + pi.to_u64()]
-                    let p_u = param_id.to_u64()
-                    let a_u = arg_id.to_u64()
-                    if param_id == NONE_U32 || p_u >= n_insts || arg_id == NONE_U32 || a_u >= n_insts {
-                        continue
-                    }
-                    if s.cls[p_u] != CLS_PARAM {
-                        continue
-                    }
-                    let ac = s.cls[a_u]
-                    if ac != CLS_VAR && ac != CLS_PARAM && ac != CLS_OUT {
-                        continue
-                    }
-                    let prec = func.insts[p_u]
-                    let arec = func.insts[a_u]
-                    if prec.bits != arec.bits {
-                        continue
-                    }
-                    // Only coalesce when provably interference-free (no lost copy).
-                    if uf_can_merge_param_arg(func, mut s, bi, edge, pi, param_id, arg_id) {
-                        if uf_union(mut s, param_id, arg_id) {
-                            stats.coalesced = stats.coalesced + 1u32
-                        }
-                    }
-                }
-            }
-        }
+        run_cssa_coalesce(func, opts, mut s, mut stats)
     }
 
     // 5. Assign variables (one per coalescing class or lone variable-like instruction).
-    for ri in 0u64..n_rpo {
-        let bi = func.rpo[ri].to_u64()
+    for ri in 0u64..loop_len {
+        let bi = if use_rpo { func.rpo[ri].to_u64() } else { ri }
         let blk = func.blocks[bi]
         if !blk.live {
             continue
@@ -1484,6 +2326,37 @@ pub fn lower(func: EmitFunc, regions: EmitRegions, opts: EmitOptions, mut s: Emi
     stats.vars = s.vars.len().to_u32()
     reset_u32(mut s.var_num, s.vars.len(), 0u32)
 
+    // 5b. Mark OP_PARAMs that have at least one non-self-coalesced incoming edge copy
+    // (used by LFCS build_structure_graph_from_lowered so copy-free coalesced params vanish from Graph).
+    let n_ab_c = s.arg_blocks.len()
+    for abi in 0u64..n_ab_c {
+        let sbi = s.arg_blocks[abi].to_u64()
+        let sblk = blocks_v[sbi]
+        let e_start = sblk.first_edge.to_u64()
+        let e_end = e_start + sblk.num_edges.to_u64()
+        for ei in e_start..e_end {
+            let edge = edges_v[ei]
+            if edge.arg_len == 0u32 { continue }
+            let tblk = blocks_v[edge.target.to_u64()]
+            let ea_s = edge.arg_start.to_u64()
+            for pi in 0u32..edge.arg_len {
+                let p_id = tblk.first_inst + pi
+                let p_u = p_id.to_u64()
+                if p_u >= n_insts || s.cls[p_u] != CLS_PARAM { continue }
+                let dst = s.var_of[p_u]
+                if dst == NONE_U32 { continue }
+                let src = edge_args_v[ea_s + pi.to_u64()]
+                let is_self = src.to_u64() < n_insts
+                    && s.var_of[src.to_u64()] == dst
+                    && s.cls[src.to_u64()] != CLS_INLINE
+                    && s.cls[src.to_u64()] != CLS_LEAF
+                if !is_self {
+                    s.flg[p_u] = s.flg[p_u] | FLG_PARAM_COPY
+                }
+            }
+        }
+    }
+
     // 6. Infer signed / float / pointer variable classes from defining & using ops.
     let n_vars = s.vars.len()
     reset_u16(mut s.var_votes_s, n_vars, 0u16)
@@ -1512,7 +2385,6 @@ pub fn lower(func: EmitFunc, regions: EmitRegions, opts: EmitOptions, mut s: Emi
                 s.var_votes_u[dv] = s.var_votes_u[dv] + 1u16
             }
         }
-        // Votes from uses: Load/Store address -> pointer vote, signed cmp/div/ashr -> signed vote, float ops -> float vote.
         if (op == OP_LOAD || op == OP_STORE) && rec.arg_len >= 1u32 {
             let addr_id = func.args[rec.arg_start.to_u64()]
             if addr_id == NONE_U32 || addr_id.to_u64() >= n_insts { continue }
@@ -1565,8 +2437,7 @@ pub fn lower(func: EmitFunc, regions: EmitRegions, opts: EmitOptions, mut s: Emi
         }
     }
 
-    // 6b. Promote scalar-float vec_arg inputs (xmm0..xmm7 used strictly by scalar f32/f64 ops)
-    // to `double` / `float` so their SysV/Win64 parameter ABI matches real C callers.
+    // 6b. Promote scalar-float vec_arg inputs (xmm0..xmm7 / v0..v7 used strictly by scalar f32/f64 ops).
     for ii in 0u64..n_insts {
         if (s.flg[ii] & FLG_NEEDED) == 0u8 {
             continue
@@ -1604,19 +2475,33 @@ pub fn lower(func: EmitFunc, regions: EmitRegions, opts: EmitOptions, mut s: Emi
             }
         }
     }
+}
 
-    // 7. Return shape was already determined in `select_return_shape` before C-mode DCE pruning.
+// ---- LFCS Phase 2: Post-structure frame object & label finalization ----
+pub fn lower_post_structure(func: EmitFunc, regions: EmitRegions, _opts: EmitOptions, mut s: EmitScratch) {
+    let n_insts = func.insts.len()
+    let n_blocks = func.blocks.len()
+    s.frame_objs.clear()
+    s.labels.clear()
+    reset_bool(mut s.label_used, n_blocks, false)
+    reset_bool(mut s.label_dup, n_blocks, false)
+    reset_u8(mut s.label_kind, n_blocks, 0u8)
 
-    // 8. Collect frame objects from Load/Store addresses AND frame-address expressions (e.g. &local_7e8 passed to calls),
-    // then sort+dedup once (O(F log F)).
+    // 8. Collect frame objects from Load/Store addresses AND frame-address expressions (depth FRAME_OFF_FUEL).
     for ii in 0u64..n_insts {
         if (s.flg[ii] & FLG_NEEDED) == 0u8 {
+            continue
+        }
+        if ii < s.canary_skip.len() && s.canary_skip[ii] {
             continue
         }
         let rec = func.insts[ii]
         if rec.op == OP_LOAD || rec.op == OP_STORE {
             let addr_id = func.args[rec.arg_start.to_u64()]
-            if frame_offset(func, addr_id, 3u32) is .Some(off) {
+            if frame_offset(func, addr_id, FRAME_OFF_FUEL) is .Some(off) {
+                if s.has_canary && off == s.canary_frame_off {
+                    continue
+                }
                 let bytes: u32 = if rec.op == OP_LOAD {
                     (rec.bits.to_u32() + 7u32) / 8u32
                 } else {
@@ -1628,8 +2513,10 @@ pub fn lower(func: EmitFunc, regions: EmitRegions, opts: EmitOptions, mut s: Emi
                 s.frame_objs.push(FrameObj { offset: off, size: sz, scalar: is_scalar })
             }
         } else if (rec.op == OP_ADD || rec.op == OP_SUB) && rec.arg_len == 2u32 {
-            // Also register frame offsets referenced via address-of (&local_xx) so C always declares them.
-            if frame_offset(func, ii.to_u32(), 3u32) is .Some(off) {
+            if frame_offset(func, ii.to_u32(), FRAME_OFF_FUEL) is .Some(off) {
+                if s.has_canary && off == s.canary_frame_off {
+                    continue
+                }
                 if off < 0i64 || off >= func.ret_addr_bytes.to_i64() {
                     s.frame_objs.push(FrameObj { offset: off, size: 8u32, scalar: true })
                 }
@@ -1660,6 +2547,277 @@ pub fn lower(func: EmitFunc, regions: EmitRegions, opts: EmitOptions, mut s: Emi
     for bi in 0u64..n_lab {
         if bi < n_blocks && regions.labels[bi] {
             s.label_used[bi] = true
+        }
+    }
+}
+
+// Backwards-compatible unified lower() entry point (used by Fear Mode and legacy tests).
+pub fn lower(func: EmitFunc, regions: EmitRegions, opts: EmitOptions, mut s: EmitScratch, mut stats: EmitStats) {
+    lower_pre_structure(func, opts, mut s, mut stats)
+    lower_post_structure(func, regions, opts, mut s)
+}
+
+// ---- SCTL TypeWorld Propagation into EmitScratch ----
+@overflow(wrap)
+fn resolve_base_off_in_lower(func: EmitFunc, s: EmitScratch, addr_id: u32, depth: u32) -> (u32, i32) {
+    if depth == 0u32 || addr_id == NONE_U32 || addr_id.to_u64() >= func.insts.len() {
+        return (NONE_U32, 0i32)
+    }
+    let ai = addr_id.to_u64()
+    if ai < s.ptr_base.len() && s.ptr_base[ai] != NONE_U32 {
+        return (s.ptr_base[ai], s.ptr_off[ai])
+    }
+    let vid = s.var_of[ai]
+    if vid != NONE_U32 {
+        return (vid, 0i32)
+    }
+    let rec = func.insts[ai]
+    if (rec.op == OP_ADD || rec.op == OP_SUB) && rec.arg_len == 2u32 {
+        let a = func.args[rec.arg_start.to_u64()]
+        let b = func.args[rec.arg_start.to_u64() + 1u64]
+        let brec = func.insts[b.to_u64()]
+        if brec.op == OP_CONST {
+            let k = std.u64.cast_signed(brec.imm)
+            if k >= -65536i64 && k <= 1048576i64 {
+                let (bv, boff) = resolve_base_off_in_lower(func, s, a, depth - 1u32)
+                if bv != NONE_U32 {
+                    let delta = if rec.op == OP_SUB { 0i32 - k.to_i32() } else { k.to_i32() }
+                    return (bv, boff + delta)
+                }
+            }
+        }
+        if rec.op == OP_ADD {
+            let arec = func.insts[a.to_u64()]
+            if arec.op == OP_CONST {
+                let k = std.u64.cast_signed(arec.imm)
+                if k >= -65536i64 && k <= 1048576i64 {
+                    let (bv, boff) = resolve_base_off_in_lower(func, s, b, depth - 1u32)
+                    if bv != NONE_U32 {
+                        return (bv, boff + k.to_i32())
+                    }
+                }
+            }
+        }
+    }
+    (NONE_U32, 0i32)
+}
+
+@overflow(wrap)
+fn join_var_type(mut s: EmitScratch, vid: u32, atom: ir.TypeAtom) {
+    let vi = vid.to_u64()
+    if vid == NONE_U32 || vi >= s.var_types.len() || !atom.is_concrete() {
+        return
+    }
+    let cur = s.var_types[vi]
+    let joined = ir.TypeAtom.join(cur, atom)
+    if joined.kind != ir.TK_BOTTOM {
+        s.var_types[vi] = joined
+    }
+}
+
+@overflow(wrap)
+pub fn apply_type_world(func: EmitFunc, world: ir.TypeWorld, mut s: EmitScratch) {
+    let n_vars = s.vars.len()
+    let n_insts = func.insts.len()
+    s.has_type_world = false
+    s.ret_type = ir.TypeAtom.top()
+    if world.is_empty() {
+        return
+    }
+    s.has_type_world = true
+    reset_type_atom(mut s.var_types, n_vars, ir.TypeAtom.top())
+    reset_u32(mut s.ptr_base, n_insts, NONE_U32)
+    reset_i32(mut s.ptr_off, n_insts, 0i32)
+
+    // 1. Seed parameter & return types from world.sig_by_va(func.va).
+    if world.sig_by_va(func.va) is .Some(sig) {
+        s.ret_type = sig.ret
+        let ngp = func.int_args.len()
+        for i in 0u64..ngp {
+            if i >= ir.MAX_SIG_PARAMS { break }
+            let pa = sig.params[i]
+            if !pa.is_concrete() { continue }
+            let r = func.int_args[i]
+            for vid in s.inputs {
+                if s.vars[vid.to_u64()].reg == r {
+                    join_var_type(mut s, vid, pa)
+                    break
+                }
+            }
+        }
+        let nfp = func.vec_args.len()
+        for i in 0u64..nfp {
+            let pidx = ngp + i
+            if pidx >= ir.MAX_SIG_PARAMS { break }
+            let pa = sig.params[pidx]
+            if !pa.is_concrete() { continue }
+            let r = func.vec_args[i]
+            for vid in s.inputs {
+                if s.vars[vid.to_u64()].reg == r {
+                    join_var_type(mut s, vid, pa)
+                    break
+                }
+            }
+        }
+    }
+
+    // 2. Two deterministic RPO bidirectional propagation sweeps for local vars, CSE aliases, loads, stores, and calls.
+    let n_blocks = func.blocks.len()
+    let n_rpo = func.rpo.len()
+    let use_rpo = n_rpo > 0u64
+    let loop_len = if use_rpo { n_rpo } else { n_blocks }
+    let prim_int: u16 = if func.int_results.len() > 0u64 { func.int_results[0u64] } else { NO_REG }
+    let prim_vec: u16 = if func.vec_results.len() > 0u64 { func.vec_results[0u64] } else { NO_REG }
+
+    for _pass in 0u32..2u32 {
+        for ri in 0u64..loop_len {
+            let bi = if use_rpo { func.rpo[ri].to_u64() } else { ri }
+            let blk = func.blocks[bi]
+            if !blk.live { continue }
+            let start = blk.first_inst.to_u64()
+            let end = start + blk.num_insts.to_u64()
+            for ii in start..end {
+                if (s.flg[ii] & FLG_NEEDED) == 0u8 { continue }
+                let rec = func.insts[ii]
+                let op = rec.op
+                let vid = s.var_of[ii]
+
+                if (op == OP_ADD || op == OP_SUB) && rec.arg_len == 2u32 {
+                    let (bv, boff) = resolve_base_off_in_lower(func, s, ii.to_u32(), 4u32)
+                    if bv != NONE_U32 && bv.to_u64() < n_vars {
+                        let bty = s.var_types[bv.to_u64()]
+                        if bty.kind == ir.TK_STRUCT_PTR || bty.kind == ir.TK_ARRAY_PTR {
+                            s.ptr_base[ii] = bv
+                            s.ptr_off[ii] = boff
+                        }
+                    }
+                } else if op == OP_LOAD && rec.arg_len >= 1u32 && vid != NONE_U32 {
+                    let addr = func.args[rec.arg_start.to_u64()]
+                    let (bv, boff) = resolve_base_off_in_lower(func, s, addr, 6u32)
+                    if bv != NONE_U32 && bv.to_u64() < n_vars {
+                        let bty = s.var_types[bv.to_u64()]
+                        if (bty.kind == ir.TK_STRUCT_PTR || bty.kind == ir.TK_ARRAY_PTR) && bty.struct_id != ir.NONE_STRUCT {
+                            if world.find_field(bty.struct_id, boff) is .Some(fld) {
+                                join_var_type(mut s, vid, fld.ty)
+                            }
+                        }
+                    }
+                } else if op == OP_STORE && rec.arg_len >= 2u32 {
+                    let addr = func.args[rec.arg_start.to_u64()]
+                    let val = func.args[rec.arg_start.to_u64() + 1u64]
+                    let (bv, boff) = resolve_base_off_in_lower(func, s, addr, 6u32)
+                    if bv != NONE_U32 && bv.to_u64() < n_vars {
+                        let bty = s.var_types[bv.to_u64()]
+                        if (bty.kind == ir.TK_STRUCT_PTR || bty.kind == ir.TK_ARRAY_PTR) && bty.struct_id != ir.NONE_STRUCT {
+                            if world.find_field(bty.struct_id, boff) is .Some(fld) {
+                                if val.to_u64() < n_insts {
+                                    join_var_type(mut s, s.var_of[val.to_u64()], fld.ty)
+                                }
+                            }
+                        }
+                    }
+                } else if op == OP_CALL {
+                    let site = func.sites[rec.aux.to_u64()]
+                    if site.target != NONE_U64 {
+                        if world.sig_by_va(site.target) is .Some(csig) {
+                            // Propagate callee return type to primary OP_CALLDEF.
+                            if csig.ret.is_concrete() && csig.ret.kind != ir.TK_VOID {
+                                loop (di: u64 = ii + 1u64) {
+                                    if di >= end || func.insts[di].op != OP_CALLDEF { break }
+                                    let dv = s.var_of[di]
+                                    let dreg = func.insts[di].aux.to_u16()
+                                    if dv != NONE_U32 && (dreg == prim_int || dreg == prim_vec) {
+                                        join_var_type(mut s, dv, csig.ret)
+                                    }
+                                    continue(di + 1u64)
+                                }
+                            }
+                            // Propagate non-firewalled callee param types back to caller args.
+                            let ngp = func.int_args.len()
+                            for ai in 1u32..rec.arg_len {
+                                let r_idx = ai - 1u32
+                                if r_idx >= site.read_len { continue }
+                                let reg = func.site_reads[site.read_start.to_u64() + r_idx.to_u64()]
+                                let pidx = NONE_U64
+                                for k in 0u64..ngp {
+                                    if func.int_args[k] == reg { pidx = k; break }
+                                }
+                                if pidx == NONE_U64 {
+                                    for k in 0u64..func.vec_args.len() {
+                                        if func.vec_args[k] == reg { pidx = ngp + k; break }
+                                    }
+                                }
+                                if pidx != NONE_U64 && pidx < ir.MAX_SIG_PARAMS {
+                                    let cpa = csig.params[pidx]
+                                    if cpa.is_concrete() && (cpa.flags & ir.ROLE_FIREWALL) == 0u8 {
+                                        let arg_id = func.args[rec.arg_start.to_u64() + ai.to_u64()]
+                                        if arg_id.to_u64() < n_insts {
+                                            join_var_type(mut s, s.var_of[arg_id.to_u64()], cpa)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if op == OP_SELECT && rec.arg_len >= 3u32 && vid != NONE_U32 {
+                    let tv = func.args[rec.arg_start.to_u64() + 1u64]
+                    let fv = func.args[rec.arg_start.to_u64() + 2u64]
+                    if tv.to_u64() < n_insts && s.var_of[tv.to_u64()] != NONE_U32 {
+                        join_var_type(mut s, vid, s.var_types[s.var_of[tv.to_u64()].to_u64()])
+                    }
+                    if fv.to_u64() < n_insts && s.var_of[fv.to_u64()] != NONE_U32 {
+                        join_var_type(mut s, vid, s.var_types[s.var_of[fv.to_u64()].to_u64()])
+                    }
+                } else if op == OP_RETURN && s.ret_type.is_concrete() && s.ret_type.kind != ir.TK_VOID && s.ret_kind == 1u8 {
+                    let site = func.sites[rec.aux.to_u64()]
+                    for ai in 0u32..rec.arg_len {
+                        if ai < site.read_len && func.site_reads[site.read_start.to_u64() + ai.to_u64()] == s.ret_reg {
+                            let rv = func.args[rec.arg_start.to_u64() + ai.to_u64()]
+                            if rv.to_u64() < n_insts {
+                                join_var_type(mut s, s.var_of[rv.to_u64()], s.ret_type)
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+            // Propagate across outgoing edge arguments into target OP_PARAM vars.
+            let e_start = blk.first_edge.to_u64()
+            let e_end = e_start + blk.num_edges.to_u64()
+            for ei in e_start..e_end {
+                let edge = func.edges[ei]
+                if edge.arg_len == 0u32 { continue }
+                let tblk = func.blocks[edge.target.to_u64()]
+                let ea_s = edge.arg_start.to_u64()
+                for pi in 0u32..edge.arg_len {
+                    let p_id = tblk.first_inst + pi
+                    let p_u = p_id.to_u64()
+                    if p_u >= n_insts || s.cls[p_u] != CLS_PARAM { continue }
+                    let pvid = s.var_of[p_u]
+                    let av = func.edge_args[ea_s + pi.to_u64()]
+                    if pvid != NONE_U32 && av.to_u64() < n_insts {
+                        let avid = s.var_of[av.to_u64()]
+                        if avid != NONE_U32 && avid != pvid {
+                            join_var_type(mut s, pvid, s.var_types[avid.to_u64()])
+                            join_var_type(mut s, avid, s.var_types[pvid.to_u64()])
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Sync VarRec.vclass with solved TypeAtoms (pointer & signedness refinement).
+    for vi in 0u64..n_vars {
+        let ta = s.var_types[vi]
+        if !ta.is_concrete() { continue }
+        let bits = s.vars[vi].bits
+        if ta.is_ptr() && bits == func.ptr_bits {
+            s.vars[vi].vclass = VAR_POINTER
+        } else if ta.kind == ir.TK_INT && s.vars[vi].vclass == VAR_UNSIGNED && is_standard(bits.to_u32()) {
+            s.vars[vi].vclass = VAR_SIGNED
+        } else if ta.kind == ir.TK_FLOAT && (bits == 32u16 || bits == 64u16) {
+            s.vars[vi].vclass = VAR_FLOAT
         }
     }
 }

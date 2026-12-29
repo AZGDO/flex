@@ -1,0 +1,1001 @@
+namespace opt
+
+// Smart Context Type Lattice (SCTL) Phase 1 — Pure Per-Function O(|I|) SSA Sketch Extractor.
+// Extracts compact POD records (FieldAccess, CallBinding, copies, globals, frame_structs)
+// into a flat ir.SketchArena using reusable SketchScratch (zero steady-state per-insn alloc).
+// Pure per-function extraction enables deterministic parallel worker execution + SketchArena.append_from.
+
+pub const SKETCH_MAX_SLOTS: u32 = 65530u32
+pub const SKETCH_MAX_OFF: i64 = 1048576i64
+pub const SKETCH_MIN_OFF: i64 = -65536i64
+
+pub struct SketchScratch {
+    pub cfg: ir.Cfg,
+    pub inst_slot: Vec<u16>,
+    pub addr_base: Vec<u16>,
+    pub addr_off: Vec<i32>,
+    pub addr_stride: Vec<u32>,
+    pub addr_elem_off: Vec<i32>,
+    pub addr_has_idx: Vec<bool>,
+    pub is_frame: Vec<bool>,
+    pub frame_off: Vec<i64>,
+    pub inst_acc_idx: Vec<u32>, // index into arena.accesses for OP_LOAD/OP_STORE, else core.NONE
+    pub global_map: core.U64Map, // global_va -> local slot u32
+    pub reg_param_slot: Vec<u16>, // root_reg -> param index 0..13 or 0xffff
+}
+
+pub fn SketchScratch.new() -> SketchScratch {
+    SketchScratch {
+        cfg: ir.Cfg.new(),
+        inst_slot: Vec.new<u16>(),
+        addr_base: Vec.new<u16>(),
+        addr_off: Vec.new<i32>(),
+        addr_stride: Vec.new<u32>(),
+        addr_elem_off: Vec.new<i32>(),
+        addr_has_idx: Vec.new<bool>(),
+        is_frame: Vec.new<bool>(),
+        frame_off: Vec.new<i64>(),
+        inst_acc_idx: Vec.new<u32>(),
+        global_map: core.U64Map.new(),
+        reg_param_slot: Vec.new<u16>(),
+    }
+}
+
+fn sketch_reset_scratch(mut s: SketchScratch, ni: u64, nregs: u64) {
+    let cur = s.inst_slot.len()
+    let keep = if ni < cur { ni } else { cur }
+    if keep > 0u64 {
+        let sl0 = s.inst_slot.slice_mut(0u64, keep)
+        for x in mut sl0 { x = ir.NONE_SLOT }
+        let sl1 = s.addr_base.slice_mut(0u64, keep)
+        for x in mut sl1 { x = ir.NONE_SLOT }
+        let sl2 = s.addr_off.slice_mut(0u64, keep)
+        for x in mut sl2 { x = 0i32 }
+        let sl3 = s.addr_stride.slice_mut(0u64, keep)
+        for x in mut sl3 { x = 0u32 }
+        let sl4 = s.addr_elem_off.slice_mut(0u64, keep)
+        for x in mut sl4 { x = 0i32 }
+        let sl5 = s.addr_has_idx.slice_mut(0u64, keep)
+        for x in mut sl5 { x = false }
+        let sl6 = s.is_frame.slice_mut(0u64, keep)
+        for x in mut sl6 { x = false }
+        let sl7 = s.frame_off.slice_mut(0u64, keep)
+        for x in mut sl7 { x = 0i64 }
+        let sl8 = s.inst_acc_idx.slice_mut(0u64, keep)
+        for x in mut sl8 { x = core.NONE }
+    }
+    if ni > cur {
+        for _i in cur..ni {
+            s.inst_slot.push(ir.NONE_SLOT)
+            s.addr_base.push(ir.NONE_SLOT)
+            s.addr_off.push(0i32)
+            s.addr_stride.push(0u32)
+            s.addr_elem_off.push(0i32)
+            s.addr_has_idx.push(false)
+            s.is_frame.push(false)
+            s.frame_off.push(0i64)
+            s.inst_acc_idx.push(core.NONE)
+        }
+    }
+    s.global_map.clear()
+    let rcur = s.reg_param_slot.len()
+    let rkeep = if nregs < rcur { nregs } else { rcur }
+    if rkeep > 0u64 {
+        let rsl = s.reg_param_slot.slice_mut(0u64, rkeep)
+        for x in mut rsl { x = ir.NONE_SLOT }
+    }
+    if nregs > rcur {
+        for _i in rcur..nregs {
+            s.reg_param_slot.push(ir.NONE_SLOT)
+        }
+    }
+}
+
+fn sketch_alloc_slot(mut arena: ir.SketchArena, slot_start: u32, hint: ir.TypeAtom, anchor: u32) -> u16 {
+    let cur = arena.slot_hints.len().to_u32() - slot_start
+    if cur >= SKETCH_MAX_SLOTS {
+        return ir.NONE_SLOT
+    }
+    arena.slot_hints.push(hint)
+    arena.slot_anchor.push(anchor)
+    cur.to_u16()
+}
+
+fn sketch_join_slot_hint(mut arena: ir.SketchArena, slot_start: u32, local_slot: u16, hint: ir.TypeAtom) {
+    if local_slot == ir.NONE_SLOT { return }
+    let idx = (slot_start + local_slot.to_u32()).to_u64()
+    if idx < arena.slot_hints.len() {
+        arena.slot_hints[idx] = ir.TypeAtom.join(arena.slot_hints[idx], hint)
+    }
+}
+
+fn sketch_set_slot_flag(mut arena: ir.SketchArena, slot_start: u32, local_slot: u16, flag: u8) {
+    if local_slot == ir.NONE_SLOT { return }
+    let idx = (slot_start + local_slot.to_u32()).to_u64()
+    if idx < arena.slot_hints.len() {
+        let a = arena.slot_hints[idx]
+        a.flags = a.flags | flag
+        arena.slot_hints[idx] = a
+    }
+}
+
+fn sketch_get_or_alloc_global(
+    mut arena: ir.SketchArena,
+    slot_start: u32,
+    mut s: SketchScratch,
+    va: u64,
+) -> u16 {
+    let existing = s.global_map.get_or_none(va)
+    if existing != core.NONE {
+        return existing.to_u16()
+    }
+    let anchor = ir.ANCHOR_GLOBAL | (va.to_u32() & ir.ANCHOR_VAL_MASK)
+    let sl = sketch_alloc_slot(mut arena, slot_start, ir.TypeAtom.top(), anchor)
+    if sl != ir.NONE_SLOT {
+        let _ = s.global_map.insert(va, sl.to_u32())
+        arena.globals.push((va, slot_start + sl.to_u32()))
+    }
+    sl
+}
+
+fn sketch_is_img_global_va(f: ir.Function, va: u64) -> bool {
+    if va == 0u64 { return false }
+    if f.image_base != 0u64 && f.image_end > f.image_base {
+        return va >= f.image_base && va < f.image_end
+    }
+    false
+}
+
+@overflow(wrap)
+fn sketch_const_signed_i64(f: ir.Function, id: u32) -> (bool, i64) {
+    let ii = id.to_u64()
+    if ii >= f.num_insts() || f.inst_op[ii] != ir.OP_CONST {
+        return (false, 0i64)
+    }
+    let raw = f.const_u64(id)
+    let ty = f.inst_ty[ii]
+    if ty == 32u16 {
+        let v32 = (raw & 0xffff_ffffu64).to_u32()
+        let s32 = std.u32.cast_signed(v32)
+        return (true, s32.to_i64())
+    }
+    if ty == 16u16 {
+        let v16 = raw & 0xffffu64
+        let ext = if (v16 & 0x8000u64) != 0u64 { v16 | 0xffff_ffff_ffff_0000u64 } else { v16 }
+        return (true, std.u64.cast_signed(ext))
+    }
+    if ty == 8u16 {
+        let v8 = raw & 0xffu64
+        let ext = if (v8 & 0x80u64) != 0u64 { v8 | 0xffff_ffff_ffff_ff00u64 } else { v8 }
+        return (true, std.u64.cast_signed(ext))
+    }
+    (true, std.u64.cast_signed(raw))
+}
+
+fn sketch_is_float_op(op: u8) -> bool {
+    (op >= ir.OP_FADD && op <= ir.OP_FTOUI) || op == ir.OP_FCMP
+}
+
+// Recognizes scaled index expressions:
+//   idx << k                        -> stride = 1 << k
+//   idx * C                         -> stride = C
+//   (idx + (idx << m)) << k         -> stride = ((1 << m) + 1) << k   (e.g. Lua Node = 24)
+//   ((idx << m) - idx) << k         -> stride = ((1 << m) - 1) << k
+//   zext/sext wrapping any of above
+// Returns (stride, idx_inst). stride == 0 means not a scaled index.
+@overflow(wrap)
+fn sketch_match_scaled_index(f: ir.Function, id: u32, depth: u32) -> (u32, u32) {
+    let ni = f.num_insts()
+    if depth == 0u32 || id == core.NONE || id.to_u64() >= ni {
+        return (0u32, core.NONE)
+    }
+    let ii = id.to_u64()
+    let op = f.inst_op[ii]
+    if op == ir.OP_ZEXT || op == ir.OP_SEXT {
+        return sketch_match_scaled_index(f, f.inst_a[ii], depth - 1u32)
+    }
+    if op == ir.OP_SHL {
+        let (is_c, sh_i) = sketch_const_signed_i64(f, f.inst_b[ii])
+        if is_c && sh_i >= 1i64 && sh_i <= 12i64 {
+            let sh = sh_i.to_u32()
+            let lhs = f.inst_a[ii]
+            let (inner_s, inner_idx) = sketch_match_scaled_index(f, lhs, depth - 1u32)
+            if inner_s > 0u32 {
+                let prod = inner_s.to_u64() << sh.to_u64()
+                if prod > 0u64 && prod <= 65536u64 {
+                    return (prod.to_u32(), inner_idx)
+                }
+            }
+            return (1u32 << sh, lhs)
+        }
+        return (0u32, core.NONE)
+    }
+    if op == ir.OP_MUL {
+        let (ca, va) = sketch_const_signed_i64(f, f.inst_a[ii])
+        let (cb, vb) = sketch_const_signed_i64(f, f.inst_b[ii])
+        if cb && vb >= 2i64 && vb <= 65536i64 {
+            return (vb.to_u32(), f.inst_a[ii])
+        }
+        if ca && va >= 2i64 && va <= 65536i64 {
+            return (va.to_u32(), f.inst_b[ii])
+        }
+        return (0u32, core.NONE)
+    }
+    if op == ir.OP_ADD {
+        let a = f.inst_a[ii]
+        let b = f.inst_b[ii]
+        let (sa, ia) = sketch_match_scaled_index(f, a, depth - 1u32)
+        if sa > 0u32 && ia == b {
+            let sum = sa + 1u32
+            if sum <= 65536u32 { return (sum, b) }
+        }
+        let (sb, ib) = sketch_match_scaled_index(f, b, depth - 1u32)
+        if sb > 0u32 && ib == a {
+            let sum = sb + 1u32
+            if sum <= 65536u32 { return (sum, a) }
+        }
+        if sa > 0u32 && sb > 0u32 && ia == ib {
+            let sum = sa + sb
+            if sum <= 65536u32 { return (sum, ia) }
+        }
+        return (0u32, core.NONE)
+    }
+    if op == ir.OP_SUB {
+        let a = f.inst_a[ii]
+        let b = f.inst_b[ii]
+        let (sa, ia) = sketch_match_scaled_index(f, a, depth - 1u32)
+        if sa > 1u32 && ia == b {
+            return (sa - 1u32, b)
+        }
+        return (0u32, core.NONE)
+    }
+    (0u32, core.NONE)
+}
+
+fn sketch_find_frame_obj(frame: FrameInfo, frame_slots: [u16], off: i64) -> (u16, i32) {
+    let n = frame.escaped_bases.len()
+    for i in 0u64..n {
+        let esc = frame.escaped_bases[i]
+        if off >= esc.lo && off < esc.hi && i < frame_slots.len() {
+            let rel = off - esc.lo
+            if rel >= SKETCH_MIN_OFF && rel <= SKETCH_MAX_OFF {
+                return (frame_slots[i], rel.to_i32())
+            }
+        }
+    }
+    (ir.NONE_SLOT, 0i32)
+}
+
+fn sketch_mark_access_flag(mut arena: ir.SketchArena, s: SketchScratch, inst_id: u32, flag: u16) {
+    let ii = inst_id.to_u64()
+    if ii >= s.inst_acc_idx.len() { return }
+    let ai = s.inst_acc_idx[ii]
+    if ai != core.NONE && ai.to_u64() < arena.accesses.len() {
+        let fa = arena.accesses[ai.to_u64()]
+        fa.flags = fa.flags | flag
+        arena.accesses[ai.to_u64()] = fa
+    }
+}
+
+fn sketch_strip_ext(f: ir.Function, id: u32) -> u32 {
+    let ni = f.num_insts()
+    loop (cur: u32 = id, fuel: u32 = 4u32) {
+        if fuel == 0u32 || cur == core.NONE || cur.to_u64() >= ni { break cur }
+        let op = f.inst_op[cur.to_u64()]
+        if op == ir.OP_ZEXT || op == ir.OP_SEXT || op == ir.OP_TRUNC {
+            continue(f.inst_a[cur.to_u64()], fuel - 1u32)
+        }
+        break cur
+    }
+}
+
+// Check if an indirect call target looks like a virtual dispatch:
+//   target = LOAD(LOAD(obj + 0) + slot_off)   where slot_off % 8 == 0
+// Returns (is_vcall, obj_inst, vtable_slot)
+fn sketch_match_vcall(f: ir.Function, target_id: u32) -> (bool, u32, u16) {
+    let ni = f.num_insts()
+    if target_id == core.NONE || target_id.to_u64() >= ni {
+        return (false, core.NONE, ir.NONE_SLOT)
+    }
+    let ti = target_id.to_u64()
+    if f.inst_op[ti] != ir.OP_LOAD || f.inst_ty[ti] != 64u16 {
+        return (false, core.NONE, ir.NONE_SLOT)
+    }
+    let addr = f.inst_a[ti]
+    let vtbl_load = addr
+    let slot_off: i64 = 0i64
+    if addr != core.NONE && addr.to_u64() < ni && f.inst_op[addr.to_u64()] == ir.OP_ADD {
+        let (cb, vb) = sketch_const_signed_i64(f, f.inst_b[addr.to_u64()])
+        let (ca, va) = sketch_const_signed_i64(f, f.inst_a[addr.to_u64()])
+        if cb && vb >= 0i64 && (vb & 7i64) == 0i64 {
+            vtbl_load = f.inst_a[addr.to_u64()]
+            slot_off = vb
+        } else if ca && va >= 0i64 && (va & 7i64) == 0i64 {
+            vtbl_load = f.inst_b[addr.to_u64()]
+            slot_off = va
+        }
+    }
+    if vtbl_load != core.NONE && vtbl_load.to_u64() < ni
+        && f.inst_op[vtbl_load.to_u64()] == ir.OP_LOAD && f.inst_ty[vtbl_load.to_u64()] == 64u16
+    {
+        let obj = f.inst_a[vtbl_load.to_u64()]
+        let vslot = (slot_off >> 3i64).to_u64()
+        if vslot < 4096u64 {
+            return (true, obj, vslot.to_u16())
+        }
+    }
+    (false, core.NONE, ir.NONE_SLOT)
+}
+
+// Pure per-function O(|I|) SSA sketch extraction with reusable scratch and optional string VA set.
+@overflow(wrap)
+pub fn extract_func_sketch_with_scratch(
+    f: ir.Function,
+    func_id: u32,
+    func_va: u64,
+    frame: FrameInfo,
+    summary: ir.Summary,
+    str_vas: core.U64Map,
+    mut arena: ir.SketchArena,
+    mut s: SketchScratch,
+) {
+    let ni = f.num_insts()
+    let abi_id = f.abi_id
+    let nregs = ir.abi_reg_count(abi_id).to_u64()
+    sketch_reset_scratch(mut s, ni, nregs)
+
+    let head = ir.FuncSketchHead.empty(func_id, func_va)
+    head.fixed_gp = summary.fixed_gp
+    head.fixed_fp = summary.fixed_fp
+    head.variadic = summary.variadic
+
+    let slot_start = arena.slot_hints.len().to_u32()
+    let acc_start = arena.accesses.len().to_u32()
+    let copy_start = arena.copies.len().to_u32()
+    let call_start = arena.calls.len().to_u32()
+    let glob_start = arena.globals.len().to_u32()
+    let frame_start = arena.frame_structs.len().to_u32()
+
+    if f.entry == core.NONE || f.num_blocks() == 0u64 {
+        head.slots = core.ListRef.new(slot_start, 0u32)
+        head.accesses = core.ListRef.new(acc_start, 0u32)
+        head.copies = core.ListRef.new(copy_start, 0u32)
+        head.calls = core.ListRef.new(call_start, 0u32)
+        head.globals = core.ListRef.new(glob_start, 0u32)
+        head.frame_structs = core.ListRef.new(frame_start, 0u32)
+        arena.funcs.push(head)
+        return
+    }
+
+    s.cfg.compute(f)
+
+    // Map ABI argument registers to parameter slot indices 0..13 (int args then vec args).
+    let ngp = ir.abi_int_arg_count(abi_id)
+    for i in 0u32..ngp {
+        let r = ir.abi_int_arg(abi_id, i)
+        if r.to_u64() < nregs && i.to_u64() < ir.MAX_SIG_PARAMS {
+            s.reg_param_slot[r.to_u64()] = i.to_u16()
+        }
+    }
+    let nfp = ir.abi_vec_arg_count(abi_id)
+    for j in 0u32..nfp {
+        let pidx = ngp + j
+        if pidx.to_u64() >= ir.MAX_SIG_PARAMS { break }
+        let r = ir.abi_vec_arg(abi_id, j)
+        if r.to_u64() < nregs {
+            s.reg_param_slot[r.to_u64()] = pidx.to_u16()
+        }
+    }
+
+    let sp_reg = ir.abi_sp_reg(abi_id)
+    let ret_gp0 = ir.abi_int_ret0(abi_id)
+    let ret_fp0 = ir.abi_vec_ret0(abi_id)
+
+    // Pre-allocate slots for frame.escaped_bases so stack structs unify across calls.
+    let frame_slots = Vec.new<u16>()
+    let nesc = frame.escaped_bases.len()
+    for i in 0u64..nesc {
+        let esc = frame.escaped_bases[i]
+        let sz_i64 = esc.hi - esc.lo
+        let sz_u32 = if sz_i64 > 0i64 && sz_i64 <= 65536i64 { sz_i64.to_u32() } else { 0u32 }
+        let abs_lo = if esc.lo < 0i64 { 0i64 - esc.lo } else { esc.lo }
+        let anchor = ir.ANCHOR_FRAME | (abs_lo.to_u32() & ir.ANCHOR_VAL_MASK)
+        let fsl = sketch_alloc_slot(mut arena, slot_start, ir.TypeAtom.struct_ptr(ir.NONE_STRUCT), anchor)
+        frame_slots.push(fsl)
+        if fsl != ir.NONE_SLOT {
+            arena.frame_structs.push((esc.lo.to_i32(), fsl, sz_u32))
+            let bi = esc.base_inst.to_u64()
+            if esc.base_inst != core.NONE && bi < ni {
+                s.inst_slot[bi] = fsl
+                s.addr_base[bi] = fsl
+                s.addr_off[bi] = 0i32
+            }
+        }
+    }
+
+    // Pre-allocate slots for OP_PARAMs so forward/back-edge references resolve in single RPO pass.
+    for blk in s.cfg.rpo {
+        let cur = f.blk_first[blk.to_u64()]
+        loop (id: u32 = cur) {
+            if id == core.NONE { break () }
+            let ii = id.to_u64()
+            if f.inst_op[ii] != ir.OP_PARAM { break () }
+            let ty = f.inst_ty[ii]
+            let hint = if ty == 1u16 { ir.TypeAtom.bool_ty() }
+                else if ty >= 8u16 && ty <= 64u16 { ir.TypeAtom.uint_ty(ty) }
+                else { ir.TypeAtom.top() }
+            let sl = sketch_alloc_slot(mut arena, slot_start, hint, ir.ANCHOR_INST | (id & ir.ANCHOR_VAL_MASK))
+            s.inst_slot[ii] = sl
+            if ty == 64u16 {
+                s.addr_base[ii] = sl
+                s.addr_off[ii] = 0i32
+            }
+            continue(f.inst_next[ii])
+        }
+    }
+
+    // Pass 1: Single RPO sweep extracting slots, address trees, field accesses, scalar hints, calls, returns.
+    for blk in s.cfg.rpo {
+        let cur = f.blk_first[blk.to_u64()]
+        loop (id: u32 = cur) {
+            if id == core.NONE { break () }
+            let ii = id.to_u64()
+            let op = f.inst_op[ii]
+            let ty = f.inst_ty[ii]
+            let a = f.inst_a[ii]
+            let b = f.inst_b[ii]
+            let c = f.inst_c[ii]
+
+            if op == ir.OP_ENTRY_REG {
+                if c == sp_reg {
+                    s.is_frame[ii] = true
+                    s.frame_off[ii] = 0i64
+                } else if c.to_u64() < nregs {
+                    let pidx = s.reg_param_slot[c.to_u64()]
+                    let hint = if ty == 128u16 { ir.TypeAtom.top() } else { ir.TypeAtom.top() }
+                    let sl = sketch_alloc_slot(mut arena, slot_start, hint, ir.ANCHOR_REG | (c & ir.ANCHOR_VAL_MASK))
+                    s.inst_slot[ii] = sl
+                    if ty == 64u16 {
+                        s.addr_base[ii] = sl
+                        s.addr_off[ii] = 0i32
+                    }
+                    if pidx != ir.NONE_SLOT && pidx.to_u64() < ir.MAX_SIG_PARAMS {
+                        head.param_slots[pidx.to_u64()] = sl
+                    }
+                }
+            } else if op == ir.OP_ADD || op == ir.OP_SUB {
+                let is_sub = op == ir.OP_SUB
+                let ai = a.to_u64()
+                let bi = b.to_u64()
+                let (ca, va) = sketch_const_signed_i64(f, a)
+                let (cb, vb) = sketch_const_signed_i64(f, b)
+                let handled = false
+
+                // 1. Frame pointer chain: (frame + off) +/- const
+                if ai < ni && s.is_frame[ai] && cb {
+                    let nf = if is_sub { s.frame_off[ai] - vb } else { s.frame_off[ai] + vb }
+                    s.is_frame[ii] = true
+                    s.frame_off[ii] = nf
+                    let (fsl, frel) = sketch_find_frame_obj(frame, frame_slots.view_of(), nf)
+                    if fsl != ir.NONE_SLOT {
+                        s.addr_base[ii] = fsl
+                        s.addr_off[ii] = frel
+                        if frel == 0i32 && s.inst_slot[ii] == ir.NONE_SLOT {
+                            s.inst_slot[ii] = fsl
+                        }
+                    }
+                    handled = true
+                }
+
+                // 2. Base pointer +/- constant offset
+                if !handled && ai < ni && s.addr_base[ai] != ir.NONE_SLOT && cb {
+                    let delta = if is_sub { 0i64 - vb } else { vb }
+                    if s.addr_stride[ai] != 0u32 {
+                        let neo = s.addr_elem_off[ai].to_i64() + delta
+                        if neo >= SKETCH_MIN_OFF && neo <= SKETCH_MAX_OFF {
+                            s.addr_base[ii] = s.addr_base[ai]
+                            s.addr_off[ii] = s.addr_off[ai]
+                            s.addr_stride[ii] = s.addr_stride[ai]
+                            s.addr_elem_off[ii] = neo.to_i32()
+                            s.addr_has_idx[ii] = s.addr_has_idx[ai]
+                            handled = true
+                        }
+                    } else {
+                        let no = s.addr_off[ai].to_i64() + delta
+                        if no >= SKETCH_MIN_OFF && no <= SKETCH_MAX_OFF {
+                            s.addr_base[ii] = s.addr_base[ai]
+                            s.addr_off[ii] = no.to_i32()
+                            handled = true
+                        }
+                    }
+                }
+                if !handled && !is_sub && bi < ni && s.addr_base[bi] != ir.NONE_SLOT && ca {
+                    if s.addr_stride[bi] != 0u32 {
+                        let neo = s.addr_elem_off[bi].to_i64() + va
+                        if neo >= SKETCH_MIN_OFF && neo <= SKETCH_MAX_OFF {
+                            s.addr_base[ii] = s.addr_base[bi]
+                            s.addr_off[ii] = s.addr_off[bi]
+                            s.addr_stride[ii] = s.addr_stride[bi]
+                            s.addr_elem_off[ii] = neo.to_i32()
+                            s.addr_has_idx[ii] = s.addr_has_idx[bi]
+                            handled = true
+                        }
+                    } else {
+                        let no = s.addr_off[bi].to_i64() + va
+                        if no >= SKETCH_MIN_OFF && no <= SKETCH_MAX_OFF {
+                            s.addr_base[ii] = s.addr_base[bi]
+                            s.addr_off[ii] = no.to_i32()
+                            handled = true
+                        }
+                    }
+                }
+
+                // 3. Base pointer + scaled index (strided array access!)
+                if !handled && !is_sub && ai < ni && s.addr_base[ai] != ir.NONE_SLOT && s.addr_stride[ai] == 0u32 {
+                    let (stride, _idx) = sketch_match_scaled_index(f, b, 4u32)
+                    if stride > 0u32 {
+                        s.addr_base[ii] = s.addr_base[ai]
+                        s.addr_off[ii] = s.addr_off[ai]
+                        s.addr_stride[ii] = stride
+                        s.addr_elem_off[ii] = 0i32
+                        s.addr_has_idx[ii] = true
+                        handled = true
+                    } else if bi < ni && f.inst_op[bi] != ir.OP_CONST && s.addr_base[bi] == ir.NONE_SLOT {
+                        // Unscaled index base + idx (byte array stride=1)
+                        s.addr_base[ii] = s.addr_base[ai]
+                        s.addr_off[ii] = s.addr_off[ai]
+                        s.addr_stride[ii] = 1u32
+                        s.addr_elem_off[ii] = 0i32
+                        s.addr_has_idx[ii] = true
+                        handled = true
+                    }
+                }
+                if !handled && !is_sub && bi < ni && s.addr_base[bi] != ir.NONE_SLOT && s.addr_stride[bi] == 0u32 {
+                    let (stride, _idx) = sketch_match_scaled_index(f, a, 4u32)
+                    if stride > 0u32 {
+                        s.addr_base[ii] = s.addr_base[bi]
+                        s.addr_off[ii] = s.addr_off[bi]
+                        s.addr_stride[ii] = stride
+                        s.addr_elem_off[ii] = 0i32
+                        s.addr_has_idx[ii] = true
+                        handled = true
+                    } else if ai < ni && f.inst_op[ai] != ir.OP_CONST && s.addr_base[ai] == ir.NONE_SLOT {
+                        s.addr_base[ii] = s.addr_base[bi]
+                        s.addr_off[ii] = s.addr_off[bi]
+                        s.addr_stride[ii] = 1u32
+                        s.addr_elem_off[ii] = 0i32
+                        s.addr_has_idx[ii] = true
+                        handled = true
+                    }
+                }
+
+                // 4. Global VA + scaled index (e.g. &g_table + idx * stride)
+                if !handled && !is_sub && ca && sketch_is_img_global_va(f, f.const_u64(a)) {
+                    let gva = f.const_u64(a)
+                    let (stride, _idx) = sketch_match_scaled_index(f, b, 4u32)
+                    if stride > 0u32 {
+                        let gsl = sketch_get_or_alloc_global(mut arena, slot_start, mut s, gva)
+                        s.addr_base[ii] = gsl
+                        s.addr_off[ii] = 0i32
+                        s.addr_stride[ii] = stride
+                        s.addr_elem_off[ii] = 0i32
+                        s.addr_has_idx[ii] = true
+                    }
+                } else if !handled && !is_sub && cb && sketch_is_img_global_va(f, f.const_u64(b)) {
+                    let gva = f.const_u64(b)
+                    let (stride, _idx) = sketch_match_scaled_index(f, a, 4u32)
+                    if stride > 0u32 {
+                        let gsl = sketch_get_or_alloc_global(mut arena, slot_start, mut s, gva)
+                        s.addr_base[ii] = gsl
+                        s.addr_off[ii] = 0i32
+                        s.addr_stride[ii] = stride
+                        s.addr_elem_off[ii] = 0i32
+                        s.addr_has_idx[ii] = true
+                    }
+                }
+            } else if op == ir.OP_LOAD {
+                let ai = a.to_u64()
+                let base_sl = if ai < ni { s.addr_base[ai] } else { ir.NONE_SLOT }
+                let off = if ai < ni { s.addr_off[ai] } else { 0i32 }
+                let stride = if ai < ni { s.addr_stride[ai] } else { 0u32 }
+                let elem_off = if ai < ni { s.addr_elem_off[ai] } else { 0i32 }
+
+                // Direct global VA load
+                if base_sl == ir.NONE_SLOT && ai < ni && f.inst_op[ai] == ir.OP_CONST {
+                    let gva = f.const_u64(a)
+                    if sketch_is_img_global_va(f, gva) {
+                        base_sl = sketch_get_or_alloc_global(mut arena, slot_start, mut s, gva)
+                        off = 0i32
+                    }
+                }
+
+                // Allocate value slot for pointer-sized loads (enables nested ptr-chase & linked-list!)
+                let val_sl = ir.NONE_SLOT
+                if ty == 64u16 {
+                    val_sl = sketch_alloc_slot(mut arena, slot_start, ir.TypeAtom.top(), ir.ANCHOR_INST | (id & ir.ANCHOR_VAL_MASK))
+                    s.inst_slot[ii] = val_sl
+                    s.addr_base[ii] = val_sl
+                    s.addr_off[ii] = 0i32
+                }
+
+                if base_sl != ir.NONE_SLOT {
+                    let fa_flags: u16 = ir.FA_NONE
+                    if stride != 0u32 {
+                        fa_flags = fa_flags | ir.FA_STRIDED
+                    }
+                    let acc_idx = arena.accesses.len().to_u32()
+                    arena.accesses.push(ir.FieldAccess.new(base_sl, val_sl, off, ty, fa_flags, stride, elem_off))
+                    s.inst_acc_idx[ii] = acc_idx
+                    sketch_set_slot_flag(mut arena, slot_start, base_sl, ir.ROLE_READ)
+                }
+            } else if op == ir.OP_STORE {
+                let ai = a.to_u64()
+                let bi = b.to_u64()
+                let base_sl = if ai < ni { s.addr_base[ai] } else { ir.NONE_SLOT }
+                let off = if ai < ni { s.addr_off[ai] } else { 0i32 }
+                let stride = if ai < ni { s.addr_stride[ai] } else { 0u32 }
+                let elem_off = if ai < ni { s.addr_elem_off[ai] } else { 0i32 }
+                let vbits = if bi < ni { f.inst_ty[bi] } else { 64u16 }
+
+                if base_sl == ir.NONE_SLOT && ai < ni && f.inst_op[ai] == ir.OP_CONST {
+                    let gva = f.const_u64(a)
+                    if sketch_is_img_global_va(f, gva) {
+                        base_sl = sketch_get_or_alloc_global(mut arena, slot_start, mut s, gva)
+                        off = 0i32
+                    }
+                }
+
+                if base_sl != ir.NONE_SLOT {
+                    let fa_flags: u16 = ir.FA_STORE
+                    if stride != 0u32 {
+                        fa_flags = fa_flags | ir.FA_STRIDED
+                    }
+                    let val_sl = ir.NONE_SLOT
+                    if bi < ni {
+                        let vop = f.inst_op[bi]
+                        if vop == ir.OP_CONST {
+                            fa_flags = fa_flags | ir.FA_CONST_INIT
+                            let cv = f.const_u64(b)
+                            if vbits == 64u16 && off == 0i32 && stride == 0u32 && sketch_is_img_global_va(f, cv) && !str_vas.contains(cv) {
+                                fa_flags = fa_flags | ir.FA_VTABLE
+                            } else if vbits == 64u16 && str_vas.contains(cv) {
+                                // Storing string literal into struct field
+                                val_sl = sketch_alloc_slot(mut arena, slot_start, ir.TypeAtom.cstr(), ir.ANCHOR_INST | (b & ir.ANCHOR_VAL_MASK))
+                                fa_flags = fa_flags | ir.FA_PTR_VAL
+                            }
+                        } else if sketch_is_float_op(vop) {
+                            fa_flags = fa_flags | ir.FA_FLOAT
+                        } else if vop == ir.OP_SEXT {
+                            fa_flags = fa_flags | ir.FA_SIGNED
+                        } else {
+                            // Only link val_slot when value is an offset-0 pointer/slot (not base + off)
+                            if s.inst_slot[bi] != ir.NONE_SLOT && (s.addr_base[bi] == ir.NONE_SLOT || (s.addr_off[bi] == 0i32 && s.addr_stride[bi] == 0u32)) {
+                                val_sl = s.inst_slot[bi]
+                                if vbits == 64u16 {
+                                    fa_flags = fa_flags | ir.FA_PTR_VAL
+                                }
+                            }
+                        }
+                    }
+                    let acc_idx = arena.accesses.len().to_u32()
+                    arena.accesses.push(ir.FieldAccess.new(base_sl, val_sl, off, vbits, fa_flags, stride, elem_off))
+                    s.inst_acc_idx[ii] = acc_idx
+                    sketch_set_slot_flag(mut arena, slot_start, base_sl, ir.ROLE_WRITE)
+                }
+            } else if op == ir.OP_ICMP {
+                let cc = ir.sub_kind(f.inst_sub[ii])
+                let ai = a.to_u64()
+                let bi = b.to_u64()
+                let cmp_bits = if ai < ni { f.inst_ty[ai] } else { 64u16 }
+                let is_signed = cc == ir.ICC_SLT || cc == ir.ICC_SLE || cc == ir.ICC_SGT || cc == ir.ICC_SGE
+                let is_unsigned = cc == ir.ICC_ULT || cc == ir.ICC_ULE || cc == ir.ICC_UGT || cc == ir.ICC_UGE
+
+                if is_signed {
+                    let ra = sketch_strip_ext(f, a)
+                    let rb = sketch_strip_ext(f, b)
+                    let sbits = if ra.to_u64() < ni { f.inst_ty[ra.to_u64()] } else { cmp_bits }
+                    if ra.to_u64() < ni {
+                        sketch_join_slot_hint(mut arena, slot_start, s.inst_slot[ra.to_u64()], ir.TypeAtom.int_ty(sbits))
+                        sketch_mark_access_flag(mut arena, s, ra, ir.FA_SIGNED)
+                    }
+                    if rb.to_u64() < ni {
+                        let sbits_b = f.inst_ty[rb.to_u64()]
+                        sketch_join_slot_hint(mut arena, slot_start, s.inst_slot[rb.to_u64()], ir.TypeAtom.int_ty(sbits_b))
+                        sketch_mark_access_flag(mut arena, s, rb, ir.FA_SIGNED)
+                    }
+                } else if is_unsigned {
+                    let ra = sketch_strip_ext(f, a)
+                    let rb = sketch_strip_ext(f, b)
+                    if ra.to_u64() < ni {
+                        sketch_join_slot_hint(mut arena, slot_start, s.inst_slot[ra.to_u64()], ir.TypeAtom.uint_ty(f.inst_ty[ra.to_u64()]))
+                    }
+                    if rb.to_u64() < ni {
+                        sketch_join_slot_hint(mut arena, slot_start, s.inst_slot[rb.to_u64()], ir.TypeAtom.uint_ty(f.inst_ty[rb.to_u64()]))
+                    }
+                } else if (cc == ir.ICC_EQ || cc == ir.ICC_NE) && cmp_bits == 64u16 {
+                    // Pointer equality unification or nullability check
+                    let (ca, va) = sketch_const_signed_i64(f, a)
+                    let (cb, vb) = sketch_const_signed_i64(f, b)
+                    if cb && vb == 0i64 && ai < ni && s.inst_slot[ai] != ir.NONE_SLOT {
+                        sketch_set_slot_flag(mut arena, slot_start, s.inst_slot[ai], ir.ROLE_NULLABLE)
+                    } else if ca && va == 0i64 && bi < ni && s.inst_slot[bi] != ir.NONE_SLOT {
+                        sketch_set_slot_flag(mut arena, slot_start, s.inst_slot[bi], ir.ROLE_NULLABLE)
+                    } else if ai < ni && bi < ni {
+                        let sa = s.inst_slot[ai]
+                        let sb = s.inst_slot[bi]
+                        if sa != ir.NONE_SLOT && sb != ir.NONE_SLOT && sa != sb {
+                            arena.copies.push(ir.pack_copy_edge(sa, sb))
+                        }
+                    }
+                }
+            } else if op == ir.OP_SEXT {
+                let ai = a.to_u64()
+                if ai < ni {
+                    let sbits = f.inst_ty[ai]
+                    sketch_join_slot_hint(mut arena, slot_start, s.inst_slot[ai], ir.TypeAtom.int_ty(sbits))
+                    sketch_mark_access_flag(mut arena, s, a, ir.FA_SIGNED)
+                }
+            } else if op == ir.OP_ZEXT {
+                let ai = a.to_u64()
+                if ai < ni {
+                    let sbits = f.inst_ty[ai]
+                    if sbits <= 32u16 {
+                        sketch_join_slot_hint(mut arena, slot_start, s.inst_slot[ai], ir.TypeAtom.uint_ty(sbits))
+                    }
+                }
+            } else if op == ir.OP_TRUNC {
+                // Narrowing an entry-reg parameter (e.g. (uint32_t)rsi) provides scalar width evidence
+                let ai = a.to_u64()
+                if ai < ni && f.inst_op[ai] == ir.OP_ENTRY_REG && ty >= 8u16 && ty <= 32u16 {
+                    sketch_join_slot_hint(mut arena, slot_start, s.inst_slot[ai], ir.TypeAtom.uint_ty(ty))
+                }
+            } else if op == ir.OP_SDIV || op == ir.OP_SREM || op == ir.OP_ASHR || op == ir.OP_SMIN || op == ir.OP_SMAX || op == ir.OP_SITOF {
+                let ra = sketch_strip_ext(f, a)
+                if ra.to_u64() < ni {
+                    sketch_join_slot_hint(mut arena, slot_start, s.inst_slot[ra.to_u64()], ir.TypeAtom.int_ty(f.inst_ty[ra.to_u64()]))
+                    sketch_mark_access_flag(mut arena, s, ra, ir.FA_SIGNED)
+                }
+            } else if sketch_is_float_op(op) {
+                let fbits = if ty == 32u16 || ty == 64u16 { ty } else if a.to_u64() < ni { f.inst_ty[a.to_u64()] } else { 64u16 }
+                let ra = sketch_strip_ext(f, a)
+                if ra.to_u64() < ni && op != ir.OP_SITOF && op != ir.OP_UITOF {
+                    sketch_join_slot_hint(mut arena, slot_start, s.inst_slot[ra.to_u64()], ir.TypeAtom.float_ty(fbits))
+                    sketch_mark_access_flag(mut arena, s, ra, ir.FA_FLOAT)
+                }
+                if (op >= ir.OP_FADD && op <= ir.OP_FDIV) || op == ir.OP_FCMP || op == ir.OP_FMIN || op == ir.OP_FMAX {
+                    let rb = sketch_strip_ext(f, b)
+                    if rb.to_u64() < ni {
+                        sketch_join_slot_hint(mut arena, slot_start, s.inst_slot[rb.to_u64()], ir.TypeAtom.float_ty(fbits))
+                        sketch_mark_access_flag(mut arena, s, rb, ir.FA_FLOAT)
+                    }
+                }
+            } else if op == ir.OP_SELECT {
+                // Propagate pointer identity across select(cond, x, y)
+                let bi = b.to_u64()
+                let ci = c.to_u64()
+                if ty == 64u16 && bi < ni && ci < ni {
+                    let sb = s.inst_slot[bi]
+                    let sc = s.inst_slot[ci]
+                    if sb != ir.NONE_SLOT || sc != ir.NONE_SLOT {
+                        let sl = sketch_alloc_slot(mut arena, slot_start, ir.TypeAtom.top(), ir.ANCHOR_INST | (id & ir.ANCHOR_VAL_MASK))
+                        s.inst_slot[ii] = sl
+                        s.addr_base[ii] = sl
+                        s.addr_off[ii] = 0i32
+                        if sl != ir.NONE_SLOT {
+                            if sb != ir.NONE_SLOT { arena.copies.push(ir.pack_copy_edge(sl, sb)) }
+                            if sc != ir.NONE_SLOT { arena.copies.push(ir.pack_copy_edge(sl, sc)) }
+                        }
+                    }
+                }
+            } else if op == ir.OP_CALL || op == ir.OP_TAIL_CALL {
+                let site = c.to_u64()
+                if site < f.site_mem.len() {
+                    let has_tgt = f.site_has_target[site]
+                    let callee_va = if has_tgt { f.site_target[site] } else { 0u64 }
+                    let cb = ir.CallBinding.empty(callee_va)
+                    if !has_tgt { cb.flags = cb.flags | ir.CB_INDIRECT }
+                    if op == ir.OP_TAIL_CALL { cb.flags = cb.flags | ir.CB_TAIL }
+
+                    let vargs = f.variadic_args_view(id)
+                    let sreads = f.site_reads_view(c)
+
+                    // For indirect calls, operand 0 is the target address; sreads match vargs[1..]
+                    let arg_off: u64 = if has_tgt { 0u64 } else { 1u64 }
+                    if !has_tgt && vargs.len() > 0u64 {
+                        let (is_vc, _obj, vslot) = sketch_match_vcall(f, vargs[0u64])
+                        if is_vc {
+                            cb.flags = cb.flags | ir.CB_VCALL
+                            cb.vtable_slot = vslot
+                        }
+                    }
+
+                    let max_nargs: u8 = 0u8
+                    let nr = sreads.len()
+                    for k in 0u64..nr {
+                        let vi = k + arg_off
+                        if vi >= vargs.len() { break }
+                        let reg = sreads[k].to_u32()
+                        if reg.to_u64() >= nregs { continue }
+                        let pidx = s.reg_param_slot[reg.to_u64()]
+                        if pidx == ir.NONE_SLOT || pidx.to_u64() >= ir.MAX_CALL_ARGS { continue }
+                        let p_u64 = pidx.to_u64()
+                        if pidx.to_u8() + 1u8 > max_nargs {
+                            max_nargs = pidx.to_u8() + 1u8
+                        }
+                        let av = vargs[vi]
+                        let avi = av.to_u64()
+                        if avi >= ni { continue }
+                        if f.inst_op[avi] == ir.OP_CONST {
+                            let cv = f.const_u64(av)
+                            if str_vas.contains(cv) {
+                                cb.const_str_mask = cb.const_str_mask | (1u16 << pidx)
+                            }
+                            if cv >= 8u64 && cv <= 65536u64 && (cv & 3u64) == 0u64 && cb.const_size_arg == 0u32 {
+                                cb.const_size_arg = cv.to_u32()
+                            }
+                        } else if s.inst_slot[avi] != ir.NONE_SLOT
+                            && (s.addr_base[avi] == ir.NONE_SLOT || (s.addr_off[avi] == 0i32 && s.addr_stride[avi] == 0u32))
+                        {
+                            cb.arg_slots[p_u64] = s.inst_slot[avi]
+                        } else if s.addr_base[avi] != ir.NONE_SLOT && s.addr_off[avi] == 0i32 && s.addr_stride[avi] == 0u32 {
+                            cb.arg_slots[p_u64] = s.addr_base[avi]
+                        } else if f.inst_op[avi] == ir.OP_ZEXT || f.inst_op[avi] == ir.OP_SEXT || f.inst_op[avi] == ir.OP_TRUNC {
+                            let inner = sketch_strip_ext(f, av)
+                            if inner.to_u64() < ni && s.inst_slot[inner.to_u64()] != ir.NONE_SLOT
+                                && s.addr_off[inner.to_u64()] == 0i32 && s.addr_stride[inner.to_u64()] == 0u32
+                            {
+                                cb.arg_slots[p_u64] = s.inst_slot[inner.to_u64()]
+                            }
+                        }
+                    }
+                    cb.nargs = max_nargs
+
+                    // Scan immediately following OP_CALL_DEF projections for GP/FP return values.
+                    if op == ir.OP_CALL {
+                        loop (cd: u32 = f.inst_next[ii]) {
+                            if cd == core.NONE { break () }
+                            let cdi = cd.to_u64()
+                            if f.inst_op[cdi] != ir.OP_CALL_DEF || f.inst_a[cdi] != id { break () }
+                            let dreg = f.inst_c[cdi]
+                            if dreg == ret_gp0 {
+                                let rsl = sketch_alloc_slot(mut arena, slot_start, ir.TypeAtom.top(), ir.ANCHOR_INST | (cd & ir.ANCHOR_VAL_MASK))
+                                s.inst_slot[cdi] = rsl
+                                s.addr_base[cdi] = rsl
+                                s.addr_off[cdi] = 0i32
+                                cb.ret_slot = rsl
+                            } else if dreg == ret_fp0 && cb.ret_slot == ir.NONE_SLOT {
+                                let rsl = sketch_alloc_slot(mut arena, slot_start, ir.TypeAtom.top(), ir.ANCHOR_INST | (cd & ir.ANCHOR_VAL_MASK))
+                                s.inst_slot[cdi] = rsl
+                            }
+                            continue(f.inst_next[cdi])
+                        }
+                    }
+
+                    arena.calls.push(cb)
+                }
+            } else if op == ir.OP_RETURN {
+                let site = c.to_u64()
+                if site < f.site_mem.len() {
+                    let vargs = f.variadic_args_view(id)
+                    let sreads = f.site_reads_view(c)
+                    let nr = sreads.len()
+                    for k in 0u64..nr {
+                        if k >= vargs.len() { break }
+                        let reg = sreads[k].to_u32()
+                        if reg != ret_gp0 && reg != ret_fp0 { continue }
+                        let rv = vargs[k]
+                        let rvi = rv.to_u64()
+                        if rvi >= ni { continue }
+                        let rsl = s.inst_slot[rvi]
+                        if rsl == ir.NONE_SLOT && s.addr_base[rvi] != ir.NONE_SLOT && s.addr_off[rvi] == 0i32 && s.addr_stride[rvi] == 0u32 {
+                            rsl = s.addr_base[rvi]
+                        }
+                        if rsl == ir.NONE_SLOT && f.inst_op[rvi] == ir.OP_CONST && str_vas.contains(f.const_u64(rv)) {
+                            rsl = sketch_alloc_slot(mut arena, slot_start, ir.TypeAtom.cstr(), ir.ANCHOR_INST | (rv & ir.ANCHOR_VAL_MASK))
+                        }
+                        if rsl == ir.NONE_SLOT && f.inst_op[rvi] == ir.OP_ZEXT {
+                            let inner = sketch_strip_ext(f, rv)
+                            if inner.to_u64() < ni {
+                                let ibits = f.inst_ty[inner.to_u64()]
+                                if s.inst_slot[inner.to_u64()] != ir.NONE_SLOT {
+                                    rsl = s.inst_slot[inner.to_u64()]
+                                } else if ibits <= 64u16 {
+                                    rsl = sketch_alloc_slot(mut arena, slot_start, ir.TypeAtom.uint_ty(ibits), ir.ANCHOR_INST | (rv & ir.ANCHOR_VAL_MASK))
+                                }
+                            }
+                        }
+                        if rsl != ir.NONE_SLOT {
+                            if head.ret_slot == ir.NONE_SLOT {
+                                head.ret_slot = rsl
+                            } else if head.ret_slot != rsl {
+                                arena.copies.push(ir.pack_copy_edge(head.ret_slot, rsl))
+                            }
+                        }
+                    }
+                }
+            }
+
+            continue(f.inst_next[ii])
+        }
+    }
+
+    // Pass 2: Process OP_PARAM phi edges (captures linked-list cycles & strided cursor loops p = p + K).
+    let acc_end = arena.accesses.len().to_u32()
+    for blk in s.cfg.rpo {
+        let np = f.blk_params[blk.to_u64()]
+        if np == 0u32 { continue }
+        let pedges = s.cfg.pred_edges_view(blk)
+        let cur = f.blk_first[blk.to_u64()]
+        loop (id: u32 = cur, pk: u32 = 0u32) {
+            if id == core.NONE || pk >= np { break () }
+            let ii = id.to_u64()
+            if f.inst_op[ii] != ir.OP_PARAM { break () }
+            let p_sl = s.inst_slot[ii]
+            if p_sl != ir.NONE_SLOT {
+                // Detect pointer induction loop: p_next = p + K (stride K > 0)
+                let loop_stride: u32 = 0u32
+                for ei_idx in 0u64..pedges.len() {
+                    let e = pedges[ei_idx]
+                    if pk < f.edge_arg_len[e.to_u64()] {
+                        let av = f.pool[f.edge_arg_start[e.to_u64()].to_u64() + pk.to_u64()]
+                        let avi = av.to_u64()
+                        if avi < ni && s.addr_base[avi] == p_sl && s.addr_off[avi] > 0i32 && s.addr_stride[avi] == 0u32 {
+                            loop_stride = s.addr_off[avi].to_u32()
+                        }
+                    }
+                }
+                if loop_stride > 0u32 {
+                    // Rewrite direct field accesses on p_sl into strided element accesses (stride=loop_stride)
+                    for ai in acc_start..acc_end {
+                        let fa = arena.accesses[ai.to_u64()]
+                        if fa.base_slot == p_sl && (fa.flags & ir.FA_STRIDED) == 0u16 {
+                            fa.flags = fa.flags | ir.FA_STRIDED
+                            fa.stride = loop_stride
+                            fa.elem_off = fa.off
+                            fa.off = 0i32
+                            arena.accesses[ai.to_u64()] = fa
+                        }
+                    }
+                }
+                // Link non-self incoming phi arguments
+                for ei_idx in 0u64..pedges.len() {
+                    let e = pedges[ei_idx]
+                    if pk < f.edge_arg_len[e.to_u64()] {
+                        let av = f.pool[f.edge_arg_start[e.to_u64()].to_u64() + pk.to_u64()]
+                        let avi = av.to_u64()
+                        if avi >= ni || av == id { continue }
+                        if loop_stride > 0u32 && s.addr_base[avi] == p_sl {
+                            continue
+                        }
+                        let av_sl = s.inst_slot[avi]
+                        if av_sl != ir.NONE_SLOT && av_sl != p_sl
+                            && (s.addr_base[avi] == ir.NONE_SLOT || (s.addr_off[avi] == 0i32 && s.addr_stride[avi] == 0u32))
+                        {
+                            arena.copies.push(ir.pack_copy_edge(p_sl, av_sl))
+                        } else if s.addr_base[avi] != ir.NONE_SLOT && s.addr_base[avi] != p_sl && s.addr_off[avi] == 0i32 && s.addr_stride[avi] == 0u32 {
+                            arena.copies.push(ir.pack_copy_edge(p_sl, s.addr_base[avi]))
+                        }
+                    }
+                }
+            }
+            continue(f.inst_next[ii], pk + 1u32)
+        }
+    }
+
+    head.slots = core.ListRef.new(slot_start, arena.slot_hints.len().to_u32() - slot_start)
+    head.accesses = core.ListRef.new(acc_start, arena.accesses.len().to_u32() - acc_start)
+    head.copies = core.ListRef.new(copy_start, arena.copies.len().to_u32() - copy_start)
+    head.calls = core.ListRef.new(call_start, arena.calls.len().to_u32() - call_start)
+    head.globals = core.ListRef.new(glob_start, arena.globals.len().to_u32() - glob_start)
+    head.frame_structs = core.ListRef.new(frame_start, arena.frame_structs.len().to_u32() - frame_start)
+    arena.funcs.push(head)
+}
+
+// Convenience pure entry point matching L1 contract (allocates a local SketchScratch).
+pub fn extract_func_sketch(f: ir.Function, func_va: u64, frame: FrameInfo, mut arena: ir.SketchArena) {
+    let s = SketchScratch.new()
+    let empty_strs = core.U64Map.new()
+    let fid = arena.funcs.len().to_u32()
+    let sum = ir.Summary.unknown(f.abi_id)
+    extract_func_sketch_with_scratch(f, fid, func_va, frame, sum, empty_strs, mut arena, mut s)
+}

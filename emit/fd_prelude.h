@@ -86,6 +86,27 @@ FD_CLOBBERED_GPRS(FD_CLOBBERED)
     X(uint128_t, xmm9) X(uint128_t, xmm10) X(uint128_t, xmm11) X(uint128_t, xmm12) X(uint128_t, xmm13) \
     X(uint128_t, xmm14) X(uint128_t, xmm15)
 FD_CLOBBERED_XMM(FD_CLOBBERED)
+#define FD_CLOBBERED_ARM64(X) \
+    X(uint64_t, x0) X(uint64_t, x1) X(uint64_t, x2) X(uint64_t, x3) \
+    X(uint64_t, x4) X(uint64_t, x5) X(uint64_t, x6) X(uint64_t, x7) \
+    X(uint64_t, x8) X(uint64_t, x9) X(uint64_t, x10) X(uint64_t, x11) \
+    X(uint64_t, x12) X(uint64_t, x13) X(uint64_t, x14) X(uint64_t, x15) \
+    X(uint64_t, x16) X(uint64_t, x17) X(uint64_t, x18) X(uint64_t, x19) \
+    X(uint64_t, x20) X(uint64_t, x21) X(uint64_t, x22) X(uint64_t, x23) \
+    X(uint64_t, x24) X(uint64_t, x25) X(uint64_t, x26) X(uint64_t, x27) \
+    X(uint64_t, x28) X(uint64_t, x29) X(uint64_t, x30) X(uint64_t, sp) \
+    X(bool, nzcv_n) X(bool, nzcv_z) X(bool, nzcv_c) X(bool, nzcv_v) \
+    X(uint128_t, v0) X(uint128_t, v1) X(uint128_t, v2) X(uint128_t, v3) \
+    X(uint128_t, v4) X(uint128_t, v5) X(uint128_t, v6) X(uint128_t, v7) \
+    X(uint128_t, v8) X(uint128_t, v9) X(uint128_t, v10) X(uint128_t, v11) \
+    X(uint128_t, v12) X(uint128_t, v13) X(uint128_t, v14) X(uint128_t, v15) \
+    X(uint128_t, v16) X(uint128_t, v17) X(uint128_t, v18) X(uint128_t, v19) \
+    X(uint128_t, v20) X(uint128_t, v21) X(uint128_t, v22) X(uint128_t, v23) \
+    X(uint128_t, v24) X(uint128_t, v25) X(uint128_t, v26) X(uint128_t, v27) \
+    X(uint128_t, v28) X(uint128_t, v29) X(uint128_t, v30) X(uint128_t, v31) \
+    X(uint64_t, tpidr_el0) X(uint64_t, tpidrro_el0) \
+    X(uint32_t, fpcr) X(uint32_t, fpsr)
+FD_CLOBBERED_ARM64(FD_CLOBBERED)
 
 /* A stack argument of a call the analysis did not find written; `where` names its slot. */
 #define __unset(where) __undef64()
@@ -1319,5 +1340,166 @@ FD_INLINE uint64_t fd_syscall(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2
     }
 #endif
 }
+
+/* ---- De-lowering, rotate, bulk-memory, BMI2, crypto, atomic, and system intrinsic helpers ---- */
+
+FD_INLINE uint8_t fd_rol8(uint8_t a, uint128_t n) { return rol8(a, n); }
+FD_INLINE uint16_t fd_rol16(uint16_t a, uint128_t n) { return rol16(a, n); }
+FD_INLINE uint32_t fd_rol32(uint32_t a, uint128_t n) { return rol32(a, n); }
+FD_INLINE uint64_t fd_rol64(uint64_t a, uint128_t n) { return rol64(a, n); }
+FD_INLINE uint8_t fd_ror8(uint8_t a, uint128_t n) { return ror8(a, n); }
+FD_INLINE uint16_t fd_ror16(uint16_t a, uint128_t n) { return ror16(a, n); }
+FD_INLINE uint32_t fd_ror32(uint32_t a, uint128_t n) { return ror32(a, n); }
+FD_INLINE uint64_t fd_ror64(uint64_t a, uint128_t n) { return ror64(a, n); }
+FD_INLINE uint64_t fd_rol(uint64_t a, uint64_t n, unsigned bits) { return (uint64_t)rol_w(a, n, bits); }
+FD_INLINE uint64_t fd_ror(uint64_t a, uint64_t n, unsigned bits) { return (uint64_t)ror_w(a, n, bits); }
+
+FD_INLINE void *fd_memset(void *dst, int val, size_t n) { return __builtin_memset(dst, val, n); }
+FD_INLINE void *fd_memcpy(void *dst, const void *src, size_t n) { return __builtin_memcpy(dst, src, n); }
+
+FD_INLINE uint32_t fd_crc32(uint32_t acc, uint64_t val, unsigned bytes) {
+    uint32_t crc = acc;
+    for (unsigned i = 0; i < bytes; i++) {
+        crc ^= (uint32_t)((val >> (8 * i)) & 0xffu);
+        for (unsigned b = 0; b < 8; b++)
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0x82f63b78u) : (crc >> 1);
+    }
+    return crc;
+}
+
+FD_INLINE uint64_t fd_pdep(uint64_t src, uint64_t mask) {
+    uint64_t res = 0;
+    for (uint64_t bb = 1; mask; bb <<= 1) {
+        if (src & bb) res |= mask & (~mask + 1);
+        mask &= mask - 1;
+    }
+    return res;
+}
+
+FD_INLINE uint64_t fd_pext(uint64_t src, uint64_t mask) {
+    uint64_t res = 0;
+    for (uint64_t bb = 1; mask; bb <<= 1) {
+        if (src & (mask & (~mask + 1))) res |= bb;
+        mask &= mask - 1;
+    }
+    return res;
+}
+
+FD_INLINE uint64_t fd_bzhi(uint64_t src, uint64_t idx) {
+    unsigned n = (unsigned)(idx & 0xffu);
+    return n >= 64 ? src : (src & (((uint64_t)1 << n) - 1));
+}
+
+FD_INLINE uint64_t fd_bextr(uint64_t src, uint64_t ctrl) {
+    unsigned start = (unsigned)(ctrl & 0xffu);
+    unsigned len = (unsigned)((ctrl >> 8) & 0xffu);
+    if (start >= 64 || len == 0) return 0;
+    uint64_t v = src >> start;
+    return len >= 64 ? v : (v & (((uint64_t)1 << len) - 1));
+}
+
+FD_INLINE uint64_t fd_atomic_cmpxchg(void *addr, uint64_t expected, uint64_t desired, unsigned width) {
+    if (width == 1) {
+        uint8_t e = (uint8_t)expected;
+        __atomic_compare_exchange_n((uint8_t *)addr, &e, (uint8_t)desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        return e;
+    } else if (width == 2) {
+        uint16_t e = (uint16_t)expected;
+        __atomic_compare_exchange_n((uint16_t *)addr, &e, (uint16_t)desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        return e;
+    } else if (width == 4) {
+        uint32_t e = (uint32_t)expected;
+        __atomic_compare_exchange_n((uint32_t *)addr, &e, (uint32_t)desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        return e;
+    } else {
+        uint64_t e = expected;
+        __atomic_compare_exchange_n((uint64_t *)addr, &e, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        return e;
+    }
+}
+
+FD_INLINE uint64_t fd_atomic_xadd(void *addr, uint64_t val, unsigned width) {
+    if (width == 1) return __atomic_fetch_add((uint8_t *)addr, (uint8_t)val, __ATOMIC_SEQ_CST);
+    if (width == 2) return __atomic_fetch_add((uint16_t *)addr, (uint16_t)val, __ATOMIC_SEQ_CST);
+    if (width == 4) return __atomic_fetch_add((uint32_t *)addr, (uint32_t)val, __ATOMIC_SEQ_CST);
+    return __atomic_fetch_add((uint64_t *)addr, val, __ATOMIC_SEQ_CST);
+}
+
+FD_INLINE uint64_t fd_atomic_xchg(void *addr, uint64_t val, unsigned width) {
+    if (width == 1) return __atomic_exchange_n((uint8_t *)addr, (uint8_t)val, __ATOMIC_SEQ_CST);
+    if (width == 2) return __atomic_exchange_n((uint16_t *)addr, (uint16_t)val, __ATOMIC_SEQ_CST);
+    if (width == 4) return __atomic_exchange_n((uint32_t *)addr, (uint32_t)val, __ATOMIC_SEQ_CST);
+    return __atomic_exchange_n((uint64_t *)addr, val, __ATOMIC_SEQ_CST);
+}
+
+FD_INLINE uint64_t fd_atomic_rmw(unsigned op, void *addr, uint64_t val, unsigned width) {
+    if (width == 1) {
+        uint8_t *p = (uint8_t *)addr; uint8_t v = (uint8_t)val;
+        if (op == 0) return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST);
+        if (op == 1) return __atomic_fetch_sub(p, v, __ATOMIC_SEQ_CST);
+        if (op == 2) return __atomic_fetch_and(p, v, __ATOMIC_SEQ_CST);
+        if (op == 3) return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST);
+        return __atomic_fetch_xor(p, v, __ATOMIC_SEQ_CST);
+    } else if (width == 2) {
+        uint16_t *p = (uint16_t *)addr; uint16_t v = (uint16_t)val;
+        if (op == 0) return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST);
+        if (op == 1) return __atomic_fetch_sub(p, v, __ATOMIC_SEQ_CST);
+        if (op == 2) return __atomic_fetch_and(p, v, __ATOMIC_SEQ_CST);
+        if (op == 3) return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST);
+        return __atomic_fetch_xor(p, v, __ATOMIC_SEQ_CST);
+    } else if (width == 4) {
+        uint32_t *p = (uint32_t *)addr; uint32_t v = (uint32_t)val;
+        if (op == 0) return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST);
+        if (op == 1) return __atomic_fetch_sub(p, v, __ATOMIC_SEQ_CST);
+        if (op == 2) return __atomic_fetch_and(p, v, __ATOMIC_SEQ_CST);
+        if (op == 3) return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST);
+        return __atomic_fetch_xor(p, v, __ATOMIC_SEQ_CST);
+    } else {
+        uint64_t *p = (uint64_t *)addr;
+        if (op == 0) return __atomic_fetch_add(p, val, __ATOMIC_SEQ_CST);
+        if (op == 1) return __atomic_fetch_sub(p, val, __ATOMIC_SEQ_CST);
+        if (op == 2) return __atomic_fetch_and(p, val, __ATOMIC_SEQ_CST);
+        if (op == 3) return __atomic_fetch_or(p, val, __ATOMIC_SEQ_CST);
+        return __atomic_fetch_xor(p, val, __ATOMIC_SEQ_CST);
+    }
+}
+
+FD_INLINE uint64_t fd_atomic_bt(unsigned op, void *addr, uint64_t bit, unsigned width) {
+    unsigned bits = width * 8;
+    uint64_t mask = (uint64_t)1 << (bit & (bits - 1));
+    uint64_t old = (op == 0) ? fd_atomic_rmw(3, addr, mask, width)
+                 : (op == 1) ? fd_atomic_rmw(2, addr, ~mask, width)
+                             : fd_atomic_rmw(4, addr, mask, width);
+    return (old & mask) != 0 ? 1 : 0;
+}
+
+FD_INLINE void fd_atomic_mfence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+
+FD_INLINE bool fd_atomic_cmpxchg16b(void *addr, uint64_t exp_lo, uint64_t exp_hi, uint64_t des_lo, uint64_t des_hi) {
+    uint128_t exp = u128(exp_hi, exp_lo);
+    uint128_t des = u128(des_hi, des_lo);
+    return __atomic_compare_exchange_n((uint128_t *)addr, &exp, des, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+FD_INLINE uint64_t fd_atomic_cmpxchg16b_lo(void) { return 0; }
+FD_INLINE uint64_t fd_atomic_cmpxchg16b_hi(void) { return 0; }
+
+FD_INLINE uint64_t fd_rdtsc(void) { fd_sys_state_t *st = fd_sys_state(); st->clock_ns += 100; return st->clock_ns; }
+FD_INLINE uint64_t fd_rdtscp(void) { return fd_rdtsc(); }
+FD_INLINE uint64_t fd_rdmsr(uint64_t msr) { (void)msr; return 0; }
+FD_INLINE void fd_wrmsr(uint64_t msr, uint64_t val) { (void)msr; (void)val; }
+FD_INLINE uint64_t fd_cpuid(uint64_t leaf, uint64_t subleaf) { (void)leaf; (void)subleaf; return 0; }
+FD_INLINE uint64_t fd_xgetbv(uint64_t idx) { (void)idx; return 0x7ULL; }
+FD_INLINE uint64_t fd_port_in(uint64_t port, unsigned width) { (void)port; (void)width; return 0; }
+FD_INLINE void fd_port_out(uint64_t port, uint64_t val, unsigned width) { (void)port; (void)val; (void)width; }
+FD_INLINE uint64_t fd_rdflags(void) { return 0x202ULL; }
+FD_INLINE void fd_wrflags_if(uint64_t fl) { (void)fl; }
+FD_INLINE uint64_t fd_rdrand(void) { return fd_sys_rand(fd_sys_state()); }
+FD_INLINE uint64_t fd_rdfsbase(void) { return fd_sys_state()->fs_base; }
+FD_INLINE uint64_t fd_rdgsbase(void) { return fd_sys_state()->gs_base; }
+FD_INLINE void fd_wrfsbase(uint64_t v) { fd_sys_state()->fs_base = v; }
+FD_INLINE void fd_wrgsbase(uint64_t v) { fd_sys_state()->gs_base = v; }
+FD_INLINE uint64_t fd_rdcr(unsigned cr) { (void)cr; return 0; }
+FD_INLINE void fd_wrcr(unsigned cr, uint64_t v) { (void)cr; (void)v; }
+FD_INLINE uint64_t fd_sys_op(unsigned intr, unsigned sub, ...) { (void)intr; (void)sub; return 0; }
 
 #endif

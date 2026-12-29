@@ -1,0 +1,743 @@
+namespace emit
+
+// Tier-2 C Presentation & Idiom Engine (zero-alloc, C-mode only; never alters Fear Mode semantics):
+//   - Unsigned & signed range-check rendering (`(x >= '0' && x <= '9')`, `(int32_t)v < -4713 || (int32_t)v > 9999`)
+//   - Win64 /GS & SysV/Darwin __stack_chk_guard canary pair folding
+//   - Crypto / hash scalar constant annotations + uniform-byte ASCII comment guard
+//   - Redundant same-width cast suppression
+//   - Complete non-SIMD OP_INTRINSIC C dispatch (atomics 164..170, port I/O 126..127, crc32 110, BMI2 111..114, memset 202, memcpy 203)
+
+// Returns true if all non-zero bytes of `val` (up to `bits/8`) are identical (e.g. 0x55555555 -> "UUUU").
+@overflow(wrap)
+pub fn is_uniform_byte_const(val: u64, bits: u16) -> bool {
+    let nbytes: u64 = if bits == 64u16 { 8u64 } else if bits == 32u16 { 4u64 } else { return false }
+    let first: u8 = (val & 0xffu64).to_u8()
+    for i in 1u64..nbytes {
+        let b = ((val >> (i * 8u64)) & 0xffu64).to_u8()
+        if b != 0u8 && b != first {
+            return false
+        }
+    }
+    true
+}
+
+// Appends a concise domain comment for well-known crypto/hash scalar constants.
+// Returns true if a comment was emitted (caller should skip generic ASCII comment).
+pub fn maybe_push_crypto_const_comment(mut out: std.bytes.Bytes, val: u64, bits: u16) -> bool {
+    let v32 = val & 0xffff_ffffu64
+    if bits == 32u16 || (bits == 64u16 && val == v32) {
+        if v32 == 0xedb88320u64 { out.push_str(" /* CRC32-IEEE */"); return true }
+        if v32 == 0x82f63b78u64 { out.push_str(" /* CRC32C */"); return true }
+        if v32 == 0x04c11db7u64 { out.push_str(" /* CRC32-MPEG2 */"); return true }
+        if v32 == 0x811c9dc5u64 { out.push_str(" /* FNV1a-32 offset */"); return true }
+        if v32 == 0x01000193u64 { out.push_str(" /* FNV1a-32 prime */"); return true }
+        if v32 == 0x6a09e667u64 { out.push_str(" /* SHA256 H0 */"); return true }
+        if v32 == 0xbb67ae85u64 { out.push_str(" /* SHA256 H1 */"); return true }
+        if v32 == 0x3c6ef372u64 { out.push_str(" /* SHA256 H2 */"); return true }
+        if v32 == 0xa54ff53au64 { out.push_str(" /* SHA256 H3 */"); return true }
+        if v32 == 0x428a2f98u64 { out.push_str(" /* SHA256 K0 */"); return true }
+        if v32 == 0x9e3779b9u64 { out.push_str(" /* TEA/golden-ratio */"); return true }
+        if v32 == 0x61707865u64 { out.push_str(" /* ChaCha20 \"expa\" */"); return true }
+        if v32 == 0x3320646eu64 { out.push_str(" /* ChaCha20 \"nd 3\" */"); return true }
+        if v32 == 0x79622d32u64 { out.push_str(" /* ChaCha20 \"2-by\" */"); return true }
+        if v32 == 0x6b206574u64 { out.push_str(" /* ChaCha20 \"te k\" */"); return true }
+        if v32 == 0x67452301u64 { out.push_str(" /* MD5/SHA1 A */"); return true }
+        if v32 == 0xefcdab89u64 { out.push_str(" /* MD5/SHA1 B */"); return true }
+        if v32 == 0x98badcfeu64 { out.push_str(" /* MD5/SHA1 C */"); return true }
+        if v32 == 0x10325476u64 { out.push_str(" /* MD5/SHA1 D */"); return true }
+        if v32 == 0xcc9e2d51u64 { out.push_str(" /* Murmur3 c1 */"); return true }
+        if v32 == 0x1b873593u64 { out.push_str(" /* Murmur3 c2 */"); return true }
+    }
+    if bits == 64u16 {
+        if val == 0xcbf29ce484222325u64 { out.push_str(" /* FNV1a-64 offset */"); return true }
+        if val == 0x00000100000001b3u64 { out.push_str(" /* FNV1a-64 prime */"); return true }
+        if val == 0x9e3779b97f4a7c15u64 { out.push_str(" /* golden-ratio64 */"); return true }
+        if val == 0xff51afd7ed558ccdu64 { out.push_str(" /* Murmur3 fmix64 */"); return true }
+        if val == 0xc4ceb9fe1a85ec53u64 { out.push_str(" /* Murmur3 fmix64 */"); return true }
+    }
+    false
+}
+
+// Returns true if casting `inner_id` to `(uint<dst_bits>_t)` / `(int<dst_bits>_t)` is redundant in C.
+pub fn is_redundant_cast(func: EmitFunc, s: EmitScratch, dst_bits: u16, dst_signed: bool, inner_id: u32) -> bool {
+    let ii = inner_id.to_u64()
+    if ii >= func.insts.len() || ii >= s.cls.len() {
+        return false
+    }
+    let rec = func.insts[ii]
+    if rec.bits != dst_bits {
+        return false
+    }
+    let cls = s.cls[ii]
+    if cls == CLS_VAR || cls == CLS_OUT || cls == CLS_PARAM || cls == CLS_INPUT || cls == CLS_ALIAS {
+        let vid = s.var_of[ii]
+        if vid != NONE_U32 && vid.to_u64() < s.vars.len() {
+            let v = s.vars[vid.to_u64()]
+            if v.bits == dst_bits {
+                if dst_signed && v.vclass == VAR_SIGNED { return true }
+                if !dst_signed && v.vclass == VAR_UNSIGNED { return true }
+            }
+        }
+        return false
+    }
+    if cls == CLS_INLINE {
+        if !dst_signed && (rec.op == OP_ZEXT || rec.op == OP_TRUNC) {
+            return true
+        }
+        if dst_signed && rec.op == OP_SEXT {
+            return true
+        }
+    }
+    false
+}
+
+// True if `inst` is cheap and pure to print twice (in `x >= lo && x <= hi`).
+fn is_cheap_repeatable_expr(func: EmitFunc, s: EmitScratch, inst: u32) -> bool {
+    let ii = inst.to_u64()
+    if ii >= func.insts.len() || ii >= s.cls.len() {
+        return false
+    }
+    let c = s.cls[ii]
+    if c == CLS_VAR || c == CLS_OUT || c == CLS_PARAM || c == CLS_INPUT || c == CLS_ALIAS || c == CLS_LEAF {
+        return true
+    }
+    if c == CLS_INLINE && s.sens[ii] == NO_SENS && s.depth[ii] <= 1u8 {
+        let op = func.insts[ii].op
+        return op == OP_TRUNC || op == OP_ZEXT || op == OP_SEXT
+    }
+    false
+}
+
+fn is_ascii_range_char(lo: u64, hi: u64) -> bool {
+    if lo < 0x20u64 || hi > 0x7eu64 || hi < lo {
+        return false
+    }
+    // Canonical character classes: '0'..'9', 'A'..'Z', 'a'..'z', 'A'..'F', 'a'..'f', printable range
+    (lo == 48u64 && hi == 57u64)
+        || (lo == 65u64 && hi == 90u64)
+        || (lo == 97u64 && hi == 122u64)
+        || (lo == 65u64 && hi == 70u64)
+        || (lo == 97u64 && hi == 102u64)
+        || (lo >= 32u64 && hi <= 126u64 && (hi - lo) <= 26u64 && ((lo >= 48u64 && hi <= 57u64) || (lo >= 65u64 && hi <= 90u64) || (lo >= 97u64 && hi <= 122u64)))
+}
+
+fn push_char_lit(mut out: std.bytes.Bytes, ch: u64) {
+    out.push_byte(39u8) // '\''
+    let b = ch.to_u8()
+    if b == 39u8 || b == 92u8 {
+        out.push_byte(92u8)
+    }
+    out.push_byte(b)
+    out.push_byte(39u8)
+}
+
+// Tier-2 C Range-Check Renderer for OP_ICMP(ULE/ULT/UGT/UGE, x +/- C, K):
+//   - `(uintW)(x - C) <= K` (with C + K < 2^W) -> `x >= C && x <= C + K`
+//   - `(uintW)(x - C) >  K` (with C + K < 2^W) -> `x < C || x > C + K`
+//   - `(uintW)(x + C) <= K` (with 0 < C <= 2^(W-1), C <= K < C + 2^(W-1)) -> `(intW)x >= -C && (intW)x <= K - C`
+// Also peeks through a single-use CLS_VAR `v = x +/- C` in the same block.
+@overflow(wrap)
+pub fn try_emit_range_check(
+    mut em: Emitter,
+    mut out: std.bytes.Bytes,
+    func: EmitFunc,
+    names: NameTable,
+    mut s: EmitScratch,
+    ws: [ir.StructLayout],
+    wf: [ir.ResolvedField],
+    wn: [u8],
+    lhs_id: u32,
+    rhs_id: u32,
+    cc: u8,
+    outer_prec: u8,
+    right: bool,
+    depth: u32,
+) -> bool {
+    if cc != ICC_ULE && cc != ICC_ULT && cc != ICC_UGT && cc != ICC_UGE {
+        return false
+    }
+    let li = lhs_id.to_u64()
+    let ri = rhs_id.to_u64()
+    if li >= func.insts.len() || ri >= func.insts.len() {
+        return false
+    }
+    let rrec = func.insts[ri]
+    if rrec.op != OP_CONST {
+        return false
+    }
+    let lrec = func.insts[li]
+    let bits = lrec.bits
+    if bits != 8u16 && bits != 16u16 && bits != 32u16 && bits != 64u16 {
+        return false
+    }
+    let mask: u64 = if bits == 64u16 {
+        0xffff_ffff_ffff_ffffu64
+    } else {
+        (1u64 << bits.to_u64()) - 1u64
+    }
+    let k_raw = rrec.imm & mask
+    let is_in = cc == ICC_ULE || cc == ICC_ULT
+    let k_eff: u64 = if cc == ICC_ULE || cc == ICC_UGT {
+        k_raw
+    } else {
+        if k_raw == 0u64 { return false }
+        k_raw - 1u64
+    }
+    if k_eff == 0u64 || k_eff >= mask {
+        return false
+    }
+
+    // Look through CLS_INLINE or single-use CLS_VAR `v = x +/- C` (same block).
+    let def_id = lhs_id
+    let lcls = s.cls[li]
+    if lcls != CLS_INLINE {
+        if lcls == CLS_VAR && s.uses[li] == 1u32 {
+            def_id = lhs_id
+        } else {
+            return false
+        }
+    }
+    let drec = func.insts[def_id.to_u64()]
+    if (drec.op != OP_ADD && drec.op != OP_SUB) || drec.arg_len != 2u32 {
+        return false
+    }
+    let a = func.args[drec.arg_start.to_u64()]
+    let b = func.args[drec.arg_start.to_u64() + 1u64]
+    if a.to_u64() >= func.insts.len() || b.to_u64() >= func.insts.len() {
+        return false
+    }
+    let brec = func.insts[b.to_u64()]
+    let x_id = NONE_U32
+    let c_val: u64 = 0u64
+    let is_sub = false
+    if brec.op == OP_CONST {
+        x_id = a
+        c_val = brec.imm & mask
+        is_sub = drec.op == OP_SUB
+    } else if drec.op == OP_ADD && func.insts[a.to_u64()].op == OP_CONST {
+        x_id = b
+        c_val = func.insts[a.to_u64()].imm & mask
+        is_sub = false
+    } else {
+        return false
+    }
+    if c_val == 0u64 || !is_cheap_repeatable_expr(func, s, x_id) {
+        return false
+    }
+
+    // Normalize `x + (-C)` (where C is small positive, i.e. two's complement negative) to `x - C`.
+    let sign_bit: u64 = 1u64 << (bits.to_u64() - 1u64)
+    let eff_sub = is_sub
+    let eff_c = c_val
+    if !eff_sub && (c_val & sign_bit) != 0u64 {
+        eff_sub = true
+        eff_c = ((0u64 - c_val) & mask)
+    } else if eff_sub && (c_val & sign_bit) != 0u64 {
+        eff_sub = false
+        eff_c = ((0u64 - c_val) & mask)
+    }
+    if eff_c == 0u64 {
+        return false
+    }
+
+    let prec = if is_in { P_LAND } else { P_LOR }
+    let parens = needs_parens(outer_prec, right, prec)
+
+    // Case 1: Unsigned shifted range `(x - C) <= K` -> `x >= C && x <= C + K` (no wrap: C <= mask - K).
+    if eff_sub && eff_c <= (mask - k_eff) {
+        let lo = eff_c
+        let hi = eff_c + k_eff
+        let as_char = is_ascii_range_char(lo, hi)
+        if parens { out.push_byte(40u8) }
+        let need_ucast = !is_redundant_cast(func, s, bits, false, x_id)
+        if need_ucast {
+            out.push_byte(40u8)
+            out.push_str(unsigned_type(bits.to_u32()))
+            out.push_byte(41u8)
+        }
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, x_id, if need_ucast { P_UNARY } else { P_REL }, false, false, depth + 1u32)
+        out.push_str(if is_in { " >= " } else { " < " })
+        if as_char { push_char_lit(mut out, lo) } else { unsigned(mut out, lo, false) }
+        out.push_str(if is_in { " && " } else { " || " })
+        if need_ucast {
+            out.push_byte(40u8)
+            out.push_str(unsigned_type(bits.to_u32()))
+            out.push_byte(41u8)
+        }
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, x_id, if need_ucast { P_UNARY } else { P_REL }, false, false, depth + 1u32)
+        out.push_str(if is_in { " <= " } else { " > " })
+        if as_char { push_char_lit(mut out, hi) } else { unsigned(mut out, hi, false) }
+        if parens { out.push_byte(41u8) }
+        return true
+    }
+
+    // Case 2: Signed negative-offset range `(x + C) <= K` where `0 < C <= sign_bit` and `C <= K` and `K - C < sign_bit`.
+    if !eff_sub && (bits == 32u16 || bits == 64u16) && eff_c <= sign_bit && eff_c <= k_eff && (k_eff - eff_c) < sign_bit {
+        let lo_neg: i64 = 0i64 - std.u64.cast_signed(eff_c)
+        let hi_pos: i64 = std.u64.cast_signed(k_eff - eff_c)
+        if parens { out.push_byte(40u8) }
+        let need_scast = !is_redundant_cast(func, s, bits, true, x_id)
+        if need_scast {
+            out.push_byte(40u8)
+            out.push_str(signed_type(bits.to_u32()))
+            out.push_byte(41u8)
+        }
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, x_id, if need_scast { P_UNARY } else { P_REL }, false, true, depth + 1u32)
+        out.push_str(if is_in { " >= " } else { " < " })
+        signed(mut out, lo_neg)
+        out.push_str(if is_in { " && " } else { " || " })
+        if need_scast {
+            out.push_byte(40u8)
+            out.push_str(signed_type(bits.to_u32()))
+            out.push_byte(41u8)
+        }
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, x_id, if need_scast { P_UNARY } else { P_REL }, false, true, depth + 1u32)
+        out.push_str(if is_in { " <= " } else { " > " })
+        signed(mut out, hi_pos)
+        if parens { out.push_byte(41u8) }
+        return true
+    }
+
+    false
+}
+
+// ---- Stack-Canary Pair Detection (Win64 /GS & SysV/Darwin __stack_chk_guard) ----
+fn is_canary_check_name(names: NameTable, va: u64) -> bool {
+    if va == NONE_U64 { return false }
+    if names.lookup(va) is .Some(e) {
+        let bs = names.bytes_of(e)
+        return emit_bytes_eq(bs, b"__security_check_cookie")
+            || emit_bytes_eq(bs, b"__stack_chk_fail")
+            || emit_bytes_eq(bs, b"___stack_chk_fail")
+            || emit_bytes_eq(bs, b"_stack_chk_fail")
+    }
+    false
+}
+
+fn is_tls_canary_addr(func: EmitFunc, addr_id: u32) -> bool {
+    if addr_id == NONE_U32 || addr_id.to_u64() >= func.insts.len() { return false }
+    let rec = func.insts[addr_id.to_u64()]
+    if rec.op == OP_ADD && rec.arg_len == 2u32 {
+        let a = func.args[rec.arg_start.to_u64()]
+        let b = func.args[rec.arg_start.to_u64() + 1u64]
+        let arec = func.insts[a.to_u64()]
+        let brec = func.insts[b.to_u64()]
+        if arec.op == OP_ENTRY_REG && brec.op == OP_CONST && brec.imm == 0x28u64 {
+            let r = arec.aux
+            if !ir.abi_is_arm64(func.abi_id) && (r == core.RREG_FS_BASE || r == core.RREG_GS_BASE) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn expr_references_frame_slot(func: EmitFunc, inst_id: u32, target_off: i64, depth: u32) -> bool {
+    if depth == 0u32 || inst_id == NONE_U32 || inst_id.to_u64() >= func.insts.len() { return false }
+    let rec = func.insts[inst_id.to_u64()]
+    if rec.op == OP_LOAD && rec.arg_len >= 1u32 {
+        let addr = func.args[rec.arg_start.to_u64()]
+        if frame_offset(func, addr, FRAME_OFF_FUEL) is .Some(off) {
+            if off == target_off { return true }
+        }
+    }
+    if rec.op == OP_XOR || rec.op == OP_ICMP || rec.op == OP_SUB {
+        let a_s = rec.arg_start.to_u64()
+        for ai in 0u32..rec.arg_len {
+            if expr_references_frame_slot(func, func.args[a_s + ai.to_u64()], target_off, depth - 1u32) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Detects matched prologue+epilogue stack canary pair in C mode (never in --raw or Fear Mode).
+pub fn detect_stack_canary(func: EmitFunc, names: NameTable, opts: EmitOptions, mut s: EmitScratch) {
+    let n_insts = func.insts.len()
+    s.has_canary = false
+    s.canary_frame_off = 0i64
+    s.canary_comment_inst = NONE_U32
+    reset_bool(mut s.canary_skip, n_insts, false)
+    if opts.raw || opts.show_call_sp || func.blocks.len() == 0u64 {
+        return
+    }
+    let entry_bi = func.entry.to_u64()
+    if entry_bi >= func.blocks.len() || !func.blocks[entry_bi].live {
+        return
+    }
+
+    // 1. Scan entry block for canary store:
+    //    (a) Win64: store(frame_slot, xor(load(cookie_va), frame_base))
+    //    (b) SysV:  store(frame_slot, load(fs_base + 0x28))
+    let eblk = func.blocks[entry_bi]
+    let estart = eblk.first_inst.to_u64()
+    let eend = estart + eblk.num_insts.to_u64()
+    let found_store = NONE_U32
+    let found_off: i64 = 0i64
+    let is_win_gs = false
+
+    for ii in estart..eend {
+        if (s.flg[ii] & FLG_NEEDED) == 0u8 { continue }
+        let rec = func.insts[ii]
+        if rec.op != OP_STORE || rec.arg_len < 2u32 { continue }
+        let addr = func.args[rec.arg_start.to_u64()]
+        let val = func.args[rec.arg_start.to_u64() + 1u64]
+        if frame_offset(func, addr, FRAME_OFF_FUEL) is .Some(off) {
+            if off >= 0i64 { continue }
+            let vrec = func.insts[val.to_u64()]
+            // SysV TLS guard: store(frame_off, load(fs_base + 0x28))
+            if vrec.op == OP_LOAD && vrec.arg_len >= 1u32 && is_tls_canary_addr(func, func.args[vrec.arg_start.to_u64()]) {
+                found_store = ii.to_u32()
+                found_off = off
+                is_win_gs = false
+                break
+            }
+            // Win64 /GS cookie: store(frame_off, xor(load(const), frame_base))
+            if vrec.op == OP_XOR && vrec.arg_len == 2u32 {
+                let xa = func.args[vrec.arg_start.to_u64()]
+                let xb = func.args[vrec.arg_start.to_u64() + 1u64]
+                let a_is_fr = frame_offset(func, xa, FRAME_OFF_FUEL) is .Some(_)
+                let b_is_fr = frame_offset(func, xb, FRAME_OFF_FUEL) is .Some(_)
+                let other = if a_is_fr { xb } else if b_is_fr { xa } else { NONE_U32 }
+                if other != NONE_U32 && other.to_u64() < n_insts && func.insts[other.to_u64()].op == OP_LOAD {
+                    found_store = ii.to_u32()
+                    found_off = off
+                    is_win_gs = true
+                    break
+                }
+            }
+        }
+    }
+    if found_store == NONE_U32 {
+        return
+    }
+
+    // 2. Verify a matching epilogue check call exists (`__security_check_cookie` or `__stack_chk_fail`).
+    let check_call = NONE_U32
+    let nb = func.blocks.len()
+    for bi in 0u64..nb {
+        let blk = func.blocks[bi]
+        if !blk.live { continue }
+        let start = blk.first_inst.to_u64()
+        let end = start + blk.num_insts.to_u64()
+        for ii in start..end {
+            if (s.flg[ii] & FLG_NEEDED) == 0u8 { continue }
+            let rec = func.insts[ii]
+            if (rec.op == OP_CALL || rec.op == OP_TAILCALL) && rec.aux.to_u64() < func.sites.len() {
+                let site = func.sites[rec.aux.to_u64()]
+                if is_canary_check_name(names, site.target) {
+                    if is_win_gs {
+                        // Confirm call arg references `found_off`.
+                        for ai in 1u32..rec.arg_len {
+                            if expr_references_frame_slot(func, func.args[rec.arg_start.to_u64() + ai.to_u64()], found_off, 4u32) {
+                                check_call = ii.to_u32()
+                                break
+                            }
+                        }
+                    } else {
+                        check_call = ii.to_u32()
+                    }
+                    if check_call != NONE_U32 { break }
+                }
+            }
+        }
+        if check_call != NONE_U32 { break }
+    }
+    if check_call == NONE_U32 {
+        return
+    }
+
+    // Only fold Win64 __security_check_cookie cleanly (SysV branch target stays intact unless trivial).
+    if is_win_gs && func.insts[check_call.to_u64()].op == OP_CALL {
+        // Ensure no OTHER needed instruction uses `found_off`.
+        let other_uses: u32 = 0u32
+        for ii in 0u64..n_insts {
+            if (s.flg[ii] & FLG_NEEDED) == 0u8 { continue }
+            let rec = func.insts[ii]
+            if rec.op == OP_STORE && ii.to_u32() == found_store { continue }
+            if (rec.op == OP_LOAD || rec.op == OP_STORE) && rec.arg_len >= 1u32 {
+                let addr = func.args[rec.arg_start.to_u64()]
+                if frame_offset(func, addr, FRAME_OFF_FUEL) is .Some(off) {
+                    if off == found_off {
+                        // Allow the load feeding `check_call`.
+                        let fed_check = false
+                        let crec = func.insts[check_call.to_u64()]
+                        for ai in 1u32..crec.arg_len {
+                            if expr_references_frame_slot(func, func.args[crec.arg_start.to_u64() + ai.to_u64()], found_off, 4u32) {
+                                fed_check = true
+                            }
+                        }
+                        if !fed_check || rec.op == OP_STORE {
+                            other_uses = other_uses + 1u32
+                        }
+                    }
+                }
+            }
+        }
+        if other_uses == 0u32 {
+            s.has_canary = true
+            s.canary_frame_off = found_off
+            s.canary_skip[found_store.to_u64()] = true
+            s.canary_skip[check_call.to_u64()] = true
+            s.canary_comment_inst = check_call
+            // Also skip single-use CLS_VARs feeding found_store or check_call directly.
+            let sval = func.args[func.insts[found_store.to_u64()].arg_start.to_u64() + 1u64]
+            if sval.to_u64() < n_insts && s.uses[sval.to_u64()] == 1u32 && s.cls[sval.to_u64()] == CLS_VAR {
+                s.canary_skip[sval.to_u64()] = true
+            }
+            let crec = func.insts[check_call.to_u64()]
+            for ai in 1u32..crec.arg_len {
+                let ca = func.args[crec.arg_start.to_u64() + ai.to_u64()]
+                if ca.to_u64() < n_insts && s.uses[ca.to_u64()] == 1u32 && s.cls[ca.to_u64()] == CLS_VAR {
+                    s.canary_skip[ca.to_u64()] = true
+                }
+            }
+        }
+    }
+}
+
+// ---- Non-SIMD OP_INTRINSIC C Emitter (Fixes emit.blood:660 fd_v_* corruption!) ----
+// Returns true if `inst_id` is a non-SIMD intrinsic and was emitted cleanly.
+pub fn emit_non_simd_intrinsic(
+    mut em: Emitter,
+    mut out: std.bytes.Bytes,
+    func: EmitFunc,
+    names: NameTable,
+    mut s: EmitScratch,
+    ws: [ir.StructLayout],
+    wf: [ir.ResolvedField],
+    wn: [u8],
+    inst_id: u32,
+    depth: u32,
+) -> bool {
+    let rec = func.insts[inst_id.to_u64()]
+    if rec.op != OP_INTRINSIC {
+        return false
+    }
+    let intr = rec.aux
+    // Packed SIMD intrinsics are 1..109, 115..119, 162..163. Everything >= 110 outside those is non-SIMD!
+    let is_simd = (intr >= 1u32 && intr <= 109u32)
+        || (intr >= 115u32 && intr <= 119u32)
+        || intr == 162u32 || intr == 163u32
+    if is_simd {
+        return false
+    }
+
+    let sub = rec.sub.to_u64()
+    let a_s = rec.arg_start.to_u64()
+    let nargs = rec.arg_len
+
+    // Bulk memory idioms recovered by opt/delower.blood
+    if intr == ir.INTR_MEMSET && nargs >= 3u32 {
+        out.push_str("fd_memset((void *)(uintptr_t)")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s], P_UNARY, false, false, depth + 1u32)
+        out.push_str(", (int)")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s + 1u64], P_UNARY, false, false, depth + 1u32)
+        out.push_str(", (size_t)")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s + 2u64], P_UNARY, false, false, depth + 1u32)
+        out.push_byte(41u8)
+        return true
+    }
+    if intr == ir.INTR_MEMCPY && nargs >= 3u32 {
+        out.push_str("fd_memcpy((void *)(uintptr_t)")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s], P_UNARY, false, false, depth + 1u32)
+        out.push_str(", (const void *)(uintptr_t)")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s + 1u64], P_UNARY, false, false, depth + 1u32)
+        out.push_str(", (size_t)")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s + 2u64], P_UNARY, false, false, depth + 1u32)
+        out.push_byte(41u8)
+        return true
+    }
+
+    // Scalar crypto & BMI2 (110..114)
+    if intr == ir.INTR_CRC32 && nargs >= 2u32 {
+        let a1 = func.args[a_s + 1u64]
+        let nbytes: u64 = if sub > 0u64 { sub } else {
+            let bw = (func.insts[a1.to_u64()].bits.to_u64() + 7u64) / 8u64
+            if bw == 0u64 { 1u64 } else { bw }
+        }
+        out.push_str("fd_crc32((uint32_t)")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s], P_UNARY, false, false, depth + 1u32)
+        out.push_str(", (uint64_t)")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, a1, P_UNARY, false, false, depth + 1u32)
+        out.push_str(", ")
+        dec(mut out, nbytes)
+        out.push_str("u)")
+        return true
+    }
+    if (intr == ir.INTR_PDEP || intr == ir.INTR_PEXT || intr == ir.INTR_BZHI || intr == ir.INTR_BEXTR) && nargs >= 2u32 {
+        let fname = if intr == ir.INTR_PDEP { "fd_pdep(" }
+            else if intr == ir.INTR_PEXT { "fd_pext(" }
+            else if intr == ir.INTR_BZHI { "fd_bzhi(" }
+            else { "fd_bextr(" }
+        out.push_str(fname)
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s], P_NONE, false, false, depth + 1u32)
+        out.push_str(", ")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s + 1u64], P_NONE, false, false, depth + 1u32)
+        out.push_byte(41u8)
+        return true
+    }
+
+    // True SMP atomics (164..170)
+    if intr == ir.INTR_ATOMIC_CMPXCHG && nargs >= 3u32 {
+        let w = if sub == 0u64 { 8u64 } else { sub }
+        out.push_str("fd_atomic_cmpxchg((void *)(uintptr_t)")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s], P_UNARY, false, false, depth + 1u32)
+        out.push_str(", ")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s + 1u64], P_NONE, false, false, depth + 1u32)
+        out.push_str(", ")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s + 2u64], P_NONE, false, false, depth + 1u32)
+        out.push_str(", ")
+        dec(mut out, w)
+        out.push_str("u)")
+        return true
+    }
+    if (intr == ir.INTR_ATOMIC_XADD || intr == ir.INTR_ATOMIC_XCHG) && nargs >= 2u32 {
+        let w = if sub == 0u64 { 8u64 } else { sub }
+        out.push_str(if intr == ir.INTR_ATOMIC_XADD { "fd_atomic_xadd((void *)(uintptr_t)" } else { "fd_atomic_xchg((void *)(uintptr_t)" })
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s], P_UNARY, false, false, depth + 1u32)
+        out.push_str(", ")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s + 1u64], P_NONE, false, false, depth + 1u32)
+        out.push_str(", ")
+        dec(mut out, w)
+        out.push_str("u)")
+        return true
+    }
+    if (intr == ir.INTR_ATOMIC_RMW || intr == ir.INTR_ATOMIC_BT) && nargs >= 2u32 {
+        let op_id = sub >> 4u64
+        let w_raw = sub & 15u64
+        let w = if w_raw == 0u64 { 8u64 } else { w_raw }
+        out.push_str(if intr == ir.INTR_ATOMIC_RMW { "fd_atomic_rmw(" } else { "fd_atomic_bt(" })
+        dec(mut out, op_id)
+        out.push_str("u, (void *)(uintptr_t)")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s], P_UNARY, false, false, depth + 1u32)
+        out.push_str(", ")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s + 1u64], P_NONE, false, false, depth + 1u32)
+        out.push_str(", ")
+        dec(mut out, w)
+        out.push_str("u)")
+        return true
+    }
+    if intr == ir.INTR_ATOMIC_MFENCE {
+        out.push_str("fd_atomic_mfence()")
+        return true
+    }
+    if intr == ir.INTR_ATOMIC_CMPXCHG16B {
+        if sub == 0u64 && nargs >= 5u32 {
+            out.push_str("fd_atomic_cmpxchg16b((void *)(uintptr_t)")
+            push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s], P_UNARY, false, false, depth + 1u32)
+            for k in 1u64..5u64 {
+                out.push_str(", ")
+                push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s + k], P_NONE, false, false, depth + 1u32)
+            }
+            out.push_byte(41u8)
+        } else if sub == 1u64 {
+            out.push_str("fd_atomic_cmpxchg16b_lo()")
+        } else {
+            out.push_str("fd_atomic_cmpxchg16b_hi()")
+        }
+        return true
+    }
+
+    // System & kernel intrinsics (120..158, 171..172)
+    if intr == ir.INTR_SYS_RDTSC { out.push_str("fd_rdtsc()"); return true }
+    if intr == ir.INTR_SYS_RDTSCP { out.push_str("fd_rdtscp()"); return true }
+    if intr == ir.INTR_SYS_RDMSR && nargs >= 1u32 {
+        out.push_str("fd_rdmsr(")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s], P_NONE, false, false, depth + 1u32)
+        out.push_byte(41u8)
+        return true
+    }
+    if intr == ir.INTR_SYS_WRMSR && nargs >= 2u32 {
+        out.push_str("fd_wrmsr(")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s], P_NONE, false, false, depth + 1u32)
+        out.push_str(", ")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s + 1u64], P_NONE, false, false, depth + 1u32)
+        out.push_byte(41u8)
+        return true
+    }
+    if intr == ir.INTR_SYS_CPUID && nargs >= 2u32 {
+        out.push_str("fd_cpuid(")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s], P_NONE, false, false, depth + 1u32)
+        out.push_str(", ")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s + 1u64], P_NONE, false, false, depth + 1u32)
+        out.push_byte(41u8)
+        return true
+    }
+    if intr == ir.INTR_SYS_XGETBV && nargs >= 1u32 {
+        out.push_str("fd_xgetbv(")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s], P_NONE, false, false, depth + 1u32)
+        out.push_byte(41u8)
+        return true
+    }
+    if intr == ir.INTR_SYS_PORT_IN && nargs >= 1u32 {
+        let w = if sub > 0u64 { sub } else { (rec.bits.to_u64() + 7u64) / 8u64 }
+        out.push_str("fd_port_in(")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s], P_NONE, false, false, depth + 1u32)
+        out.push_str(", ")
+        dec(mut out, if w == 0u64 { 1u64 } else { w })
+        out.push_str("u)")
+        return true
+    }
+    if intr == ir.INTR_SYS_PORT_OUT && nargs >= 2u32 {
+        let w = if sub > 0u64 { sub } else { 1u64 }
+        out.push_str("fd_port_out(")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s], P_NONE, false, false, depth + 1u32)
+        out.push_str(", ")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s + 1u64], P_NONE, false, false, depth + 1u32)
+        out.push_str(", ")
+        dec(mut out, w)
+        out.push_str("u)")
+        return true
+    }
+    if intr == ir.INTR_SYS_RDRAND { out.push_str("fd_rdrand()"); return true }
+    if intr == ir.INTR_SYS_RDFSBASE { out.push_str("fd_rdfsbase()"); return true }
+    if intr == ir.INTR_SYS_RDGSBASE { out.push_str("fd_rdgsbase()"); return true }
+    if intr == ir.INTR_SYS_WRFSBASE && nargs >= 1u32 {
+        out.push_str("fd_wrfsbase(")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s], P_NONE, false, false, depth + 1u32)
+        out.push_byte(41u8)
+        return true
+    }
+    if intr == ir.INTR_SYS_WRGSBASE && nargs >= 1u32 {
+        out.push_str("fd_wrgsbase(")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s], P_NONE, false, false, depth + 1u32)
+        out.push_byte(41u8)
+        return true
+    }
+    if intr == ir.INTR_SYS_RDCR {
+        out.push_str("fd_rdcr(")
+        dec(mut out, sub)
+        out.push_str("u)")
+        return true
+    }
+    if intr == ir.INTR_SYS_WRCR && nargs >= 1u32 {
+        out.push_str("fd_wrcr(")
+        dec(mut out, sub)
+        out.push_str("u, ")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s], P_NONE, false, false, depth + 1u32)
+        out.push_byte(41u8)
+        return true
+    }
+    if intr == ir.INTR_SYS_RDFLAGS { out.push_str("fd_rdflags()"); return true }
+    if intr == ir.INTR_SYS_WRFLAGS_IF && nargs >= 1u32 {
+        out.push_str("fd_wrflags_if(")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s], P_NONE, false, false, depth + 1u32)
+        out.push_byte(41u8)
+        return true
+    }
+
+    // Generic fallback for remaining non-SIMD system/SEH/x87 intrinsics (NEVER fd_v_bin/fd_v_un!).
+    out.push_str("fd_sys_op(")
+    dec(mut out, intr.to_u64())
+    out.push_str("u, ")
+    dec(mut out, sub)
+    out.push_byte(117u8) // 'u'
+    for ai in 0u32..nargs {
+        out.push_str(", ")
+        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, func.args[a_s + ai.to_u64()], P_NONE, false, false, depth + 1u32)
+    }
+    out.push_byte(41u8)
+    true
+}

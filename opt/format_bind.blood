@@ -1,0 +1,675 @@
+namespace opt
+
+// L5 SCG-Oracle Variadic Format-String Argument Binder & Arity Pruner.
+// - Parses printf/SQLite/Win32 format strings into exact argument counts & ir.TypeAtom lists.
+// - Prunes dead/phantom variadic register slots on OP_CALL / OP_TAIL_CALL before DCE/interface.
+// - Walks SSA def-use to bind format specifiers to caller parameters, struct fields, and locals,
+//   feeding strong TypeAtom constraints directly into ir.SketchArena.
+
+pub const FMT_BIND_PARAM: u8 = 1u8
+pub const FMT_BIND_FIELD: u8 = 2u8
+pub const FMT_BIND_LOCAL: u8 = 3u8
+
+@derive(Copy, Eq)
+pub struct FormatArgSpec {
+    pub ty: ir.TypeAtom,
+    pub is_fp: bool,
+    pub is_dynamic_width: bool,
+    pub spec_offset: u32,
+    pub noun_start: u32,
+    pub noun_len: u16,
+}
+
+pub struct ParsedFormat {
+    pub valid: bool,
+    pub gp_count: u32,
+    pub fp_count: u32,
+    pub args: Vec<FormatArgSpec>,
+}
+
+pub fn ParsedFormat.empty(valid: bool) -> ParsedFormat {
+    ParsedFormat {
+        valid,
+        gp_count: 0u32,
+        fp_count: 0u32,
+        args: Vec.new<FormatArgSpec>(),
+    }
+}
+
+@derive(Copy, Eq)
+pub struct FormatBoundHint {
+    pub kind: u8,         // FMT_BIND_PARAM | FMT_BIND_FIELD | FMT_BIND_LOCAL
+    pub reg: u16,         // entry reg for PARAM / FIELD base, else 0xffff
+    pub field_off: i32,   // struct field offset for FMT_BIND_FIELD
+    pub inst_id: u32,     // SSA instruction id
+    pub ty: ir.TypeAtom,  // exact format-inferred TypeAtom
+    pub arg_index: u8,    // 0-based ABI call arg index
+    pub noun_start: u32,  // slice start in format string
+    pub noun_len: u16,    // slice len in format string
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn is_ascii_alnum_us(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+// Extracts the nearest preceding identifier word before `spec_pos` in `fmt` (e.g. "depth %d" -> "depth").
+fn extract_preceding_noun(fmt: [u8], spec_pos: u64) -> (u32, u16) {
+    let i = spec_pos
+    // Skip trailing separators: space, '=', ':', '(', '[', '"', '\''
+    while i > 0u64 {
+        let ch = fmt[i - 1u64]
+        if ch == 32u8 || ch == 61u8 || ch == 58u8 || ch == 40u8 || ch == 91u8 || ch == 34u8 || ch == 39u8 {
+            i = i - 1u64
+        } else {
+            break
+        }
+    }
+    let end = i
+    while i > 0u64 && is_ascii_alnum_us(fmt[i - 1u64]) {
+        i = i - 1u64
+    }
+    let len = end - i
+    if len >= 2u64 && len <= 32u64 && is_ascii_alpha(fmt[i]) {
+        return (i.to_u32(), len.to_u16())
+    }
+    (0u32, 0u16)
+}
+
+// Parses a printf-family format string into exact variadic arg counts and ir.TypeAtom list.
+// Conservatively returns `valid = false` on positional `$` specs or unrecognized conversions.
+pub fn parse_format_spec_types(fmt: [u8]) -> ParsedFormat {
+    let res = ParsedFormat.empty(true)
+    let n = fmt.len()
+    let i: u64 = 0u64
+    while i < n {
+        if fmt[i] == 0u8 { break }
+        if fmt[i] != 37u8 { // '%'
+            i = i + 1u64
+            continue
+        }
+        let spec_start = i
+        i = i + 1u64
+        if i >= n || fmt[i] == 0u8 {
+            res.valid = false
+            return res
+        }
+        // Escaped literal "%%"
+        if fmt[i] == 37u8 {
+            i = i + 1u64
+            continue
+        }
+
+        let (nstart, nlen) = extract_preceding_noun(fmt, spec_start)
+
+        // Flags: '-', '+', ' ', '#', '0', '\'', '!' (SQLite)
+        while i < n {
+            let c = fmt[i]
+            if c == 45u8 || c == 43u8 || c == 32u8 || c == 35u8 || c == 48u8 || c == 39u8 || c == 33u8 {
+                i = i + 1u64
+            } else {
+                break
+            }
+        }
+        if i >= n { res.valid = false; return res }
+
+        // Width: '*' or digits (reject positional '$')
+        if fmt[i] == 42u8 { // '*'
+            i = i + 1u64
+            if i < n && fmt[i] == 36u8 { res.valid = false; return res }
+            res.gp_count = res.gp_count + 1u32
+            res.args.push(FormatArgSpec {
+                ty: ir.TypeAtom.int_ty(32u16),
+                is_fp: false,
+                is_dynamic_width: true,
+                spec_offset: spec_start.to_u32(),
+                noun_start: 0u32,
+                noun_len: 0u16,
+            })
+        } else {
+            while i < n && fmt[i] >= 48u8 && fmt[i] <= 57u8 {
+                i = i + 1u64
+            }
+            if i < n && fmt[i] == 36u8 { // positional %1$
+                res.valid = false
+                return res
+            }
+        }
+
+        // Precision: '.' followed by '*' or digits
+        if i < n && fmt[i] == 46u8 {
+            i = i + 1u64
+            if i < n && fmt[i] == 42u8 {
+                i = i + 1u64
+                if i < n && fmt[i] == 36u8 { res.valid = false; return res }
+                res.gp_count = res.gp_count + 1u32
+                res.args.push(FormatArgSpec {
+                    ty: ir.TypeAtom.int_ty(32u16),
+                    is_fp: false,
+                    is_dynamic_width: true,
+                    spec_offset: spec_start.to_u32(),
+                    noun_start: 0u32,
+                    noun_len: 0u16,
+                })
+            } else {
+                while i < n && fmt[i] >= 48u8 && fmt[i] <= 57u8 {
+                    i = i + 1u64
+                }
+                if i < n && fmt[i] == 36u8 {
+                    res.valid = false
+                    return res
+                }
+            }
+        }
+        if i >= n { res.valid = false; return res }
+
+        // Length modifiers: hh, h, ll, l, z, t, j, L, q, I64, I32, I, w
+        let int_bits: u16 = 32u16
+        let is_win_wide = false
+        let lc = fmt[i]
+        if lc == 104u8 { // 'h'
+            i = i + 1u64
+            if i < n && fmt[i] == 104u8 {
+                i = i + 1u64
+                int_bits = 8u16
+            } else {
+                int_bits = 16u16
+            }
+        } else if lc == 108u8 { // 'l'
+            i = i + 1u64
+            if i < n && fmt[i] == 108u8 {
+                i = i + 1u64
+            }
+            int_bits = 64u16
+        } else if lc == 122u8 || lc == 116u8 || lc == 106u8 || lc == 113u8 { // 'z', 't', 'j', 'q'
+            // Check if SQLite standalone %z / %q conversion (not followed by integer spec)
+            let next_is_conv = (i + 1u64 < n) && (fmt[i + 1u64] == 100u8 || fmt[i + 1u64] == 105u8
+                || fmt[i + 1u64] == 117u8 || fmt[i + 1u64] == 120u8 || fmt[i + 1u64] == 88u8 || fmt[i + 1u64] == 111u8)
+            if (lc == 122u8 || lc == 113u8) && !next_is_conv {
+                // Leave lc as conversion specifier below (SQLite %z / %q)
+            } else {
+                i = i + 1u64
+                int_bits = 64u16
+            }
+        } else if lc == 76u8 { // 'L'
+            i = i + 1u64
+            int_bits = 64u16
+        } else if lc == 73u8 { // Win32 'I', 'I32', 'I64'
+            i = i + 1u64
+            if i + 1u64 < n && fmt[i] == 54u8 && fmt[i + 1u64] == 52u8 {
+                i = i + 2u64
+                int_bits = 64u16
+            } else if i + 1u64 < n && fmt[i] == 51u8 && fmt[i + 1u64] == 50u8 {
+                i = i + 2u64
+                int_bits = 32u16
+            } else {
+                int_bits = 64u16
+            }
+        } else if lc == 119u8 { // 'w' (Win32 %wZ or SQLite %w)
+            if i + 1u64 < n && fmt[i + 1u64] == 90u8 {
+                i = i + 1u64
+                is_win_wide = true
+            }
+        }
+
+        if i >= n { res.valid = false; return res }
+        let conv = fmt[i]
+        i = i + 1u64
+
+        if conv == 115u8 || conv == 83u8 || conv == 81u8 || conv == 113u8 || conv == 122u8 || conv == 119u8 || conv == 84u8 {
+            // %s, %S, SQLite %Q, %q, %z, %w, %T -> string pointer
+            res.gp_count = res.gp_count + 1u32
+            res.args.push(FormatArgSpec {
+                ty: ir.TypeAtom.cstr(),
+                is_fp: false,
+                is_dynamic_width: false,
+                spec_offset: spec_start.to_u32(),
+                noun_start: nstart,
+                noun_len: nlen,
+            })
+        } else if conv == 100u8 || conv == 105u8 {
+            // %d, %i -> signed int
+            res.gp_count = res.gp_count + 1u32
+            res.args.push(FormatArgSpec {
+                ty: ir.TypeAtom.int_ty(int_bits),
+                is_fp: false,
+                is_dynamic_width: false,
+                spec_offset: spec_start.to_u32(),
+                noun_start: nstart,
+                noun_len: nlen,
+            })
+        } else if conv == 99u8 || conv == 67u8 {
+            // %c, %C -> char/int
+            res.gp_count = res.gp_count + 1u32
+            res.args.push(FormatArgSpec {
+                ty: ir.TypeAtom.int_ty(8u16),
+                is_fp: false,
+                is_dynamic_width: false,
+                spec_offset: spec_start.to_u32(),
+                noun_start: nstart,
+                noun_len: nlen,
+            })
+        } else if conv == 117u8 || conv == 120u8 || conv == 88u8 || conv == 111u8 {
+            // %u, %x, %X, %o -> unsigned int
+            res.gp_count = res.gp_count + 1u32
+            res.args.push(FormatArgSpec {
+                ty: ir.TypeAtom.uint_ty(int_bits),
+                is_fp: false,
+                is_dynamic_width: false,
+                spec_offset: spec_start.to_u32(),
+                noun_start: nstart,
+                noun_len: nlen,
+            })
+        } else if conv == 112u8 || conv == 110u8 || (conv == 90u8 && is_win_wide) || conv == 90u8 {
+            // %p, %n, Win32 %wZ / %Z -> pointer
+            res.gp_count = res.gp_count + 1u32
+            res.args.push(FormatArgSpec {
+                ty: ir.TypeAtom.void_ptr(),
+                is_fp: false,
+                is_dynamic_width: false,
+                spec_offset: spec_start.to_u32(),
+                noun_start: nstart,
+                noun_len: nlen,
+            })
+        } else if conv == 102u8 || conv == 70u8 || conv == 101u8 || conv == 69u8
+            || conv == 103u8 || conv == 71u8 || conv == 97u8 || conv == 65u8 || conv == 114u8
+        {
+            // %f/%F/%e/%E/%g/%G/%a/%A, SQLite %r -> double (64-bit float vararg promotion)
+            res.fp_count = res.fp_count + 1u32
+            res.args.push(FormatArgSpec {
+                ty: ir.TypeAtom.float_ty(64u16),
+                is_fp: true,
+                is_dynamic_width: false,
+                spec_offset: spec_start.to_u32(),
+                noun_start: nstart,
+                noun_len: nlen,
+            })
+        } else {
+            // Unrecognized conversion specifier: bail out conservatively!
+            res.valid = false
+            return res
+        }
+    }
+    res
+}
+
+pub fn parse_format_spec_str(fmt: view str) -> ParsedFormat {
+    let bs: [u8] = fmt
+    parse_format_spec_types(bs)
+}
+
+// Lookup ABI GP arg index for `reg` (0..ngp-1), or 0xffff if not a GP arg register.
+fn fmt_gp_arg_index(abi_id: u8, reg: u32) -> u32 {
+    let n = ir.abi_int_arg_count(abi_id)
+    for i in 0u32..n {
+        if ir.abi_int_arg(abi_id, i) == reg { return i }
+    }
+    core.NONE
+}
+
+// Lookup ABI FP arg index for `reg` (0..nfp-1), or 0xffff if not an FP arg register.
+fn fmt_fp_arg_index(abi_id: u8, reg: u32) -> u32 {
+    let n = ir.abi_vec_arg_count(abi_id)
+    for i in 0u32..n {
+        if ir.abi_vec_arg(abi_id, i) == reg { return i }
+    }
+    core.NONE
+}
+
+// Prunes dead/extra variadic argument slots from `OP_CALL` / `OP_TAIL_CALL` in-place
+// using exact format-string arity (`fmt_slot + 1 + gp_count` GP args, `fp_count` FP args).
+// Returns true if at least one phantom variadic register argument was removed.
+pub fn prune_variadic_call_site(
+    mut f: ir.Function,
+    call_inst: u32,
+    fmt_slot: u8,
+    parsed: ParsedFormat,
+) -> bool {
+    if !parsed.valid { return false }
+    let ci = call_inst.to_u64()
+    if ci >= f.num_insts() { return false }
+    let op = f.inst_op[ci]
+    if op != ir.OP_CALL && op != ir.OP_TAIL_CALL { return false }
+    let site = f.inst_c[ci].to_u64()
+    if site >= f.site_mem.len() { return false }
+
+    let abi_id = f.abi_id
+    let sp_reg = ir.abi_sp_reg(abi_id)
+    let has_tgt = f.site_has_target[site]
+    let arg_off: u64 = if has_tgt { 0u64 } else { 1u64 }
+
+    let pool_start = f.inst_a[ci].to_u64()
+    let pool_len = f.inst_b[ci].to_u64()
+    let rref = f.site_reads[site]
+    let reg_start = rref.start.to_u64()
+    let reg_len = rref.len.to_u64()
+    if pool_len < arg_off + reg_len { return false }
+
+    // Determine exact allowed GP and FP register slots under the calling convention
+    let is_win64 = abi_id == ir.ABI_WIN64
+    let max_gp_keep: u32 = fmt_slot.to_u32() + 1u32 + parsed.gp_count
+    let max_fp_keep: u32 = parsed.fp_count
+    let win64_total: u32 = fmt_slot.to_u32() + 1u32 + parsed.args.len().to_u32()
+
+    let kept: u64 = 0u64
+    for k in 0u64..reg_len {
+        let reg = f.site_reg_pool[reg_start + k].to_u32()
+        let keep = false
+        if reg == sp_reg {
+            keep = true
+        } else {
+            let gi = fmt_gp_arg_index(abi_id, reg)
+            let fi = fmt_fp_arg_index(abi_id, reg)
+            if is_win64 {
+                // Win64: GP and FP share positional slots 0..3; variadic FP args are passed in BOTH GP & FP!
+                if gi != core.NONE {
+                    keep = gi < win64_total
+                } else if fi != core.NONE {
+                    keep = fi < win64_total && parsed.fp_count > 0u32
+                } else {
+                    keep = true
+                }
+            } else {
+                // SysV & ARM64: GP and FP use independent register banks
+                if gi != core.NONE {
+                    keep = gi < max_gp_keep
+                } else if fi != core.NONE {
+                    keep = fi < max_fp_keep
+                } else {
+                    // Non-argument register (e.g. RAX vector-arg count on SysV):
+                    // drop RAX when fp_count == 0 on SysV variadic calls so callers don't leak RAX
+                    if abi_id == ir.ABI_SYSV && reg == core.RREG_RAX {
+                        keep = parsed.fp_count > 0u32
+                    } else {
+                        keep = true
+                    }
+                }
+            }
+        }
+        if keep {
+            if kept != k {
+                f.site_reg_pool[reg_start + kept] = f.site_reg_pool[reg_start + k]
+                f.pool[pool_start + arg_off + kept] = f.pool[pool_start + arg_off + k]
+            }
+            kept = kept + 1u64
+        }
+    }
+
+    if kept < reg_len {
+        f.site_reads[site] = core.ListRef.new(rref.start, kept.to_u32())
+        f.inst_b[ci] = (arg_off + kept).to_u32()
+        return true
+    }
+    false
+}
+
+// Walks SSA def-use on `val_id` to bind a format argument to a param, struct field, or local.
+fn fmt_classify_ssa_val(
+    f: ir.Function,
+    val_id: u32,
+    ty: ir.TypeAtom,
+    arg_index: u8,
+    noun_start: u32,
+    noun_len: u16,
+) -> FormatBoundHint {
+    let ni = f.num_insts()
+    let v = sketch_strip_ext(f, val_id)
+    if v != core.NONE && v.to_u64() < ni {
+        let vi = v.to_u64()
+        let op = f.inst_op[vi]
+        if op == ir.OP_ENTRY_REG {
+            return FormatBoundHint {
+                kind: FMT_BIND_PARAM,
+                reg: f.inst_c[vi].to_u16(),
+                field_off: 0i32,
+                inst_id: v,
+                ty,
+                arg_index,
+                noun_start,
+                noun_len,
+            }
+        }
+        if op == ir.OP_LOAD {
+            let addr = f.inst_a[vi]
+            if addr != core.NONE && addr.to_u64() < ni {
+                let ai = addr.to_u64()
+                if f.inst_op[ai] == ir.OP_ENTRY_REG {
+                    return FormatBoundHint {
+                        kind: FMT_BIND_FIELD,
+                        reg: f.inst_c[ai].to_u16(),
+                        field_off: 0i32,
+                        inst_id: v,
+                        ty,
+                        arg_index,
+                        noun_start,
+                        noun_len,
+                    }
+                }
+                if f.inst_op[ai] == ir.OP_ADD {
+                    let a0 = f.inst_a[ai]
+                    let a1 = f.inst_b[ai]
+                    let (c1, v1) = sketch_const_signed_i64(f, a1)
+                    if c1 && a0.to_u64() < ni && f.inst_op[a0.to_u64()] == ir.OP_ENTRY_REG
+                        && v1 >= 0i64 && v1 < 65536i64
+                    {
+                        return FormatBoundHint {
+                            kind: FMT_BIND_FIELD,
+                            reg: f.inst_c[a0.to_u64()].to_u16(),
+                            field_off: v1.to_i32(),
+                            inst_id: v,
+                            ty,
+                            arg_index,
+                            noun_start,
+                            noun_len,
+                        }
+                    }
+                    let (c0, v0) = sketch_const_signed_i64(f, a0)
+                    if c0 && a1.to_u64() < ni && f.inst_op[a1.to_u64()] == ir.OP_ENTRY_REG
+                        && v0 >= 0i64 && v0 < 65536i64
+                    {
+                        return FormatBoundHint {
+                            kind: FMT_BIND_FIELD,
+                            reg: f.inst_c[a1.to_u64()].to_u16(),
+                            field_off: v0.to_i32(),
+                            inst_id: v,
+                            ty,
+                            arg_index,
+                            noun_start,
+                            noun_len,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    FormatBoundHint {
+        kind: FMT_BIND_LOCAL,
+        reg: 0xffffu16,
+        field_off: 0i32,
+        inst_id: v,
+        ty,
+        arg_index,
+        noun_start,
+        noun_len,
+    }
+}
+
+// Finds the SSA operand passed to `call_inst` for a specific ABI register `want_reg`.
+fn fmt_find_call_arg_for_reg(f: ir.Function, call_inst: u32, want_reg: u32) -> u32 {
+    let ci = call_inst.to_u64()
+    let site_id = f.inst_c[ci]
+    let site = site_id.to_u64()
+    let has_tgt = f.site_has_target[site]
+    let arg_off: u64 = if has_tgt { 0u64 } else { 1u64 }
+    let vargs = f.variadic_args_view(call_inst)
+    let sreads = f.site_reads_view(site_id)
+    for k in 0u64..sreads.len() {
+        if k + arg_off >= vargs.len() { break }
+        if sreads[k].to_u32() == want_reg {
+            return vargs[k + arg_off]
+        }
+    }
+    core.NONE
+}
+
+// Scans every OP_CALL/OP_TAIL_CALL in `f`:
+//   - Looks up `callee_va` in `callee_fmt_slots` (va -> fmt_slot u32)
+//   - Resolves format string VA in `fmt_str_idx` (str_va -> index into `fmt_str_refs`)
+//   - Parses format specifiers, prunes excess variadic args, and emits FormatBoundHints.
+// Returns count of call sites successfully bound & pruned.
+pub fn bind_format_callsites(
+    mut f: ir.Function,
+    callee_fmt_slots: core.U64Map,
+    fmt_str_idx: core.U64Map,
+    fmt_str_blob: [u8],
+    fmt_str_refs: [core.ListRef],
+    mut out_hints: Vec<FormatBoundHint>,
+) -> u32 {
+    let bound_sites: u32 = 0u32
+    let abi_id = f.abi_id
+    let ni = f.num_insts()
+    let nb = f.num_blocks()
+
+    for bi in 0u64..nb {
+        if !f.blk_live[bi] { continue }
+        let cur = f.blk_first[bi]
+        loop (id: u32 = cur) {
+            if id == core.NONE { break () }
+            let ii = id.to_u64()
+            let op = f.inst_op[ii]
+            if op == ir.OP_CALL || op == ir.OP_TAIL_CALL {
+                let site = f.inst_c[ii].to_u64()
+                if site < f.site_mem.len() && f.site_has_target[site] {
+                    let cva = f.site_target[site]
+                    let fmt_slot_u32 = callee_fmt_slots.get_or_none(cva)
+                    if fmt_slot_u32 != core.NONE && fmt_slot_u32 < ir.abi_int_arg_count(abi_id) {
+                        let fmt_reg = ir.abi_int_arg(abi_id, fmt_slot_u32)
+                        let fmt_val = fmt_find_call_arg_for_reg(f, id, fmt_reg)
+                        let fmt_raw = sketch_strip_ext(f, fmt_val)
+                        if fmt_raw != core.NONE && fmt_raw.to_u64() < ni && f.inst_op[fmt_raw.to_u64()] == ir.OP_CONST {
+                            let str_va = f.const_u64(fmt_raw)
+                            let sidx = fmt_str_idx.get_or_none(str_va)
+                            if sidx != core.NONE && sidx.to_u64() < fmt_str_refs.len() {
+                                let sref = fmt_str_refs[sidx.to_u64()]
+                                if sref.end() <= fmt_str_blob.len() {
+                                    let sbytes = fmt_str_blob[sref.start.to_u64()..sref.end()]
+                                    let parsed = parse_format_spec_types(sbytes)
+                                    if parsed.valid {
+                                        let _pruned = prune_variadic_call_site(mut f, id, fmt_slot_u32.to_u8(), parsed)
+                                        bound_sites = bound_sites + 1u32
+
+                                        // Bind each parsed format arg to its SSA operand
+                                        let gp_cursor: u32 = fmt_slot_u32 + 1u32
+                                        let fp_cursor: u32 = 0u32
+                                        let is_win64 = abi_id == ir.ABI_WIN64
+                                        for ai in 0u64..parsed.args.len() {
+                                            let spec = parsed.args[ai]
+                                            let arg_reg = core.NONE
+                                            let arg_slot_idx: u32 = 0u32
+                                            if is_win64 {
+                                                let pos = fmt_slot_u32 + 1u32 + ai.to_u32()
+                                                arg_slot_idx = pos
+                                                if spec.is_fp {
+                                                    arg_reg = ir.abi_vec_arg(abi_id, pos)
+                                                } else {
+                                                    arg_reg = ir.abi_int_arg(abi_id, pos)
+                                                }
+                                            } else if spec.is_fp {
+                                                arg_slot_idx = ir.abi_int_arg_count(abi_id) + fp_cursor
+                                                arg_reg = ir.abi_vec_arg(abi_id, fp_cursor)
+                                                fp_cursor = fp_cursor + 1u32
+                                            } else {
+                                                arg_slot_idx = gp_cursor
+                                                arg_reg = ir.abi_int_arg(abi_id, gp_cursor)
+                                                gp_cursor = gp_cursor + 1u32
+                                            }
+                                            if arg_reg != core.NONE {
+                                                let av = fmt_find_call_arg_for_reg(f, id, arg_reg)
+                                                if av != core.NONE {
+                                                    let hint = fmt_classify_ssa_val(
+                                                        f, av, spec.ty, arg_slot_idx.to_u8(),
+                                                        spec.noun_start, spec.noun_len,
+                                                    )
+                                                    out_hints.push(hint)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue(f.inst_next[ii])
+        }
+    }
+    bound_sites
+}
+
+// Feeds FormatBoundHint TypeAtom constraints directly into a function's slice in SketchArena
+// so solve_type_world incorporates strong format-string types (const char*, int32, double, void*).
+pub fn apply_format_hints_to_sketch(
+    hints: [FormatBoundHint],
+    func_idx: u32,
+    mut arena: ir.SketchArena,
+) {
+    let fi = func_idx.to_u64()
+    if fi >= arena.funcs.len() { return }
+    let h = arena.funcs[fi]
+    let s0 = h.slots.start.to_u64()
+    let se = h.slots.end()
+    let ac0 = h.accesses.start.to_u64()
+    let ace = h.accesses.end()
+
+    for hint in hints {
+        if hint.kind == FMT_BIND_PARAM {
+            let want_anchor = ir.ANCHOR_REG | (hint.reg.to_u32() & ir.ANCHOR_VAL_MASK)
+            for si in s0..se {
+                if arena.slot_anchor[si] == want_anchor {
+                    arena.slot_hints[si] = ir.TypeAtom.join(arena.slot_hints[si], hint.ty)
+                }
+            }
+        } else if hint.kind == FMT_BIND_LOCAL {
+            let want_anchor = ir.ANCHOR_INST | (hint.inst_id & ir.ANCHOR_VAL_MASK)
+            for si in s0..se {
+                if arena.slot_anchor[si] == want_anchor {
+                    arena.slot_hints[si] = ir.TypeAtom.join(arena.slot_hints[si], hint.ty)
+                }
+            }
+        } else if hint.kind == FMT_BIND_FIELD {
+            let want_base = ir.ANCHOR_REG | (hint.reg.to_u32() & ir.ANCHOR_VAL_MASK)
+            let base_lslot = ir.NONE_SLOT
+            for si in s0..se {
+                if arena.slot_anchor[si] == want_base {
+                    base_lslot = (si - s0).to_u16()
+                    break
+                }
+            }
+            if base_lslot != ir.NONE_SLOT {
+                for ai in ac0..ace {
+                    let fa = arena.accesses[ai]
+                    if fa.base_slot == base_lslot && fa.off == hint.field_off {
+                        if hint.ty.kind == ir.TK_INT {
+                            fa.flags = fa.flags | ir.FA_SIGNED
+                        } else if hint.ty.kind == ir.TK_FLOAT {
+                            fa.flags = fa.flags | ir.FA_FLOAT
+                        } else if hint.ty.is_ptr() {
+                            fa.flags = fa.flags | ir.FA_PTR_VAL
+                        }
+                        arena.accesses[ai] = fa
+                        if fa.val_slot != ir.NONE_SLOT {
+                            let vi = s0 + fa.val_slot.to_u64()
+                            if vi < se {
+                                arena.slot_hints[vi] = ir.TypeAtom.join(arena.slot_hints[vi], hint.ty)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

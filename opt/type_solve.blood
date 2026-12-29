@@ -1,0 +1,1544 @@
+namespace opt
+
+// Smart Context Type Lattice (SCTL) Phase 2 — Deterministic Single-Thread Whole-Program Solver.
+// Implements all 3 Symbol-Free Polymorphic Firewalls (L1):
+//   Firewall 1: Zero-witness opaque barrier (`void*`) — never unifies callers through a callee param
+//               that has zero struct-deref witnesses.
+//   Firewall 2: Stripped allocator detector — any callee whose return value is dereferenced at
+//               incompatible layouts or distinct const sizes by >= 2 callers gets a Return Firewall
+//               and stamps `known_size` onto callers' return structs.
+//   Firewall 3: Multi-caller CommonHeader conflict precheck + heterogeneous field `void*` demotion —
+//               blocks cross-call unification on offset/size/kind conflicts and demotes conflicting
+//               pointer fields to `void*` instead of collapsing into a super-struct.
+
+@derive(Copy, Eq)
+pub struct SeedProto {
+    pub va: u64,
+    pub ret: ir.TypeAtom,
+    pub params: [ir.TypeAtom; 8],
+    pub nargs: u8,
+    pub is_allocator: bool,
+    pub size_arg_idx: u8, // 0xff if none
+}
+
+pub fn SeedProto.empty(va: u64) -> SeedProto {
+    let t = ir.TypeAtom.top()
+    SeedProto {
+        va,
+        ret: t,
+        params: [t, t, t, t, t, t, t, t],
+        nargs: 0u8,
+        is_allocator: false,
+        size_arg_idx: 0xffu8,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct SolveStats {
+    pub opaque_firewalls: u32,
+    pub alloc_firewalls: u32,
+    pub common_header_firewalls: u32,
+    pub hetero_void_fields: u32,
+    pub structs_recovered: u32,
+    pub self_ref_fields: u32,
+    pub strided_structs: u32,
+    pub unions_done: u32,
+    pub unions_blocked: u32,
+}
+
+pub fn SolveStats.new() -> SolveStats {
+    SolveStats {
+        opaque_firewalls: 0u32,
+        alloc_firewalls: 0u32,
+        common_header_firewalls: 0u32,
+        hetero_void_fields: 0u32,
+        structs_recovered: 0u32,
+        self_ref_fields: 0u32,
+        strided_structs: 0u32,
+        unions_done: 0u32,
+        unions_blocked: 0u32,
+    }
+}
+
+// Compact witness record stored in intrusive per-UF-class linked lists.
+@derive(Copy, Eq)
+struct Witness {
+    off: i32,
+    bits: u16,
+    flags: u16,
+    val_g: u32,  // global slot index or core.NONE
+    stride: u32,
+    next: u32,   // next witness index in same UF class, or core.NONE
+}
+
+// Internal mutable solver state (flat SoA, zero per-node Box/Rc).
+struct SolveState {
+    nslots: u64,
+    parent: Vec<u32>,
+    uf_rank: Vec<u8>,
+    atom: Vec<ir.TypeAtom>,
+    known_size: Vec<u32>,
+    stride: Vec<u32>,
+    vtable_va: Vec<u64>,
+    firewalled: Vec<bool>,
+    first_va: Vec<u64>,
+    first_lslot: Vec<u32>,
+
+    // Intrusive witness lists indexed by UF root
+    cls_head: Vec<u32>,
+    cls_tail: Vec<u32>,
+    cls_wcount: Vec<u32>,
+    witnesses: Vec<Witness>,
+
+    // Heterogeneous pointer fields keyed by (root << 32) | (off & 0xffffffff)
+    hetero_fields: core.U64Map,
+    // Allocator return firewalls keyed by callee_va
+    alloc_firewalls: core.U64Map,
+    // Per-function per-param firewall flags: flat [nf * 14]
+    param_firewalled: Vec<bool>,
+    // Per-function per-param deref-witness flags: flat [nf * 14]
+    param_has_witness: Vec<bool>,
+
+    va_to_func: core.U64Map,
+    func_order: Vec<u32>,
+    stats: SolveStats,
+}
+
+fn byte_width(bits: u16) -> i32 {
+    if bits == 0u16 { return 1i32 }
+    let b = ((bits.to_u32() + 7u32) >> 3u32).to_i32()
+    if b < 1i32 { 1i32 } else { b }
+}
+
+@overflow(wrap)
+fn hetero_key(root: u32, off: i32) -> u64 {
+    (root.to_u64() << 32u64) | (std.i32.cast_unsigned(off).to_u64())
+}
+
+fn uf_find(mut st: SolveState, x: u32) -> u32 {
+    let r = x
+    loop (cur: u32 = r) {
+        let p = st.parent[cur.to_u64()]
+        if p == cur {
+            r = cur
+            break ()
+        }
+        continue(p)
+    }
+    // Path compression
+    loop (cur: u32 = x) {
+        let p = st.parent[cur.to_u64()]
+        if p == r { break () }
+        st.parent[cur.to_u64()] = r
+        continue(p)
+    }
+    r
+}
+
+fn uf_find_ro(st: SolveState, x: u32) -> u32 {
+    loop (cur: u32 = x) {
+        let p = st.parent[cur.to_u64()]
+        if p == cur { break cur }
+        continue(p)
+    }
+}
+
+fn add_witness(mut st: SolveState, gslot: u32, off: i32, bits: u16, flags: u16, val_g: u32, stride: u32) {
+    let r = uf_find(mut st, gslot)
+    let ri = r.to_u64()
+    // Deduplicate exact (off, bits, val_g) in small lists to keep witness lists tiny
+    let wcnt = st.cls_wcount[ri]
+    if wcnt <= 64u32 {
+        loop (wi: u32 = st.cls_head[ri]) {
+            if wi == core.NONE { break () }
+            let w = st.witnesses[wi.to_u64()]
+            if w.off == off && w.bits == bits && w.val_g == val_g {
+                // Merge flags (clear FA_CONST_INIT if a non-const witness arrives)
+                let new_flags = w.flags | flags
+                if (w.flags & ir.FA_CONST_INIT) == 0u16 || (flags & ir.FA_CONST_INIT) == 0u16 {
+                    new_flags = new_flags & (0xffffu16 ^ ir.FA_CONST_INIT)
+                }
+                w.flags = new_flags
+                if w.stride == 0u32 && stride > 0u32 { w.stride = stride }
+                st.witnesses[wi.to_u64()] = w
+                return
+            }
+            continue(w.next)
+        }
+    }
+    if wcnt >= 512u32 {
+        return
+    }
+    let idx = st.witnesses.len().to_u32()
+    st.witnesses.push(Witness { off, bits, flags, val_g, stride, next: core.NONE })
+    let tail = st.cls_tail[ri]
+    if tail == core.NONE {
+        st.cls_head[ri] = idx
+        st.cls_tail[ri] = idx
+    } else {
+        st.witnesses[tail.to_u64()].next = idx
+        st.cls_tail[ri] = idx
+    }
+    st.cls_wcount[ri] = wcnt + 1u32
+}
+
+// Returns true if root `r` has genuine struct-deref evidence (not zero witnesses, and not just
+// a lone byte-level offset-0 memcpy/strlen access).
+fn root_has_struct_witness(st: SolveState, r: u32) -> bool {
+    let ri = r.to_u64()
+    let head = st.cls_head[ri]
+    if head == core.NONE { return false }
+    if st.stride[ri] > 1u32 || st.known_size[ri] > 1u32 { return true }
+    let saw_non_byte0 = false
+    let distinct_off = false
+    let first_off = st.witnesses[head.to_u64()].off
+    loop (wi: u32 = head) {
+        if wi == core.NONE { break () }
+        let w = st.witnesses[wi.to_u64()]
+        if w.off != first_off { distinct_off = true }
+        if w.off > 0i32 || w.bits > 8u16 || w.val_g != core.NONE || (w.flags & ir.FA_VTABLE) != 0u16 {
+            saw_non_byte0 = true
+        }
+        continue(w.next)
+    }
+    saw_non_byte0 || distinct_off
+}
+
+fn root_has_any_witness(st: SolveState, r: u32) -> bool {
+    st.cls_head[r.to_u64()] != core.NONE
+}
+
+// Checks whether a witness `w_big` is a split-eligible coalesced constant-init store covering `w_small`.
+fn is_split_eligible_pair(wa: Witness, wb: Witness) -> bool {
+    let a_lo = wa.off
+    let a_hi = wa.off + byte_width(wa.bits)
+    let b_lo = wb.off
+    let b_hi = wb.off + byte_width(wb.bits)
+    if (wa.flags & ir.FA_CONST_INIT) != 0u16 && (wb.flags & ir.FA_CONST_INIT) == 0u16 {
+        if a_lo <= b_lo && b_hi <= a_hi && wa.bits > wb.bits {
+            return true
+        }
+    }
+    if (wb.flags & ir.FA_CONST_INIT) != 0u16 && (wa.flags & ir.FA_CONST_INIT) == 0u16 {
+        if b_lo <= a_lo && a_hi <= b_hi && wb.bits > wa.bits {
+            return true
+        }
+    }
+    false
+}
+
+fn witnesses_conflict(st: SolveState, wa: Witness, wb: Witness) -> bool {
+    let a_lo = wa.off
+    let a_hi = wa.off + byte_width(wa.bits)
+    let b_lo = wb.off
+    let b_hi = wb.off + byte_width(wb.bits)
+    if a_lo >= b_hi || b_lo >= a_hi {
+        return false
+    }
+    // Overlapping byte intervals!
+    if a_lo != b_lo || a_hi != b_hi {
+        if is_split_eligible_pair(wa, wb) {
+            return false
+        }
+        return true
+    }
+    // Exact same [lo, hi): check kind compatibility (float vs ptr / signed int)
+    let a_flt = (wa.flags & ir.FA_FLOAT) != 0u16
+    let b_flt = (wb.flags & ir.FA_FLOAT) != 0u16
+    let a_ptr = (wa.flags & ir.FA_PTR_VAL) != 0u16
+        || (wa.val_g != core.NONE && root_has_any_witness(st, uf_find_ro(st, wa.val_g)))
+    let b_ptr = (wb.flags & ir.FA_PTR_VAL) != 0u16
+        || (wb.val_g != core.NONE && root_has_any_witness(st, uf_find_ro(st, wb.val_g)))
+    if (a_flt && b_ptr) || (b_flt && a_ptr) {
+        return true
+    }
+    if (a_flt && (wb.flags & ir.FA_SIGNED) != 0u16) || (b_flt && (wa.flags & ir.FA_SIGNED) != 0u16) {
+        return true
+    }
+    // Stride mismatch at same offset
+    if wa.stride > 0u32 && wb.stride > 0u32 && wa.stride != wb.stride {
+        return true
+    }
+    false
+}
+
+// Structural coherence check between two UF roots (Firewall 3 core predicate).
+fn struct_coherent(st: SolveState, ra: u32, rb: u32) -> bool {
+    if ra == rb { return true }
+    let ai = ra.to_u64()
+    let bi = rb.to_u64()
+    if st.firewalled[ai] || st.firewalled[bi] { return false }
+
+    // Known size conflict check
+    let sza = st.known_size[ai]
+    let szb = st.known_size[bi]
+    if sza > 0u32 && szb > 0u32 && sza != szb {
+        return false
+    }
+    // Stride conflict check
+    let sta = st.stride[ai]
+    let stb = st.stride[bi]
+    if sta > 0u32 && stb > 0u32 && sta != stb {
+        return false
+    }
+    // Bounds check: witnesses of B must fit within known_size[A] (and vice versa)
+    if sza > 0u32 {
+        loop (wb_i: u32 = st.cls_head[bi]) {
+            if wb_i == core.NONE { break () }
+            let wb = st.witnesses[wb_i.to_u64()]
+            let end_b = wb.off + byte_width(wb.bits)
+            if end_b > sza.to_i32() { return false }
+            continue(wb.next)
+        }
+    }
+    if szb > 0u32 {
+        loop (wa_i: u32 = st.cls_head[ai]) {
+            if wa_i == core.NONE { break () }
+            let wa = st.witnesses[wa_i.to_u64()]
+            let end_a = wa.off + byte_width(wa.bits)
+            if end_a > szb.to_i32() { return false }
+            continue(wa.next)
+        }
+    }
+
+    // Pairwise witness compatibility check
+    let ha = st.cls_head[ai]
+    let hb = st.cls_head[bi]
+    if ha == core.NONE || hb == core.NONE {
+        // Check incompatible non-struct concrete kinds (e.g. CSTR vs struct with writes)
+        if st.atom[ai].kind == ir.TK_CSTR && hb != core.NONE && root_has_struct_witness(st, rb) {
+            return false
+        }
+        if st.atom[bi].kind == ir.TK_CSTR && ha != core.NONE && root_has_struct_witness(st, ra) {
+            return false
+        }
+        return true
+    }
+
+    loop (wa_i: u32 = ha) {
+        if wa_i == core.NONE { break () }
+        let wa = st.witnesses[wa_i.to_u64()]
+        loop (wb_i: u32 = hb) {
+            if wb_i == core.NONE { break () }
+            let wb = st.witnesses[wb_i.to_u64()]
+            if witnesses_conflict(st, wa, wb) {
+                return false
+            }
+            continue(wb.next)
+        }
+        continue(wa.next)
+    }
+    true
+}
+
+// Unifies two UF roots, splicing witness lists in O(1) and merging metadata.
+fn uf_union_roots(mut st: SolveState, ra: u32, rb: u32) -> u32 {
+    if ra == rb { return ra }
+    let ai = ra.to_u64()
+    let bi = rb.to_u64()
+    let keep = ra
+    let drop = rb
+    if st.uf_rank[ai] < st.uf_rank[bi] {
+        keep = rb
+        drop = ra
+    }
+    let ki = keep.to_u64()
+    let di = drop.to_u64()
+    st.parent[di] = keep
+    if st.uf_rank[ki] == st.uf_rank[di] {
+        st.uf_rank[ki] = st.uf_rank[ki] + 1u8
+    }
+
+    st.atom[ki] = ir.TypeAtom.join(st.atom[ki], st.atom[di])
+    if st.known_size[ki] == 0u32 && st.known_size[di] > 0u32 {
+        st.known_size[ki] = st.known_size[di]
+    }
+    if st.stride[ki] == 0u32 && st.stride[di] > 0u32 {
+        st.stride[ki] = st.stride[di]
+    }
+    if st.vtable_va[ki] == 0u64 && st.vtable_va[di] != 0u64 {
+        st.vtable_va[ki] = st.vtable_va[di]
+    }
+    // Preserve lexicographically earliest (first_va, first_lslot) for deterministic canonical IDs
+    if st.first_va[di] < st.first_va[ki]
+        || (st.first_va[di] == st.first_va[ki] && st.first_lslot[di] < st.first_lslot[ki])
+    {
+        st.first_va[ki] = st.first_va[di]
+        st.first_lslot[ki] = st.first_lslot[di]
+    }
+
+    // Splice witness list of `drop` onto `keep` in O(1)
+    let dh = st.cls_head[di]
+    if dh != core.NONE {
+        let kt = st.cls_tail[ki]
+        if kt == core.NONE {
+            st.cls_head[ki] = dh
+            st.cls_tail[ki] = st.cls_tail[di]
+        } else {
+            st.witnesses[kt.to_u64()].next = dh
+            st.cls_tail[ki] = st.cls_tail[di]
+        }
+        st.cls_wcount[ki] = st.cls_wcount[ki] + st.cls_wcount[di]
+        st.cls_head[di] = core.NONE
+        st.cls_tail[di] = core.NONE
+        st.cls_wcount[di] = 0u32
+    }
+
+    st.stats.unions_done = st.stats.unions_done + 1u32
+    keep
+}
+
+fn try_union(mut st: SolveState, ga: u32, gb: u32) -> bool {
+    let ra = uf_find(mut st, ga)
+    let rb = uf_find(mut st, gb)
+    if ra == rb { return true }
+    if !struct_coherent(st, ra, rb) {
+        st.stats.unions_blocked = st.stats.unions_blocked + 1u32
+        return false
+    }
+    let _ = uf_union_roots(mut st, ra, rb)
+    true
+}
+
+// Deterministic in-place heapsort of function indices by (va ASC, func_id ASC).
+fn sort_func_order(arena: ir.SketchArena, mut order: Vec<u32>) {
+    let n = order.len()
+    if n <= 1u64 { return }
+    // Sift down helper inline via loop
+    let start = n >> 1u64
+    while start > 0u64 {
+        start = start - 1u64
+        let root = start
+        loop (r: u64 = root) {
+            let child = (r << 1u64) + 1u64
+            if child >= n { break () }
+            let swap_i = r
+            let f_swap = arena.funcs[order[swap_i].to_u64()]
+            let f_ch = arena.funcs[order[child].to_u64()]
+            if f_swap.va < f_ch.va || (f_swap.va == f_ch.va && f_swap.func_id < f_ch.func_id) {
+                swap_i = child
+            }
+            if child + 1u64 < n {
+                let f_s2 = arena.funcs[order[swap_i].to_u64()]
+                let f_r = arena.funcs[order[child + 1u64].to_u64()]
+                if f_s2.va < f_r.va || (f_s2.va == f_r.va && f_s2.func_id < f_r.func_id) {
+                    swap_i = child + 1u64
+                }
+            }
+            if swap_i == r { break () }
+            let tmp = order[r]
+            order[r] = order[swap_i]
+            order[swap_i] = tmp
+            continue(swap_i)
+        }
+    }
+    let end = n
+    while end > 1u64 {
+        end = end - 1u64
+        let tmp = order[end]
+        order[end] = order[0u64]
+        order[0u64] = tmp
+        loop (r: u64 = 0u64) {
+            let child = (r << 1u64) + 1u64
+            if child >= end { break () }
+            let swap_i = r
+            let f_swap = arena.funcs[order[swap_i].to_u64()]
+            let f_ch = arena.funcs[order[child].to_u64()]
+            if f_swap.va < f_ch.va || (f_swap.va == f_ch.va && f_swap.func_id < f_ch.func_id) {
+                swap_i = child
+            }
+            if child + 1u64 < end {
+                let f_s2 = arena.funcs[order[swap_i].to_u64()]
+                let f_r = arena.funcs[order[child + 1u64].to_u64()]
+                if f_s2.va < f_r.va || (f_s2.va == f_r.va && f_s2.func_id < f_r.func_id) {
+                    swap_i = child + 1u64
+                }
+            }
+            if swap_i == r { break () }
+            let t2 = order[r]
+            order[r] = order[swap_i]
+            order[swap_i] = t2
+            continue(swap_i)
+        }
+    }
+}
+
+// Deterministic heapsort of struct candidate root indices by (first_va ASC, first_lslot ASC, root ASC).
+fn sort_struct_roots(st: SolveState, mut roots: Vec<u32>) {
+    let n = roots.len()
+    if n <= 1u64 { return }
+    let start = n >> 1u64
+    while start > 0u64 {
+        start = start - 1u64
+        loop (r: u64 = start) {
+            let child = (r << 1u64) + 1u64
+            if child >= n { break () }
+            let swap_i = r
+            let a = roots[swap_i].to_u64()
+            let b = roots[child].to_u64()
+            if st.first_va[a] < st.first_va[b]
+                || (st.first_va[a] == st.first_va[b] && st.first_lslot[a] < st.first_lslot[b])
+                || (st.first_va[a] == st.first_va[b] && st.first_lslot[a] == st.first_lslot[b] && a < b)
+            {
+                swap_i = child
+            }
+            if child + 1u64 < n {
+                let s2 = roots[swap_i].to_u64()
+                let c2 = roots[child + 1u64].to_u64()
+                if st.first_va[s2] < st.first_va[c2]
+                    || (st.first_va[s2] == st.first_va[c2] && st.first_lslot[s2] < st.first_lslot[c2])
+                    || (st.first_va[s2] == st.first_va[c2] && st.first_lslot[s2] == st.first_lslot[c2] && s2 < c2)
+                {
+                    swap_i = child + 1u64
+                }
+            }
+            if swap_i == r { break () }
+            let tmp = roots[r]
+            roots[r] = roots[swap_i]
+            roots[swap_i] = tmp
+            continue(swap_i)
+        }
+    }
+    let end = n
+    while end > 1u64 {
+        end = end - 1u64
+        let tmp = roots[end]
+        roots[end] = roots[0u64]
+        roots[0u64] = tmp
+        loop (r: u64 = 0u64) {
+            let child = (r << 1u64) + 1u64
+            if child >= end { break () }
+            let swap_i = r
+            let a = roots[swap_i].to_u64()
+            let b = roots[child].to_u64()
+            if st.first_va[a] < st.first_va[b]
+                || (st.first_va[a] == st.first_va[b] && st.first_lslot[a] < st.first_lslot[b])
+                || (st.first_va[a] == st.first_va[b] && st.first_lslot[a] == st.first_lslot[b] && a < b)
+            {
+                swap_i = child
+            }
+            if child + 1u64 < end {
+                let s2 = roots[swap_i].to_u64()
+                let c2 = roots[child + 1u64].to_u64()
+                if st.first_va[s2] < st.first_va[c2]
+                    || (st.first_va[s2] == st.first_va[c2] && st.first_lslot[s2] < st.first_lslot[c2])
+                    || (st.first_va[s2] == st.first_va[c2] && st.first_lslot[s2] == st.first_lslot[c2] && s2 < c2)
+                {
+                    swap_i = child + 1u64
+                }
+            }
+            if swap_i == r { break () }
+            let t2 = roots[r]
+            roots[r] = roots[swap_i]
+            roots[swap_i] = t2
+            continue(swap_i)
+        }
+    }
+}
+
+// Insertion sort small witness vector by (off ASC, bits ASC) for layout finalization.
+fn sort_witness_list(mut ws: Vec<Witness>) {
+    let n = ws.len()
+    for i in 1u64..n {
+        let key = ws[i]
+        let j = i
+        while j > 0u64 {
+            let prev = ws[j - 1u64]
+            if prev.off > key.off || (prev.off == key.off && prev.bits > key.bits) {
+                ws[j] = prev
+                j = j - 1u64
+            } else {
+                break
+            }
+        }
+        ws[j] = key
+    }
+}
+
+// Recursively unify pointer-to-struct edges at matching offsets within every active class,
+// applying Firewall 3 heterogeneous `void*` demotion whenever targets conflict!
+fn unify_pointee_edges(mut st: SolveState) {
+    let ns = st.nslots
+    let ws = Vec.new<Witness>()
+    for r in 0u64..ns {
+        if st.parent[r] != r.to_u32() || st.firewalled[r] { continue }
+        let head = st.cls_head[r]
+        if head == core.NONE { continue }
+        ws.clear()
+        loop (wi: u32 = head) {
+            if wi == core.NONE { break () }
+            let w = st.witnesses[wi.to_u64()]
+            if w.bits == 64u16 && w.val_g != core.NONE {
+                ws.push(w)
+            }
+            continue(w.next)
+        }
+        if ws.len() < 2u64 { continue }
+        sort_witness_list(mut ws)
+
+        let i: u64 = 0u64
+        while i < ws.len() {
+            let off = ws[i].off
+            let j = i + 1u64
+            while j < ws.len() && ws[j].off == off {
+                j = j + 1u64
+            }
+            if j - i >= 2u64 {
+                let hkey = hetero_key(r.to_u32(), off)
+                if !st.hetero_fields.contains(hkey) {
+                    // Check pairwise coherence among all target value roots at this offset
+                    let conflict = false
+                    for a in i..j {
+                        let ra = uf_find(mut st, ws[a].val_g)
+                        for b in (a + 1u64)..j {
+                            let rb = uf_find(mut st, ws[b].val_g)
+                            if ra != rb && !struct_coherent(st, ra, rb) {
+                                conflict = true
+                                break
+                            }
+                        }
+                        if conflict { break }
+                    }
+                    if conflict {
+                        // Firewall 3: Heterogeneous field void* demotion!
+                        let _ = st.hetero_fields.insert(hkey, 1u32)
+                        st.stats.hetero_void_fields = st.stats.hetero_void_fields + 1u32
+                    } else {
+                        // Safe to unify non-firewalled pointees at the same field offset
+                        let base_g = ws[i].val_g
+                        for k in (i + 1u64)..j {
+                            let _ = try_union(mut st, base_g, ws[k].val_g)
+                        }
+                    }
+                }
+            }
+            i = j
+        }
+    }
+}
+
+// Main SCTL solver with optional API/DWARF/RTTI seed prototypes.
+pub fn solve_type_world_with_seeds(
+    arena: ir.SketchArena,
+    seeds: [SeedProto],
+    mut world: ir.TypeWorld,
+) -> SolveStats {
+    world.clear()
+    let nf = arena.funcs.len()
+    let nslots = arena.slot_hints.len()
+    if nf == 0u64 || nslots == 0u64 {
+        return SolveStats.new()
+    }
+
+    let st = SolveState {
+        nslots,
+        parent: Vec.with_capacity<u32>(nslots),
+        uf_rank: Vec.with_capacity<u8>(nslots),
+        atom: Vec.with_capacity<ir.TypeAtom>(nslots),
+        known_size: Vec.with_capacity<u32>(nslots),
+        stride: Vec.with_capacity<u32>(nslots),
+        vtable_va: Vec.with_capacity<u64>(nslots),
+        firewalled: Vec.with_capacity<bool>(nslots),
+        first_va: Vec.with_capacity<u64>(nslots),
+        first_lslot: Vec.with_capacity<u32>(nslots),
+        cls_head: Vec.with_capacity<u32>(nslots),
+        cls_tail: Vec.with_capacity<u32>(nslots),
+        cls_wcount: Vec.with_capacity<u32>(nslots),
+        witnesses: Vec.with_capacity<Witness>(arena.accesses.len() + 16u64),
+        hetero_fields: core.U64Map.new(),
+        alloc_firewalls: core.U64Map.new(),
+        param_firewalled: Vec.with_capacity<bool>(nf * ir.MAX_SIG_PARAMS),
+        param_has_witness: Vec.with_capacity<bool>(nf * ir.MAX_SIG_PARAMS),
+        va_to_func: core.U64Map.with_capacity(nf + 4u64),
+        func_order: Vec.with_capacity<u32>(nf),
+        stats: SolveStats.new(),
+    }
+
+    for i in 0u64..nslots {
+        st.parent.push(i.to_u32())
+        st.uf_rank.push(0u8)
+        st.atom.push(arena.slot_hints[i])
+        st.known_size.push(0u32)
+        st.stride.push(0u32)
+        st.vtable_va.push(0u64)
+        st.firewalled.push(false)
+        st.first_va.push(0xffff_ffff_ffff_ffffu64)
+        st.first_lslot.push(0xffff_ffffu32)
+        st.cls_head.push(core.NONE)
+        st.cls_tail.push(core.NONE)
+        st.cls_wcount.push(0u32)
+    }
+
+    for _i in 0u64..(nf * ir.MAX_SIG_PARAMS) {
+        st.param_firewalled.push(false)
+        st.param_has_witness.push(false)
+    }
+
+    for fi in 0u64..nf {
+        st.func_order.push(fi.to_u32())
+    }
+    sort_func_order(arena, mut st.func_order)
+
+    // Register va -> func index and initialize per-slot origin metadata (deterministic VA order)
+    for oi in 0u64..nf {
+        let fi = st.func_order[oi]
+        let h = arena.funcs[fi.to_u64()]
+        if h.va != 0u64 {
+            let _ = st.va_to_func.insert(h.va, fi)
+        }
+        let s0 = h.slots.start.to_u64()
+        let sn = h.slots.len.to_u64()
+        for ls in 0u64..sn {
+            let g = s0 + ls
+            if g < nslots {
+                st.first_va[g] = h.va
+                st.first_lslot[g] = ls.to_u32()
+            }
+        }
+    }
+
+    // ---- Stage 0: Load local frame_structs, FieldAccess witnesses, intra-func copies, globals ----
+    for oi in 0u64..nf {
+        let fi = st.func_order[oi].to_u64()
+        let h = arena.funcs[fi]
+        let s0 = h.slots.start
+
+        // Frame struct size hints
+        let fs_s = h.frame_structs.start.to_u64()
+        let fs_e = h.frame_structs.end()
+        for k in fs_s..fs_e {
+            let fs = arena.frame_structs[k]
+            let g = (s0 + fs.1.to_u32()).to_u64()
+            if g < nslots && fs.2 > 0u32 {
+                st.known_size[g] = fs.2
+            }
+        }
+
+        // Field accesses
+        let ac_s = h.accesses.start.to_u64()
+        let ac_e = h.accesses.end()
+        for k in ac_s..ac_e {
+            let fa = arena.accesses[k]
+            if fa.base_slot == ir.NONE_SLOT { continue }
+            let base_g = s0 + fa.base_slot.to_u32()
+            if base_g.to_u64() >= nslots { continue }
+            let val_g = if fa.val_slot != ir.NONE_SLOT { s0 + fa.val_slot.to_u32() } else { core.NONE }
+            if val_g != core.NONE && val_g.to_u64() >= nslots {
+                val_g = core.NONE
+            }
+
+            if (fa.flags & ir.FA_STRIDED) != 0u16 && fa.off == 0i32 && fa.stride > 0u32 {
+                // Base itself is a pointer to an array of elements of size `fa.stride`
+                let r = uf_find(mut st, base_g)
+                if st.stride[r.to_u64()] == 0u32 {
+                    st.stride[r.to_u64()] = fa.stride
+                }
+                if fa.elem_off >= 0i32 && fa.elem_off < 65536i32 {
+                    add_witness(mut st, base_g, fa.elem_off, fa.bits, fa.flags, val_g, 0u32)
+                }
+            } else if fa.off >= 0i32 && fa.off < 65536i32 {
+                // Regular struct field or inline strided array at `fa.off`
+                let w_stride = if (fa.flags & ir.FA_STRIDED) != 0u16 { fa.stride } else { 0u32 }
+                add_witness(mut st, base_g, fa.off, fa.bits, fa.flags, val_g, w_stride)
+            }
+        }
+
+        // Intra-function SSA copy / phi / ptr-eq edges
+        let cp_s = h.copies.start.to_u64()
+        let cp_e = h.copies.end()
+        for k in cp_s..cp_e {
+            let edge = arena.copies[k]
+            let la = ir.unpack_copy_a(edge)
+            let lb = ir.unpack_copy_b(edge)
+            if la == ir.NONE_SLOT || lb == ir.NONE_SLOT || la == lb { continue }
+            let ga = s0 + la.to_u32()
+            let gb = s0 + lb.to_u32()
+            if ga.to_u64() < nslots && gb.to_u64() < nslots {
+                let _ = try_union(mut st, ga, gb)
+            }
+        }
+    }
+
+    // Unify shared global VA anchors across functions
+    let glob_root_map = core.U64Map.new()
+    for oi in 0u64..nf {
+        let fi = st.func_order[oi].to_u64()
+        let h = arena.funcs[fi]
+        let gs = h.globals.start.to_u64()
+        let ge = h.globals.end()
+        for k in gs..ge {
+            let gv = arena.globals[k]
+            let va = gv.0
+            let gslot = gv.1
+            if gslot.to_u64() >= nslots { continue }
+            let prev = glob_root_map.get_or_none(va)
+            if prev == core.NONE {
+                let _ = glob_root_map.insert(va, gslot)
+            } else {
+                let _ = try_union(mut st, prev, gslot)
+            }
+        }
+    }
+
+    // ---- Stage 1: Seed Anchors (const string args + explicit SeedProtos) ----
+    for oi in 0u64..nf {
+        let fi = st.func_order[oi].to_u64()
+        let h = arena.funcs[fi]
+        let cs = h.calls.start.to_u64()
+        let ce = h.calls.end()
+        for k in cs..ce {
+            let cb = arena.calls[k]
+            if cb.const_str_mask == 0u16 || cb.callee_va == 0u64 { continue }
+            let cfi = st.va_to_func.get_or_none(cb.callee_va)
+            if cfi == core.NONE { continue }
+            let ch = arena.funcs[cfi.to_u64()]
+            for p in 0u64..ir.MAX_CALL_ARGS {
+                if (cb.const_str_mask & (1u16 << p.to_u16())) != 0u16 {
+                    let psl = ch.param_slots[p]
+                    if psl != ir.NONE_SLOT {
+                        let pg = ch.slots.start + psl.to_u32()
+                        let pr = uf_find(mut st, pg)
+                        st.atom[pr.to_u64()] = ir.TypeAtom.join(st.atom[pr.to_u64()], ir.TypeAtom.cstr())
+                    }
+                }
+            }
+        }
+    }
+
+    for sp in seeds {
+        if sp.is_allocator && sp.va != 0u64 {
+            let _ = st.alloc_firewalls.insert(sp.va, 1u32)
+        }
+        let cfi = st.va_to_func.get_or_none(sp.va)
+        if cfi != core.NONE {
+            let ch = arena.funcs[cfi.to_u64()]
+            if ch.ret_slot != ir.NONE_SLOT && sp.ret.kind != ir.TK_TOP {
+                let rg = ch.slots.start + ch.ret_slot.to_u32()
+                let rr = uf_find(mut st, rg)
+                st.atom[rr.to_u64()] = ir.TypeAtom.join(st.atom[rr.to_u64()], sp.ret)
+                if (sp.ret.flags & ir.ROLE_FIREWALL) != 0u8 || sp.is_allocator {
+                    st.firewalled[rr.to_u64()] = true
+                }
+            }
+            for p in 0u64..sp.nargs.to_u64() {
+                if p >= ir.MAX_CALL_ARGS { break }
+                let psl = ch.param_slots[p]
+                if psl != ir.NONE_SLOT && sp.params[p].kind != ir.TK_TOP {
+                    let pg = ch.slots.start + psl.to_u32()
+                    let pr = uf_find(mut st, pg)
+                    st.atom[pr.to_u64()] = ir.TypeAtom.join(st.atom[pr.to_u64()], sp.params[p])
+                    if (sp.params[p].flags & ir.ROLE_FIREWALL) != 0u8 {
+                        st.param_firewalled[cfi.to_u64() * ir.MAX_SIG_PARAMS + p] = true
+                        st.firewalled[pr.to_u64()] = true
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Stage 2A: FIREWALL 2 — Stripped Allocator Return Firewall Detector ----
+    // Collect all call sites with return slots grouped by callee_va (works for BOTH internal & external!)
+    let callee_vas = Vec.new<u64>()
+    let callee_va_idx = core.U64Map.new()
+    // Store per-callee list of (ret_gslot, const_size_arg) via parallel intrusive lists
+    let call_ret_head = Vec.new<u32>()
+    let call_ret_g = Vec.new<u32>()
+    let call_ret_sz = Vec.new<u32>()
+    let call_ret_next = Vec.new<u32>()
+
+    for oi in 0u64..nf {
+        let fi = st.func_order[oi].to_u64()
+        let h = arena.funcs[fi]
+        let cs = h.calls.start.to_u64()
+        let ce = h.calls.end()
+        for k in cs..ce {
+            let cb = arena.calls[k]
+            if cb.callee_va == 0u64 || cb.ret_slot == ir.NONE_SLOT { continue }
+            let rg = h.slots.start + cb.ret_slot.to_u32()
+            if rg.to_u64() >= nslots { continue }
+            let ci = callee_va_idx.get_or_none(cb.callee_va)
+            if ci == core.NONE {
+                ci = callee_vas.len().to_u32()
+                callee_vas.push(cb.callee_va)
+                call_ret_head.push(core.NONE)
+                let _ = callee_va_idx.insert(cb.callee_va, ci)
+            }
+            let node = call_ret_g.len().to_u32()
+            call_ret_g.push(rg)
+            call_ret_sz.push(cb.const_size_arg)
+            call_ret_next.push(call_ret_head[ci.to_u64()])
+            call_ret_head[ci.to_u64()] = node
+        }
+    }
+
+    let tmp_rets = Vec.new<u32>()
+    let tmp_szs = Vec.new<u32>()
+    for ci in 0u64..callee_vas.len() {
+        let cva = callee_vas[ci]
+        tmp_rets.clear()
+        tmp_szs.clear()
+        loop (ni: u32 = call_ret_head[ci]) {
+            if ni == core.NONE { break () }
+            let rg = call_ret_g[ni.to_u64()]
+            let rr = uf_find(mut st, rg)
+            let sz = call_ret_sz[ni.to_u64()]
+            if root_has_any_witness(st, rr) || sz > 0u32 {
+                tmp_rets.push(rr)
+                tmp_szs.push(sz)
+            }
+            continue(call_ret_next[ni.to_u64()])
+        }
+        let is_alloc = st.alloc_firewalls.contains(cva)
+        if !is_alloc && tmp_rets.len() >= 2u64 {
+            let lim = if tmp_rets.len() < 32u64 { tmp_rets.len() } else { 32u64 }
+            for a in 0u64..lim {
+                for b in (a + 1u64)..lim {
+                    let ra = tmp_rets[a]
+                    let rb = tmp_rets[b]
+                    let sza = tmp_szs[a]
+                    let szb = tmp_szs[b]
+                    // Incompatible deref layouts OR distinct constant allocation sizes!
+                    if (sza > 0u32 && szb > 0u32 && sza != szb)
+                        || (ra != rb && root_has_any_witness(st, ra) && root_has_any_witness(st, rb) && !struct_coherent(st, ra, rb))
+                    {
+                        is_alloc = true
+                        break
+                    }
+                }
+                if is_alloc { break }
+            }
+        }
+        if is_alloc {
+            if !st.alloc_firewalls.contains(cva) {
+                let _ = st.alloc_firewalls.insert(cva, 1u32)
+                st.stats.alloc_firewalls = st.stats.alloc_firewalls + 1u32
+            }
+            // Firewall internal allocator's return slot so callers never unify through it
+            let cfi = st.va_to_func.get_or_none(cva)
+            if cfi != core.NONE {
+                let ch = arena.funcs[cfi.to_u64()]
+                if ch.ret_slot != ir.NONE_SLOT {
+                    let crg = ch.slots.start + ch.ret_slot.to_u32()
+                    let crr = uf_find(mut st, crg)
+                    st.firewalled[crr.to_u64()] = true
+                    st.atom[crr.to_u64()] = ir.TypeAtom {
+                        kind: ir.TK_VOID_PTR,
+                        flags: ir.ROLE_FIREWALL,
+                        bits: 64u16,
+                        struct_id: ir.NONE_STRUCT,
+                    }
+                }
+            }
+            // Stamp known_size from const_size_arg onto each caller's return struct!
+            loop (ni: u32 = call_ret_head[ci]) {
+                if ni == core.NONE { break () }
+                let sz = call_ret_sz[ni.to_u64()]
+                if sz > 0u32 {
+                    let rr = uf_find(mut st, call_ret_g[ni.to_u64()])
+                    if st.known_size[rr.to_u64()] == 0u32 {
+                        st.known_size[rr.to_u64()] = sz
+                    }
+                }
+                continue(call_ret_next[ni.to_u64()])
+            }
+        }
+    }
+
+    // ---- Stage 2B: FIREWALL 3 — Multi-Caller CommonHeader Conflict Precheck ----
+    // Collect caller arg roots for every (callee_fi, param_k)
+    let np_total = nf * ir.MAX_SIG_PARAMS
+    let arg_head = Vec.with_capacity<u32>(np_total)
+    for _i in 0u64..np_total { arg_head.push(core.NONE) }
+    let arg_slot_pool = Vec.new<u32>()
+    let arg_next_pool = Vec.new<u32>()
+
+    for oi in 0u64..nf {
+        let fi = st.func_order[oi].to_u64()
+        let h = arena.funcs[fi]
+        let cs = h.calls.start.to_u64()
+        let ce = h.calls.end()
+        for k in cs..ce {
+            let cb = arena.calls[k]
+            if cb.callee_va == 0u64 { continue }
+            let cfi = st.va_to_func.get_or_none(cb.callee_va)
+            if cfi == core.NONE { continue }
+            let lim = if cb.nargs.to_u64() < ir.MAX_CALL_ARGS { cb.nargs.to_u64() } else { ir.MAX_CALL_ARGS }
+            for p in 0u64..lim {
+                let asl = cb.arg_slots[p]
+                if asl == ir.NONE_SLOT { continue }
+                let ag = h.slots.start + asl.to_u32()
+                if ag.to_u64() >= nslots { continue }
+                let key = cfi.to_u64() * ir.MAX_SIG_PARAMS + p
+                let idx = arg_slot_pool.len().to_u32()
+                arg_slot_pool.push(ag)
+                arg_next_pool.push(arg_head[key])
+                arg_head[key] = idx
+            }
+        }
+    }
+
+    let tmp_args = Vec.new<u32>()
+    for oi in 0u64..nf {
+        let cfi = st.func_order[oi].to_u64()
+        let ch = arena.funcs[cfi]
+        for p in 0u64..ir.MAX_CALL_ARGS {
+            let psl = ch.param_slots[p]
+            if psl == ir.NONE_SLOT { continue }
+            let key = cfi * ir.MAX_SIG_PARAMS + p
+            if st.param_firewalled[key] { continue }
+            let pg = ch.slots.start + psl.to_u32()
+            let pr = uf_find(mut st, pg)
+            tmp_args.clear()
+            loop (ai: u32 = arg_head[key]) {
+                if ai == core.NONE { break () }
+                let ar = uf_find(mut st, arg_slot_pool[ai.to_u64()])
+                if root_has_any_witness(st, ar) || st.known_size[ar.to_u64()] > 0u32 {
+                    tmp_args.push(ar)
+                }
+                continue(arg_next_pool[ai.to_u64()])
+            }
+            if tmp_args.len() >= 2u64 {
+                let conflict = false
+                let lim = if tmp_args.len() < 32u64 { tmp_args.len() } else { 32u64 }
+                for a in 0u64..lim {
+                    if !struct_coherent(st, tmp_args[a], pr) {
+                        conflict = true
+                        break
+                    }
+                    for b in (a + 1u64)..lim {
+                        if !struct_coherent(st, tmp_args[a], tmp_args[b]) {
+                            conflict = true
+                            break
+                        }
+                    }
+                    if conflict { break }
+                }
+                if conflict {
+                    st.param_firewalled[key] = true
+                    st.stats.common_header_firewalls = st.stats.common_header_firewalls + 1u32
+                    // If callee itself has no struct witness, mark param as void* firewall;
+                    // if callee HAS CommonHeader witnesses, keep callee's own minimal struct intact!
+                    if !root_has_struct_witness(st, pr) {
+                        st.firewalled[pr.to_u64()] = true
+                        st.atom[pr.to_u64()] = ir.TypeAtom {
+                            kind: ir.TK_VOID_PTR,
+                            flags: ir.ROLE_FIREWALL,
+                            bits: 64u16,
+                            struct_id: ir.NONE_STRUCT,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Stage 2C: FIREWALL 1 — Zero-Witness Opaque Barrier (`void*`) ----
+    // Initialize direct struct-witness evidence on every function param
+    for fi in 0u64..nf {
+        let h = arena.funcs[fi]
+        for p in 0u64..ir.MAX_SIG_PARAMS {
+            let psl = h.param_slots[p]
+            if psl == ir.NONE_SLOT { continue }
+            let pg = h.slots.start + psl.to_u32()
+            let pr = uf_find(mut st, pg)
+            if root_has_struct_witness(st, pr) {
+                st.param_has_witness[fi * ir.MAX_SIG_PARAMS + p] = true
+            }
+        }
+    }
+    // Propagate struct-witness reachability bottom-up through non-firewalled wrapper calls (up to 4 hops)
+    for _hop in 0u32..4u32 {
+        let changed = false
+        for oi in 0u64..nf {
+            let fi = st.func_order[oi].to_u64()
+            let h = arena.funcs[fi]
+            let cs = h.calls.start.to_u64()
+            let ce = h.calls.end()
+            for k in cs..ce {
+                let cb = arena.calls[k]
+                if cb.callee_va == 0u64 { continue }
+                let cfi = st.va_to_func.get_or_none(cb.callee_va)
+                if cfi == core.NONE { continue }
+                let lim = if cb.nargs.to_u64() < ir.MAX_CALL_ARGS { cb.nargs.to_u64() } else { ir.MAX_CALL_ARGS }
+                for p in 0u64..lim {
+                    let ckey = cfi.to_u64() * ir.MAX_SIG_PARAMS + p
+                    if st.param_firewalled[ckey] || !st.param_has_witness[ckey] { continue }
+                    let asl = cb.arg_slots[p]
+                    if asl == ir.NONE_SLOT { continue }
+                    let ar = uf_find(mut st, h.slots.start + asl.to_u32())
+                    // Check if this arg comes from one of caller's params
+                    for cp in 0u64..ir.MAX_SIG_PARAMS {
+                        let cpsl = h.param_slots[cp]
+                        if cpsl == ir.NONE_SLOT { continue }
+                        let cpr = uf_find(mut st, h.slots.start + cpsl.to_u32())
+                        if cpr == ar {
+                            let my_key = fi * ir.MAX_SIG_PARAMS + cp
+                            if !st.param_has_witness[my_key] {
+                                st.param_has_witness[my_key] = true
+                                changed = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !changed { break }
+    }
+    // Any callee param that has 0 struct witnesses yet receives pointer/struct args from callers
+    // becomes a Zero-Witness Opaque Barrier (`void*`) so unrelated callers NEVER merge through it!
+    for oi in 0u64..nf {
+        let cfi = st.func_order[oi].to_u64()
+        let ch = arena.funcs[cfi]
+        for p in 0u64..ir.MAX_CALL_ARGS {
+            let psl = ch.param_slots[p]
+            if psl == ir.NONE_SLOT { continue }
+            let key = cfi * ir.MAX_SIG_PARAMS + p
+            if st.param_firewalled[key] || st.param_has_witness[key] { continue }
+            let pg = ch.slots.start + psl.to_u32()
+            let pr = uf_find(mut st, pg)
+            // Keep explicit C strings as TK_CSTR, just firewall struct unification
+            let callers_pass_struct = false
+            loop (ai: u32 = arg_head[key]) {
+                if ai == core.NONE { break () }
+                let ar = uf_find(mut st, arg_slot_pool[ai.to_u64()])
+                if root_has_struct_witness(st, ar) || st.known_size[ar.to_u64()] > 0u32 {
+                    callers_pass_struct = true
+                    break ()
+                }
+                continue(arg_next_pool[ai.to_u64()])
+            }
+            if callers_pass_struct {
+                st.param_firewalled[key] = true
+                st.firewalled[pr.to_u64()] = true
+                if st.atom[pr.to_u64()].kind != ir.TK_CSTR {
+                    st.atom[pr.to_u64()] = ir.TypeAtom {
+                        kind: ir.TK_VOID_PTR,
+                        flags: ir.ROLE_FIREWALL,
+                        bits: 64u16,
+                        struct_id: ir.NONE_STRUCT,
+                    }
+                }
+                st.stats.opaque_firewalls = st.stats.opaque_firewalls + 1u32
+            }
+        }
+    }
+
+    // ---- Stage 3: 3-Pass Deterministic Bidirectional Fixpoint ----
+    for pass in 0u32..3u32 {
+        let reverse = (pass & 1u32) == 1u32
+        for step in 0u64..nf {
+            let oi = if reverse { nf - 1u64 - step } else { step }
+            let fi = st.func_order[oi].to_u64()
+            let h = arena.funcs[fi]
+            let cs = h.calls.start.to_u64()
+            let ce = h.calls.end()
+            for k in cs..ce {
+                let cb = arena.calls[k]
+                if cb.callee_va == 0u64 { continue }
+                let cfi = st.va_to_func.get_or_none(cb.callee_va)
+                if cfi == core.NONE { continue }
+                let ch = arena.funcs[cfi.to_u64()]
+
+                // Unify argument bindings
+                let lim = if cb.nargs.to_u64() < ir.MAX_CALL_ARGS { cb.nargs.to_u64() } else { ir.MAX_CALL_ARGS }
+                for p in 0u64..lim {
+                    let asl = cb.arg_slots[p]
+                    let psl = ch.param_slots[p]
+                    if asl == ir.NONE_SLOT || psl == ir.NONE_SLOT { continue }
+                    let pkey = cfi.to_u64() * ir.MAX_SIG_PARAMS + p
+                    if st.param_firewalled[pkey] { continue }
+
+                    let ag = h.slots.start + asl.to_u32()
+                    let pg = ch.slots.start + psl.to_u32()
+                    if ag.to_u64() >= nslots || pg.to_u64() >= nslots { continue }
+                    let ra = uf_find(mut st, ag)
+                    let rp = uf_find(mut st, pg)
+                    if st.firewalled[ra.to_u64()] || st.firewalled[rp.to_u64()] { continue }
+
+                    let is_struct_edge = root_has_any_witness(st, ra) || root_has_any_witness(st, rp)
+                        || st.known_size[ra.to_u64()] > 0u32 || st.known_size[rp.to_u64()] > 0u32
+                    if is_struct_edge {
+                        // Firewall 1 enforcement: never merge through a zero-witness callee param
+                        if st.param_has_witness[pkey] {
+                            let _ = try_union(mut st, ag, pg)
+                        }
+                    } else {
+                        // Bidirectional scalar / CSTR type refinement
+                        let joined = ir.TypeAtom.join(st.atom[ra.to_u64()], st.atom[rp.to_u64()])
+                        st.atom[ra.to_u64()] = joined
+                        st.atom[rp.to_u64()] = joined
+                    }
+                }
+
+                // Unify return binding (blocked if callee has Allocator Return Firewall!)
+                if cb.ret_slot != ir.NONE_SLOT && ch.ret_slot != ir.NONE_SLOT
+                    && !st.alloc_firewalls.contains(cb.callee_va)
+                {
+                    let crg = h.slots.start + cb.ret_slot.to_u32()
+                    let frg = ch.slots.start + ch.ret_slot.to_u32()
+                    if crg.to_u64() < nslots && frg.to_u64() < nslots {
+                        let r1 = uf_find(mut st, crg)
+                        let r2 = uf_find(mut st, frg)
+                        if !st.firewalled[r1.to_u64()] && !st.firewalled[r2.to_u64()] {
+                            let is_struct_ret = root_has_any_witness(st, r1) || root_has_any_witness(st, r2)
+                                || st.known_size[r1.to_u64()] > 0u32 || st.known_size[r2.to_u64()] > 0u32
+                            if is_struct_ret {
+                                let _ = try_union(mut st, crg, frg)
+                            } else {
+                                let joined = ir.TypeAtom.join(st.atom[r1.to_u64()], st.atom[r2.to_u64()])
+                                st.atom[r1.to_u64()] = joined
+                                st.atom[r2.to_u64()] = joined
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Unify pointee structs at matching field offsets (with Firewall 3 hetero void* demotion)
+        unify_pointee_edges(mut st)
+    }
+
+    // ---- Stage 4: Canonical Struct ID Assignment & Layout Finalization ----
+    let struct_roots = Vec.new<u32>()
+    let root_to_sid = Vec.with_capacity<u32>(nslots)
+    for _i in 0u64..nslots { root_to_sid.push(ir.NONE_STRUCT) }
+
+    // Determine which UF roots qualify as structs vs plain scalar pointers (e.g. uint32_t *)
+    for r in 0u64..nslots {
+        if st.parent[r] != r.to_u32() || st.firewalled[r] { continue }
+        let head = st.cls_head[r]
+        if head == core.NONE { continue }
+        if st.atom[r].kind == ir.TK_CSTR { continue }
+
+        let distinct_offs: u32 = 0u32
+        let has_nonzero_off = false
+        let has_ptr_or_vtable = false
+        let max_bits: u16 = 0u16
+        let first_off: i32 = -1i32
+        loop (wi: u32 = head) {
+            if wi == core.NONE { break () }
+            let w = st.witnesses[wi.to_u64()]
+            if w.off > 0i32 { has_nonzero_off = true }
+            if w.off != first_off {
+                if first_off == -1i32 { first_off = w.off }
+                distinct_offs = distinct_offs + 1u32
+            }
+            if w.bits > max_bits { max_bits = w.bits }
+            if (w.flags & ir.FA_VTABLE) != 0u16 { has_ptr_or_vtable = true }
+            if w.val_g != core.NONE {
+                let vr = uf_find_ro(st, w.val_g)
+                if vr == r.to_u32() || root_has_any_witness(st, vr) {
+                    has_ptr_or_vtable = true
+                }
+            }
+            continue(w.next)
+        }
+        let max_bytes = byte_width(max_bits).to_u32()
+        let is_struct = distinct_offs >= 2u32
+            || has_nonzero_off
+            || has_ptr_or_vtable
+            || (st.known_size[r] > max_bytes)
+            || (st.stride[r] > max_bytes)
+        if is_struct {
+            struct_roots.push(r.to_u32())
+        } else {
+            // Single offset-0 scalar deref: refine to typed scalar pointer (e.g. uint32_t *, uint8_t *)
+            let w0 = st.witnesses[head.to_u64()]
+            if w0.bits == 8u16 && (w0.flags & ir.FA_STORE) == 0u16 && st.atom[r].kind == ir.TK_CSTR {
+                st.atom[r] = ir.TypeAtom.cstr()
+            } else {
+                st.atom[r] = ir.TypeAtom.array_ptr(ir.NONE_STRUCT, w0.bits)
+            }
+        }
+    }
+
+    sort_struct_roots(st, mut struct_roots)
+    for sid_u64 in 0u64..struct_roots.len() {
+        let r = struct_roots[sid_u64]
+        root_to_sid[r.to_u64()] = sid_u64.to_u32()
+    }
+
+    // Build StructLayout & sorted ResolvedField list for each canonical struct
+    let ws_buf = Vec.new<Witness>()
+    for sid_u64 in 0u64..struct_roots.len() {
+        let r = struct_roots[sid_u64]
+        let sid = sid_u64.to_u32()
+        let ri = r.to_u64()
+        let layout = ir.StructLayout.empty(sid)
+        layout.stride = st.stride[ri]
+        layout.vtable_va = st.vtable_va[ri]
+        if st.known_size[ri] > 0u32 {
+            layout.flags = layout.flags | ir.SL_KNOWN_SIZE
+        }
+        if layout.stride > 0u32 {
+            st.stats.strided_structs = st.stats.strided_structs + 1u32
+        }
+
+        ws_buf.clear()
+        loop (wi: u32 = st.cls_head[ri]) {
+            if wi == core.NONE { break () }
+            ws_buf.push(st.witnesses[wi.to_u64()])
+            continue(st.witnesses[wi.to_u64()].next)
+        }
+        sort_witness_list(mut ws_buf)
+
+        let f_start = world.fields.len().to_u32()
+        let self_ref_count: u32 = 0u32
+        let max_align: u16 = 1u16
+        let max_end: u32 = 0u32
+        let last_end: i32 = 0i32
+
+        let i: u64 = 0u64
+        while i < ws_buf.len() {
+            let off = ws_buf[i].off
+            let j = i + 1u64
+            while j < ws_buf.len() && ws_buf[j].off == off {
+                j = j + 1u64
+            }
+
+            // Coalesced-store field splitting: check if all witnesses at `off` are FA_CONST_INIT
+            // and a finer non-const witness starts strictly inside (off, off + w.bits/8)
+            let chosen_bits: u16 = 0u16
+            let comb_flags: u16 = 0u16
+            let comb_stride: u32 = 0u32
+            let chosen_val_g: u32 = core.NONE
+            let all_const_init = true
+
+            for k in i..j {
+                let w = ws_buf[k]
+                if (w.flags & ir.FA_CONST_INIT) == 0u16 {
+                    all_const_init = false
+                }
+            }
+            for k in i..j {
+                let w = ws_buf[k]
+                if !all_const_init && (w.flags & ir.FA_CONST_INIT) != 0u16 {
+                    // Prefer non-const witness width when finer real witness exists
+                    continue
+                }
+                if chosen_bits == 0u16 || w.bits > chosen_bits {
+                    chosen_bits = w.bits
+                }
+                comb_flags = comb_flags | w.flags
+                if w.stride > 0u32 && comb_stride == 0u32 { comb_stride = w.stride }
+                if w.val_g != core.NONE {
+                    if chosen_val_g == core.NONE {
+                        chosen_val_g = w.val_g
+                    } else {
+                        // Prefer a val_g that resolves to a known struct
+                        let cur_r = uf_find_ro(st, chosen_val_g)
+                        let new_r = uf_find_ro(st, w.val_g)
+                        if root_to_sid[cur_r.to_u64()] == ir.NONE_STRUCT && root_to_sid[new_r.to_u64()] != ir.NONE_STRUCT {
+                            chosen_val_g = w.val_g
+                        }
+                    }
+                }
+            }
+            if chosen_bits == 0u16 { chosen_bits = ws_buf[i].bits }
+            let sz_bytes = byte_width(chosen_bits)
+
+            // Skip coalesced const-init store if strictly finer non-const fields lie inside it
+            let skip_split = false
+            if all_const_init && sz_bytes > 1i32 {
+                let end_c = off + sz_bytes
+                for m in j..ws_buf.len() {
+                    if ws_buf[m].off >= end_c { break }
+                    if (ws_buf[m].flags & ir.FA_CONST_INIT) == 0u16 && ws_buf[m].off + byte_width(ws_buf[m].bits) <= end_c {
+                        skip_split = true
+                        break
+                    }
+                }
+            }
+
+            if !skip_split && off >= last_end {
+                // Determine ResolvedField TypeAtom
+                let fty = ir.TypeAtom.uint_ty(chosen_bits)
+                let fstride = comb_stride
+                let hkey = hetero_key(r, off)
+
+                if chosen_bits == 64u16 && st.hetero_fields.contains(hkey) {
+                    fty = ir.TypeAtom.void_ptr()
+                } else if chosen_bits == 64u16 && chosen_val_g != core.NONE {
+                    let vr = uf_find_ro(st, chosen_val_g)
+                    let vsid = root_to_sid[vr.to_u64()]
+                    if vsid != ir.NONE_STRUCT {
+                        if st.stride[vr.to_u64()] > 0u32 {
+                            fty = ir.TypeAtom.array_ptr(vsid, 64u16)
+                            if fstride == 0u32 { fstride = st.stride[vr.to_u64()] }
+                        } else {
+                            fty = ir.TypeAtom.struct_ptr(vsid)
+                        }
+                    } else if st.atom[vr.to_u64()].is_ptr() {
+                        fty = st.atom[vr.to_u64()]
+                    } else if (comb_flags & ir.FA_FLOAT) != 0u16 {
+                        fty = ir.TypeAtom.float_ty(64u16)
+                    } else if (comb_flags & ir.FA_SIGNED) != 0u16 {
+                        fty = ir.TypeAtom.int_ty(64u16)
+                    } else {
+                        fty = ir.TypeAtom.uint_ty(64u16)
+                    }
+                } else if (comb_flags & ir.FA_FLOAT) != 0u16 && (chosen_bits == 32u16 || chosen_bits == 64u16) {
+                    fty = ir.TypeAtom.float_ty(chosen_bits)
+                } else if (comb_flags & ir.FA_SIGNED) != 0u16 {
+                    fty = ir.TypeAtom.int_ty(chosen_bits)
+                } else {
+                    fty = ir.TypeAtom.uint_ty(chosen_bits)
+                }
+
+                // Determine field name_kind (vptr / next / prev / field_XX)
+                let nkind = ir.FN_AUTO
+                if off == 0i32 && (comb_flags & ir.FA_VTABLE) != 0u16 {
+                    nkind = ir.FN_VPTR
+                    layout.flags = layout.flags | ir.SL_HAS_VTABLE
+                } else if fty.kind == ir.TK_STRUCT_PTR && fty.struct_id == sid {
+                    if self_ref_count == 0u32 {
+                        nkind = ir.FN_NEXT
+                    } else if self_ref_count == 1u32 {
+                        nkind = ir.FN_PREV
+                    }
+                    self_ref_count = self_ref_count + 1u32
+                    st.stats.self_ref_fields = st.stats.self_ref_fields + 1u32
+                }
+
+                world.fields.push(ir.ResolvedField.new(off, sz_bytes.to_u16(), fty, fstride, nkind))
+
+                let falign = if sz_bytes >= 8i32 { 8u16 }
+                    else if sz_bytes >= 4i32 { 4u16 }
+                    else if sz_bytes >= 2i32 { 2u16 }
+                    else { 1u16 }
+                if falign > max_align { max_align = falign }
+                last_end = off + sz_bytes
+                if last_end.to_u32() > max_end { max_end = last_end.to_u32() }
+            } else if !skip_split && off < last_end {
+                layout.flags = layout.flags | ir.SL_UNION
+            }
+
+            i = j
+        }
+
+        layout.fields = core.ListRef.new(f_start, world.fields.len().to_u32() - f_start)
+        layout.align = max_align
+        let total_sz = max_end
+        if st.known_size[ri] > total_sz { total_sz = st.known_size[ri] }
+        if layout.stride > total_sz { total_sz = layout.stride }
+        let al = max_align.to_u32()
+        if al > 1u32 && total_sz > 0u32 {
+            let rem = total_sz % al
+            if rem != 0u32 {
+                total_sz = total_sz + (al - rem)
+            }
+        }
+        layout.size = total_sz
+        world.structs.push(layout)
+    }
+    st.stats.structs_recovered = world.structs.len().to_u32()
+
+    // ---- Stage 5: Materialize TypeWorld.resolved_slots, fn_slot_off, and func_sigs ----
+    // Compute solved TypeAtom per global slot
+    let slot_solved = Vec.with_capacity<ir.TypeAtom>(nslots)
+    for g in 0u64..nslots {
+        let r = uf_find_ro(st, g.to_u32())
+        let ri = r.to_u64()
+        let sid = root_to_sid[ri]
+        if sid != ir.NONE_STRUCT {
+            if st.stride[ri] > 0u32 {
+                slot_solved.push(ir.TypeAtom.array_ptr(sid, 64u16))
+            } else {
+                slot_solved.push(ir.TypeAtom.struct_ptr(sid))
+            }
+        } else if st.firewalled[ri] {
+            if st.atom[ri].kind == ir.TK_CSTR {
+                slot_solved.push(st.atom[ri])
+            } else {
+                slot_solved.push(ir.TypeAtom {
+                    kind: ir.TK_VOID_PTR,
+                    flags: ir.ROLE_FIREWALL,
+                    bits: 64u16,
+                    struct_id: ir.NONE_STRUCT,
+                })
+            }
+        } else {
+            slot_solved.push(st.atom[ri])
+        }
+    }
+
+    // Build fn_slot_off monotonically indexed by func_id so TypeWorld.slot_type(func_id, slot) is O(1)
+    let max_fid: u32 = 0u32
+    for fi in 0u64..nf {
+        if arena.funcs[fi].func_id > max_fid {
+            max_fid = arena.funcs[fi].func_id
+        }
+    }
+    let fid_to_idx = Vec.with_capacity<u32>(max_fid.to_u64() + 1u64)
+    for _i in 0u64..(max_fid.to_u64() + 1u64) { fid_to_idx.push(core.NONE) }
+    for fi in 0u64..nf {
+        fid_to_idx[arena.funcs[fi].func_id.to_u64()] = fi.to_u32()
+    }
+
+    for fid in 0u64..(max_fid.to_u64() + 1u64) {
+        world.fn_slot_off.push(world.resolved_slots.len().to_u32())
+        let fi = fid_to_idx[fid]
+        if fi != core.NONE {
+            let h = arena.funcs[fi.to_u64()]
+            let s0 = h.slots.start.to_u64()
+            let sn = h.slots.len.to_u64()
+            for ls in 0u64..sn {
+                if s0 + ls < slot_solved.len() {
+                    world.resolved_slots.push(slot_solved[s0 + ls])
+                } else {
+                    world.resolved_slots.push(ir.TypeAtom.top())
+                }
+            }
+        }
+    }
+
+    // Register FuncSig for each function in deterministic VA order
+    for oi in 0u64..nf {
+        let fi = st.func_order[oi].to_u64()
+        let h = arena.funcs[fi]
+        let sig = ir.FuncSig.empty(h.func_id, h.va)
+        sig.variadic = h.variadic
+        sig.fixed_arity = h.fixed_gp
+        if h.ret_slot != ir.NONE_SLOT {
+            let rg = (h.slots.start + h.ret_slot.to_u32()).to_u64()
+            if rg < slot_solved.len() {
+                sig.ret = slot_solved[rg]
+            }
+        }
+        for p in 0u64..ir.MAX_SIG_PARAMS {
+            let psl = h.param_slots[p]
+            if psl != ir.NONE_SLOT {
+                let pg = (h.slots.start + psl.to_u32()).to_u64()
+                if pg < slot_solved.len() {
+                    let pa = slot_solved[pg]
+                    if st.param_firewalled[fi * ir.MAX_SIG_PARAMS + p] && !pa.is_ptr() {
+                        pa = ir.TypeAtom {
+                            kind: ir.TK_VOID_PTR,
+                            flags: ir.ROLE_FIREWALL,
+                            bits: 64u16,
+                            struct_id: ir.NONE_STRUCT,
+                        }
+                    }
+                    sig.params[p] = pa
+                    sig.roles[p] = pa.flags
+                }
+            }
+        }
+        let _ = world.register_sig(sig)
+    }
+
+    st.stats
+}
+
+// Primary deterministic SCTL solver entry point.
+pub fn solve_type_world(arena: ir.SketchArena, mut world: ir.TypeWorld) -> SolveStats {
+    let empty_seeds = Vec.new<SeedProto>()
+    solve_type_world_with_seeds(arena, empty_seeds.view_of(), mut world)
+}
+
+// Convenience wrapper returning a freshly solved TypeWorld.
+pub fn solve_types(arena: ir.SketchArena) -> ir.TypeWorld {
+    let w = ir.TypeWorld.empty()
+    let _ = solve_type_world(arena, mut w)
+    w
+}

@@ -54,12 +54,55 @@ fn init_reg_names(mut f: EmitFunc) {
     }
 }
 
-fn init_abi(mut f: EmitFunc, abi_id: u8) {
+pub fn init_reg_names_arm64(mut f: EmitFunc) {
+    let names: [str; 72] = [
+        "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+        "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+        "x16", "x17", "x18", "x19", "x20", "x21", "x22", "x23",
+        "x24", "x25", "x26", "x27", "x28", "x29", "x30", "sp",
+        "nzcv_n", "nzcv_z", "nzcv_c", "nzcv_v",
+        "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+        "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+        "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+        "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+        "tpidr_el0", "tpidrro_el0", "fpcr", "fpsr",
+    ]
+    f.reg_names.clear()
+    f.reg_bits.clear()
+    for i in 0u64..72u64 {
+        f.reg_names.push(names[i].clone())
+        f.reg_bits.push(ir.reg_bits_abi(ir.ABI_ARM64_DARWIN, i.to_u32()))
+    }
+}
+
+pub fn init_abi(mut f: EmitFunc, abi_id: u8) {
+    f.abi_id = abi_id
     f.int_args.clear()
     f.vec_args.clear()
     f.int_results.clear()
     f.vec_results.clear()
     f.callee_saved.clear()
+    if ir.abi_is_arm64(abi_id) {
+        if f.reg_names.len() != 72u64 {
+            init_reg_names_arm64(mut f)
+        }
+        f.sp_reg = core.A64_SP.to_u16()
+        f.ret_addr_bytes = 0u16
+        f.shadow_space = 0u16
+        for r in ir.ARM64_INT_ARGS { f.int_args.push(r.to_u16()) }
+        for r in ir.ARM64_VEC_ARGS { f.vec_args.push(r.to_u16()) }
+        for r in ir.ARM64_INT_RESULTS { f.int_results.push(r.to_u16()) }
+        for r in ir.ARM64_VEC_RESULTS { f.vec_results.push(r.to_u16()) }
+        if abi_id == ir.ABI_ARM64_DARWIN || abi_id == ir.ABI_ARM64_WIN64 {
+            for r in ir.ARM64_CALLEE_SAVED_PLATFORM { f.callee_saved.push(r.to_u16()) }
+        } else {
+            for r in ir.ARM64_CALLEE_SAVED_AAPCS { f.callee_saved.push(r.to_u16()) }
+        }
+        return
+    }
+    if f.reg_names.len() != 70u64 {
+        init_reg_names(mut f)
+    }
     f.sp_reg = core.RREG_RSP.to_u16()
     f.ret_addr_bytes = 8u16
     f.shadow_space = ir.abi_shadow_space(abi_id).to_u16()
@@ -537,12 +580,21 @@ pub fn build_emit_regions(r: structure.Regions, mut out: EmitRegions) {
             .While => LOOP_WHILE,
             .DoWhile => LOOP_DO_WHILE,
         }
+        let lkind: u8 = if l.kind == structure.LOOP_FOR {
+            LOOP_FOR
+        } else {
+            fm
+        }
         out.loops.push(LoopRec {
             node: l.node,
             header: l.header,
             form: fm,
             continue_target: l.continue_target,
             step: l.step,
+            kind: lkind,
+            loop_tail_blk: l.loop_tail_blk,
+            for_step_blk: l.for_step_blk,
+            tail_c_continue_safe: l.tail_c_continue_safe,
         })
     }
     for tr in r.transfers {
@@ -843,23 +895,439 @@ pub fn build_graph_and_emit_func(
     func.abi_id
 }
 
-// One-shot pipeline entry point for `cli/pipeline.blood`:
-// structures `func` (with per-function tree check + flat fallback) and streams C text into `out`.
-pub fn structure_and_emit(
+fn map_emit_term(op: u8) -> u8 {
+    match op {
+        OP_JUMP => structure.TERM_JUMP,
+        OP_BRANCH => structure.TERM_BRANCH,
+        OP_SWITCH => structure.TERM_SWITCH,
+        OP_RETURN => structure.TERM_RETURN,
+        OP_TAILCALL => structure.TERM_TAIL_CALL,
+        OP_IJUMP => structure.TERM_INDIRECT_JUMP,
+        OP_TRAP => structure.TERM_TRAP,
+        OP_UNREACHABLE => structure.TERM_UNREACHABLE,
+        _ => structure.TERM_NONE,
+    }
+}
+
+// Single-pass converter: ir.Function -> EmitFunc (used by LFCS Phase Inversion before lowering/structuring).
+@overflow(wrap)
+pub fn build_emit_func_from_ir(
     func: ir.Function,
     size: u64,
-    names: NameTable,
+    mut out: EmitFunc,
+    mut remap: Vec<u32>,
+    last_abi: u8,
+) -> u8 {
+    out.clear()
+    let nb = func.num_blocks()
+    let ni = func.num_insts()
+    let ne = func.num_edges()
+    let entry = if func.entry == core.NONE { 0u32 } else { func.entry }
+    out.va = func.va
+    out.size = size
+    out.ptr_bits = 64u16
+    out.entry = entry
+    let want_nregs: u64 = if ir.abi_is_arm64(func.abi_id) { 72u64 } else { 70u64 }
+    if last_abi != func.abi_id || out.reg_names.len() != want_nregs {
+        init_abi(mut out, func.abi_id)
+    } else {
+        out.abi_id = func.abi_id
+    }
+
+    let cur_rm = remap.len()
+    let keep_rm = if cur_rm < ni { cur_rm } else { ni }
+    if keep_rm > 0u64 {
+        let rm_sl = remap.slice_mut(0u64, keep_rm)
+        for i in 0u64..keep_rm { rm_sl[i] = NONE_U32 }
+    }
+    if cur_rm > ni {
+        remap.truncate(ni)
+    } else {
+        for _ in cur_rm..ni { remap.push(NONE_U32) }
+    }
+
+    let blk_first_v = func.blk_first.view_of()
+    let blk_live_v = func.blk_live.view_of()
+    let blk_params_v = func.blk_params.view_of()
+    let blk_va_v = func.blk_va.view_of()
+    let inst_op_v = func.inst_op.view_of()
+    let inst_sub_v = func.inst_sub.view_of()
+    let inst_ty_v = func.inst_ty.view_of()
+    let inst_a_v = func.inst_a.view_of()
+    let inst_b_v = func.inst_b.view_of()
+    let inst_c_v = func.inst_c.view_of()
+    let inst_va_v = func.inst_va.view_of()
+    let inst_next_v = func.inst_next.view_of()
+    let pool_v = func.pool.view_of()
+    let edge_tgt_v = func.edge_target.view_of()
+    let edge_as_v = func.edge_arg_start.view_of()
+    let edge_al_v = func.edge_arg_len.view_of()
+    let edge_case_v = func.edge_case.view_of()
+
+    // Pass 1: assign dense instruction IDs in block order.
+    let next_id: u32 = 0u32
+    for bi in 0u64..nb {
+        loop (cur: u32 = blk_first_v[bi]) {
+            if cur == core.NONE { break }
+            let ci = cur.to_u64()
+            remap[ci] = next_id
+            next_id = next_id + 1u32
+            continue(inst_next_v[ci])
+        }
+    }
+
+    // Copy edges with remapped args.
+    for ei in 0u64..ne {
+        let tgt = edge_tgt_v[ei]
+        let cv = edge_case_v[ei]
+        let elen = edge_al_v[ei]
+        let o_as = out.edge_args.len().to_u32()
+        if elen > 0u32 {
+            let es = edge_as_v[ei].to_u64()
+            for k in 0u32..elen {
+                let av = pool_v[es + k.to_u64()]
+                out.edge_args.push(if av.to_u64() < ni { remap[av.to_u64()] } else { NONE_U32 })
+            }
+        }
+        out.edges.push(EdgeRec { target: tgt, arg_start: o_as, arg_len: elen, case_value: cv })
+    }
+
+    // Copy sites.
+    let ns = func.num_sites()
+    for si in 0u64..ns {
+        let rstart = out.site_reads.len().to_u32()
+        let reads = func.site_reads_view(si.to_u32())
+        for rr in reads { out.site_reads.push(rr) }
+        let tgt = if func.site_has_target[si] { func.site_target[si] } else { NONE_U64 }
+        out.sites.push(SiteRec {
+            target: tgt,
+            noreturn: func.site_noreturn[si],
+            mem: func.site_mem[si],
+            reason: func.site_reason[si],
+            read_start: rstart,
+            read_len: reads.len().to_u32(),
+        })
+        out.site_ret_reg.push(if si < func.site_ret_reg.len() { func.site_ret_reg[si] } else { NO_REG })
+        out.site_ret_float_bits.push(if si < func.site_ret_float_bits.len() { func.site_ret_float_bits[si] } else { 0u16 })
+    }
+
+    for wc in func.wide_consts { out.wide.push(wc) }
+
+    // Pass 2: emit contiguous BlockRec + InstRec arrays.
+    for bi in 0u64..nb {
+        let blk_id = bi.to_u32()
+        let first_dense = out.insts.len().to_u32()
+        let cnt: u32 = 0u32
+        let term_dense = NONE_U32
+        let er = func.term_edge_range(blk_id)
+        loop (cur: u32 = blk_first_v[bi]) {
+            if cur == core.NONE { break }
+            let ci = cur.to_u64()
+            let op = inst_op_v[ci]
+            let sub = inst_sub_v[ci]
+            let ty = inst_ty_v[ci]
+            let a_start = out.args.len().to_u32()
+            let a_len: u32 = 0u32
+            let aux: u32 = 0u32
+            let imm: u64 = 0u64
+            if op == ir.OP_CONST {
+                imm = inst_a_v[ci].to_u64() | (inst_b_v[ci].to_u64() << 32u64)
+            } else if op == ir.OP_CONST_WIDE || op == ir.OP_UNDEF || op == ir.OP_ENTRY_REG {
+                aux = inst_c_v[ci]
+            } else if ir.is_variadic(op) {
+                let s0 = inst_a_v[ci].to_u64()
+                let n0 = inst_b_v[ci].to_u64()
+                for k in 0u64..n0 {
+                    let av = pool_v[s0 + k]
+                    out.args.push(if av.to_u64() < ni { remap[av.to_u64()] } else { NONE_U32 })
+                }
+                a_len = n0.to_u32()
+                aux = inst_c_v[ci]
+            } else {
+                let ar = ir_fixed_arity(op)
+                for k in 0u32..ar {
+                    let raw = if k == 0u32 { inst_a_v[ci] } else if k == 1u32 { inst_b_v[ci] } else { inst_c_v[ci] }
+                    out.args.push(if raw.to_u64() < ni { remap[raw.to_u64()] } else { NONE_U32 })
+                }
+                a_len = ar
+                if op == ir.OP_EXTRACT || op == ir.OP_INSERT || op == ir.OP_CALL_DEF
+                    || op == ir.OP_EFFECT_DEF || op == ir.OP_RESULT {
+                    aux = inst_c_v[ci]
+                }
+            }
+            let did = out.insts.len().to_u32()
+            if ir.is_terminator(op) { term_dense = did }
+            out.insts.push(InstRec {
+                op: map_ir_op(op),
+                sub: map_ir_sub(op, sub),
+                bits: ty,
+                block: blk_id,
+                arg_start: a_start,
+                arg_len: a_len,
+                aux,
+                imm,
+                va: inst_va_v[ci],
+            })
+            cnt = cnt + 1u32
+            continue(inst_next_v[ci])
+        }
+        out.blocks.push(BlockRec {
+            live: blk_live_v[bi],
+            first_inst: first_dense,
+            num_insts: cnt,
+            num_params: blk_params_v[bi],
+            term: term_dense,
+            first_edge: er.start,
+            num_edges: er.len,
+            va: blk_va_v[bi],
+        })
+    }
+    func.abi_id
+}
+
+// Returns true if `inst_id` is a pure single-expression induction step (e.g. `iv + stride`, `iv - k`, `*(iv + off)`).
+fn is_pure_step_rhs(func: EmitFunc, s: EmitScratch, inst_id: u32) -> bool {
+    let ii = inst_id.to_u64()
+    if ii >= func.insts.len() { return false }
+    let rec = func.insts[ii]
+    if s.depth[ii] > 6u8 { return false }
+    let op = rec.op
+    op == OP_ADD || op == OP_SUB || op == OP_LOAD || op == OP_SHL || op == OP_LSHR || op == OP_ASHR || op == OP_MUL
+}
+
+// Returns true if block `bi` is a canonical single-expression induction step block suitable for C `for (init; cond; step)`.
+fn is_canonical_loop_step_block(func: EmitFunc, s: EmitScratch, bi: u64, effects: u32) -> bool {
+    if effects != 0u32 { return false }
+    let blk = func.blocks[bi]
+    if !blk.live || blk.term == NONE_U32 { return false }
+    let term_op = func.insts[blk.term.to_u64()].op
+    if term_op != OP_JUMP && term_op != OP_BRANCH { return false }
+
+    let n_vars: u32 = 0u32
+    let step_inst = NONE_U32
+    let start = blk.first_inst.to_u64()
+    let end = start + blk.num_insts.to_u64()
+    for ii in start..end {
+        let c = s.cls[ii]
+        if c == CLS_STMT || c == CLS_OUT {
+            return false
+        }
+        if c == CLS_VAR {
+            n_vars = n_vars + 1u32
+            step_inst = ii.to_u32()
+        }
+    }
+
+    if term_op == OP_JUMP && blk.num_edges == 1u32 {
+        let e0 = blk.first_edge
+        let has_cp = edge_has_needed_copies(func, s, e0)
+        if n_vars == 1u32 && !has_cp {
+            let vid = s.var_of[step_inst.to_u64()]
+            return vid != NONE_U32 && vid.to_u64() < s.vars.len()
+                && s.vars[vid.to_u64()].kind == VK_LOCAL
+                && is_pure_step_rhs(func, s, step_inst)
+        }
+        if n_vars == 0u32 && has_cp {
+            // Count needed non-self edge copies; allow exactly 1 pure step copy.
+            let edge = func.edges[e0.to_u64()]
+            let tblk = func.blocks[edge.target.to_u64()]
+            let cp_cnt: u32 = 0u32
+            let cp_src = NONE_U32
+            for pi in 0u32..edge.arg_len {
+                let p_id = tblk.first_inst + pi
+                let p_u = p_id.to_u64()
+                if p_u >= s.cls.len() || s.cls[p_u] != CLS_PARAM { continue }
+                let dst = s.var_of[p_u]
+                let src = func.edge_args[edge.arg_start.to_u64() + pi.to_u64()]
+                if dst == NONE_U32 { continue }
+                let is_self = src.to_u64() < s.var_of.len() && s.var_of[src.to_u64()] == dst
+                    && s.cls[src.to_u64()] != CLS_INLINE && s.cls[src.to_u64()] != CLS_LEAF
+                if !is_self {
+                    cp_cnt = cp_cnt + 1u32
+                    cp_src = src
+                }
+            }
+            return cp_cnt == 1u32 && cp_src != NONE_U32 && is_pure_step_rhs(func, s, cp_src)
+        }
+        return false
+    }
+
+    if term_op == OP_BRANCH && blk.num_edges == 2u32 {
+        let e0 = blk.first_edge
+        let e1 = e0 + 1u32
+        if edge_has_needed_copies(func, s, e0) || edge_has_needed_copies(func, s, e1) {
+            return false
+        }
+        if n_vars == 1u32 && step_inst != NONE_U32 {
+            let vid = s.var_of[step_inst.to_u64()]
+            return vid != NONE_U32 && vid.to_u64() < s.vars.len()
+                && s.vars[vid.to_u64()].kind == VK_LOCAL
+                && is_pure_step_rhs(func, s, step_inst)
+        }
+    }
+    false
+}
+
+// LFCS Phase-Inverted Graph Builder: constructs `structure.Graph` from post-DCE, post-clobber-taint,
+// post-CSSA-coalesced `EmitFunc` + `EmitScratch`, populating `loop_step_ok` for canonical `for` loops.
+@overflow(wrap)
+pub fn build_structure_graph_from_lowered(
+    func: EmitFunc,
+    s: EmitScratch,
+    mut g: structure.Graph,
+    mut escaped: core.BitSet,
+) {
+    g.clear()
+    let nb = func.blocks.len()
+    let ni = func.insts.len()
+    let ne = func.edges.len()
+    g.entry = func.entry
+
+    // Build edges first using ONLY active (copy-carrying, non-clobbered) OP_PARAMs with coalesced var IDs.
+    for ei in 0u64..ne {
+        let edge = func.edges[ei]
+        let tgt = edge.target
+        let a_s = g.args.len().to_u32()
+        let active_len: u32 = 0u32
+        if edge.arg_len > 0u32 && tgt.to_u64() < nb {
+            let tblk = func.blocks[tgt.to_u64()]
+            let ea_s = edge.arg_start.to_u64()
+            for pi in 0u32..edge.arg_len {
+                let p_u = (tblk.first_inst + pi).to_u64()
+                if p_u >= ni || (s.flg[p_u] & FLG_PARAM_COPY) == 0u8 {
+                    continue
+                }
+                let av = func.edge_args[ea_s + pi.to_u64()]
+                let enc: u32 = if av.to_u64() < ni
+                    && s.var_of[av.to_u64()] != NONE_U32
+                    && s.cls[av.to_u64()] != CLS_INLINE
+                    && s.cls[av.to_u64()] != CLS_LEAF
+                {
+                    0x8000_0000u32 | s.var_of[av.to_u64()]
+                } else {
+                    av
+                }
+                g.args.push(enc)
+                active_len = active_len + 1u32
+            }
+        }
+        g.push_edge(tgt, a_s, active_len, edge.case_value)
+    }
+
+    // Build blocks using post-DCE, post-clobber-taint, post-coalesced facts.
+    escaped.reset(nb)
+    for bi in 0u64..nb {
+        let blk = func.blocks[bi]
+        let blk_id = bi.to_u32()
+        let live = blk.live
+        let term_op = if blk.term != NONE_U32 && blk.term.to_u64() < ni {
+            func.insts[blk.term.to_u64()].op
+        } else {
+            OP_NOP
+        }
+
+        let active_params: u32 = 0u32
+        let body_insts: u32 = 0u32
+        let effects: u32 = 0u32
+        let pure = true
+        let start = blk.first_inst.to_u64()
+        let end = start + blk.num_insts.to_u64()
+        for ii in start..end {
+            let rec = func.insts[ii]
+            let op = rec.op
+            if (s.flg[ii] & FLG_NEEDED) == 0u8 {
+                continue
+            }
+            let c = s.cls[ii]
+            if op == OP_PARAM {
+                if (s.flg[ii] & FLG_PARAM_COPY) != 0u8 {
+                    active_params = active_params + 1u32
+                }
+                continue
+            }
+            if !op_is_terminator(op) {
+                if c == CLS_VAR || c == CLS_STMT || c == CLS_OUT || c == CLS_INLINE {
+                    body_insts = body_insts + 1u32
+                }
+                if c == CLS_STMT || c == CLS_VAR || c == CLS_OUT {
+                    pure = false
+                }
+                if op == OP_STORE || op == OP_CALL || op == OP_UNKNOWN || op == OP_TRAPIF
+                    || is_trapping_inst(func, ii.to_u32())
+                    || (op == OP_INTRINSIC && (rec.bits == 0u16 || is_side_effect_intr(rec.aux, rec.sub)))
+                {
+                    effects = effects + 1u32
+                    pure = false
+                }
+            }
+            // Mark cross-block uses of needed non-param instructions as escaped.
+            let a_s = rec.arg_start.to_u64()
+            for ai in 0u32..rec.arg_len {
+                let av = func.args[a_s + ai.to_u64()].to_u64()
+                if av < ni && (s.flg[av] & FLG_NEEDED) != 0u8 {
+                    let home = func.insts[av].block
+                    if home != blk_id && func.insts[av].op != OP_PARAM {
+                        escaped.set(home.to_u64())
+                    }
+                }
+            }
+        }
+        // Mark ONLY active edge-arg uses as escaped.
+        let e_start = blk.first_edge.to_u64()
+        let e_end = e_start + blk.num_edges.to_u64()
+        for ei in e_start..e_end {
+            let edge = func.edges[ei]
+            if edge.arg_len == 0u32 || edge.target.to_u64() >= nb { continue }
+            let tblk = func.blocks[edge.target.to_u64()]
+            let ea_s = edge.arg_start.to_u64()
+            for pi in 0u32..edge.arg_len {
+                let p_u = (tblk.first_inst + pi).to_u64()
+                if p_u >= ni || (s.flg[p_u] & FLG_PARAM_COPY) == 0u8 { continue }
+                let av = func.edge_args[ea_s + pi.to_u64()].to_u64()
+                if av < ni && (s.flg[av] & FLG_NEEDED) != 0u8 && func.insts[av].op != OP_PARAM {
+                    escaped.set(func.insts[av].block.to_u64())
+                }
+            }
+        }
+
+        let is_cond = live && pure && term_op == OP_BRANCH
+        let va = if blk.va != SYNTHETIC_VA { blk.va } else { 0u64 }
+        g.push_block(
+            live,
+            map_emit_term(term_op),
+            blk.first_edge,
+            blk.num_edges,
+            active_params,
+            body_insts,
+            effects,
+            is_cond,
+            va,
+        )
+        let step_ok = is_canonical_loop_step_block(func, s, bi, effects)
+        g.set_loop_step_ok(blk_id, step_ok)
+    }
+    for bi in 0u64..nb {
+        if escaped.has(bi) {
+            g.cond[bi] = false
+        }
+    }
+}
+
+// Reusable LFCS Phase-Inverted lower -> structure -> verify pipeline (returns pre-lowering EmitStats).
+pub fn lfcs_lower_and_structure(
+    func: ir.Function,
+    size: u64,
     opts: EmitOptions,
-    mut out: std.bytes.Bytes,
     mut ws: PipelineScratch,
 ) -> EmitStats {
-    if !ws.reg_init {
-        init_reg_names(mut ws.emit_func)
-        ws.reg_init = true
-    }
-    ws.last_abi = build_graph_and_emit_func(
-        func, size, mut ws.graph, mut ws.emit_func, mut ws.inst_remap, mut ws.escaped, ws.last_abi,
+    ws.last_abi = build_emit_func_from_ir(
+        func, size, mut ws.emit_func, mut ws.inst_remap, ws.last_abi,
     )
+    ws.reg_init = true
+    compute_emit_rpo(mut ws.emit_func, mut ws.emit_scratch)
+    let pre_stats = EmitStats.zero()
+    lower_pre_structure(ws.emit_func, opts, mut ws.emit_scratch, mut pre_stats)
+    build_structure_graph_from_lowered(ws.emit_func, ws.emit_scratch, mut ws.graph, mut ws.escaped)
     let sopts = structure.Options.default()
     structure.structure_with(ws.graph, sopts, mut ws.regions, mut ws.struct_scratch)
     let err = structure.verify_regions_with(ws.graph, ws.struct_scratch.cfg, ws.regions, mut ws.verify_scratch)
@@ -872,11 +1340,36 @@ pub fn structure_and_emit(
         }
         structure.structure_with(ws.graph, flat_opts, mut ws.regions, mut ws.struct_scratch)
     }
-    for b in ws.struct_scratch.cfg.rpo {
-        ws.emit_func.rpo.push(b)
-    }
     build_emit_regions(ws.regions, mut ws.emit_regions)
-    emit(ws.emit_func, mut ws.emit_regions, names, opts, mut out, mut ws.emit_scratch)
+    pre_stats
+}
+
+// One-shot pipeline entry point for `cli/pipeline.blood` (LFCS Phase-Inverted!):
+// lowers before structuring so dead params, clobber taint, and coalesced phis inform structure.Graph.
+pub fn structure_and_emit(
+    func: ir.Function,
+    size: u64,
+    names: NameTable,
+    opts: EmitOptions,
+    mut out: std.bytes.Bytes,
+    mut ws: PipelineScratch,
+) -> EmitStats {
+    let pre_stats = lfcs_lower_and_structure(func, size, opts, mut ws)
+    emit_prelowered(ws.emit_func, mut ws.emit_regions, names, opts, mut out, mut ws.emit_scratch, pre_stats)
+}
+
+// Typed one-shot pipeline entry point wiring SCTL `ir.TypeWorld` into C emission.
+pub fn structure_and_emit_typed(
+    func: ir.Function,
+    size: u64,
+    names: NameTable,
+    world: ir.TypeWorld,
+    opts: EmitOptions,
+    mut out: std.bytes.Bytes,
+    mut ws: PipelineScratch,
+) -> EmitStats {
+    let pre_stats = lfcs_lower_and_structure(func, size, opts, mut ws)
+    emit_prelowered_typed(ws.emit_func, mut ws.emit_regions, names, world, opts, mut out, mut ws.emit_scratch, pre_stats)
 }
 
 // Pipeline entry point producing byte-identical C text alongside a bidirectional SourceMap.
@@ -889,28 +1382,21 @@ pub fn structure_and_emit_with_map(
     mut ws: PipelineScratch,
     mut smap: SourceMap,
 ) -> EmitStats {
-    if !ws.reg_init {
-        init_reg_names(mut ws.emit_func)
-        ws.reg_init = true
-    }
-    ws.last_abi = build_graph_and_emit_func(
-        func, size, mut ws.graph, mut ws.emit_func, mut ws.inst_remap, mut ws.escaped, ws.last_abi,
-    )
-    let sopts = structure.Options.default()
-    structure.structure_with(ws.graph, sopts, mut ws.regions, mut ws.struct_scratch)
-    let err = structure.verify_regions_with(ws.graph, ws.struct_scratch.cfg, ws.regions, mut ws.verify_scratch)
-    if err.kind != .Ok {
-        let flat_opts = structure.Options {
-            max_depth: sopts.max_depth,
-            max_blocks: 0u64,
-            short_circuit: false,
-            tail_copies: false,
-        }
-        structure.structure_with(ws.graph, flat_opts, mut ws.regions, mut ws.struct_scratch)
-    }
-    for b in ws.struct_scratch.cfg.rpo {
-        ws.emit_func.rpo.push(b)
-    }
-    build_emit_regions(ws.regions, mut ws.emit_regions)
-    emit_with_map(ws.emit_func, mut ws.emit_regions, names, opts, mut out, mut ws.emit_scratch, mut smap)
+    let pre_stats = lfcs_lower_and_structure(func, size, opts, mut ws)
+    emit_prelowered_with_map(ws.emit_func, mut ws.emit_regions, names, opts, mut out, mut ws.emit_scratch, pre_stats, mut smap)
+}
+
+// Typed pipeline entry point producing C text + bidirectional SourceMap using SCTL `ir.TypeWorld`.
+pub fn structure_and_emit_typed_with_map(
+    func: ir.Function,
+    size: u64,
+    names: NameTable,
+    world: ir.TypeWorld,
+    opts: EmitOptions,
+    mut out: std.bytes.Bytes,
+    mut ws: PipelineScratch,
+    mut smap: SourceMap,
+) -> EmitStats {
+    let pre_stats = lfcs_lower_and_structure(func, size, opts, mut ws)
+    emit_prelowered_typed_with_map(ws.emit_func, mut ws.emit_regions, names, world, opts, mut out, mut ws.emit_scratch, pre_stats, mut smap)
 }

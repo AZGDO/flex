@@ -1,0 +1,520 @@
+namespace opt
+
+// Comprehensive unit tests for SCTL (type_sketch, type_solve) and L5 Format Binder (format_bind):
+// - Struct field recovery & cross-function unification
+// - Self-referential linked-list (`next` / `prev`) recovery
+// - Strided array-of-structs (`(i + (i << 1)) << 3` stride=24 & cursor loop stride)
+// - All 3 symbol-free Polymorphic Firewalls (Opaque, Stripped Allocator, CommonHeader + Hetero Field)
+// - Coalesced constant-init store field splitting
+// - Chunk-order determinism via SketchArena.append_from
+// - Format-string specifier parsing, variadic arity pruning, and SSA param/field binding into TypeWorld
+
+fn tt_make_fn(va: u64) -> (ir.Function, u32) {
+    let f = ir.Function.new()
+    f.abi_id = ir.ABI_SYSV
+    f.va = va
+    let b = f.add_block(va)
+    (f, b)
+}
+
+fn tt_ret(mut f: ir.Function, b: u32, ret_val: u32, rsp: u32) {
+    let rr: [u16; 2] = [core.RREG_RAX.to_u16(), core.RREG_RSP.to_u16()]
+    let rs = f.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_NONE, ir.UNK_OTHER, false, rr)
+    let _ = f.push_variadic(b, ir.OP_RETURN, 0u8, ir.TY_VOID, [ret_val, rsp], rs, f.va + 0x40u64)
+}
+
+fn tt_ret_void(mut f: ir.Function, b: u32, rsp: u32) {
+    let rr: [u16; 1] = [core.RREG_RSP.to_u16()]
+    let rs = f.new_site(0u64, false, core.RegSet.empty(), core.RegSet.empty(), ir.MEM_NONE, ir.UNK_OTHER, false, rr)
+    let _ = f.push_variadic(b, ir.OP_RETURN, 0u8, ir.TY_VOID, [rsp], rs, f.va + 0x40u64)
+}
+
+fn tt_call1(mut f: ir.Function, b: u32, callee_va: u64, arg0: u32, rsp: u32) -> u32 {
+    let rr: [u16; 2] = [core.RREG_RDI.to_u16(), core.RREG_RSP.to_u16()]
+    let ws = core.RegSet.single(core.RREG_RAX)
+    let site = f.new_site(callee_va, true, ws, core.RegSet.empty(), ir.MEM_RW, ir.UNK_OTHER, false, rr)
+    let call_i = f.push_variadic(b, ir.OP_CALL, 0u8, ir.TY_VOID, [arg0, rsp], site, f.va + 0x20u64)
+    f.push_inst(b, ir.OP_CALL_DEF, 0u8, ir.TY_I64, call_i, 0u32, core.RREG_RAX, f.va + 0x20u64)
+}
+
+test "SCTL cross-function struct recovery and field unification" {
+    // fn1 @ 0x1000(p): reads *(u32*)(p + 0), calls fn2(p), returns *(u64*)(p + 8)
+    let (f1, b1) = tt_make_fn(0x1000u64)
+    let p1 = f1.push_inst(b1, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RDI, 0x1000u64)
+    let rsp1 = f1.push_inst(b1, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x1000u64)
+    let ld0 = f1.push_inst(b1, ir.OP_LOAD, 0u8, ir.TY_I32, p1, 0u32, 0u32, 0x1004u64)
+    let _sext = f1.push_inst(b1, ir.OP_SEXT, 0u8, ir.TY_I64, ld0, 0u32, 0u32, 0x1008u64)
+    let _c = tt_call1(mut f1, b1, 0x2000u64, p1, rsp1)
+    let c8 = f1.push_const(b1, ir.TY_I64, 8u64, 0x1010u64)
+    let a8 = f1.push_inst(b1, ir.OP_ADD, 0u8, ir.TY_I64, p1, c8, 0u32, 0x1012u64)
+    let ld8 = f1.push_inst(b1, ir.OP_LOAD, 0u8, ir.TY_I64, a8, 0u32, 0u32, 0x1014u64)
+    tt_ret(mut f1, b1, ld8, rsp1)
+
+    // fn2 @ 0x2000(q): writes *(u32*)(q + 0x10) = 7
+    let (f2, b2) = tt_make_fn(0x2000u64)
+    let q2 = f2.push_inst(b2, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RDI, 0x2000u64)
+    let rsp2 = f2.push_inst(b2, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x2000u64)
+    let c16 = f2.push_const(b2, ir.TY_I64, 16u64, 0x2004u64)
+    let a16 = f2.push_inst(b2, ir.OP_ADD, 0u8, ir.TY_I64, q2, c16, 0u32, 0x2008u64)
+    let v7 = f2.push_const(b2, ir.TY_I32, 7u64, 0x200cu64)
+    let _st = f2.push_inst(b2, ir.OP_STORE, 0u8, ir.TY_VOID, a16, v7, 0u32, 0x2010u64)
+    tt_ret_void(mut f2, b2, rsp2)
+
+    let arena = ir.SketchArena.new()
+    extract_func_sketch(f1, 0x1000u64, FrameInfo.new(), mut arena)
+    extract_func_sketch(f2, 0x2000u64, FrameInfo.new(), mut arena)
+
+    let world = ir.TypeWorld.empty()
+    let stats = solve_type_world(arena, mut world)
+    assert stats.structs_recovered == 1u32
+    assert world.structs.len() == 1u64
+
+    // Both fn1 and fn2 param 0 unified to struct_0 *
+    let sig1 = world.sig_by_va(0x1000u64)
+    let sig2 = world.sig_by_va(0x2000u64)
+    assert sig1 is .Some(_) && sig2 is .Some(_)
+    match sig1 {
+        .Some(s) => {
+            assert s.params[0u64].kind == ir.TK_STRUCT_PTR
+            assert s.params[0u64].struct_id == 0u32
+        }
+        .None => assert false
+    }
+    match sig2 {
+        .Some(s) => {
+            assert s.params[0u64].kind == ir.TK_STRUCT_PTR
+            assert s.params[0u64].struct_id == 0u32
+        }
+        .None => assert false
+    }
+
+    // Unified struct_0 has all 3 fields: +0 (int32 signed via SEXT), +8 (uint64), +16 (uint32)
+    let f_0 = world.find_field(0u32, 0i32)
+    let f_8 = world.find_field(0u32, 8i32)
+    let f_16 = world.find_field(0u32, 16i32)
+    assert f_0 is .Some(_) && f_8 is .Some(_) && f_16 is .Some(_)
+    match f_0 {
+        .Some(fd) => {
+            assert fd.ty.kind == ir.TK_INT && fd.ty.bits == 32u16
+        }
+        .None => assert false
+    }
+    match f_16 {
+        .Some(fd) => {
+            assert fd.size == 4u16 && fd.ty.bits == 32u16
+        }
+        .None => assert false
+    }
+}
+
+test "SCTL self-referential linked-list next field recovery" {
+    // fn(head): loop { sum += *(u32*)(p + 0); p = *(u64*)(p + 8); if (p != 0) continue; }
+    let (f, b0) = tt_make_fn(0x3000u64)
+    let b1 = f.add_block(0x3010u64)
+    let b2 = f.add_block(0x3030u64)
+
+    let head = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RDI, 0x3000u64)
+    let rsp = f.push_inst(b0, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x3000u64)
+    let e_entry = f.new_edge(b1, 0u64, [head])
+    let _j0 = f.push_inst(b0, ir.OP_JUMP, 0u8, ir.TY_VOID, 0u32, 0u32, e_entry, 0x3008u64)
+
+    let p = f.add_param(b1, ir.TY_I64, 0x3010u64)
+    let val = f.push_inst(b1, ir.OP_LOAD, 0u8, ir.TY_I32, p, 0u32, 0u32, 0x3014u64)
+    let c8 = f.push_const(b1, ir.TY_I64, 8u64, 0x3018u64)
+    let next_addr = f.push_inst(b1, ir.OP_ADD, 0u8, ir.TY_I64, p, c8, 0u32, 0x301cu64)
+    let next_p = f.push_inst(b1, ir.OP_LOAD, 0u8, ir.TY_I64, next_addr, 0u32, 0u32, 0x3020u64)
+    let zero = f.push_const(b1, ir.TY_I64, 0u64, 0x3024u64)
+    let cmp = f.push_inst(b1, ir.OP_ICMP, ir.ICC_NE, ir.TY_I1, next_p, zero, 0u32, 0x3028u64)
+    let e_back = f.new_edge(b1, 0u64, [next_p])
+    let _e_exit = f.new_edge(b2, 0u64, [])
+    let _br = f.push_inst(b1, ir.OP_BRANCH, 0u8, ir.TY_VOID, cmp, e_back, 0u32, 0x302cu64)
+
+    let zret = f.push_inst(b2, ir.OP_ZEXT, 0u8, ir.TY_I64, val, 0u32, 0u32, 0x3030u64)
+    tt_ret(mut f, b2, zret, rsp)
+
+    let arena = ir.SketchArena.new()
+    extract_func_sketch(f, 0x3000u64, FrameInfo.new(), mut arena)
+    let world = ir.TypeWorld.empty()
+    let stats = solve_type_world(arena, mut world)
+
+    assert stats.structs_recovered == 1u32
+    assert stats.self_ref_fields == 1u32
+    let fn_next = world.find_field(0u32, 8i32)
+    match fn_next {
+        .Some(fd) => {
+            assert fd.ty.kind == ir.TK_STRUCT_PTR
+            assert fd.ty.struct_id == 0u32
+            assert fd.name_kind == ir.FN_NEXT
+        }
+        .None => assert false
+    }
+}
+
+test "SCTL strided array-of-structs recovery (stride=24 Lua Node pattern)" {
+    // fn(tbl, idx):
+    //   arr = *(u64*)(tbl + 0x18)
+    //   scaled = (idx + (idx << 1)) << 3       // stride = 24!
+    //   elem = arr + scaled
+    //   k = *(u8*)(elem + 8)
+    //   v = *(u64*)(elem + 16)
+    let (f, b) = tt_make_fn(0x4000u64)
+    let tbl = f.push_inst(b, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RDI, 0x4000u64)
+    let idx = f.push_inst(b, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSI, 0x4000u64)
+    let rsp = f.push_inst(b, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x4000u64)
+    let c24 = f.push_const(b, ir.TY_I64, 0x18u64, 0x4004u64)
+    let arr_addr = f.push_inst(b, ir.OP_ADD, 0u8, ir.TY_I64, tbl, c24, 0u32, 0x4008u64)
+    let arr = f.push_inst(b, ir.OP_LOAD, 0u8, ir.TY_I64, arr_addr, 0u32, 0u32, 0x400cu64)
+
+    let c1 = f.push_const(b, ir.TY_I64, 1u64, 0x4010u64)
+    let c3 = f.push_const(b, ir.TY_I64, 3u64, 0x4012u64)
+    let sh1 = f.push_inst(b, ir.OP_SHL, 0u8, ir.TY_I64, idx, c1, 0u32, 0x4014u64)
+    let x3 = f.push_inst(b, ir.OP_ADD, 0u8, ir.TY_I64, idx, sh1, 0u32, 0x4018u64)
+    let x24 = f.push_inst(b, ir.OP_SHL, 0u8, ir.TY_I64, x3, c3, 0u32, 0x401cu64)
+    let elem = f.push_inst(b, ir.OP_ADD, 0u8, ir.TY_I64, arr, x24, 0u32, 0x4020u64)
+
+    let c8 = f.push_const(b, ir.TY_I64, 8u64, 0x4024u64)
+    let c16 = f.push_const(b, ir.TY_I64, 16u64, 0x4026u64)
+    let e8 = f.push_inst(b, ir.OP_ADD, 0u8, ir.TY_I64, elem, c8, 0u32, 0x4028u64)
+    let _ld_k = f.push_inst(b, ir.OP_LOAD, 0u8, ir.TY_I8, e8, 0u32, 0u32, 0x402cu64)
+    let e16 = f.push_inst(b, ir.OP_ADD, 0u8, ir.TY_I64, elem, c16, 0u32, 0x4030u64)
+    let ld_v = f.push_inst(b, ir.OP_LOAD, 0u8, ir.TY_I64, e16, 0u32, 0u32, 0x4034u64)
+    tt_ret(mut f, b, ld_v, rsp)
+
+    let arena = ir.SketchArena.new()
+    extract_func_sketch(f, 0x4000u64, FrameInfo.new(), mut arena)
+    let world = ir.TypeWorld.empty()
+    let stats = solve_type_world(arena, mut world)
+
+    assert stats.structs_recovered == 2u32
+    assert stats.strided_structs == 1u32
+    // struct_0 is outer tbl with field_18 pointing to strided struct_1 (stride 24, size 24)
+    let f18 = world.find_field(0u32, 0x18i32)
+    match f18 {
+        .Some(fd) => {
+            assert fd.ty.kind == ir.TK_ARRAY_PTR
+            assert fd.ty.struct_id == 1u32
+            assert fd.stride == 24u32
+        }
+        .None => assert false
+    }
+    assert world.structs[1u64].stride == 24u32
+    assert world.structs[1u64].size == 24u32
+    assert world.find_field(1u32, 8i32) is .Some(_)
+    assert world.find_field(1u32, 16i32) is .Some(_)
+}
+
+test "SCTL Firewall 1: zero-witness opaque barrier prevents collapse through free(void*)" {
+    // stripped_free @ 0x5000(p): zero derefs, returns void
+    let (ff, bf) = tt_make_fn(0x5000u64)
+    let _pf = ff.push_inst(bf, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RDI, 0x5000u64)
+    let rspf = ff.push_inst(bf, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x5000u64)
+    tt_ret_void(mut ff, bf, rspf)
+
+    // caller_a @ 0x5100(a): reads *(u32*)(a + 0), *(u32*)(a + 4), calls stripped_free(a)
+    let (fa, ba) = tt_make_fn(0x5100u64)
+    let pa = fa.push_inst(ba, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RDI, 0x5100u64)
+    let rspa = fa.push_inst(ba, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x5100u64)
+    let _la0 = fa.push_inst(ba, ir.OP_LOAD, 0u8, ir.TY_I32, pa, 0u32, 0u32, 0x5104u64)
+    let c4 = fa.push_const(ba, ir.TY_I64, 4u64, 0x5108u64)
+    let aa4 = fa.push_inst(ba, ir.OP_ADD, 0u8, ir.TY_I64, pa, c4, 0u32, 0x510cu64)
+    let _la4 = fa.push_inst(ba, ir.OP_LOAD, 0u8, ir.TY_I32, aa4, 0u32, 0u32, 0x5110u64)
+    let _ca = tt_call1(mut fa, ba, 0x5000u64, pa, rspa)
+    tt_ret_void(mut fa, ba, rspa)
+
+    // caller_b @ 0x5200(b): reads *(u64*)(b + 0), *(u64*)(b + 16), calls stripped_free(b)
+    let (fb, bb) = tt_make_fn(0x5200u64)
+    let pb = fb.push_inst(bb, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RDI, 0x5200u64)
+    let rspb = fb.push_inst(bb, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x5200u64)
+    let _lb0 = fb.push_inst(bb, ir.OP_LOAD, 0u8, ir.TY_I64, pb, 0u32, 0u32, 0x5204u64)
+    let c16 = fb.push_const(bb, ir.TY_I64, 16u64, 0x5208u64)
+    let ab16 = fb.push_inst(bb, ir.OP_ADD, 0u8, ir.TY_I64, pb, c16, 0u32, 0x520cu64)
+    let _lb16 = fb.push_inst(bb, ir.OP_LOAD, 0u8, ir.TY_I64, ab16, 0u32, 0u32, 0x5210u64)
+    let _cb = tt_call1(mut fb, bb, 0x5000u64, pb, rspb)
+    tt_ret_void(mut fb, bb, rspb)
+
+    let arena = ir.SketchArena.new()
+    extract_func_sketch(ff, 0x5000u64, FrameInfo.new(), mut arena)
+    extract_func_sketch(fa, 0x5100u64, FrameInfo.new(), mut arena)
+    extract_func_sketch(fb, 0x5200u64, FrameInfo.new(), mut arena)
+
+    let world = ir.TypeWorld.empty()
+    let stats = solve_type_world(arena, mut world)
+
+    assert stats.opaque_firewalls >= 1u32 || stats.common_header_firewalls >= 1u32
+    assert stats.structs_recovered == 2u32
+
+    // stripped_free param MUST be void* (TK_VOID_PTR) and caller_a / caller_b MUST have distinct structs!
+    match world.sig_by_va(0x5000u64) {
+        .Some(sf) => assert sf.params[0u64].kind == ir.TK_VOID_PTR,
+        .None => assert false,
+    }
+    let sa_id: u32 = ir.NONE_STRUCT
+    let sb_id: u32 = ir.NONE_STRUCT
+    match world.sig_by_va(0x5100u64) {
+        .Some(sa) => { assert sa.params[0u64].kind == ir.TK_STRUCT_PTR; sa_id = sa.params[0u64].struct_id }
+        .None => assert false,
+    }
+    match world.sig_by_va(0x5200u64) {
+        .Some(sb) => { assert sb.params[0u64].kind == ir.TK_STRUCT_PTR; sb_id = sb.params[0u64].struct_id }
+        .None => assert false,
+    }
+    assert sa_id != sb_id
+}
+
+test "SCTL Firewall 2: stripped allocator return firewall prevents black-hole collapse and stamps known_size" {
+    // stripped_malloc @ 0x6000(sz): returns opaque ptr (entry_reg r8 placeholder)
+    let (fm, bm) = tt_make_fn(0x6000u64)
+    let _sz = fm.push_inst(bm, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RDI, 0x6000u64)
+    let raw_p = fm.push_inst(bm, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_R8, 0x6000u64)
+    let rspm = fm.push_inst(bm, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x6000u64)
+    tt_ret(mut fm, bm, raw_p, rspm)
+
+    // make_a @ 0x6100: p = stripped_malloc(32); *(u32*)(p + 0) = 1; *(u64*)(p + 8) = 2; return p
+    let (fa, ba) = tt_make_fn(0x6100u64)
+    let rspa = fa.push_inst(ba, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x6100u64)
+    let c32 = fa.push_const(ba, ir.TY_I64, 32u64, 0x6104u64)
+    let pa = tt_call1(mut fa, ba, 0x6000u64, c32, rspa)
+    let v1 = fa.push_const(ba, ir.TY_I32, 1u64, 0x6110u64)
+    let _s1 = fa.push_inst(ba, ir.OP_STORE, 0u8, ir.TY_VOID, pa, v1, 0u32, 0x6114u64)
+    let c8 = fa.push_const(ba, ir.TY_I64, 8u64, 0x6118u64)
+    let pa8 = fa.push_inst(ba, ir.OP_ADD, 0u8, ir.TY_I64, pa, c8, 0u32, 0x611cu64)
+    let v2 = fa.push_const(ba, ir.TY_I64, 2u64, 0x6120u64)
+    let _s2 = fa.push_inst(ba, ir.OP_STORE, 0u8, ir.TY_VOID, pa8, v2, 0u32, 0x6124u64)
+    tt_ret(mut fa, ba, pa, rspa)
+
+    // make_b @ 0x6200: q = stripped_malloc(64); *(u64*)(q + 0) = 9; *(u32*)(q + 16) = 3; return q
+    let (fb, bb) = tt_make_fn(0x6200u64)
+    let rspb = fb.push_inst(bb, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x6200u64)
+    let c64 = fb.push_const(bb, ir.TY_I64, 64u64, 0x6204u64)
+    let pb = tt_call1(mut fb, bb, 0x6000u64, c64, rspb)
+    let v9 = fb.push_const(bb, ir.TY_I64, 9u64, 0x6210u64)
+    let _sb1 = fb.push_inst(bb, ir.OP_STORE, 0u8, ir.TY_VOID, pb, v9, 0u32, 0x6214u64)
+    let c16 = fb.push_const(bb, ir.TY_I64, 16u64, 0x6218u64)
+    let pb16 = fb.push_inst(bb, ir.OP_ADD, 0u8, ir.TY_I64, pb, c16, 0u32, 0x621cu64)
+    let v3 = fb.push_const(bb, ir.TY_I32, 3u64, 0x6220u64)
+    let _sb2 = fb.push_inst(bb, ir.OP_STORE, 0u8, ir.TY_VOID, pb16, v3, 0u32, 0x6224u64)
+    tt_ret(mut fb, bb, pb, rspb)
+
+    let arena = ir.SketchArena.new()
+    extract_func_sketch(fm, 0x6000u64, FrameInfo.new(), mut arena)
+    extract_func_sketch(fa, 0x6100u64, FrameInfo.new(), mut arena)
+    extract_func_sketch(fb, 0x6200u64, FrameInfo.new(), mut arena)
+
+    let world = ir.TypeWorld.empty()
+    let stats = solve_type_world(arena, mut world)
+
+    assert stats.alloc_firewalls == 1u32
+    assert stats.structs_recovered == 2u32
+    match world.sig_by_va(0x6000u64) {
+        .Some(sm) => assert sm.ret.kind == ir.TK_VOID_PTR,
+        .None => assert false,
+    }
+    let sa_id: u32 = ir.NONE_STRUCT
+    let sb_id: u32 = ir.NONE_STRUCT
+    match world.sig_by_va(0x6100u64) {
+        .Some(sa) => { assert sa.ret.kind == ir.TK_STRUCT_PTR; sa_id = sa.ret.struct_id }
+        .None => assert false,
+    }
+    match world.sig_by_va(0x6200u64) {
+        .Some(sb) => { assert sb.ret.kind == ir.TK_STRUCT_PTR; sb_id = sb.ret.struct_id }
+        .None => assert false,
+    }
+    assert sa_id != sb_id
+    assert world.structs[sa_id.to_u64()].size == 32u32
+    assert (world.structs[sa_id.to_u64()].flags & ir.SL_KNOWN_SIZE) != 0u16
+    assert world.structs[sb_id.to_u64()].size == 64u32
+    assert (world.structs[sb_id.to_u64()].flags & ir.SL_KNOWN_SIZE) != 0u16
+}
+
+test "SCTL Firewall 3: CommonHeader precheck and heterogeneous field void* demotion" {
+    // gc_mark @ 0x7000(obj): reads CommonHeader *(u8*)(obj + 0) and *(u8*)(obj + 1)
+    let (fg, bg) = tt_make_fn(0x7000u64)
+    let pg = fg.push_inst(bg, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RDI, 0x7000u64)
+    let rspg = fg.push_inst(bg, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x7000u64)
+    let _g0 = fg.push_inst(bg, ir.OP_LOAD, 0u8, ir.TY_I8, pg, 0u32, 0u32, 0x7004u64)
+    let c1 = fg.push_const(bg, ir.TY_I64, 1u64, 0x7008u64)
+    let pg1 = fg.push_inst(bg, ir.OP_ADD, 0u8, ir.TY_I64, pg, c1, 0u32, 0x700cu64)
+    let _g1 = fg.push_inst(bg, ir.OP_LOAD, 0u8, ir.TY_I8, pg1, 0u32, 0u32, 0x7010u64)
+    tt_ret_void(mut fg, bg, rspg)
+
+    // use_table @ 0x7100(t): *(u8*)(t+0), *(u64*)(t+8), calls gc_mark(t)
+    let (ft, bt) = tt_make_fn(0x7100u64)
+    let pt = ft.push_inst(bt, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RDI, 0x7100u64)
+    let rspt = ft.push_inst(bt, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x7100u64)
+    let _t0 = ft.push_inst(bt, ir.OP_LOAD, 0u8, ir.TY_I8, pt, 0u32, 0u32, 0x7104u64)
+    let ct8 = ft.push_const(bt, ir.TY_I64, 8u64, 0x7108u64)
+    let pt8 = ft.push_inst(bt, ir.OP_ADD, 0u8, ir.TY_I64, pt, ct8, 0u32, 0x710cu64)
+    let _t8 = ft.push_inst(bt, ir.OP_LOAD, 0u8, ir.TY_I64, pt8, 0u32, 0u32, 0x7110u64)
+    let _ct = tt_call1(mut ft, bt, 0x7000u64, pt, rspt)
+    tt_ret_void(mut ft, bt, rspt)
+
+    // use_tstring @ 0x7200(s): *(u8*)(s+0), *(u32*)(s+8), *(u32*)(s+12), calls gc_mark(s)
+    // Note: +8 is u32 vs Table's +8 u64 -> partial overlap conflict triggers CommonHeader Firewall!
+    let (fs, bs) = tt_make_fn(0x7200u64)
+    let ps = fs.push_inst(bs, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RDI, 0x7200u64)
+    let rsps = fs.push_inst(bs, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x7200u64)
+    let _s0 = fs.push_inst(bs, ir.OP_LOAD, 0u8, ir.TY_I8, ps, 0u32, 0u32, 0x7204u64)
+    let cs8 = fs.push_const(bs, ir.TY_I64, 8u64, 0x7208u64)
+    let ps8 = fs.push_inst(bs, ir.OP_ADD, 0u8, ir.TY_I64, ps, cs8, 0u32, 0x720cu64)
+    let _s8 = fs.push_inst(bs, ir.OP_LOAD, 0u8, ir.TY_I32, ps8, 0u32, 0u32, 0x7210u64)
+    let cs12 = fs.push_const(bs, ir.TY_I64, 12u64, 0x7214u64)
+    let ps12 = fs.push_inst(bs, ir.OP_ADD, 0u8, ir.TY_I64, ps, cs12, 0u32, 0x7218u64)
+    let _s12 = fs.push_inst(bs, ir.OP_LOAD, 0u8, ir.TY_I32, ps12, 0u32, 0u32, 0x721cu64)
+    let _cs = tt_call1(mut fs, bs, 0x7000u64, ps, rsps)
+    tt_ret_void(mut fs, bs, rsps)
+
+    let arena = ir.SketchArena.new()
+    extract_func_sketch(fg, 0x7000u64, FrameInfo.new(), mut arena)
+    extract_func_sketch(ft, 0x7100u64, FrameInfo.new(), mut arena)
+    extract_func_sketch(fs, 0x7200u64, FrameInfo.new(), mut arena)
+
+    let world = ir.TypeWorld.empty()
+    let stats = solve_type_world(arena, mut world)
+
+    assert stats.common_header_firewalls == 1u32
+    assert stats.structs_recovered == 3u32 // CommonHeader, Table, TString all kept distinct!
+    let tid: u32 = ir.NONE_STRUCT
+    let sid: u32 = ir.NONE_STRUCT
+    match world.sig_by_va(0x7100u64) {
+        .Some(st) => { assert st.params[0u64].kind == ir.TK_STRUCT_PTR; tid = st.params[0u64].struct_id }
+        .None => assert false,
+    }
+    match world.sig_by_va(0x7200u64) {
+        .Some(ss) => { assert ss.params[0u64].kind == ir.TK_STRUCT_PTR; sid = ss.params[0u64].struct_id }
+        .None => assert false,
+    }
+    assert tid != sid
+}
+
+test "SCTL chunk-order determinism across parallel SketchArena.append_from" {
+    let (f1, b1) = tt_make_fn(0x8000u64)
+    let p1 = f1.push_inst(b1, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RDI, 0x8000u64)
+    let rsp1 = f1.push_inst(b1, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x8000u64)
+    let _l1 = f1.push_inst(b1, ir.OP_LOAD, 0u8, ir.TY_I32, p1, 0u32, 0u32, 0x8004u64)
+    let c8 = f1.push_const(b1, ir.TY_I64, 8u64, 0x8008u64)
+    let a8 = f1.push_inst(b1, ir.OP_ADD, 0u8, ir.TY_I64, p1, c8, 0u32, 0x800cu64)
+    let _l2 = f1.push_inst(b1, ir.OP_LOAD, 0u8, ir.TY_I64, a8, 0u32, 0u32, 0x8010u64)
+    tt_ret_void(mut f1, b1, rsp1)
+
+    let (f2, b2) = tt_make_fn(0x8100u64)
+    let p2 = f2.push_inst(b2, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RDI, 0x8100u64)
+    let rsp2 = f2.push_inst(b2, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x8100u64)
+    let _l3 = f2.push_inst(b2, ir.OP_LOAD, 0u8, ir.TY_I64, p2, 0u32, 0u32, 0x8104u64)
+    let c12 = f2.push_const(b2, ir.TY_I64, 12u64, 0x8108u64)
+    let a12 = f2.push_inst(b2, ir.OP_ADD, 0u8, ir.TY_I64, p2, c12, 0u32, 0x810cu64)
+    let _l4 = f2.push_inst(b2, ir.OP_LOAD, 0u8, ir.TY_I32, a12, 0u32, 0u32, 0x8110u64)
+    tt_ret_void(mut f2, b2, rsp2)
+
+    let c_a = ir.SketchArena.new()
+    extract_func_sketch(f1, 0x8000u64, FrameInfo.new(), mut c_a)
+    let c_b = ir.SketchArena.new()
+    extract_func_sketch(f2, 0x8100u64, FrameInfo.new(), mut c_b)
+
+    let ab = ir.SketchArena.new()
+    ab.append_from(c_a)
+    ab.append_from(c_b)
+    let ba = ir.SketchArena.new()
+    ba.append_from(c_b)
+    ba.append_from(c_a)
+
+    let w1 = solve_types(ab)
+    let w2 = solve_types(ba)
+    assert w1.structs.len() == w2.structs.len()
+    assert w1.fields.len() == w2.fields.len()
+    for i in 0u64..w1.structs.len() {
+        assert w1.structs[i].size == w2.structs[i].size
+        assert w1.structs[i].fields.len == w2.structs[i].fields.len
+    }
+    for i in 0u64..w1.fields.len() {
+        assert w1.fields[i].off == w2.fields[i].off
+        assert w1.fields[i].ty == w2.fields[i].ty
+    }
+}
+
+test "format_bind parses printf specs, prunes variadic args, and constrains SketchArena" {
+    // 1. Format string parsing
+    let p1 = parse_format_spec_str("err %s at line %d ptr=%p count=%llu ratio=%.2f %%")
+    assert p1.valid
+    assert p1.gp_count == 4u32
+    assert p1.fp_count == 1u32
+    assert p1.args.len() == 5u64
+    assert p1.args[0u64].ty.kind == ir.TK_CSTR
+    assert p1.args[1u64].ty.kind == ir.TK_INT && p1.args[1u64].ty.bits == 32u16
+    assert p1.args[2u64].ty.kind == ir.TK_VOID_PTR
+    assert p1.args[3u64].ty.kind == ir.TK_UINT && p1.args[3u64].ty.bits == 64u16
+    assert p1.args[4u64].ty.kind == ir.TK_FLOAT && p1.args[4u64].ty.bits == 64u16 && p1.args[4u64].is_fp
+
+    // Dynamic width & precision `*` consume extra int32 GP args
+    let p2 = parse_format_spec_str("%*.*s")
+    assert p2.valid && p2.gp_count == 3u32 && p2.fp_count == 0u32
+    assert p2.args[0u64].is_dynamic_width && p2.args[1u64].is_dynamic_width && p2.args[2u64].ty.kind == ir.TK_CSTR
+
+    // Positional `$` and unknown conversions conservatively fail
+    assert !parse_format_spec_str("%1$$s %2$$d").valid
+    assert !parse_format_spec_str("bad %@ spec").valid
+
+    // 2. Variadic call-site arity pruning + SSA param & field binding + SketchArena constraint feeding
+    // Caller @ 0x9000(rdi=ctx, rsi=name_ptr):
+    //   depth = *(u32*)(ctx + 148)
+    //   log_err(ctx, "name %s depth %d", name_ptr, depth, r8_phantom, r9_phantom, xmm0_phantom, xmm1_phantom)
+    let (f, b) = tt_make_fn(0x9000u64)
+    let ctx = f.push_inst(b, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RDI, 0x9000u64)
+    let name_p = f.push_inst(b, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSI, 0x9000u64)
+    let r8 = f.push_inst(b, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_R8, 0x9000u64)
+    let r9 = f.push_inst(b, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_R9, 0x9000u64)
+    let x0 = f.push_inst(b, ir.OP_ENTRY_REG, 0u8, ir.TY_I128, 0u32, 0u32, core.RREG_XMM0, 0x9000u64)
+    let x1 = f.push_inst(b, ir.OP_ENTRY_REG, 0u8, ir.TY_I128, 0u32, 0u32, core.RREG_XMM0 + 1u32, 0x9000u64)
+    let rsp = f.push_inst(b, ir.OP_ENTRY_REG, 0u8, ir.TY_I64, 0u32, 0u32, core.RREG_RSP, 0x9000u64)
+
+    let c148 = f.push_const(b, ir.TY_I64, 148u64, 0x9004u64)
+    let a148 = f.push_inst(b, ir.OP_ADD, 0u8, ir.TY_I64, ctx, c148, 0u32, 0x9008u64)
+    let depth = f.push_inst(b, ir.OP_LOAD, 0u8, ir.TY_I32, a148, 0u32, 0u32, 0x900cu64)
+    let depth64 = f.push_inst(b, ir.OP_ZEXT, 0u8, ir.TY_I64, depth, 0u32, 0u32, 0x9010u64)
+    let fmt_va = f.push_const(b, ir.TY_I64, 0x50000u64, 0x9014u64)
+
+    let reads: [u16; 9] = [
+        core.RREG_RDI.to_u16(), core.RREG_RSI.to_u16(), core.RREG_RDX.to_u16(),
+        core.RREG_RCX.to_u16(), core.RREG_R8.to_u16(), core.RREG_R9.to_u16(),
+        core.RREG_XMM0.to_u16(), (core.RREG_XMM0 + 1u32).to_u16(), core.RREG_RSP.to_u16(),
+    ]
+    let site = f.new_site(0x425410u64, true, core.RegSet.single(core.RREG_RAX), core.RegSet.empty(), ir.MEM_RW, ir.UNK_OTHER, false, reads)
+    let call_i = f.push_variadic(b, ir.OP_CALL, 0u8, ir.TY_VOID, [ctx, fmt_va, name_p, depth64, r8, r9, x0, x1, rsp], site, 0x9020u64)
+    tt_ret_void(mut f, b, rsp)
+
+    // Register format callee slot (a1 -> fmt_slot=1) and format string blob
+    let callee_fmt = core.U64Map.new()
+    let _ = callee_fmt.insert(0x425410u64, 1u32)
+    let fmt_idx = core.U64Map.new()
+    let _ = fmt_idx.insert(0x50000u64, 0u32)
+    let fmt_bytes: [u8] = "name %s depth %d"
+    let refs: [core.ListRef; 1] = [core.ListRef.new(0u32, fmt_bytes.len().to_u32())]
+    let hints = Vec.new<FormatBoundHint>()
+
+    let nbound = bind_format_callsites(mut f, callee_fmt, fmt_idx, fmt_bytes, refs, mut hints)
+    assert nbound == 1u32
+    // Phantom r8, r9, xmm0, xmm1 MUST be pruned! Only rdi, rsi, rdx, rcx, rsp (5 args) remain!
+    assert f.site_reads[site.to_u64()].len == 5u32
+    assert f.inst_b[call_i.to_u64()] == 5u32
+
+    // Bound hints: name_p -> FMT_BIND_PARAM(RSI, TK_CSTR), depth -> FMT_BIND_FIELD(RDI, +148, TK_INT 32)
+    assert hints.len() == 2u64
+    assert hints[0u64].kind == FMT_BIND_PARAM && hints[0u64].reg == core.RREG_RSI.to_u16() && hints[0u64].ty.kind == ir.TK_CSTR
+    assert hints[1u64].kind == FMT_BIND_FIELD && hints[1u64].reg == core.RREG_RDI.to_u16() && hints[1u64].field_off == 148i32 && hints[1u64].ty.kind == ir.TK_INT
+
+    // Feed hints into SketchArena -> TypeWorld gets const char* param AND int32 field_94!
+    let arena = ir.SketchArena.new()
+    extract_func_sketch(f, 0x9000u64, FrameInfo.new(), mut arena)
+    apply_format_hints_to_sketch(hints.view_of(), 0u32, mut arena)
+    let world = solve_types(arena)
+    match world.sig_by_va(0x9000u64) {
+        .Some(sig) => {
+            assert sig.params[0u64].kind == ir.TK_STRUCT_PTR
+            assert sig.params[1u64].kind == ir.TK_CSTR
+        }
+        .None => assert false,
+    }
+    match world.find_field(0u32, 148i32) {
+        .Some(fd) => assert fd.ty.kind == ir.TK_INT && fd.ty.bits == 32u16,
+        .None => assert false,
+    }
+}

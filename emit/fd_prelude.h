@@ -140,14 +140,93 @@ FD_INLINE uint64_t as_u64(double f) { uint64_t bits; __builtin_memcpy(&bits, &f,
 FD_INLINE uint128_t __fd_f64_to_u128(double x) { return (uint128_t)as_u64(x); }
 FD_INLINE uint128_t __fd_f32_to_u128(float x) { return (uint128_t)as_u32(x); }
 FD_INLINE uint128_t __fd_regs_to_u128(__regs_t r) { return r.reg[0]; }
+FD_INLINE uint128_t __fd_v256_to_u128(v256_t v) { return (uint128_t)v.limb[1] << 64 | v.limb[0]; }
+FD_INLINE uint128_t __fd_ptr_to_u128(const void *p) { return (uint128_t)(uintptr_t)p; }
+FD_INLINE uint128_t __fd_fn_to_u128(fn_t p) { return (uint128_t)(uintptr_t)p; }
 FD_INLINE uint128_t __fd_u128_id(uint128_t x) { return x; }
 #define __fd_xmm_ret(call) \
-    __builtin_choose_expr(__fd_is_void(call), ((call), (uint128_t)0), \
+    __builtin_choose_expr(__fd_is_void(call), ((void)(call), (uint128_t)0), \
         _Generic(__fd_value(call), \
             double: __fd_f64_to_u128, \
             float: __fd_f32_to_u128, \
+            _Bool: __fd_u128_id, \
+            char: __fd_u128_id, \
+            signed char: __fd_u128_id, \
+            unsigned char: __fd_u128_id, \
+            short: __fd_u128_id, \
+            unsigned short: __fd_u128_id, \
+            int: __fd_u128_id, \
+            unsigned int: __fd_u128_id, \
+            long: __fd_u128_id, \
+            unsigned long: __fd_u128_id, \
+            long long: __fd_u128_id, \
+            unsigned long long: __fd_u128_id, \
+            int128_t: __fd_u128_id, \
+            uint128_t: __fd_u128_id, \
+            fn_t: __fd_fn_to_u128, \
             __regs_t: __fd_regs_to_u128, \
-            default: __fd_u128_id)(__fd_value(call)))
+            v256_t: __fd_v256_to_u128, \
+            default: __fd_ptr_to_u128)(__fd_value(call)))
+FD_INLINE double __fd_f64_id(double x) { return x; }
+FD_INLINE double __fd_f32_to_f64(float x) { return (double)x; }
+FD_INLINE double __fd_u128_to_f64(uint128_t x) { return as_f64((uint64_t)x); }
+FD_INLINE double __fd_ptr_to_f64(const void *p) { return as_f64((uint64_t)(uintptr_t)p); }
+FD_INLINE double __fd_fn_to_f64(fn_t p) { return as_f64((uint64_t)(uintptr_t)p); }
+FD_INLINE double __fd_regs_to_f64(__regs_t r) { return as_f64((uint64_t)r.reg[0]); }
+FD_INLINE double __fd_v256_to_f64(v256_t v) { return as_f64(v.limb[0]); }
+#define __fd_to_f64(x) \
+    __builtin_choose_expr(__fd_is_void(x), ((void)(x), 0.0), \
+        _Generic(__fd_value(x), \
+            double: __fd_f64_id, \
+            float: __fd_f32_to_f64, \
+            _Bool: __fd_u128_to_f64, \
+            char: __fd_u128_to_f64, \
+            signed char: __fd_u128_to_f64, \
+            unsigned char: __fd_u128_to_f64, \
+            short: __fd_u128_to_f64, \
+            unsigned short: __fd_u128_to_f64, \
+            int: __fd_u128_to_f64, \
+            unsigned int: __fd_u128_to_f64, \
+            long: __fd_u128_to_f64, \
+            unsigned long: __fd_u128_to_f64, \
+            long long: __fd_u128_to_f64, \
+            unsigned long long: __fd_u128_to_f64, \
+            int128_t: __fd_u128_to_f64, \
+            uint128_t: __fd_u128_to_f64, \
+            fn_t: __fd_fn_to_f64, \
+            __regs_t: __fd_regs_to_f64, \
+            v256_t: __fd_v256_to_f64, \
+            default: __fd_ptr_to_f64)(__fd_value(x)))
+FD_INLINE float __fd_f32_id(float x) { return x; }
+FD_INLINE float __fd_f64_to_f32(double x) { return (float)x; }
+FD_INLINE float __fd_u128_to_f32(uint128_t x) { return as_f32((uint32_t)x); }
+FD_INLINE float __fd_ptr_to_f32(const void *p) { return as_f32((uint32_t)(uintptr_t)p); }
+FD_INLINE float __fd_fn_to_f32(fn_t p) { return as_f32((uint32_t)(uintptr_t)p); }
+FD_INLINE float __fd_regs_to_f32(__regs_t r) { return as_f32((uint32_t)r.reg[0]); }
+FD_INLINE float __fd_v256_to_f32(v256_t v) { return as_f32((uint32_t)v.limb[0]); }
+#define __fd_to_f32(x) \
+    __builtin_choose_expr(__fd_is_void(x), ((void)(x), 0.0f), \
+        _Generic(__fd_value(x), \
+            float: __fd_f32_id, \
+            double: __fd_f64_to_f32, \
+            _Bool: __fd_u128_to_f32, \
+            char: __fd_u128_to_f32, \
+            signed char: __fd_u128_to_f32, \
+            unsigned char: __fd_u128_to_f32, \
+            short: __fd_u128_to_f32, \
+            unsigned short: __fd_u128_to_f32, \
+            int: __fd_u128_to_f32, \
+            unsigned int: __fd_u128_to_f32, \
+            long: __fd_u128_to_f32, \
+            unsigned long: __fd_u128_to_f32, \
+            long long: __fd_u128_to_f32, \
+            unsigned long long: __fd_u128_to_f32, \
+            int128_t: __fd_u128_to_f32, \
+            uint128_t: __fd_u128_to_f32, \
+            fn_t: __fd_fn_to_f32, \
+            __regs_t: __fd_regs_to_f32, \
+            v256_t: __fd_v256_to_f32, \
+            default: __fd_ptr_to_f32)(__fd_value(x)))
 
 /* ---- widths without a C type ---- */
 

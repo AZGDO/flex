@@ -685,6 +685,7 @@ fn resolve_typed_addr_emit(func: EmitFunc, s: EmitScratch, addr_id: u32, depth: 
 
 // Upgrade `*(T *)(p + off)` -> `p->field_XX` and `*(T *)(p + i*stride + off)` -> `p[i].field_YY`.
 // Returns (matched, resolved_field_type) so caller knows the exact C field type for stores/loads.
+// When `is_store == true`, never emit `p[off]` on `TK_CSTR` (`const char *` is read-only in C).
 fn try_emit_field_access(
     mut em: Emitter,
     mut out: std.bytes.Bytes,
@@ -696,9 +697,10 @@ fn try_emit_field_access(
     wn: [u8],
     addr_id: u32,
     access_bits: u16,
+    is_store: bool,
     depth: u32,
 ) -> (bool, ir.TypeAtom) {
-    if !s.has_type_world || ws.len() == 0u64 {
+    if !s.has_type_world {
         return (false, ir.TypeAtom.top())
     }
     let (bv, off, stride, idx_inst) = resolve_typed_addr_emit(func, s, addr_id, 6u32)
@@ -740,7 +742,7 @@ fn try_emit_field_access(
             }
         }
     }
-    if stride == 0u32 && bty.kind == ir.TK_CSTR && access_bits == 8u16 && off >= 0i32 {
+    if !is_store && stride == 0u32 && bty.kind == ir.TK_CSTR && access_bits == 8u16 && off >= 0i32 {
         push_var_name(mut out, func, mut s, bv)
         out.push_byte(91u8)
         dec(mut out, off.to_u64())
@@ -1017,11 +1019,80 @@ fn is_float_producing_op(op: u8) -> bool {
     (op >= OP_FADD && op <= OP_FROUND) || op == OP_FCONVERT || op == OP_SITOF || op == OP_UITOF
 }
 
+fn is_float_consuming_helper(op: u8) -> bool {
+    op == OP_FSQRT || op == OP_FMULADD || op == OP_FABS || op == OP_FMIN
+        || op == OP_FMAX || op == OP_FROUND || op == OP_FCONVERT
+        || op == OP_FTOSI || op == OP_FTOUI
+}
+
+// True iff variable `vid` is declared with a C `float` or `double` type (matches `push_var_type_typed`).
+// A typed pointer variable (`struct_N *`, `void *`, `const char *`) is NEVER a C float!
+fn is_c_float_var(s: EmitScratch, vid: u32) -> bool {
+    let vi = vid.to_u64()
+    if vid == NONE_U32 || vi >= s.vars.len() { return false }
+    if is_typed_ptr_var(s, vid) { return false }
+    if s.has_type_world && vi < s.var_types.len() {
+        let ta = s.var_types[vi]
+        if ta.is_concrete() {
+            if ta.kind == ir.TK_FLOAT && (ta.bits == 32u16 || ta.bits == 64u16) {
+                return true
+            }
+            if ta.kind == ir.TK_INT || ta.kind == ir.TK_UINT || ta.kind == ir.TK_BOOL {
+                if ta.bits == s.vars[vi].bits || (s.vars[vi].kind == VK_INPUT && ta.bits >= 8u16 && ta.bits <= 64u16) {
+                    return false
+                }
+            }
+        }
+    }
+    s.vars[vi].vclass == VAR_FLOAT && (s.vars[vi].bits == 32u16 || s.vars[vi].bits == 64u16)
+}
+
+fn c_float_var_bits(s: EmitScratch, vid: u32) -> u16 {
+    let vi = vid.to_u64()
+    if vid == NONE_U32 || vi >= s.vars.len() { return 0u16 }
+    if s.has_type_world && vi < s.var_types.len() {
+        let ta = s.var_types[vi]
+        if ta.kind == ir.TK_FLOAT && (ta.bits == 32u16 || ta.bits == 64u16) {
+            return ta.bits
+        }
+    }
+    s.vars[vi].bits
+}
+
 fn is_float_var_inst(s: EmitScratch, inst: u32) -> bool {
     let ii = inst.to_u64()
-    if ii >= s.var_of.len() { return false }
-    let vid = s.var_of[ii]
-    vid != NONE_U32 && vid.to_u64() < s.vars.len() && s.vars[vid.to_u64()].vclass == VAR_FLOAT
+    if ii >= s.var_of.len() || ii >= s.cls.len() { return false }
+    let c = s.cls[ii]
+    if c == CLS_VAR || c == CLS_OUT || c == CLS_PARAM || c == CLS_INPUT || c == CLS_ALIAS {
+        return is_c_float_var(s, s.var_of[ii])
+    }
+    false
+}
+
+fn expr_is_c_float(func: EmitFunc, s: EmitScratch, inst: u32) -> bool {
+    let ii = inst.to_u64()
+    if ii >= func.insts.len() || ii >= s.cls.len() { return false }
+    let c = s.cls[ii]
+    if c == CLS_VAR || c == CLS_OUT || c == CLS_PARAM || c == CLS_INPUT || c == CLS_ALIAS {
+        return is_c_float_var(s, s.var_of[ii])
+    }
+    if c == CLS_INLINE {
+        return is_float_producing_op(func.insts[ii].op)
+    }
+    false
+}
+
+fn expr_c_float_bits(func: EmitFunc, s: EmitScratch, inst: u32) -> u16 {
+    let ii = inst.to_u64()
+    if ii >= func.insts.len() { return 64u16 }
+    if ii < s.cls.len() {
+        let c = s.cls[ii]
+        if c == CLS_VAR || c == CLS_OUT || c == CLS_PARAM || c == CLS_INPUT || c == CLS_ALIAS {
+            let b = c_float_var_bits(s, s.var_of[ii])
+            if b == 32u16 || b == 64u16 { return b }
+        }
+    }
+    func.insts[ii].bits
 }
 
 fn inst_type_atom(s: EmitScratch, inst: u32) -> ir.TypeAtom {
@@ -1178,7 +1249,7 @@ fn peek_field_access_type(
     addr_id: u32,
     access_bits: u16,
 ) -> (bool, ir.TypeAtom) {
-    if !s.has_type_world || ws.len() == 0u64 {
+    if !s.has_type_world {
         return (false, ir.TypeAtom.top())
     }
     let (bv, off, stride, idx_inst) = resolve_typed_addr_emit(func, s, addr_id, 6u32)
@@ -1341,7 +1412,7 @@ fn push_float_operand(
             return
         }
     }
-    let already_float = is_float_var_inst(s, arg) || (s.cls[arg.to_u64()] == CLS_INLINE && is_float_producing_op(arec.op))
+    let already_float = expr_is_c_float(func, s, arg)
     if already_float {
         push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, arg, P_NONE, false, false, depth)
     } else if arec.bits == 32u16 {
@@ -1479,7 +1550,7 @@ fn push_expr(
                 }
             }
         }
-        let (matched_fld, _fty) = try_emit_field_access(mut em, mut out, func, names, mut s, ws, wf, wn, addr, bits, depth)
+        let (matched_fld, _fty) = try_emit_field_access(mut em, mut out, func, names, mut s, ws, wf, wn, addr, bits, false, depth)
         if matched_fld {
             return
         }
@@ -1635,14 +1706,24 @@ fn push_expr(
         return
     }
     // Unary ops
-    if (op == OP_NOT || op == OP_NEG || op == OP_FNEG) && rec.arg_len == 1u32 {
+    if op == OP_FNEG && rec.arg_len == 1u32 {
+        let a = func.args[rec.arg_start.to_u64()]
+        out.push_byte(45u8)
+        if expr_is_c_float(func, s, a) {
+            push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, a, P_UNARY, false, false, depth + 1u32)
+        } else {
+            push_float_operand(mut em, mut out, func, names, mut s, ws, wf, wn, a, depth + 1u32)
+        }
+        return
+    }
+    if (op == OP_NOT || op == OP_NEG) && rec.arg_len == 1u32 {
         let a = func.args[rec.arg_start.to_u64()]
         let sym = if op == OP_NOT { if bits == 1u16 { "!" } else { "~" } } else { "-" }
         out.push_str(sym)
-        let a_is_float = op == OP_NOT && bits > 1u16 && (is_float_var_inst(s, a) || is_float_producing_op(func.insts[a.to_u64()].op))
+        let a_is_float = op == OP_NOT && bits > 1u16 && expr_is_c_float(func, s, a)
         let a_is_tptr = bits > 1u16 && expr_is_c_ptr(func, names, s, ws, wf, a)
         if a_is_float {
-            let ab = func.insts[a.to_u64()].bits
+            let ab = expr_c_float_bits(func, s, a)
             out.push_str(if ab == 32u16 { "as_u32(" } else { "as_u64(" })
             push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, a, P_NONE, false, false, depth + 1u32)
             out.push_byte(41u8)
@@ -1681,8 +1762,14 @@ fn push_expr(
             out.push_byte(41u8)
             return
         }
-        if op == OP_TRUNC && is_float_var_inst(s, a) {
-            out.push_str(if bits == 32u16 { "as_u32(" } else { "as_u64(" })
+        if op == OP_TRUNC && expr_is_c_float(func, s, a) {
+            let ab = expr_c_float_bits(func, s, a)
+            if bits != ab {
+                out.push_byte(40u8)
+                out.push_str(unsigned_type(bits.to_u32()))
+                out.push_byte(41u8)
+            }
+            out.push_str(if ab == 32u16 { "as_u32(" } else { "as_u64(" })
             push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, a, P_NONE, false, false, depth + 1u32)
             out.push_byte(41u8)
             return
@@ -1711,8 +1798,8 @@ fn push_expr(
     if bprec != P_NONE && rec.arg_len == 2u32 {
         let a = func.args[rec.arg_start.to_u64()]
         let b = func.args[rec.arg_start.to_u64() + 1u64]
-        let a_is_float = is_float_var_inst(s, a) || is_float_producing_op(func.insts[a.to_u64()].op)
-        let b_is_float = is_float_var_inst(s, b) || is_float_producing_op(func.insts[b.to_u64()].op)
+        let a_is_float = expr_is_c_float(func, s, a)
+        let b_is_float = expr_is_c_float(func, s, b)
         let a_is_tptr = expr_is_c_ptr(func, names, s, ws, wf, a)
         let b_is_tptr = expr_is_c_ptr(func, names, s, ws, wf, b)
         // Out-of-range shift uses prelude helper for exact semantics.
@@ -1998,16 +2085,31 @@ fn push_expr(
             }
             let parens = needs_parens(outer_prec, right, P_EQ)
             if parens { out.push_byte(40u8) }
+            let a_flt = expr_is_c_float(func, s, a)
             let a_tptr = expr_is_c_ptr(func, names, s, ws, wf, a)
             if lo == 0u32 {
                 out.push_byte(40u8)
-                if a_tptr { out.push_str("(uint64_t)(uintptr_t)") }
-                push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, a, if a_tptr { P_UNARY } else { P_BAND }, false, false, depth + 1u32)
+                if a_flt {
+                    let ab = expr_c_float_bits(func, s, a)
+                    out.push_str(if ab == 32u16 { "as_u32(" } else { "as_u64(" })
+                    push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, a, P_NONE, false, false, depth + 1u32)
+                    out.push_byte(41u8)
+                } else {
+                    if a_tptr { out.push_str("(uint64_t)(uintptr_t)") }
+                    push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, a, if a_tptr { P_UNARY } else { P_BAND }, false, false, depth + 1u32)
+                }
                 out.push_str(" & 1u) != 0")
             } else {
                 out.push_str("((")
-                if a_tptr { out.push_str("(uint64_t)(uintptr_t)") }
-                push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, a, if a_tptr { P_UNARY } else { P_SHIFT }, false, false, depth + 1u32)
+                if a_flt {
+                    let ab = expr_c_float_bits(func, s, a)
+                    out.push_str(if ab == 32u16 { "as_u32(" } else { "as_u64(" })
+                    push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, a, P_NONE, false, false, depth + 1u32)
+                    out.push_byte(41u8)
+                } else {
+                    if a_tptr { out.push_str("(uint64_t)(uintptr_t)") }
+                    push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, a, if a_tptr { P_UNARY } else { P_SHIFT }, false, false, depth + 1u32)
+                }
                 out.push_str(" >> ")
                 dec(mut out, lo.to_u64())
                 out.push_str(") & 1u) != 0")
@@ -2015,14 +2117,21 @@ fn push_expr(
             if parens { out.push_byte(41u8) }
             return
         }
-        if lo == 0u32 && is_float_var_inst(s, a) {
-            out.push_str(if bits == 32u16 { "as_u32(" } else { "as_u64(" })
+        if lo == 0u32 && expr_is_c_float(func, s, a) {
+            let ab = expr_c_float_bits(func, s, a)
+            if bits != ab {
+                out.push_byte(40u8)
+                out.push_str(unsigned_type(bits.to_u32()))
+                out.push_byte(41u8)
+            }
+            out.push_str(if ab == 32u16 { "as_u32(" } else { "as_u64(" })
             push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, a, P_NONE, false, false, depth + 1u32)
             out.push_byte(41u8)
             return
         }
         let a_tptr = expr_is_c_ptr(func, names, s, ws, wf, a)
-        if lo == 0u32 && !a_tptr && is_redundant_cast(func, s, bits, false, a) {
+        let a_flt_hi = expr_is_c_float(func, s, a)
+        if lo == 0u32 && !a_tptr && !a_flt_hi && is_redundant_cast(func, s, bits, false, a) {
             push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, a, outer_prec, right, false, depth + 1u32)
             return
         }
@@ -2034,8 +2143,15 @@ fn push_expr(
             push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, a, P_UNARY, false, false, depth + 1u32)
         } else {
             out.push_byte(40u8)
-            if a_tptr { out.push_str("(uint64_t)(uintptr_t)") }
-            push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, a, if a_tptr { P_UNARY } else { P_SHIFT }, false, false, depth + 1u32)
+            if a_flt_hi {
+                let ab = expr_c_float_bits(func, s, a)
+                out.push_str(if ab == 32u16 { "as_u32(" } else { "as_u64(" })
+                push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, a, P_NONE, false, false, depth + 1u32)
+                out.push_byte(41u8)
+            } else {
+                if a_tptr { out.push_str("(uint64_t)(uintptr_t)") }
+                push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, a, if a_tptr { P_UNARY } else { P_SHIFT }, false, false, depth + 1u32)
+            }
             out.push_str(" >> ")
             dec(mut out, lo.to_u64())
             out.push_byte(41u8)
@@ -2047,13 +2163,11 @@ fn push_expr(
         let b = func.args[rec.arg_start.to_u64() + 1u64]
         let brec = func.insts[b.to_u64()]
         let bbits = brec.bits
-        let bv = s.var_of[b.to_u64()]
-        let b_is_float = (bv != NONE_U32 && bv.to_u64() < s.vars.len() && s.vars[bv.to_u64()].vclass == VAR_FLOAT)
-            || is_float_producing_op(brec.op)
+        let b_is_float = expr_is_c_float(func, s, b)
         out.push_str("insert128(")
-        if is_float_var_inst(s, a) {
-            let av = s.var_of[a.to_u64()]
-            out.push_str(if s.vars[av.to_u64()].bits == 32u16 { "as_u32(" } else { "as_u64(" })
+        if expr_is_c_float(func, s, a) {
+            let ab = expr_c_float_bits(func, s, a)
+            out.push_str(if ab == 32u16 { "as_u32(" } else { "as_u64(" })
             push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, a, P_NONE, false, false, depth + 1u32)
             out.push_byte(41u8)
         } else if expr_is_c_ptr(func, names, s, ws, wf, a) {
@@ -2064,7 +2178,8 @@ fn push_expr(
         }
         out.push_str(", ")
         if b_is_float && (bbits == 32u16 || bbits == 64u16) {
-            out.push_str(if bbits == 32u16 { "as_u32(" } else { "as_u64(" })
+            let bb = expr_c_float_bits(func, s, b)
+            out.push_str(if bb == 32u16 { "as_u32(" } else { "as_u64(" })
             push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, b, P_NONE, false, false, depth + 1u32)
             out.push_byte(41u8)
         } else if expr_is_c_ptr(func, names, s, ws, wf, b) {
@@ -2083,10 +2198,10 @@ fn push_expr(
     if op == OP_CONCAT && rec.arg_len == 2u32 {
         let hi = func.args[rec.arg_start.to_u64()]
         let lo = func.args[rec.arg_start.to_u64() + 1u64]
-        let hi_bits = func.insts[hi.to_u64()].bits
+        let hi_bits = expr_c_float_bits(func, s, hi)
         let lo_bits = func.insts[lo.to_u64()].bits
-        let hi_flt = is_float_var_inst(s, hi) || is_float_producing_op(func.insts[hi.to_u64()].op)
-        let lo_flt = is_float_var_inst(s, lo) || is_float_producing_op(func.insts[lo.to_u64()].op)
+        let hi_flt = expr_is_c_float(func, s, hi)
+        let lo_flt = expr_is_c_float(func, s, lo)
         out.push_str("((")
         out.push_str(unsigned_type(bits.to_u32()))
         out.push_byte(41u8)
@@ -2102,7 +2217,8 @@ fn push_expr(
         dec(mut out, lo_bits.to_u64())
         out.push_str(" | ")
         if lo_flt {
-            out.push_str(if lo_bits == 32u16 { "as_u32(" } else { "as_u64(" })
+            let lfb = expr_c_float_bits(func, s, lo)
+            out.push_str(if lfb == 32u16 { "as_u32(" } else { "as_u64(" })
             push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, lo, P_NONE, false, false, depth + 1u32)
             out.push_byte(41u8)
         } else {
@@ -2113,13 +2229,21 @@ fn push_expr(
         out.push_byte(41u8)
         return
     }
-    // Generic helper-function ops (rol, ror, mulhi, min, max, sat, shuffle, clz, ctz, popcnt, bswap, parity, carry/overflow)
+    // Generic helper-function ops (float helpers + rol, ror, mulhi, min, max, sat, shuffle, clz, ctz, popcnt, bswap, parity, carry/overflow)
+    let want_float_args = is_float_consuming_helper(op)
     out.push_str(helper_name(op, bits))
     out.push_byte(40u8)
     for ai in 0u32..rec.arg_len {
         if ai > 0u32 { out.push_str(", ") }
         let arg = func.args[rec.arg_start.to_u64() + ai.to_u64()]
-        if expr_is_c_ptr(func, names, s, ws, wf, arg) {
+        if want_float_args {
+            push_float_operand(mut em, mut out, func, names, mut s, ws, wf, wn, arg, depth + 1u32)
+        } else if expr_is_c_float(func, s, arg) {
+            let ab = expr_c_float_bits(func, s, arg)
+            out.push_str(if ab == 32u16 { "as_u32(" } else { "as_u64(" })
+            push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, arg, P_NONE, false, false, depth + 1u32)
+            out.push_byte(41u8)
+        } else if expr_is_c_ptr(func, names, s, ws, wf, arg) {
             out.push_str("(uint64_t)(uintptr_t)")
             push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, arg, P_UNARY, false, false, depth + 1u32)
         } else {
@@ -2477,7 +2601,7 @@ fn emit_edge_copies(
             push_indent(mut out, em.indent)
             push_var_name(mut out, func, mut s, m.dst)
             out.push_str(" = ")
-            let dst_is_float = m.dst.to_u64() < s.vars.len() && s.vars[m.dst.to_u64()].vclass == VAR_FLOAT
+            let dst_is_float = is_c_float_var(s, m.dst)
             let dst_bits = if m.dst.to_u64() < s.vars.len() { s.vars[m.dst.to_u64()].bits } else { 64u16 }
             let src_bits = if m.src_var != NONE_U32 && m.src_var.to_u64() < s.vars.len() {
                 s.vars[m.src_var.to_u64()].bits
@@ -2485,9 +2609,9 @@ fn emit_edge_copies(
                 func.insts[m.src.to_u64()].bits
             }
             let src_is_float = if m.src_var != NONE_U32 {
-                m.src_var.to_u64() < s.vars.len() && s.vars[m.src_var.to_u64()].vclass == VAR_FLOAT
+                is_c_float_var(s, m.src_var)
             } else {
-                is_float_var_inst(s, m.src) || is_float_producing_op(func.insts[m.src.to_u64()].op)
+                expr_is_c_float(func, s, m.src)
             }
             let dst_tptr = is_typed_ptr_var(s, m.dst)
             let (src_tptr, sta) = if m.src_var != NONE_U32 {
@@ -2511,13 +2635,19 @@ fn emit_edge_copies(
                 if src_bits <= 64u16 { out.push_byte(41u8) }
                 out.push_byte(41u8)
             } else if !dst_is_float && src_is_float {
-                let sbits = if m.src_var != NONE_U32 { s.vars[m.src_var.to_u64()].bits } else { func.insts[m.src.to_u64()].bits }
+                let sbits = if m.src_var != NONE_U32 { c_float_var_bits(s, m.src_var) } else { expr_c_float_bits(func, s, m.src) }
+                if dst_tptr {
+                    let dta = var_type_atom(s, m.dst)
+                    push_type_atom_cast_s(mut out, ws, wn, dta, dst_bits.to_u32())
+                    out.push_str("(uintptr_t)")
+                }
                 out.push_str(if sbits == 32u16 { "as_u32(" } else { "as_u64(" })
                 if m.src_var != NONE_U32 { push_var_name(mut out, func, mut s, m.src_var) }
                 else { push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, m.src, P_NONE, false, false, 0u32) }
                 out.push_byte(41u8)
             } else if dst_is_float && !src_is_float && (dst_bits == 32u16 || dst_bits == 64u16) {
-                out.push_str(if dst_bits == 32u16 { "as_f32((uint32_t)" } else { "as_f64((uint64_t)" })
+                let dfb = c_float_var_bits(s, m.dst)
+                out.push_str(if dfb == 32u16 { "as_f32((uint32_t)" } else { "as_f64((uint64_t)" })
                 if src_tptr { out.push_str("(uintptr_t)") }
                 if m.src_var != NONE_U32 { push_var_name(mut out, func, mut s, m.src_var) }
                 else { push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, m.src, P_UNARY, false, false, 0u32) }
@@ -2579,6 +2709,12 @@ fn emit_edge_copies(
                     push_indent(mut out, em.indent)
                     push_var_name(mut out, func, mut s, tmp_id)
                     out.push_str(" = ")
+                    let dst_is_float_c = is_c_float_var(s, tmp_id)
+                    let src_is_float_c = if m.src_var != NONE_U32 {
+                        is_c_float_var(s, m.src_var)
+                    } else {
+                        expr_is_c_float(func, s, m.src)
+                    }
                     let dst_tptr = is_typed_ptr_var(s, tmp_id)
                     let (src_tptr, sta_c) = if m.src_var != NONE_U32 {
                         (is_typed_ptr_var(s, m.src_var), var_type_atom(s, m.src_var))
@@ -2586,7 +2722,22 @@ fn emit_edge_copies(
                         expr_c_ptr_type(func, names, s, ws, wf, m.src)
                     }
                     let cast_c = false
-                    if dst_tptr && !src_tptr {
+                    let close_c = false
+                    if !dst_is_float_c && src_is_float_c {
+                        let sbits_c = if m.src_var != NONE_U32 { c_float_var_bits(s, m.src_var) } else { expr_c_float_bits(func, s, m.src) }
+                        if dst_tptr {
+                            push_type_atom_cast_s(mut out, ws, wn, dta, dv.bits.to_u32())
+                            out.push_str("(uintptr_t)")
+                        }
+                        out.push_str(if sbits_c == 32u16 { "as_u32(" } else { "as_u64(" })
+                        close_c = true
+                    } else if dst_is_float_c && !src_is_float_c && (dv.bits == 32u16 || dv.bits == 64u16) {
+                        let dfb_c = c_float_var_bits(s, tmp_id)
+                        out.push_str(if dfb_c == 32u16 { "as_f32((uint32_t)" } else { "as_f64((uint64_t)" })
+                        if src_tptr { out.push_str("(uintptr_t)") }
+                        cast_c = true
+                        close_c = true
+                    } else if dst_tptr && !src_tptr {
                         push_type_atom_cast_s(mut out, ws, wn, dta, dv.bits.to_u32())
                         out.push_str("(uintptr_t)")
                         cast_c = true
@@ -2607,6 +2758,7 @@ fn emit_edge_copies(
                     } else {
                         push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, m.src, if cast_c { P_UNARY } else { P_NONE }, false, false, 0u32)
                     }
+                    if close_c { out.push_byte(41u8) }
                     out.push_str(";\n")
                     s.moves[i].src_var = tmp_id
                     em.stats.temps = em.stats.temps + 1u32
@@ -2686,10 +2838,12 @@ fn emit_block_body(
             out.push_str(" = ")
             let v = s.vars[vid.to_u64()]
             let v_tptr = is_typed_ptr_var(s, vid)
+            let v_is_float = is_c_float_var(s, vid)
             // Directly print op RHS (cannot call push_expr on self because it would print var name!)
             let (rhs_cptr, rhs_ta) = expr_c_ptr_type_rhs(func, names, s, ws, wf, id)
-            if v.vclass == VAR_FLOAT && !is_float_producing_op(op) && (v.bits == 32u16 || v.bits == 64u16) {
-                out.push_str(if v.bits == 32u16 { "as_f32((uint32_t)" } else { "as_f64((uint64_t)" })
+            if v_is_float && !is_float_producing_op(op) && (v.bits == 32u16 || v.bits == 64u16) {
+                let vfb = c_float_var_bits(s, vid)
+                out.push_str(if vfb == 32u16 { "as_f32((uint32_t)" } else { "as_f64((uint64_t)" })
                 if rhs_cptr { out.push_str("(uintptr_t)") }
                 emit_inst_rhs(mut em, mut out, func, names, mut s, ws, wf, wn, id, false, P_UNARY)
                 out.push_str(")")
@@ -2697,6 +2851,12 @@ fn emit_block_body(
                 let vta = var_type_atom(s, vid)
                 if op == OP_CONST && rec.imm == 0u64 {
                     out.push_str("NULL")
+                } else if is_float_producing_op(op) {
+                    push_type_atom_cast_s(mut out, ws, wn, vta, v.bits.to_u32())
+                    out.push_str("(uintptr_t)")
+                    out.push_str(if rec.bits == 32u16 { "as_u32(" } else { "as_u64(" })
+                    emit_inst_rhs(mut em, mut out, func, names, mut s, ws, wf, wn, id, false, P_NONE)
+                    out.push_byte(41u8)
                 } else if rhs_cptr && same_c_ptr_type(vta, rhs_ta) {
                     emit_inst_rhs(mut em, mut out, func, names, mut s, ws, wf, wn, id, false, P_NONE)
                 } else if rhs_cptr && vta.kind != ir.TK_FN_PTR && rhs_ta.kind != ir.TK_FN_PTR {
@@ -2746,7 +2906,7 @@ fn emit_block_body(
                     }
                 }
                 if !wrote_scalar {
-                    let (mf, fty) = try_emit_field_access(mut em, mut out, func, names, mut s, ws, wf, wn, addr, vbits, 0u32)
+                    let (mf, fty) = try_emit_field_access(mut em, mut out, func, names, mut s, ws, wf, wn, addr, vbits, true, 0u32)
                     if mf {
                         wrote_field = true
                         field_ty = fty
@@ -2826,10 +2986,15 @@ fn emit_block_body(
                 } else {
                     vec_var
                 }
+                let chosen_is_float = chosen != NONE_U32 && is_c_float_var(s, chosen)
                 let wrap_xmm_bits = chosen != NONE_U32
                     && chosen == vec_var
-                    && chosen.to_u64() < s.vars.len()
-                    && s.vars[chosen.to_u64()].vclass != VAR_FLOAT
+                    && !chosen_is_float
+                let wrap_float_bits: u16 = if chosen_is_float {
+                    c_float_var_bits(s, chosen)
+                } else {
+                    0u16
+                }
                 if chosen != NONE_U32 {
                     push_var_name(mut out, func, mut s, chosen)
                     out.push_str(" = ")
@@ -2841,9 +3006,13 @@ fn emit_block_body(
                 }
                 if wrap_xmm_bits {
                     out.push_str("__fd_xmm_ret(")
+                } else if wrap_float_bits == 64u16 {
+                    out.push_str("__fd_to_f64(")
+                } else if wrap_float_bits == 32u16 {
+                    out.push_str("__fd_to_f32(")
                 }
                 push_call(mut em, mut out, func, names, mut s, opts, ws, wf, wn, id)
-                if wrap_xmm_bits {
+                if wrap_xmm_bits || wrap_float_bits == 64u16 || wrap_float_bits == 32u16 {
                     out.push_byte(41u8)
                 }
                 out.push_byte(59u8)
@@ -3101,21 +3270,27 @@ fn emit_terminator(
             if found != NONE_U32 {
                 out.push_str("return ")
                 let frec = func.insts[found.to_u64()]
-                let fvid = s.var_of[found.to_u64()]
-                let already_f64 = (fvid != NONE_U32 && fvid.to_u64() < s.vars.len()
-                    && s.vars[fvid.to_u64()].vclass == VAR_FLOAT && s.vars[fvid.to_u64()].bits == 64u16)
-                    || (s.cls[found.to_u64()] == CLS_INLINE && is_float_producing_op(frec.op) && frec.bits == 64u16)
-                let already_f32 = (fvid != NONE_U32 && fvid.to_u64() < s.vars.len()
-                    && s.vars[fvid.to_u64()].vclass == VAR_FLOAT && s.vars[fvid.to_u64()].bits == 32u16)
-                    || (s.cls[found.to_u64()] == CLS_INLINE && is_float_producing_op(frec.op) && frec.bits == 32u16)
-                let ret_is_tptr = !in_main && s.has_type_world && s.ret_type.is_ptr() && s.ret_float_bits == 0u16
+                let eff_ret_float_bits: u16 = if in_main {
+                    0u16
+                } else if s.ret_float_bits == 64u16 || s.ret_float_bits == 32u16 {
+                    s.ret_float_bits
+                } else if s.has_type_world && s.ret_type.kind == ir.TK_FLOAT && (s.ret_type.bits == 32u16 || s.ret_type.bits == 64u16) {
+                    s.ret_type.bits
+                } else {
+                    0u16
+                }
+                let found_is_flt = expr_is_c_float(func, s, found)
+                let found_fbits = if found_is_flt { expr_c_float_bits(func, s, found) } else { 0u16 }
                 let (found_tptr, found_ta) = expr_c_ptr_type(func, names, s, ws, wf, found)
-                if s.ret_float_bits == 64u16 && !already_f64 {
+                let already_f64 = !found_tptr && found_is_flt && found_fbits == 64u16
+                let already_f32 = !found_tptr && found_is_flt && found_fbits == 32u16
+                let ret_is_tptr = !in_main && s.has_type_world && s.ret_type.is_ptr() && eff_ret_float_bits == 0u16
+                if eff_ret_float_bits == 64u16 && !already_f64 {
                     out.push_str("as_f64((uint64_t)")
                     if found_tptr { out.push_str("(uintptr_t)") }
                     push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, found, P_UNARY, false, false, 0u32)
                     out.push_str(");")
-                } else if s.ret_float_bits == 32u16 && !already_f32 {
+                } else if eff_ret_float_bits == 32u16 && !already_f32 {
                     out.push_str("as_f32((uint32_t)")
                     if found_tptr { out.push_str("(uintptr_t)") }
                     push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, found, P_UNARY, false, false, 0u32)
@@ -3123,6 +3298,12 @@ fn emit_terminator(
                 } else if ret_is_tptr {
                     if frec.op == OP_CONST && frec.imm == 0u64 {
                         out.push_str("NULL;")
+                    } else if found_is_flt {
+                        push_type_atom_cast_s(mut out, ws, wn, s.ret_type, func.reg_width(s.ret_reg).to_u32())
+                        out.push_str("(uintptr_t)")
+                        out.push_str(if found_fbits == 32u16 { "as_u32(" } else { "as_u64(" })
+                        push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, found, P_NONE, false, false, 0u32)
+                        out.push_str(");")
                     } else if found_tptr {
                         let same_p = same_c_ptr_type(s.ret_type, found_ta)
                         if !same_p {
@@ -3189,7 +3370,16 @@ fn emit_terminator(
         let in_main = is_c_main_func(names, func.va)
         let tc_site = func.sites[trec.aux.to_u64()]
         let tc_void = (tc_site.mem & 0x80u8) != 0u8
-        let ret_is_tptr = !in_main && s.has_type_world && s.ret_type.is_ptr() && s.ret_float_bits == 0u16
+        let eff_ret_float_bits: u16 = if in_main {
+            0u16
+        } else if s.ret_float_bits == 64u16 || s.ret_float_bits == 32u16 {
+            s.ret_float_bits
+        } else if s.has_type_world && s.ret_type.kind == ir.TK_FLOAT && (s.ret_type.bits == 32u16 || s.ret_type.bits == 64u16) {
+            s.ret_type.bits
+        } else {
+            0u16
+        }
+        let ret_is_tptr = !in_main && s.has_type_world && s.ret_type.is_ptr() && eff_ret_float_bits == 0u16
         if s.ret_kind == 0u8 {
             push_call(mut em, mut out, func, names, mut s, opts, ws, wf, wn, blk.term)
             if in_main { out.push_str("; return 0;") } else { out.push_str("; return;") }
@@ -3197,7 +3387,7 @@ fn emit_terminator(
             push_call(mut em, mut out, func, names, mut s, opts, ws, wf, wn, blk.term)
             if s.ret_kind == 2u8 && !in_main {
                 out.push_str("; return __regs(0);")
-            } else if s.ret_float_bits > 0u16 && !in_main {
+            } else if eff_ret_float_bits > 0u16 && !in_main {
                 out.push_str("; return 0.0;")
             } else if ret_is_tptr {
                 out.push_str("; return NULL;")
@@ -3215,12 +3405,22 @@ fn emit_terminator(
             }
         } else {
             out.push_str("return ")
-            if ret_is_tptr {
-                push_type_atom_cast_s(mut out, ws, wn, s.ret_type, func.reg_width(s.ret_reg).to_u32())
-                out.push_str("(uintptr_t)")
+            if eff_ret_float_bits == 64u16 {
+                out.push_str("__fd_to_f64(")
+                push_call(mut em, mut out, func, names, mut s, opts, ws, wf, wn, blk.term)
+                out.push_str(");")
+            } else if eff_ret_float_bits == 32u16 {
+                out.push_str("__fd_to_f32(")
+                push_call(mut em, mut out, func, names, mut s, opts, ws, wf, wn, blk.term)
+                out.push_str(");")
+            } else {
+                if ret_is_tptr {
+                    push_type_atom_cast_s(mut out, ws, wn, s.ret_type, func.reg_width(s.ret_reg).to_u32())
+                    out.push_str("(uintptr_t)")
+                }
+                push_call(mut em, mut out, func, names, mut s, opts, ws, wf, wn, blk.term)
+                out.push_byte(59u8)
             }
-            push_call(mut em, mut out, func, names, mut s, opts, ws, wf, wn, blk.term)
-            out.push_byte(59u8)
         }
         push_end_line(mut out, opts, trec.va)
         if em.record_map {
@@ -3232,7 +3432,12 @@ fn emit_terminator(
         out.push_str("__indirect_jump(")
         if trec.arg_len >= 1u32 {
             let tgt = func.args[trec.arg_start.to_u64()]
-            push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, tgt, P_NONE, false, false, 0u32)
+            if expr_is_c_ptr(func, names, s, ws, wf, tgt) {
+                out.push_str("(uint64_t)(uintptr_t)")
+                push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, tgt, P_UNARY, false, false, 0u32)
+            } else {
+                push_expr(mut em, mut out, func, names, mut s, ws, wf, wn, tgt, P_NONE, false, false, 0u32)
+            }
         } else {
             out.push_byte(48u8)
         }
@@ -4066,7 +4271,7 @@ fn emit_nodes(
                 if nxt.kind == NODE_LOOP {
                     let linfo = regions.loops[nxt.block.to_u64()]
                     let (for_ok, step_node, step_kind, step_dst, step_rhs) = can_emit_for_while(func, regions, s, node.next, linfo, nxt.a)
-                    if for_ok && step_dst != NONE_U32 && s.vars[step_dst.to_u64()].vclass != VAR_FLOAT {
+                    if for_ok && step_dst != NONE_U32 && !is_c_float_var(s, step_dst) {
                         let head_node = regions.nodes[nxt.a.to_u64()]
                         if !block_has_used_label(s, head_node.block, head_node.is_copy) {
                             let blk = func.blocks[node.block.to_u64()]
@@ -4129,7 +4334,7 @@ fn emit_nodes(
             // 1. Ternary `?:` collapse: `if (c) { v = A; } else { v = B; }` -> `v = c ? A : B;`
             if (!first_iter || !is_else_if) && has_else {
                 let (tok, tdst, trhs, t_is_var) = extract_ternary_arm(func, regions, s, t_body, t_edge)
-                if tok && !is_typed_ptr_var(s, tdst) && s.vars[tdst.to_u64()].vclass != VAR_FLOAT {
+                if tok && !is_typed_ptr_var(s, tdst) && !is_c_float_var(s, tdst) {
                     let (eok, edst, erhs, e_is_var) = extract_ternary_arm(func, regions, s, e_body, e_edge)
                     if eok && edst == tdst {
                         push_indent(mut out, em.indent)

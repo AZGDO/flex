@@ -426,6 +426,9 @@ fn match_seh_epilog_w(b: [u8], pos: u64, is_imm32: bool, imm8: u8, i0: u8, i1: u
 /// - `9u8`: `NtStatus = normalize_inpage_align(ep); return 1` (`FltClass.imm` = parent `[rsp+disp]`)
 /// - `10u8`: `NtStatus = normalize_inpage(ep); return 1` (`FltClass.imm` = parent `[rsp+disp]`)
 /// - `11u8`: `NtStatus = normalize_inpage_av(ep); return 1` (`FltClass.imm` = parent `[rsp+disp]`)
+/// - `12u8`: `RpcExceptionFilter(ExceptionCode)` via IAT `nt_base + 0x1506d8`
+/// - `13u8`: `nt_base + 0x5ef720(ExceptionCode, ExceptionPointers)`
+/// - `14u8`: `nt_base + 0x5e5a8c(ExceptionCode, ExceptionPointers)` (wraps `0x5ef720` + `__fastfail(0x23)`)
 /// - `0u8`: unsupported (including `__finally`, where `trva == 0`).
 fn is_4c07a4_status_filter_helper(img: Image, target_va: u64) -> bool {
     match img.bytes_at(target_va, 40u64) {
@@ -678,6 +681,35 @@ fn classify_seh_filter(img: Image, base: u64, flt_rva: u32, ex_sys_flt_va: u64, 
                     }
                 }
             }
+            // Framed `[mov [rbp+disp], rcx;] mov rdx, rcx; mov rax, [rcx]; mov ecx, [rax]; call (0x5ef720 | 0x5e5a8c); [nop;] epilog` -> `kind = 13u8 | 14u8`
+            {
+                let sp: u64 = bo
+                if sp + 4u64 <= b.len() && b[sp] == 0x48u8 && b[sp + 1u64] == 0x89u8 && b[sp + 2u64] == 0x4du8 {
+                    sp = sp + 4u64
+                } else if sp + 7u64 <= b.len() && b[sp] == 0x48u8 && b[sp + 1u64] == 0x89u8 && b[sp + 2u64] == 0x8du8 {
+                    sp = sp + 7u64
+                }
+                if sp + 19u64 <= b.len()
+                    && b[sp] == 0x48u8 && b[sp + 1u64] == 0x8bu8 && b[sp + 2u64] == 0xd1u8
+                    && b[sp + 3u64] == 0x48u8 && b[sp + 4u64] == 0x8bu8 && b[sp + 5u64] == 0x01u8
+                    && b[sp + 6u64] == 0x8bu8 && b[sp + 7u64] == 0x08u8
+                    && b[sp + 8u64] == 0xe8u8 {
+                    let cp = sp + 8u64
+                    let rel = b[cp + 1u64].to_u32()
+                        | (b[cp + 2u64].to_u32() << 8u32)
+                        | (b[cp + 3u64].to_u32() << 16u32)
+                        | (b[cp + 4u64].to_u32() << 24u32)
+                    let tgt = (flt_va + cp + 5u64).wrapping_add(rel.to_i32().to_i64().to_u64())
+                    let ep_ok = match_seh_epilog_w(b, cp + 5u64, is_imm32, imm, i0, i1, i2, i3)
+                        || (cp + 6u64 < b.len() && b[cp + 5u64] == 0x90u8 && match_seh_epilog_w(b, cp + 6u64, is_imm32, imm, i0, i1, i2, i3))
+                    if ep_ok && tgt == base + 0x5ef720u64 {
+                        return FltClass { kind: 13u8, imm: 0u32 }
+                    }
+                    if ep_ok && tgt == base + 0x5e5a8cu64 {
+                        return FltClass { kind: 14u8, imm: 0u32 }
+                    }
+                }
+            }
             // Framed `[mov [rbp+disp], rcx;] mov rax, [rcx]; mov ecx, [rax]; ...`
             // Matches either `call FsRtlIsNtstatusExpected` (`kind = 5u8`) OR `cmp ecx, imm32; sete al` (`kind = 8u8`).
             let fp: u64 = bo
@@ -705,17 +737,66 @@ fn classify_seh_filter(img: Image, base: u64, flt_rva: u32, ex_sys_flt_va: u64, 
                 } else if fp + 6u64 <= b.len() && b[fp] == 0x8bu8 && b[fp + 1u64] == 0x8du8 {
                     fp = fp + 6u64
                 }
-                // `xor eax, eax; cmp ecx, imm32; sete al; epilog` -> `kind = 8u8`
+                // Skip optional `mov dword ptr [rbp+disp8/32], 0` init before `xor eax, eax; cmp ecx, imm32; sete al`.
+                if fp + 7u64 <= b.len() && b[fp] == 0xc7u8 && b[fp + 1u64] == 0x45u8
+                    && b[fp + 3u64] == 0u8 && b[fp + 4u64] == 0u8 && b[fp + 5u64] == 0u8 && b[fp + 6u64] == 0u8 {
+                    fp = fp + 7u64
+                } else if fp + 10u64 <= b.len() && b[fp] == 0xc7u8 && b[fp + 1u64] == 0x85u8
+                    && b[fp + 6u64] == 0u8 && b[fp + 7u64] == 0u8 && b[fp + 8u64] == 0u8 && b[fp + 9u64] == 0u8 {
+                    fp = fp + 10u64
+                }
+                // `xor eax, eax; cmp ecx, imm32; sete al; [mov [rbp+d], eax; mov eax, [rbp+d];] epilog` -> `kind = 8u8`
                 if fp + 17u64 <= b.len()
                     && b[fp] == 0x33u8 && b[fp + 1u64] == 0xc0u8
                     && b[fp + 2u64] == 0x81u8 && b[fp + 3u64] == 0xf9u8
-                    && b[fp + 8u64] == 0x0fu8 && b[fp + 9u64] == 0x94u8 && b[fp + 10u64] == 0xc0u8
-                    && match_seh_epilog_w(b, fp + 11u64, is_imm32, imm, i0, i1, i2, i3) {
+                    && b[fp + 8u64] == 0x0fu8 && b[fp + 9u64] == 0x94u8 && b[fp + 10u64] == 0xc0u8 {
                     let eq_imm = b[fp + 4u64].to_u32()
                         | (b[fp + 5u64].to_u32() << 8u32)
                         | (b[fp + 6u64].to_u32() << 16u32)
                         | (b[fp + 7u64].to_u32() << 24u32)
-                    return FltClass { kind: 8u8, imm: eq_imm }
+                    let ep = fp + 11u64
+                    if match_seh_epilog_w(b, ep, is_imm32, imm, i0, i1, i2, i3) {
+                        return FltClass { kind: 8u8, imm: eq_imm }
+                    }
+                    if ep + 12u64 <= b.len()
+                        && b[ep] == 0x89u8 && b[ep + 1u64] == 0x45u8
+                        && b[ep + 3u64] == 0x8bu8 && b[ep + 4u64] == 0x45u8
+                        && b[ep + 2u64] == b[ep + 5u64]
+                        && match_seh_epilog_w(b, ep + 6u64, is_imm32, imm, i0, i1, i2, i3) {
+                        return FltClass { kind: 8u8, imm: eq_imm }
+                    }
+                    if ep + 18u64 <= b.len()
+                        && b[ep] == 0x89u8 && b[ep + 1u64] == 0x85u8
+                        && b[ep + 6u64] == 0x8bu8 && b[ep + 7u64] == 0x85u8
+                        && b[ep + 2u64] == b[ep + 8u64] && b[ep + 3u64] == b[ep + 9u64]
+                        && b[ep + 4u64] == b[ep + 10u64] && b[ep + 5u64] == b[ep + 11u64]
+                        && match_seh_epilog_w(b, ep + 12u64, is_imm32, imm, i0, i1, i2, i3) {
+                        return FltClass { kind: 8u8, imm: eq_imm }
+                    }
+                }
+                // `call qword ptr [rip+disp]` -> IAT `nt_base + 0x1506d8` (`RpcExceptionFilter`) -> `kind = 12u8`
+                if fp + 12u64 <= b.len() && b[fp] == 0x48u8 && b[fp + 1u64] == 0xffu8 && b[fp + 2u64] == 0x15u8 {
+                    let rel = b[fp + 3u64].to_u32()
+                        | (b[fp + 4u64].to_u32() << 8u32)
+                        | (b[fp + 5u64].to_u32() << 16u32)
+                        | (b[fp + 6u64].to_u32() << 24u32)
+                    let iat_va = (flt_va + fp + 7u64).wrapping_add(rel.to_i32().to_i64().to_u64())
+                    if iat_va == base + 0x1506d8u64 {
+                        // Skip optional CFG nop padding (`0f 1f 44 00 00 90` or `90`).
+                        let ep = fp + 7u64
+                        if ep + 6u64 <= b.len() && b[ep] == 0x0fu8 && b[ep + 1u64] == 0x1fu8 && b[ep + 2u64] == 0x44u8
+                            && b[ep + 3u64] == 0x00u8 && b[ep + 4u64] == 0x00u8 && b[ep + 5u64] == 0x90u8 {
+                            ep = ep + 6u64
+                        } else if ep + 5u64 <= b.len() && b[ep] == 0x0fu8 && b[ep + 1u64] == 0x1fu8 && b[ep + 2u64] == 0x44u8
+                            && b[ep + 3u64] == 0x00u8 && b[ep + 4u64] == 0x00u8 {
+                            ep = ep + 5u64
+                        } else if ep < b.len() && b[ep] == 0x90u8 {
+                            ep = ep + 1u64
+                        }
+                        if match_seh_epilog_w(b, ep, is_imm32, imm, i0, i1, i2, i3) {
+                            return FltClass { kind: 12u8, imm: 0u32 }
+                        }
+                    }
                 }
                 if fsrtl_exp_va != 0u64 && fp + 20u64 <= b.len() && b[fp] == 0xe8u8 {
                     let rel = b[fp + 1u64].to_u32()
@@ -1046,8 +1127,8 @@ pub fn Image.pure_except1_scopes(img: Image) -> Vec<SehScope> {
                         && ((i_in_j && tmp_k[i] == 1u8) || (j_in_i && tmp_k[j] == 1u8))
                     let fin_in_e1 = (i_in_j && tmp_k[i] == 7u8 && tmp_k[j] == 1u8)
                         || (j_in_i && tmp_k[j] == 7u8 && tmp_k[i] == 1u8)
-                    let e1_in_fin = (i_in_j && tmp_k[i] != 7u8 && tmp_k[i] != 8u8 && tmp_k[i] != 9u8 && tmp_k[i] != 11u8 && tmp_k[j] == 7u8)
-                        || (j_in_i && tmp_k[j] != 7u8 && tmp_k[j] != 8u8 && tmp_k[j] != 9u8 && tmp_k[j] != 11u8 && tmp_k[i] == 7u8)
+                    let e1_in_fin = (i_in_j && tmp_k[i] != 7u8 && tmp_k[i] != 8u8 && tmp_k[i] != 9u8 && tmp_k[i] != 11u8 && tmp_k[i] != 12u8 && tmp_k[i] != 14u8 && tmp_k[j] == 7u8)
+                        || (j_in_i && tmp_k[j] != 7u8 && tmp_k[j] != 8u8 && tmp_k[j] != 9u8 && tmp_k[j] != 11u8 && tmp_k[j] != 12u8 && tmp_k[j] != 14u8 && tmp_k[i] == 7u8)
                     let ok_nest = exc_in_exc || fin_in_e1 || e1_in_fin
                     if !ok_nest {
                         ok = false

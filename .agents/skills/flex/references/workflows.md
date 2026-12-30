@@ -140,14 +140,23 @@ Only run within authorized local/remote debugging scope:
 
 ---
 
-## 7. Cross-version BinDiff & FLIRT library matching
+## 7. Cross-version BinDiff (patch-diffing) & FLIRT library matching
 
-- **Structural BinDiff:**
-  1. Open both binaries with distinct IDs:
-     `flex_open(path="/abs/v1", session_id="v1", flxm_path="/abs/v1.flxm")`
-     `flex_open(path="/abs/v2", session_id="v2", flxm_path="/abs/v2.flxm")`
-  2. `flex_bindiff(session_a="v1", session_b="v2", port_names=true, min_similarity=0.85)`
-  3. Inspect unmatched or low-similarity functions with `flex_context_pack`.
+- **Full-body Patch-Diffing (`flex_bindiff` / `flex bindiff`):**
+  1. Open both versions with distinct IDs:
+     `flex_open(path="/abs/v1", session_id="v1")`
+     `flex_open(path="/abs/v2", session_id="v2")`
+  2. Triage all changed functions, newly added/removed functions, and added/removed
+     strings in one call:
+     `flex_bindiff(session_a="v1", session_b="v2", only_changed=true, include_unmatched=true, include_strings_diff=true)`
+     (Uses full-body PC-normalized instruction hashing + unique string-ref anchoring,
+     so edits past byte 64 and heavily modified stripped functions are matched accurately.)
+  3. Inspect exact PC-normalized instruction hunk diffs and semantic constant/struct-offset
+     changes (automatically separated from `__LINE__` shift noise):
+     `flex_bindiff(session_a="v1", session_b="v2", diff_target="0x...", context_lines=3)`
+     or `include_diff=true, diff_limit=8` for the top changed functions.
+  4. Port remapped names across versions with `port_names=true, min_similarity=0.85`,
+     or inspect changed functions deeply with `flex_context_pack` / `flex_disasm`.
 - **FLIRT signatures:**
   - Load existing `.fsig` (`flex_flirt(action="load_fsig", path=...)`) and scan
     (`flex_flirt(action="scan", min_conf=0.5)`), or extract reusable signatures
@@ -155,15 +164,30 @@ Only run within authorized local/remote debugging scope:
 
 ---
 
-## 8. Raw firmware, shellcode & Mach-O `MH_FILESET` kernelcaches
+## 8. Raw firmware, SPTM, kernel emulation & Mach-O `MH_FILESET` kernelcaches
 
 - **Raw firmware / shellcode:**
   - `flex_open_raw(arch="arm32"|"arm64"|"riscv64"|"mips32"|"mips64"|"sparc32"|"sparc64"|"x86_32"|"x86_64", base_va="0x...", entry_va="0x...", is_be=false, path="/abs/blob.bin")`
   - Add known entry points discovered from vector tables or REA firmware maps
     with `flex_edit_function_bounds(action="batch_create", functions=[...])`.
-- **Mach-O `MH_FILESET` kernelcaches & ARM64e PAC pointers:**
-  - `flex_info(all_fileset=true)` lists embedded kext bundle IDs.
-  - `flex_info(convert_va="0x...", strip_pac=true)` strips ARM64e PAC upper bits
-    (`XPACI`/`XPACD`) and maps VA ↔ RVA ↔ file offset ↔ segment ↔ function.
-  - Use `flex_search(kind="mnemonic", query="blraa|braa|autia", segment="__TEXT")`
-    or `kind="xref_target"` to locate dispatch and PAC-signing sites rapidly.
+- **Mach-O `MH_FILESET` kernelcaches, ARM64e PAC & chained fixups:**
+  - `flex_info(all_fileset=true)` lists embedded kext bundle IDs; `flex_info(convert_va="0x...", strip_pac=true)`,
+    `flex_inspect_function`, `flex_disasm`, and `flex_search` automatically report `fileset_entry`
+    (the owning kext bundle ID).
+  - `flex_disasm(target="0x...", end_va="0x...", annotate=true)` slices any VA range with inline
+    ARM64 `ADRP+ADD/LDR/STR` resolved C-strings/symbols and cross-kext ARM64e GOT stub targets.
+  - `flex_search(kind="struct_offset", offset="0xbf8", access="all"|"read"|"write")` finds all
+    struct-field loads/stores without hand-encoding instructions (skips stack spills by default).
+  - `flex_search(kind="data_ptrs", target="0x...", target_end="0x...")` and `kind="xref_target"`
+    find raw pointers, Mach-O ARM64e chained-fixup/PAC vtable & dispatch slots, and full ARM64
+    `ADRP+ADD/LDR/STR` code references.
+  - `flex_read_memory(va="0x...", len=240, format="struct_table", stride=24, decode_chained=true)`
+    (or `format="ptr_table"`) dumps fixed-stride dispatch/descriptor tables with automatic
+    chained-fixup/PAC pointer, symbol, and string resolution.
+- **ARM64 kernel / SPTM micro-emulation (`flex_emu`):**
+  - `flex_emu` executes ARM64 `MRS`/`MSR`/`SYS`/`DC ZVA`/`TLBI`/`CAS`/LSE atomics
+    (`LDADD`/`LDCLR`/`LDSET`/`SWP`)/`LDXR`/`STXR`/`LDXP`/`STXP` and strips PAC bits on
+    `RETAA`/`RETAB`/`BLRAA`/`BRAA`.
+  - Configure Apple/EL1 system registers with `flex_emu(action="set_sysreg", reg="s3_6_c15_c11_1", value="0x...")`,
+    map synthetic hardware MMIO ranges with `flex_emu(action="map_mem", va="0x...", len=4096, is_mmio=true, default_val="0x...")`,
+    trap panic helpers with `add_hook`, and inspect `call_log`, `sysreg_events`, and `mmio_events` directly from `run`/`trace`.

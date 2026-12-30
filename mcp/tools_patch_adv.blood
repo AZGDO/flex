@@ -330,10 +330,28 @@ pub fn tool_bindiff(mut st: McpServerState, args: std.json.Value, mut w: std.jso
     let .Some(ia) = st.find_slot_idx(sa_id) else { return .Err("session_a not found: ${sa_id}") }
     let .Some(ib) = st.find_slot_idx(sb_id) else { return .Err("session_b not found: ${sb_id}") }
     let port_names = opt_bool(args, "port_names", false)
+    let only_changed = opt_bool(args, "only_changed", false)
+    let include_unmatched = opt_bool(args, "include_unmatched", true)
+    let unmatched_lim = opt_u64(args, "unmatched_limit", 64u64)
+    let include_strings_diff = opt_bool(args, "include_strings_diff", false)
+    let strings_lim = opt_u64(args, "strings_limit", 100u64)
+    let include_diff = opt_bool(args, "include_diff", false)
+    let diff_lim = opt_u64(args, "diff_limit", 8u64)
+    let ctx_lines = opt_u64(args, "context_lines", 3u64)
+    let offset = opt_u64(args, "offset", 0u64)
+    let req_limit = opt_u64(args, "limit", 200u64)
+    let limit = if req_limit == 0u64 { 200u64 } else if req_limit > 2000u64 { 2000u64 } else { req_limit }
     let min_sim = match args.get_view("min_similarity") {
         .Some(v) => (v.as_f64() ?? 0.85).to_f32()
         .None => 0.85f32
     }
+
+    let diff_target_a: Option<u64> = if args.get_view("diff_target") is .Some(_) {
+        match resolve_arg_va_some(st.slots[ia], args, "diff_target") { .Ok(v) => v, .Err(_) => .None }
+    } else { .None }
+    let diff_target_b: Option<u64> = if args.get_view("diff_target") is .Some(_) {
+        match resolve_arg_va_some(st.slots[ib], args, "diff_target") { .Ok(v) => v, .Err(_) => .None }
+    } else { .None }
 
     // Sequential immutable reads avoid aliasing `st.slots[ia]` and `st.slots[ib]`
     let sums_a = sig.func_summaries_from_session(st.slots[ia].sess)
@@ -357,30 +375,210 @@ pub fn tool_bindiff(mut st: McpServerState, args: std.json.Value, mut w: std.jso
         }
     }
 
+    let changed_count: u64 = 0u64
+    let identical_count: u64 = 0u64
+    let selected_idxs: Vec<u64> = []
+    for i in 0u64..report.matched.len() {
+        let m = report.matched[i]
+        if m.changed { changed_count += 1u64 } else { identical_count += 1u64 }
+        if !only_changed || m.changed {
+            selected_idxs.push(i)
+        }
+    }
+    if only_changed && selected_idxs.len() > 1u64 {
+        std.slice.sort_by(mut selected_idxs.items.slice_mut(0u64, selected_idxs.len())) { a, b =>
+            let ma = report.matched[a]
+            let mb = report.matched[b]
+            if ma.similarity < mb.similarity { .Less }
+            else if ma.similarity > mb.similarity { .Greater }
+            else {
+                let da = if ma.size_delta < 0i32 { 0i32 - ma.size_delta } else { ma.size_delta }
+                let db = if mb.size_delta < 0i32 { 0i32 - mb.size_delta } else { mb.size_delta }
+                db.cmp(da)
+            }
+        }
+    }
+
+    let total_sel = selected_idxs.len()
+    let start = if offset < total_sel { offset } else { total_sel }
+    let end = if start + limit < total_sel { start + limit } else { total_sel }
+
     w.begin_object()
     w.field_str("session_a", sa_id)
     w.field_str("session_b", sb_id)
     w.field_u64("matched", report.matched.len())
+    w.field_u64("changed_count", changed_count)
+    w.field_u64("identical_count", identical_count)
     w.field_u64("unmatched_a", report.unmatched_a.len())
     w.field_u64("unmatched_b", report.unmatched_b.len())
     w.field_f64("overall_similarity", report.overall_similarity.to_f64())
     w.field_u64("names_ported", ported)
+    w.field_u64("total_returned", end - start)
+    w.field_u64("offset", start)
     w.key("matches")
     w.begin_array()
-    let cap = if report.matched.len() < 200u64 { report.matched.len() } else { 200u64 }
-    for i in 0u64..cap {
-        let m = report.matched[i]
+    let emitted_diffs: u64 = 0u64
+    for si in start..end {
+        let m = report.matched[selected_idxs[si]]
         let fa = sums_a[m.func_a.to_u64()]
         let fb = sums_b[m.func_b.to_u64()]
         w.begin_object()
         w.field_str("va_a", format_hex_va(fa.va))
         w.field_str("name_a", fa.name)
+        w.field_u64("size_a", fa.code_size.to_u64())
+        w.field_u64("insns_a", fa.insn_count.to_u64())
         w.field_str("va_b", format_hex_va(fb.va))
         w.field_str("name_b", fb.name)
+        w.field_u64("size_b", fb.code_size.to_u64())
+        w.field_u64("insns_b", fb.insn_count.to_u64())
+        w.field_i64("size_delta", m.size_delta.to_i64())
+        w.field_i64("insn_delta", m.insn_delta.to_i64())
+        w.field_bool("changed", m.changed)
+        w.field_str("pass", sig.match_pass_name(m.pass))
         w.field_f64("similarity", m.similarity.to_f64())
+        if include_diff && m.changed && emitted_diffs < diff_lim {
+            let pd = sig.diff_matched_function(st.slots[ia].sess, fa, st.slots[ib].sess, fb, ctx_lines)
+            w.field_u64("added_insns", pd.added_insns.to_u64())
+            w.field_u64("removed_insns", pd.removed_insns.to_u64())
+            w.field_str("unified_diff", pd.unified_diff)
+            if pd.imm_changes.len() > 0u64 {
+                w.key("imm_changes")
+                w.begin_array()
+                for ic in pd.imm_changes {
+                    w.begin_object()
+                    w.field_str("va_a", format_hex_va(ic.va_a))
+                    w.field_str("va_b", format_hex_va(ic.va_b))
+                    w.field_str("line_a", ic.line_a)
+                    w.field_str("line_b", ic.line_b)
+                    w.field_str("kind", ic.kind)
+                    w.end_object()
+                }
+                w.end_array()
+            }
+            emitted_diffs += 1u64
+        }
         w.end_object()
     }
     w.end_array()
+
+    // Targeted single-function normalized hunk diff + immediate/struct-offset audit
+    // Prefer exact entry VA match in A, then exact entry VA in B, then containing range in A, then B.
+    if diff_target_a is .Some(_) || diff_target_b is .Some(_) {
+        let best_idx: u64 = report.matched.len()
+        let best_prio: u8 = 99u8
+        for mi in 0u64..report.matched.len() {
+            let m = report.matched[mi]
+            let fa = sums_a[m.func_a.to_u64()]
+            let fb = sums_b[m.func_b.to_u64()]
+            let sz_a = if fa.code_size > 0u32 { fa.code_size.to_u64() } else { 4u64 }
+            let sz_b = if fb.code_size > 0u32 { fb.code_size.to_u64() } else { 4u64 }
+            let p: u8 = if diff_target_a is .Some(v) && v == fa.va { 0u8 }
+                else if diff_target_b is .Some(v) && v == fb.va { 1u8 }
+                else if diff_target_a is .Some(v) && v >= fa.va && v < fa.va + sz_a { 2u8 }
+                else if diff_target_b is .Some(v) && v >= fb.va && v < fb.va + sz_b { 3u8 }
+                else { 99u8 }
+            if p < best_prio {
+                best_prio = p
+                best_idx = mi
+                if p == 0u8 { break }
+            }
+        }
+        if best_idx < report.matched.len() {
+            let m = report.matched[best_idx]
+            let fa = sums_a[m.func_a.to_u64()]
+            let fb = sums_b[m.func_b.to_u64()]
+            let pd = sig.diff_matched_function(st.slots[ia].sess, fa, st.slots[ib].sess, fb, ctx_lines)
+            w.key("target_diff")
+            w.begin_object()
+            w.field_str("va_a", format_hex_va(fa.va))
+            w.field_str("name_a", fa.name)
+            w.field_str("va_b", format_hex_va(fb.va))
+            w.field_str("name_b", fb.name)
+            w.field_bool("changed", m.changed)
+            w.field_str("pass", sig.match_pass_name(m.pass))
+            w.field_f64("similarity", m.similarity.to_f64())
+            w.field_i64("size_delta", m.size_delta.to_i64())
+            w.field_u64("added_insns", pd.added_insns.to_u64())
+            w.field_u64("removed_insns", pd.removed_insns.to_u64())
+            w.field_str("unified_diff", pd.unified_diff)
+            w.key("imm_changes")
+            w.begin_array()
+            for ic in pd.imm_changes {
+                w.begin_object()
+                w.field_str("va_a", format_hex_va(ic.va_a))
+                w.field_str("va_b", format_hex_va(ic.va_b))
+                w.field_str("line_a", ic.line_a)
+                w.field_str("line_b", ic.line_b)
+                w.field_str("kind", ic.kind)
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+        }
+    }
+
+    if include_unmatched {
+        let ua_cap = if report.unmatched_a.len() < unmatched_lim { report.unmatched_a.len() } else { unmatched_lim }
+        w.key("unmatched_a_funcs")
+        w.begin_array()
+        for i in 0u64..ua_cap {
+            let fa = sums_a[report.unmatched_a[i].to_u64()]
+            w.begin_object()
+            w.field_str("va", format_hex_va(fa.va))
+            w.field_str("name", fa.name)
+            w.field_u64("size", fa.code_size.to_u64())
+            w.end_object()
+        }
+        w.end_array()
+        let ub_cap = if report.unmatched_b.len() < unmatched_lim { report.unmatched_b.len() } else { unmatched_lim }
+        w.key("unmatched_b_funcs")
+        w.begin_array()
+        for i in 0u64..ub_cap {
+            let fb = sums_b[report.unmatched_b[i].to_u64()]
+            w.begin_object()
+            w.field_str("va", format_hex_va(fb.va))
+            w.field_str("name", fb.name)
+            w.field_u64("size", fb.code_size.to_u64())
+            w.end_object()
+        }
+        w.end_array()
+    }
+
+    if include_strings_diff {
+        let sd = sig.diff_session_strings(st.slots[ia].sess, st.slots[ib].sess, strings_lim)
+        w.key("strings_diff")
+        w.begin_object()
+        w.field_u64("added_count", sd.total_added)
+        w.field_u64("removed_count", sd.total_removed)
+        w.key("added")
+        w.begin_array()
+        for item in sd.added {
+            w.begin_object()
+            w.field_str("va", format_hex_va(item.va))
+            w.field_str("text", item.text)
+            w.key("refs")
+            w.begin_array()
+            for r in item.refs { w.str(r) }
+            w.end_array()
+            w.end_object()
+        }
+        w.end_array()
+        w.key("removed")
+        w.begin_array()
+        for item in sd.removed {
+            w.begin_object()
+            w.field_str("va", format_hex_va(item.va))
+            w.field_str("text", item.text)
+            w.key("refs")
+            w.begin_array()
+            for r in item.refs { w.str(r) }
+            w.end_array()
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+
     w.end_object()
     .Ok(())
 }

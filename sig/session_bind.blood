@@ -58,14 +58,172 @@ pub fn apply_flirt_to_session_min_conf(mut s: session.Session, db: FlirtDb, min_
     applied
 }
 
-// Build BinDiff FuncSummary descriptors from a live session.Session.
+@overflow(wrap)
+priv fn fnv1a_str_u64(s: str) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    for b in std.bytes.of_str(s) {
+        h = (h ^ b.to_u64()) * 0x0000_0100_0000_01b3u64
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+priv fn push_unique_u64_sig(mut v: Vec<u64>, val: u64) {
+    for x in v {
+        if x == val { return }
+    }
+    v.push(val)
+}
+
+@overflow(wrap)
+priv fn hash_arm64_body_and_strings(
+    s: session.Session,
+    entry_va: u64,
+    end_va: u64,
+    bytes: [u8],
+    mut string_hashes: Vec<u64>,
+) -> (u64, u64, u32) {
+    let n = bytes.len() / 4u64
+    if n == 0u64 { return (1u64, 0u64, 0u32) }
+    let ops = Vec.with_capacity<u16>(n)
+    let bh: u64 = 0x9e37_79b9_7f4a_7c15u64
+    let adrp_page: [u64; 32] = [0u64; 32]
+    let adrp_valid: [bool; 32] = [false; 32]
+
+    for i in 0u64..n {
+        let va = entry_va + i * 4u64
+        let raw = std.bytes.load_u32_le(bytes, i * 4u64)
+        let ins = arm64.decode_one(va, raw)
+        ops.push(ins.op)
+
+        if ins.op == arm64.OP_ADRP {
+            if ins.rd < 31u8 {
+                adrp_page[ins.rd.to_u64()] = ins.target
+                adrp_valid[ins.rd.to_u64()] = true
+            }
+            bh = core.fx_hash_u32(bh, (ins.op.to_u32() << 8u32) | ins.rd.to_u32())
+            continue
+        }
+        if ins.op == arm64.OP_ADR {
+            if ins.rd < 31u8 { adrp_valid[ins.rd.to_u64()] = false }
+            bh = core.fx_hash_u32(bh, (ins.op.to_u32() << 8u32) | ins.rd.to_u32())
+            if s.read_cstring_preview(ins.target, 96u64) is .Some(stxt) {
+                let sh = fnv1a_str_u64(stxt)
+                push_unique_u64_sig(mut string_hashes, sh)
+                bh = core.fx_hash_u64(bh, sh)
+            }
+            continue
+        }
+        if (ins.op == arm64.OP_ADD_IMM || ins.op == arm64.OP_LDR_IMM || ins.op == arm64.OP_STR_IMM)
+            && ins.rn < 31u8 && adrp_valid[ins.rn.to_u64()]
+        {
+            let eff = adrp_page[ins.rn.to_u64()] + ins.imm.cast_unsigned()
+            let tag = (ins.op.to_u32() << 16u32) | (ins.rd.to_u32() << 8u32) | (ins.rn.to_u32() << 3u32) | ins.size.to_u32()
+            bh = core.fx_hash_u32(bh, tag)
+            if s.read_cstring_preview(eff, 96u64) is .Some(stxt) {
+                let sh = fnv1a_str_u64(stxt)
+                push_unique_u64_sig(mut string_hashes, sh)
+                bh = core.fx_hash_u64(bh, sh)
+            } else {
+                bh = core.fx_hash_u32(bh, 0xAD01_0001u32)
+            }
+            if ins.op != arm64.OP_STR_IMM && ins.rd < 31u8 {
+                adrp_valid[ins.rd.to_u64()] = false
+            }
+            continue
+        }
+        if ins.op == arm64.OP_B || ins.op == arm64.OP_BL || ins.op == arm64.OP_B_COND
+            || ins.op == arm64.OP_CBZ || ins.op == arm64.OP_CBNZ || ins.op == arm64.OP_TBZ || ins.op == arm64.OP_TBNZ
+        {
+            let tag = (ins.op.to_u32() << 16u32) | (ins.cond.to_u32() << 12u32) | (ins.rd.to_u32() << 6u32) | ins.shift.to_u32()
+            bh = core.fx_hash_u32(bh, tag)
+            if ins.target >= entry_va && ins.target < end_va {
+                bh = core.fx_hash_u64(bh, ins.target - entry_va)
+            } else {
+                bh = core.fx_hash_u32(bh, 0xE77E_0001u32)
+            }
+            if ins.op == arm64.OP_BL {
+                for r in 0u64..19u64 { adrp_valid[r] = false }
+            } else if ins.op == arm64.OP_B {
+                for r in 0u64..32u64 { adrp_valid[r] = false }
+            }
+            continue
+        }
+        if ins.op == arm64.OP_LDR_LIT {
+            bh = core.fx_hash_u32(bh, (ins.op.to_u32() << 12u32) | (ins.rd.to_u32() << 4u32) | ins.size.to_u32())
+            if ins.rd < 31u8 { adrp_valid[ins.rd.to_u64()] = false }
+            continue
+        }
+        // Every non-PC-relative instruction (MOVZ/MOVK, CMP, ADD/SUB, LDR/STR struct offsets, bitfields, MRS/MSR, etc.)
+        // hashes its exact 32-bit encoding so any constant, struct offset, or register change flips body_hash!
+        bh = core.fx_hash_u32(bh, raw)
+        if ins.op == arm64.OP_BLR {
+            for r in 0u64..19u64 { adrp_valid[r] = false }
+        } else if ins.op == arm64.OP_RET || ins.op == arm64.OP_BR {
+            for r in 0u64..32u64 { adrp_valid[r] = false }
+        } else if ins.rd < 31u8 && ins.op != arm64.OP_STP && ins.op != arm64.OP_STR_IMM && ins.op != arm64.OP_STR_REG
+            && ins.op != arm64.OP_STLR && ins.op != arm64.OP_MSR && ins.op != arm64.OP_NOP && ins.op != arm64.OP_HINT {
+            adrp_valid[ins.rd.to_u64()] = false
+        }
+    }
+    let ph = prime_product_hist(ops.view_of())
+    let fin = core.fx_mix64(bh)
+    (ph, if fin == 0u64 { 1u64 } else { fin }, n.to_u32())
+}
+
+@overflow(wrap)
+priv fn hash_x86_body(entry_va: u64, end_va: u64, bytes: [u8]) -> (u64, u64, u32) {
+    let insns: Vec<core.Insn> = []
+    x86.decode_stream(bytes, entry_va, mut insns)
+    let n = insns.len()
+    if n == 0u64 { return (1u64, 0u64, 0u32) }
+    let ops = Vec.with_capacity<u16>(n)
+    let bh: u64 = 0x9e37_79b9_7f4a_7c15u64
+    for ins in insns {
+        ops.push(ins.op)
+        bh = core.fx_hash_u32(bh, (ins.op.to_u32() << 8u32) | (ins.flow.to_u32() << 4u32) | ins.cc.to_u32())
+        if ins.flow == core.FLOW_CALL || ins.flow == core.FLOW_JMP || ins.flow == core.FLOW_JCC {
+            if ins.target >= entry_va && ins.target < end_va {
+                bh = core.fx_hash_u64(bh, ins.target - entry_va)
+            } else {
+                bh = core.fx_hash_u32(bh, 0xE77E_0002u32)
+            }
+        } else {
+            let oc = ins.op_count.to_u64()
+            let cap_o = if oc > 4u64 { 4u64 } else { oc }
+            for oi in 0u64..cap_o {
+                let op = ins.ops[oi]
+                bh = core.fx_hash_u32(bh, (op.kind.to_u32() << 16u32) | (op.size.to_u32() << 8u32) | op.reg.to_u32())
+                if op.kind == core.OP_IMM {
+                    bh = core.fx_hash_u64(bh, op.disp.cast_unsigned())
+                } else if op.kind == core.OP_MEM {
+                    bh = core.fx_hash_u32(bh, (op.base.to_u32() << 8u32) | op.index.to_u32() | (op.scale.to_u32() << 16u32))
+                    if op.base != core.XREG_RIP && !ins.has_flag(core.IF_RIP_REL) {
+                        bh = core.fx_hash_u64(bh, op.disp.cast_unsigned())
+                    }
+                }
+            }
+        }
+    }
+    let ph = prime_product_hist(ops.view_of())
+    let fin = core.fx_mix64(bh)
+    (ph, if fin == 0u64 { 1u64 } else { fin }, n.to_u32())
+}
+
+// Build BinDiff FuncSummary descriptors from a live session.Session (full-body PC-normalized hashing + string refs).
 @overflow(wrap)
 pub fn func_summaries_from_session(s: session.Session) -> Vec<FuncSummary> {
     let nf = s.funcs.len()
     let out = Vec.with_capacity<FuncSummary>(nf)
-    let byte_buf = Vec.with_capacity<u8>(64u64)
+    let byte_buf = Vec.with_capacity<u8>(4096u64)
     let callers_buf = Vec.new<u32>()
     let callees_buf = Vec.new<u32>()
+    let xbuf = Vec.new<xrefs.XrefRec>()
+
+    // Pre-index session strings by VA for O(1) xref string lookup.
+    let str_idx = core.U64Map.with_capacity(s.strings.len() + 4u64)
+    for si in 0u64..s.strings.len() {
+        let _ = str_idx.insert(s.strings[si].va, si.to_u32())
+    }
 
     for i in 0u64..nf {
         let f = s.funcs[i]
@@ -73,14 +231,52 @@ pub fn func_summaries_from_session(s: session.Session) -> Vec<FuncSummary> {
         let cs = CfgSig.from_func_graph(fg)
         let cfg_h = cs.compute_hash()
 
-        byte_buf.clear()
-        let read_len: u64 = if f.size > 0u32 && f.size.to_u64() < 64u64 { f.size.to_u64() } else { 64u64 }
-        s.read_bytes(f.entry_va, read_len, mut byte_buf)
-        let ops = Vec.with_capacity<u16>(byte_buf.len())
-        for b in byte_buf {
-            ops.push(b.to_u16())
+        let code_sz = if f.size > 0u32 {
+            f.size
+        } else if f.end_va > f.entry_va {
+            (f.end_va - f.entry_va).to_u32()
+        } else {
+            0u32
         }
-        let ph = prime_product_hist(ops.view_of())
+        let read_len: u64 = if code_sz > 0u32 {
+            let sz64 = code_sz.to_u64()
+            if sz64 > 262144u64 { 262144u64 } else { sz64 }
+        } else {
+            64u64
+        }
+        let end_va = if f.end_va > f.entry_va { f.end_va } else { f.entry_va + read_len }
+
+        byte_buf.clear()
+        s.read_bytes(f.entry_va, read_len, mut byte_buf)
+
+        let string_hashes = Vec.new<u64>()
+        // Collect string hashes from session xrefs in [entry_va, end_va)
+        xbuf.clear()
+        s.xrefs.xrefs_from_range(f.entry_va, end_va, mut xbuf)
+        for xr in xbuf {
+            let si = str_idx.get_or_none(xr.to_va)
+            if si != core.NONE && si.to_u64() < s.strings.len() {
+                let txt = s.strings[si.to_u64()].text
+                if txt.len() >= 4u64 {
+                    push_unique_u64_sig(mut string_hashes, fnv1a_str_u64(txt))
+                }
+            }
+        }
+
+        let (ph, bh, icnt) = if s.arch == session.ARCH_ARM64 {
+            hash_arm64_body_and_strings(s, f.entry_va, end_va, byte_buf.view_of(), mut string_hashes)
+        } else if s.arch == session.ARCH_X86_64 {
+            hash_x86_body(f.entry_va, end_va, byte_buf.view_of())
+        } else {
+            let ops = Vec.with_capacity<u16>(byte_buf.len())
+            let h: u64 = 0x9e37_79b9_7f4a_7c15u64
+            for b in byte_buf {
+                ops.push(b.to_u16())
+                h = core.fx_hash_u32(h, b.to_u32())
+            }
+            let fin = core.fx_mix64(h)
+            (prime_product_hist(ops.view_of()), if fin == 0u64 { 1u64 } else { fin }, f.insns)
+        }
 
         callers_buf.clear()
         callees_buf.clear()
@@ -92,25 +288,21 @@ pub fn func_summaries_from_session(s: session.Session) -> Vec<FuncSummary> {
         let callees = Vec.with_capacity<u32>(callees_buf.len())
         for c in callees_buf { callees.push(c) }
 
-        let code_sz = if f.size > 0u32 {
-            f.size
-        } else if f.end_va > f.entry_va {
-            (f.end_va - f.entry_va).to_u32()
-        } else {
-            0u32
-        }
         let name = s.display_name_at(f.entry_va)
         out.push(FuncSummary {
             id: f.id,
             va: f.entry_va,
             name,
             code_size: code_sz,
+            insn_count: icnt,
             block_count: cs.block_count,
             edge_count: cs.edge_count,
             loop_count: cs.loop_count,
             call_count: cs.call_degree,
             cfg_hash: cfg_h,
             prime_hist: ph,
+            body_hash: bh,
+            string_hashes,
             callees,
             callers,
         })
@@ -118,9 +310,421 @@ pub fn func_summaries_from_session(s: session.Session) -> Vec<FuncSummary> {
     out
 }
 
-// Structural 4-pass BinDiff directly across two analyzed session.Session instances.
+// Structural multi-pass BinDiff directly across two analyzed session.Session instances.
 pub fn bindiff_sessions(a: session.Session, b: session.Session) -> BinDiffReport {
     let sa = func_summaries_from_session(a)
     let sb = func_summaries_from_session(b)
     bindiff_functions(sa.view_of(), sb.view_of())
+}
+
+// ---- Patch-Diff Hunk Generator, Immediate/Struct-Offset Auditor & Strings Delta ----
+
+pub struct ImmChange {
+    pub va_a: u64,
+    pub va_b: u64,
+    pub line_a: str,
+    pub line_b: str,
+    pub kind: str, // "semantic" or "line_number"
+}
+
+pub struct FuncPatchDiff {
+    pub unified_diff: str,
+    pub added_insns: u32,
+    pub removed_insns: u32,
+    pub imm_changes: Vec<ImmChange>,
+}
+
+pub struct StringDeltaItem {
+    pub va: u64,
+    pub text: str,
+    pub refs: Vec<str>,
+}
+
+pub struct StringsDelta {
+    pub total_added: u64,
+    pub total_removed: u64,
+    pub added: Vec<StringDeltaItem>,
+    pub removed: Vec<StringDeltaItem>,
+}
+
+priv fn strip_formatted_arm64_prefix(line: str) -> str {
+    // arm64.format_insn_into emits "<16-hex>: <8-hex>  <mnemonic ...>\n"
+    let bs = std.bytes.of_str(line)
+    let n = bs.len()
+    let end = if n > 0u64 && bs[n - 1u64] == 10u8 { n - 1u64 } else { n }
+    if end > 28u64 && bs[16u64] == 58u8 {
+        return line[28u64..end].clone()
+    }
+    line[0u64..end].clone()
+}
+
+priv fn strip_generic_va_prefix(line: str) -> str {
+    let bs = std.bytes.of_str(line)
+    let n = bs.len()
+    let end = if n > 0u64 && bs[n - 1u64] == 10u8 { n - 1u64 } else { n }
+    if end > 28u64 && bs[16u64] == 58u8 {
+        return line[28u64..end].clone()
+    }
+    // x86 format: "0x<hex>  <mnemonic ...>"
+    if end > 4u64 && bs[0u64] == '0' && bs[1u64] == 'x' {
+        let i: u64 = 2u64
+        while i < end && bs[i] != 32u8 { i += 1u64 }
+        while i < end && bs[i] == 32u8 { i += 1u64 }
+        if i < end { return line[i..end].clone() }
+    }
+    line[0u64..end].clone()
+}
+
+priv fn hex_off_str(off: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(20u64)
+    b.push_str("+0x")
+    b.push_hex(off, 0u64, std.enc.Case.Lower)
+    b.to_str() ?? "+0x0"
+}
+
+// Emits PC-normalized disassembly lines for a function so VA shifts cancel out cleanly
+// while real instruction, constant, struct-offset, and string changes stand out in hunks.
+@overflow(wrap)
+pub fn normalized_func_lines(s: session.Session, entry_va: u64, size: u32) -> (Vec<u64>, Vec<str>) {
+    let vas: Vec<u64> = []
+    let out: Vec<str> = []
+    let read_len: u64 = if size > 0u32 {
+        let sz = size.to_u64()
+        if sz > 131072u64 { 131072u64 } else { sz }
+    } else {
+        128u64
+    }
+    let end_va = entry_va + read_len
+    let bytes: Vec<u8> = []
+    s.read_bytes(entry_va, read_len, mut bytes)
+    if bytes.len() == 0u64 { return (move vas, move out) }
+
+    if s.arch == session.ARCH_ARM64 {
+        let n = bytes.len() / 4u64
+        let adrp_page: [u64; 32] = [0u64; 32]
+        let adrp_valid: [bool; 32] = [false; 32]
+        let fmt_buf = std.bytes.Bytes.with_capacity(96u64)
+        for i in 0u64..n {
+            let va = entry_va + i * 4u64
+            let raw = std.bytes.load_u32_le(bytes.view_of(), i * 4u64)
+            let ins = arm64.decode_one(va, raw)
+            vas.push(va)
+
+            if ins.op == arm64.OP_ADRP {
+                if ins.rd < 31u8 {
+                    adrp_page[ins.rd.to_u64()] = ins.target
+                    adrp_valid[ins.rd.to_u64()] = true
+                }
+                let rname = if ins.rd == 31u8 { "xzr" } else { "x${ins.rd}" }
+                out.push("adrp ${rname}, <page>")
+                continue
+            }
+            if ins.op == arm64.OP_ADR {
+                if ins.rd < 31u8 { adrp_valid[ins.rd.to_u64()] = false }
+                let rname = if ins.rd == 31u8 { "xzr" } else { "x${ins.rd}" }
+                if s.read_cstring_preview(ins.target, 72u64) is .Some(stxt) {
+                    out.push("adr ${rname}, \"${stxt}\"")
+                } else {
+                    out.push("adr ${rname}, <pc_rel>")
+                }
+                continue
+            }
+            if (ins.op == arm64.OP_ADD_IMM || ins.op == arm64.OP_LDR_IMM || ins.op == arm64.OP_STR_IMM)
+                && ins.rn < 31u8 && adrp_valid[ins.rn.to_u64()]
+            {
+                let eff = adrp_page[ins.rn.to_u64()] + ins.imm.cast_unsigned()
+                let rn_s = "x${ins.rn}"
+                let rd_s = if ins.rd == 31u8 { if ins.sf { "xzr" } else { "wzr" } } else { if ins.sf { "x${ins.rd}" } else { "w${ins.rd}" } }
+                let note = if s.read_cstring_preview(eff, 72u64) is .Some(stxt) {
+                    " ; \"${stxt}\""
+                } else {
+                    let sym = s.display_name_at(eff)
+                    if !sym.starts_with("sub_") { " ; ${sym}" } else { "" }
+                }
+                if ins.op == arm64.OP_ADD_IMM {
+                    out.push("add ${rd_s}, ${rn_s}, <page_off>${note}")
+                } else if ins.op == arm64.OP_LDR_IMM {
+                    out.push("ldr ${rd_s}, [${rn_s}, <page_off>]${note}")
+                } else {
+                    out.push("str ${rd_s}, [${rn_s}, <page_off>]${note}")
+                }
+                if ins.op != arm64.OP_STR_IMM && ins.rd < 31u8 {
+                    adrp_valid[ins.rd.to_u64()] = false
+                }
+                continue
+            }
+            if ins.op == arm64.OP_B || ins.op == arm64.OP_BL {
+                let mn = if ins.op == arm64.OP_BL { "bl" } else { "b" }
+                if ins.target >= entry_va && ins.target < end_va {
+                    out.push("${mn} <${hex_off_str(ins.target - entry_va)}>")
+                } else if s.resolve_arm64_got_stub(ins.target) is .Some((_, _, rsym)) {
+                    if !rsym.starts_with("sub_") { out.push("${mn} ${rsym}") } else { out.push("${mn} <stub>") }
+                } else {
+                    let sym = s.display_name_at(ins.target)
+                    if !sym.starts_with("sub_") { out.push("${mn} ${sym}") } else { out.push("${mn} <ext>") }
+                }
+                if ins.op == arm64.OP_BL {
+                    for r in 0u64..19u64 { adrp_valid[r] = false }
+                } else {
+                    for r in 0u64..32u64 { adrp_valid[r] = false }
+                }
+                continue
+            }
+            if ins.op == arm64.OP_B_COND || ins.op == arm64.OP_CBZ || ins.op == arm64.OP_CBNZ
+                || ins.op == arm64.OP_TBZ || ins.op == arm64.OP_TBNZ
+            {
+                fmt_buf.clear()
+                arm64.format_insn_into(ins, mut fmt_buf)
+                let raw_txt = strip_formatted_arm64_prefix(fmt_buf.to_str() ?? "")
+                // Replace trailing 0x... target address with normalized <+0xOFF> or <ext>
+                let bs = std.bytes.of_str(raw_txt)
+                let cut = bs.len()
+                let k = bs.len()
+                while k > 1u64 {
+                    k -= 1u64
+                    if bs[k - 1u64] == '0' && bs[k] == 'x' {
+                        cut = k - 1u64
+                        break
+                    }
+                }
+                let tgt_lbl = if ins.target >= entry_va && ins.target < end_va {
+                    "<${hex_off_str(ins.target - entry_va)}>"
+                } else {
+                    "<ext>"
+                }
+                out.push("${raw_txt[0u64..cut]}${tgt_lbl}")
+                continue
+            }
+            fmt_buf.clear()
+            arm64.format_insn_into(ins, mut fmt_buf)
+            out.push(strip_formatted_arm64_prefix(fmt_buf.to_str() ?? ""))
+            if ins.op == arm64.OP_BLR {
+                for r in 0u64..19u64 { adrp_valid[r] = false }
+            } else if ins.op == arm64.OP_RET || ins.op == arm64.OP_BR {
+                for r in 0u64..32u64 { adrp_valid[r] = false }
+            } else if ins.rd < 31u8 && ins.op != arm64.OP_STP && ins.op != arm64.OP_STR_IMM && ins.op != arm64.OP_STR_REG
+                && ins.op != arm64.OP_STLR && ins.op != arm64.OP_MSR && ins.op != arm64.OP_NOP && ins.op != arm64.OP_HINT {
+                adrp_valid[ins.rd.to_u64()] = false
+            }
+        }
+        return (move vas, move out)
+    }
+
+    let dlines = session.decode_multiarch_lines(s.arch, s.is_be, entry_va, bytes.view_of())
+    for ln in dlines {
+        vas.push(ln.va)
+        out.push(strip_generic_va_prefix(ln.text))
+    }
+    (move vas, move out)
+}
+
+// Extracts the skeleton (everything except `#...` immediate tokens) and the last immediate integer value on a line.
+priv fn split_imm_skeleton(line: str) -> (str, Option<i64>) {
+    let bs = std.bytes.of_str(line)
+    let skel = std.bytes.Bytes.with_capacity(bs.len())
+    let found_imm: Option<i64> = .None
+    let i: u64 = 0u64
+    let n = bs.len()
+    while i < n {
+        if bs[i] == '#' {
+            skel.push_str("#<IMM>")
+            let j = i + 1u64
+            let neg = false
+            if j < n && bs[j] == '-' { neg = true; j += 1u64 }
+            let is_hex = j + 1u64 < n && bs[j] == '0' && (bs[j + 1u64] == 'x' || bs[j + 1u64] == 'X')
+            let val: u64 = 0u64
+            let parsed = false
+            if is_hex {
+                j += 2u64
+                while j < n {
+                    let b = bs[j]
+                    let d: u64 = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u64() }
+                        else if b >= 97u8 && b <= 102u8 { (b - 97u8 + 10u8).to_u64() }
+                        else if b >= 65u8 && b <= 70u8 { (b - 65u8 + 10u8).to_u64() }
+                        else { break }
+                    val = (val << 4u64) | d
+                    parsed = true
+                    j += 1u64
+                }
+            } else {
+                while j < n && bs[j] >= 48u8 && bs[j] <= 57u8 {
+                    val = val * 10u64 + (bs[j] - 48u8).to_u64()
+                    parsed = true
+                    j += 1u64
+                }
+            }
+            if parsed {
+                let sv = val.to_i64()
+                found_imm = .Some(if neg { 0i64 - sv } else { sv })
+            }
+            i = j
+        } else {
+            skel.push_byte(bs[i])
+            i += 1u64
+        }
+    }
+    (skel.to_str() ?? "", found_imm)
+}
+
+priv fn classify_imm_change(line_a: str, imm_a: i64, imm_b: i64) -> str {
+    // Heuristic matching Apple SPTM/XNU assert/panic `__LINE__` noise:
+    // `mov wN, #100..20000` (or `movz wN, #...`) where the constant shifted by a small delta <= 250 lines.
+    if (line_a.starts_with("mov w") || line_a.starts_with("movz w")) && !line_a.contains("[") {
+        let diff = if imm_b >= imm_a { imm_b - imm_a } else { imm_a - imm_b }
+        if imm_a >= 80i64 && imm_a <= 25000i64 && imm_b >= 80i64 && imm_b <= 25000i64 && diff > 0i64 && diff <= 250i64 {
+            return "line_number"
+        }
+    }
+    "semantic"
+}
+
+// Computes PC-normalized unified instruction diff + semantic vs `__LINE__` immediate change audit for a matched pair.
+pub fn diff_matched_function(
+    sa: session.Session,
+    fa: FuncSummary,
+    sb: session.Session,
+    fb: FuncSummary,
+    context: u64,
+) -> FuncPatchDiff {
+    let (vas_a, lines_a) = normalized_func_lines(sa, fa.va, fa.code_size)
+    let (vas_b, lines_b) = normalized_func_lines(sb, fb.va, fb.code_size)
+
+    let text_a_b = std.bytes.Bytes.with_capacity(lines_a.len() * 32u64 + 16u64)
+    for ln in lines_a { text_a_b.push_str(ln); text_a_b.push_byte('\n') }
+    let text_b_b = std.bytes.Bytes.with_capacity(lines_b.len() * 32u64 + 16u64)
+    for ln in lines_b { text_b_b.push_str(ln); text_b_b.push_byte('\n') }
+    let text_a = text_a_b.to_str() ?? ""
+    let text_b = text_b_b.to_str() ?? ""
+
+    let unified = diff_text_unified(text_a, text_b, fa.name, fb.name, context)
+    let dlines = diff_text_lines(text_a, text_b)
+
+    let added: u32 = 0u32
+    let removed: u32 = 0u32
+    let imm_changes = Vec.new<ImmChange>()
+
+    // Walk contiguous Delete+Insert replacement runs to detect immediate/struct-offset edits cleanly.
+    let i: u64 = 0u64
+    let n = dlines.len()
+    while i < n {
+        if dlines[i].op == DIFF_EQUAL {
+            i += 1u64
+            continue
+        }
+        let del_start = i
+        while i < n && dlines[i].op == DIFF_DELETE {
+            removed += 1u32
+            i += 1u64
+        }
+        let del_end = i
+        let ins_start = i
+        while i < n && dlines[i].op == DIFF_INSERT {
+            added += 1u32
+            i += 1u64
+        }
+        let ins_end = i
+        let dcnt = del_end - del_start
+        let icnt = ins_end - ins_start
+        if dcnt > 0u64 && icnt > 0u64 && dcnt <= 16u64 && icnt <= 16u64 {
+            let pair_n = if dcnt < icnt { dcnt } else { icnt }
+            for k in 0u64..pair_n {
+                let da = dlines[del_start + k]
+                let ib = dlines[ins_start + k]
+                let (sk_a, im_a) = split_imm_skeleton(da.text)
+                let (sk_b, im_b) = split_imm_skeleton(ib.text)
+                if sk_a == sk_b && sk_a.contains("#<IMM>") {
+                    if im_a is .Some(va_i) && im_b is .Some(vb_i) && va_i != vb_i {
+                        let va_a = if da.line_a != core.NONE && (da.line_a - 1u32).to_u64() < vas_a.len() {
+                            vas_a[(da.line_a - 1u32).to_u64()]
+                        } else { fa.va }
+                        let va_b = if ib.line_b != core.NONE && (ib.line_b - 1u32).to_u64() < vas_b.len() {
+                            vas_b[(ib.line_b - 1u32).to_u64()]
+                        } else { fb.va }
+                        let kind = classify_imm_change(da.text, va_i, vb_i)
+                        imm_changes.push(ImmChange {
+                            va_a,
+                            va_b,
+                            line_a: da.text.clone(),
+                            line_b: ib.text.clone(),
+                            kind,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    FuncPatchDiff {
+        unified_diff: unified,
+        added_insns: added,
+        removed_insns: removed,
+        imm_changes,
+    }
+}
+
+priv fn collect_string_refs_for_va(s: session.Session, str_va: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let xbuf: Vec<xrefs.XrefRec> = []
+    s.xrefs.xrefs_to(str_va, mut xbuf)
+    for xr in xbuf {
+        if out.len() >= 4u64 { break }
+        let fid = if xr.from_func != core.NONE { xr.from_func } else { s.find_func_containing(xr.from_va) }
+        if fid != core.NONE && fid.to_u64() < s.funcs.len() {
+            let fnm = s.display_name_at(s.funcs[fid.to_u64()].entry_va)
+            let dup = false
+            for ex in out { if ex == fnm { dup = true; break } }
+            if !dup { out.push(fnm) }
+        }
+    }
+    out
+}
+
+// Computes added and removed strings between session_a and session_b along with referencing functions.
+pub fn diff_session_strings(sa: session.Session, sb: session.Session, limit: u64) -> StringsDelta {
+    let set_a = Map.new<str, bool>()
+    let set_b = Map.new<str, bool>()
+    for item in sa.strings {
+        if item.text.len() >= 4u64 { set_a.insert(item.text.clone(), true) }
+    }
+    for item in sb.strings {
+        if item.text.len() >= 4u64 { set_b.insert(item.text.clone(), true) }
+    }
+
+    let added: Vec<StringDeltaItem> = []
+    let removed: Vec<StringDeltaItem> = []
+    let total_added: u64 = 0u64
+    let total_removed: u64 = 0u64
+    let seen_add = Map.new<str, bool>()
+    let seen_rem = Map.new<str, bool>()
+
+    for item in sb.strings {
+        if item.text.len() < 4u64 { continue }
+        if !set_a.contains_str(item.text) && !seen_add.contains_str(item.text) {
+            seen_add.insert(item.text.clone(), true)
+            total_added += 1u64
+            if added.len() < limit {
+                added.push(StringDeltaItem {
+                    va: item.va,
+                    text: item.text.clone(),
+                    refs: collect_string_refs_for_va(sb, item.va),
+                })
+            }
+        }
+    }
+    for item in sa.strings {
+        if item.text.len() < 4u64 { continue }
+        if !set_b.contains_str(item.text) && !seen_rem.contains_str(item.text) {
+            seen_rem.insert(item.text.clone(), true)
+            total_removed += 1u64
+            if removed.len() < limit {
+                removed.push(StringDeltaItem {
+                    va: item.va,
+                    text: item.text.clone(),
+                    refs: collect_string_refs_for_va(sa, item.va),
+                })
+            }
+        }
+    }
+
+    StringsDelta { total_added, total_removed, added, removed }
 }

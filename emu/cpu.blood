@@ -90,6 +90,14 @@ pub struct CallLogEntry {
     pub ret: u64,
 }
 
+pub struct SysregEvent {
+    pub pc: u64,
+    pub enc: u64,
+    pub name: str,
+    pub val: u64,
+    pub is_write: bool,
+}
+
 pub struct EmuCheckpoint {
     pub mem_epoch: u32,
     pub xregs: [u64; 32],
@@ -115,9 +123,12 @@ pub struct EmuCheckpoint {
     pub trace_self_mod_len: u64,
     pub trace_stdout_len: u64,
     pub call_log_len: u64,
+    pub sysreg_events_len: u64,
     pub cov_edges_len: u64,
     pub last_call_site: u64,
     pub cov_entry_recorded: bool,
+    pub exclusive_valid: bool,
+    pub exclusive_addr: u64,
 }
 
 pub struct WatchRange {
@@ -171,6 +182,10 @@ pub struct EmuCpu {
     pub import_stubs: core.U64Map,   // stub va -> name index
     pub import_names: Vec<str>,
     pub ret_overrides: Map<str, u64>,
+    pub sysregs: Map<u64, u64>,
+    pub sysreg_events: Vec<SysregEvent>,
+    pub exclusive_valid: bool,
+    pub exclusive_addr: u64,
     pub pending_watch: Option<StopReason>,
     pub last_stop: Option<StopReason>,
     pub insn_buf: [u8; 16],
@@ -271,6 +286,10 @@ pub fn EmuCpu.new(arch: u8) -> EmuCpu {
         import_stubs: core.U64Map.with_capacity(64u64),
         import_names: Vec.new<str>(),
         ret_overrides: Map.new<str, u64>(),
+        sysregs: Map.new<u64, u64>(),
+        sysreg_events: Vec.new<SysregEvent>(),
+        exclusive_valid: false,
+        exclusive_addr: 0u64,
         pending_watch: .None,
         last_stop: .None,
         insn_buf: [0u8; 16],
@@ -691,6 +710,37 @@ pub fn EmuCpu.add_watch(mut cpu: EmuCpu, start: u64, len: u64, is_write: bool) {
     cpu.watches.push(WatchRange { start, end: start + len, is_write })
 }
 
+pub fn EmuCpu.set_sysreg(mut cpu: EmuCpu, enc: u64, val: u64) {
+    let key = enc & 0x7fffu64
+    if key == 0x5e82u64 { cpu.fs_base = val }
+    if key == 0x5a10u64 { cpu.flags = val }
+    let _ = cpu.sysregs.insert(key, val)
+}
+
+pub fn EmuCpu.set_sysreg_by_name(mut cpu: EmuCpu, name: str, val: u64) -> Option<u64> {
+    let enc = arm64.parse_sysreg_encoding(name)?
+    cpu.set_sysreg(enc, val)
+    .Some(enc)
+}
+
+pub fn EmuCpu.get_sysreg(mut cpu: EmuCpu, enc: u64) -> u64 {
+    let key = enc & 0x7fffu64
+    if key == 0x5a10u64 { return cpu.flags }
+    if cpu.sysregs.lookup(key) is .Some(v) { return v }
+    if key == 0x5e82u64 { return cpu.fs_base }
+    if key == 0x5f01u64 || key == 0x5f02u64 {
+        cpu.rdtsc_counter = cpu.rdtsc_counter + 1u64
+        return cpu.rdtsc_counter
+    }
+    0u64
+}
+
+pub fn EmuCpu.record_sysreg_event(mut cpu: EmuCpu, pc: u64, enc: u64, name: str, val: u64, is_write: bool) {
+    if cpu.sysreg_events.len() < 4096u64 {
+        cpu.sysreg_events.push(SysregEvent { pc, enc, name: name.clone(), val, is_write })
+    }
+}
+
 @overflow(wrap)
 pub fn EmuCpu.record_cov_edge(mut cpu: EmuCpu, src_va: u64, dst_va: u64) {
     if !cpu.track_cov_edges { return }
@@ -745,9 +795,12 @@ pub fn EmuCpu.checkpoint(mut cpu: EmuCpu) -> EmuCheckpoint {
         trace_self_mod_len: cpu.trace.self_mod_pages.len(),
         trace_stdout_len: cpu.trace.stdout_buf.len(),
         call_log_len: cpu.call_log.len(),
+        sysreg_events_len: cpu.sysreg_events.len(),
         cov_edges_len: cpu.cov_edges.len(),
         last_call_site: cpu.last_call_site,
         cov_entry_recorded: cpu.cov_entry_recorded,
+        exclusive_valid: cpu.exclusive_valid,
+        exclusive_addr: cpu.exclusive_addr,
     }
 }
 
@@ -787,10 +840,15 @@ pub fn EmuCpu.restore(mut cpu: EmuCpu, cp: EmuCheckpoint) {
         cpu.trace.elapsed_ns = cp.elapsed_ns
     }
 
-    // Truncate call_log back to checkpoint.
+    // Truncate call_log and sysreg_events back to checkpoint.
     while cpu.call_log.len() > cp.call_log_len {
         let _ = (try cpu.call_log.pop()).ok()
     }
+    while cpu.sysreg_events.len() > cp.sysreg_events_len {
+        let _ = (try cpu.sysreg_events.pop()).ok()
+    }
+    cpu.exclusive_valid = cp.exclusive_valid
+    cpu.exclusive_addr = cp.exclusive_addr
 
     // O(new edges) unwind of cov_edges and cov_edge_set.
     while cpu.cov_edges.len() > cp.cov_edges_len {
@@ -818,6 +876,9 @@ pub fn EmuCpu.heap_alloc(mut cpu: EmuCpu, size: u64) -> u64 {
 pub fn EmuCpu.check_watch(mut cpu: EmuCpu, pc: u64, va: u64, size: u8, val: u64, is_write: bool) {
     if cpu.mem.track_events {
         cpu.mem.record_mem_event(pc, va, val, size, is_write)
+    }
+    if cpu.mem.mmio_regions.len() > 0u64 {
+        cpu.mem.record_mmio_if_hit(pc, va, val, size, is_write)
     }
     for w in cpu.watches {
         if w.is_write == is_write && va + size.to_u64() > w.start && va < w.end {

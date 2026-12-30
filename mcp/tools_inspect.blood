@@ -243,6 +243,9 @@ priv fn write_converted_coord(
         w.field_str("func_va", format_hex_va(f.entry_va))
         w.field_u64("func_offset", eff_va - f.entry_va)
     }
+    if s.fileset_entry_for_va(eff_va) is .Some(kext) {
+        w.field_str("fileset_entry", kext)
+    }
     w.end_object()
 }
 
@@ -306,47 +309,45 @@ pub fn tool_info(st: McpServerState, args: std.json.Value, mut w: std.json.Write
     // Format-specific deep binary metadata (Mach-O MH_FILESET kernelcache entries, PE32+ .pdata/SEH/DVRT)
     let is_macho = s.format_name.contains("Mach-O")
     let is_pe = s.format_name.starts_with("PE")
-    if s.mode != session.MODE_RAW && s.path.len() > 0u64 && (is_macho || is_pe) {
-        if (try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(s.path))) is .Ok(map) {
-            let data = map.view_of()
-            if is_macho {
-                let fentries = image.macho_extract_fileset_entries(data)
-                w.field_u64("fileset_entry_count", fentries.len())
-                if fentries.len() > 0u64 {
-                    let take = if all_fileset || fileset_lim == 0u64 || fentries.len() <= fileset_lim {
-                        fentries.len()
-                    } else {
-                        fileset_lim
-                    }
-                    w.field_bool("fileset_truncated", take < fentries.len())
-                    w.key("fileset_entries")
-                    w.begin_array()
-                    for fi in 0u64..take {
-                        let fe = fentries[fi]
-                        w.begin_object()
-                        w.field_str("entry_id", fe.entry_id)
-                        w.field_str("vmaddr", format_hex_va(fe.vmaddr))
-                        w.field_str("fileoff", format_hex_va(fe.fileoff))
-                        w.end_object()
-                    }
-                    w.end_array()
-                }
+    if is_macho && s.mode != session.MODE_RAW {
+        let fentries = s.fileset_entries()
+        w.field_u64("fileset_entry_count", fentries.len())
+        if fentries.len() > 0u64 {
+            let take = if all_fileset || fileset_lim == 0u64 || fentries.len() <= fileset_lim {
+                fentries.len()
+            } else {
+                fileset_lim
             }
-            if is_pe {
-                let pdata = image.pe_pdata_entry_ranges(data)
-                let dvrt = image.pe_dvrt_reloc_rvas(data)
-                let dvrt_va = image.pe_dvrt_va_reloc_rvas(data)
-                let cf_h = image.pe_guard_cf_helper_rvas(data)
-                let cf_d = image.pe_guard_cf_dispatch_rvas(data)
-                w.key("pe_summary")
+            w.field_bool("fileset_truncated", take < fentries.len())
+            w.key("fileset_entries")
+            w.begin_array()
+            for fi in 0u64..take {
+                let fe = fentries[fi]
                 w.begin_object()
-                w.field_u64("pdata_entries", pdata.len())
-                w.field_u64("dvrt_relocs", dvrt.len())
-                w.field_u64("dvrt_va_relocs", dvrt_va.len())
-                w.field_u64("guard_cf_helpers", cf_h.len())
-                w.field_u64("guard_cf_dispatch", cf_d.len())
+                w.field_str("entry_id", fe.entry_id)
+                w.field_str("vmaddr", format_hex_va(fe.vmaddr))
+                w.field_str("fileoff", format_hex_va(fe.fileoff))
                 w.end_object()
             }
+            w.end_array()
+        }
+    }
+    if s.mode != session.MODE_RAW && s.path.len() > 0u64 && is_pe {
+        if (try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(s.path))) is .Ok(map) {
+            let data = map.view_of()
+            let pdata = image.pe_pdata_entry_ranges(data)
+            let dvrt = image.pe_dvrt_reloc_rvas(data)
+            let dvrt_va = image.pe_dvrt_va_reloc_rvas(data)
+            let cf_h = image.pe_guard_cf_helper_rvas(data)
+            let cf_d = image.pe_guard_cf_dispatch_rvas(data)
+            w.key("pe_summary")
+            w.begin_object()
+            w.field_u64("pdata_entries", pdata.len())
+            w.field_u64("dvrt_relocs", dvrt.len())
+            w.field_u64("dvrt_va_relocs", dvrt_va.len())
+            w.field_u64("guard_cf_helpers", cf_h.len())
+            w.field_u64("guard_cf_dispatch", cf_d.len())
+            w.end_object()
             try { map.close()? } catch { _ => {} }
         }
     }
@@ -899,6 +900,9 @@ pub fn tool_search(st: McpServerState, args: std.json.Value, mut w: std.json.Wri
                 w.field_str("func_va", format_hex_va(hit_fvas[hi]))
                 w.field_str("func_name", hit_fnames[hi])
             }
+            if s.fileset_entry_for_va(hit_vas[hi]) is .Some(kext) {
+                w.field_str("fileset_entry", kext)
+            }
             w.field_str("disasm", hit_disasms[hi])
             if hit_targets[hi] != 0u64 {
                 w.field_str("target", format_hex_va(hit_targets[hi]))
@@ -922,90 +926,81 @@ pub fn tool_search(st: McpServerState, args: std.json.Value, mut w: std.json.Wri
         } else {
             return .Err("missing 'target' (or 'value'/'query') for kind='xref_target'")
         }
-        let xbuf: Vec<xrefs.XrefRec> = []
-        s.xrefs.xrefs_to(target_va, mut xbuf)
+        let target_end = match resolve_arg_va_some(st.slots[idx], args, "target_end")? {
+            .Some(ev) => if ev > target_va { ev } else { target_va + 1u64 }
+            .None => target_va + 1u64
+        }
+        let seg_filter = opt_str(args, "segment", "")
+        let is_range = target_end > target_va + 1u64
+        let inc_data_ptrs = opt_bool(args, "include_data_ptrs", true)
         let seen_from = Set.new<u64>()
         let h_va: Vec<u64> = []
+        let h_tva: Vec<u64> = []
         let h_kind: Vec<str> = []
         let h_fva: Vec<u64> = []
         let h_fnm: Vec<str> = []
         let h_dis: Vec<str> = []
 
-        for xr in xbuf {
-            if h_va.len() >= limit { break }
-            if seen_from.contains(xr.from_va) { continue }
-            let _ = seen_from.insert(xr.from_va)
-            let fid = if xr.from_func != core.NONE { xr.from_func } else { s.find_func_containing(xr.from_va) }
-            let (fva, fnm) = if fid != core.NONE && fid.to_u64() < s.funcs.len() {
-                let f = s.funcs[fid.to_u64()]
-                (f.entry_va, s.display_name_at(f.entry_va))
-            } else {
-                (0u64, "")
+        if !is_range {
+            let xbuf: Vec<xrefs.XrefRec> = []
+            s.xrefs.xrefs_to(target_va, mut xbuf)
+            for xr in xbuf {
+                if h_va.len() >= limit { break }
+                if seen_from.contains(xr.from_va) { continue }
+                let _ = seen_from.insert(xr.from_va)
+                let fid = if xr.from_func != core.NONE { xr.from_func } else { s.find_func_containing(xr.from_va) }
+                let (fva, fnm) = if fid != core.NONE && fid.to_u64() < s.funcs.len() {
+                    let f = s.funcs[fid.to_u64()]
+                    (f.entry_va, s.display_name_at(f.entry_va))
+                } else {
+                    (0u64, "")
+                }
+                h_va.push(xr.from_va)
+                h_tva.push(xr.to_va)
+                h_kind.push(xrefs.xref_kind_name(xr.kind))
+                h_fva.push(fva)
+                h_fnm.push(fnm)
+                h_dis.push(disasm_one_line(s, xr.from_va))
             }
-            h_va.push(xr.from_va)
-            h_kind.push(xrefs.xref_kind_name(xr.kind))
-            h_fva.push(fva)
-            h_fnm.push(fnm)
-            h_dis.push(disasm_one_line(s, xr.from_va))
         }
 
-        // Also scan code segments for branch/call/RIP-rel references when xref index has none or scan_code is requested.
-        if h_va.len() == 0u64 || opt_bool(args, "scan_code", false) {
-            let fixed4 = is_fixed4_arch(s.arch)
-            let has_exec_seg = false
-            for seg in s.segments {
-                if (seg.perm & 4u8) != 0u8 || seg.seg_class == "CODE" { has_exec_seg = true; break }
-            }
-            let buf: Vec<u8> = []
-            let chunk_sz: u64 = 65536u64
-            for seg in s.segments {
+        // Scan code segments (incl. full ARM64 ADRP+ADD / ADRP+LDR / ADRP+STR pair resolution)
+        // whenever range mode, scan_code=true, or xref index returned nothing.
+        if is_range || h_va.len() == 0u64 || opt_bool(args, "scan_code", false) {
+            let chits = s.search_code_xrefs_range(target_va, target_end, seg_filter.clone(), limit)
+            for ch in chits {
                 if h_va.len() >= limit { break }
-                if has_exec_seg && s.mode != session.MODE_RAW && (seg.perm & 4u8) == 0u8 && seg.seg_class != "CODE" {
-                    continue
-                }
-                let cur_va = seg.start_va
-                while cur_va < seg.end_va && h_va.len() < limit {
-                    let rem = seg.end_va - cur_va
-                    let want = if fixed4 {
-                        if rem < chunk_sz { rem } else { chunk_sz }
-                    } else {
-                        if rem < chunk_sz + 16u64 { rem } else { chunk_sz + 16u64 }
-                    }
-                    let stop_at = if rem < chunk_sz { seg.end_va } else { cur_va + chunk_sz }
-                    s.read_bytes(cur_va, want, mut buf)
-                    if buf.len() == 0u64 { cur_va = stop_at; continue }
-                    let lines = session.decode_multiarch_lines(s.arch, s.is_be, cur_va, buf.view_of())
-                    let next_va = stop_at
-                    for ln in lines {
-                        if ln.va >= stop_at { break }
-                        let step = if ln.bytes_len > 0u8 { ln.bytes_len.to_u64() } else { 1u64 }
-                        next_va = ln.va + step
-                        if ln.has_target && ln.target == target_va && !seen_from.contains(ln.va) {
-                            let _ = seen_from.insert(ln.va)
-                            let fid = s.find_func_containing(ln.va)
-                            let (fva, fnm) = if fid != core.NONE && fid.to_u64() < s.funcs.len() {
-                                let f = s.funcs[fid.to_u64()]
-                                (f.entry_va, s.display_name_at(f.entry_va))
-                            } else {
-                                (0u64, "")
-                            }
-                            let kname = if ln.is_call { "call" } else if ln.is_branch { "jump" } else { "ref" }
-                            h_va.push(ln.va)
-                            h_kind.push(kname)
-                            h_fva.push(fva)
-                            h_fnm.push(fnm)
-                            h_dis.push(ln.text.clone())
-                            if h_va.len() >= limit { break }
-                        }
-                    }
-                    cur_va = if next_va > cur_va { next_va } else { stop_at }
-                }
+                if seen_from.contains(ch.from_va) { continue }
+                let _ = seen_from.insert(ch.from_va)
+                h_va.push(ch.from_va)
+                h_tva.push(ch.target_va)
+                h_kind.push(ch.kind.clone())
+                h_fva.push(ch.func_va)
+                h_fnm.push(ch.func_name.clone())
+                h_dis.push(ch.disasm.clone())
+            }
+        }
+
+        // Also scan data/rodata segments for raw, Mach-O chained-fixup, and PAC pointer xrefs.
+        if inc_data_ptrs && h_va.len() < limit {
+            let dhits = s.search_data_ptrs(target_va, target_end, seg_filter, limit - h_va.len())
+            for dh in dhits {
+                if h_va.len() >= limit { break }
+                if seen_from.contains(dh.slot_va) { continue }
+                let _ = seen_from.insert(dh.slot_va)
+                h_va.push(dh.slot_va)
+                h_tva.push(dh.target_va)
+                h_kind.push("data_ptr")
+                h_fva.push(0u64)
+                h_fnm.push(dh.segment.clone())
+                h_dis.push("ptr raw=${format_hex_va(dh.raw_val)} -> ${format_hex_va(dh.target_va)}")
             }
         }
 
         w.begin_object()
         w.field_str("kind", kind)
         w.field_str("target_va", format_hex_va(target_va))
+        if is_range { w.field_str("target_end", format_hex_va(target_end)) }
         w.field_str("target_sym", s.display_name_at(target_va))
         w.field_u64("count", h_va.len())
         w.key("hits")
@@ -1013,11 +1008,16 @@ pub fn tool_search(st: McpServerState, args: std.json.Value, mut w: std.json.Wri
         for hi in 0u64..h_va.len() {
             w.begin_object()
             w.field_str("va", format_hex_va(h_va[hi]))
-            w.field_str("target_va", format_hex_va(target_va))
+            w.field_str("target_va", format_hex_va(h_tva[hi]))
             w.field_str("kind", h_kind[hi])
             if h_fva[hi] != 0u64 {
                 w.field_str("func_va", format_hex_va(h_fva[hi]))
                 w.field_str("func_name", h_fnm[hi])
+            } else if h_fnm[hi].len() > 0u64 {
+                w.field_str("segment", h_fnm[hi])
+            }
+            if s.fileset_entry_for_va(h_va[hi]) is .Some(kext) {
+                w.field_str("fileset_entry", kext)
             }
             w.field_str("disasm", h_dis[hi])
             w.end_object()
@@ -1026,7 +1026,94 @@ pub fn tool_search(st: McpServerState, args: std.json.Value, mut w: std.json.Wri
         w.end_object()
         return .Ok(())
     }
-    .Err("invalid search kind '${kind}' (expected bytes|immediate|text|symbols|mnemonic|insn|xref_target)")
+    if kind == "data_ptrs" {
+        let target_va = if args.get_view("target") is .Some(_) {
+            resolve_arg_va_required(st.slots[idx], args, "target")?
+        } else if args.get_view("value") is .Some(_) {
+            resolve_arg_va_required(st.slots[idx], args, "value")?
+        } else if args.get_view("query") is .Some(_) {
+            resolve_arg_va_required(st.slots[idx], args, "query")?
+        } else {
+            return .Err("missing 'target' (or 'value'/'query') for kind='data_ptrs'")
+        }
+        let target_end = match resolve_arg_va_some(st.slots[idx], args, "target_end")? {
+            .Some(ev) => if ev > target_va { ev } else { target_va + 1u64 }
+            .None => target_va + 1u64
+        }
+        let seg_filter = opt_str(args, "segment", "")
+        let hits = s.search_data_ptrs(target_va, target_end, seg_filter, limit)
+        w.begin_object()
+        w.field_str("kind", kind)
+        w.field_str("target_va", format_hex_va(target_va))
+        if target_end > target_va + 1u64 { w.field_str("target_end", format_hex_va(target_end)) }
+        w.field_u64("count", hits.len())
+        w.key("hits")
+        w.begin_array()
+        for dh in hits {
+            w.begin_object()
+            w.field_str("slot_va", format_hex_va(dh.slot_va))
+            w.field_str("raw_val", format_hex_va(dh.raw_val))
+            w.field_str("target_va", format_hex_va(dh.target_va))
+            if dh.segment.len() > 0u64 { w.field_str("segment", dh.segment) }
+            let tsym = s.display_name_at(dh.target_va)
+            if !tsym.starts_with("sub_") || s.va_to_func.get_or_none(dh.target_va) != core.NONE {
+                w.field_str("target_sym", tsym)
+            }
+            if s.fileset_entry_for_va(dh.slot_va) is .Some(kext) {
+                w.field_str("fileset_entry", kext)
+            }
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return .Ok(())
+    }
+    if kind == "struct_offset" {
+        let off_u64 = if args.get_view("offset") is .Some(_) {
+            resolve_arg_va_required(st.slots[idx], args, "offset")?
+        } else if args.get_view("value") is .Some(_) {
+            resolve_arg_va_required(st.slots[idx], args, "value")?
+        } else if args.get_view("query") is .Some(_) {
+            resolve_arg_va_required(st.slots[idx], args, "query")?
+        } else {
+            return .Err("missing 'offset' (or 'value'/'query') for kind='struct_offset'")
+        }
+        let target_off = off_u64.cast_signed()
+        let access_f = to_lower(opt_str(args, "access", "all"))
+        let seg_filter = opt_str(args, "segment", "")
+        let include_sp = opt_bool(args, "include_sp", false)
+        let hits = s.search_struct_offset(target_off, access_f.clone(), seg_filter, include_sp, limit)
+        w.begin_object()
+        w.field_str("kind", kind)
+        w.field_str("offset_hex", format_hex_va(off_u64))
+        w.field_i64("offset", target_off)
+        w.field_str("access", access_f)
+        w.field_bool("include_sp", include_sp)
+        w.field_u64("count", hits.len())
+        w.key("hits")
+        w.begin_array()
+        for sh in hits {
+            w.begin_object()
+            w.field_str("va", format_hex_va(sh.va))
+            if sh.func_va != 0u64 {
+                w.field_str("func_va", format_hex_va(sh.func_va))
+                w.field_str("func_name", sh.func_name)
+            }
+            if s.fileset_entry_for_va(sh.va) is .Some(kext) {
+                w.field_str("fileset_entry", kext)
+            }
+            w.field_str("access", sh.access)
+            w.field_u64("width", sh.width.to_u64())
+            w.field_str("base_reg", sh.base_reg)
+            w.field_i64("offset", sh.offset)
+            w.field_str("disasm", sh.disasm)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return .Ok(())
+    }
+    .Err("invalid search kind '${kind}' (expected bytes|immediate|text|symbols|mnemonic|insn|xref_target|data_ptrs|struct_offset)")
 }
 
 // ---- Group 3: Deep Function Inspection, Batch Decompile, Disasm, Memory, Xrefs ----
@@ -1106,6 +1193,9 @@ fn write_func_inspection(
     w.field_u64("wave", f.wave.to_u64())
     w.field_u64("scc_id", f.scc_id.to_u64())
     if proto_str.len() > 0u64 { w.field_str("proto", proto_str) }
+    if sl.sess.fileset_entry_for_va(f.entry_va) is .Some(kext) {
+        w.field_str("fileset_entry", kext)
+    }
 
     if !compact {
         if fi < sl.sess.sem.summaries.len() && sl.sess.sem.summary_ready[fi] {
@@ -1454,10 +1544,13 @@ pub fn tool_batch_decompile(mut st: McpServerState, args: std.json.Value, mut w:
 pub fn tool_disasm(mut st: McpServerState, args: std.json.Value, mut w: std.json.Writer) -> Result<(), str> {
     let idx = st.resolve_idx_from_args(args)?
     let has_len = args.get_view("len") is .Some(_)
+    let end_va_opt = resolve_arg_va_some(st.slots[idx], args, "end_va")?
+    let has_end = end_va_opt is .Some(_)
+    let annotate = opt_bool(args, "annotate", true)
     let req_len = opt_u64(args, "len", 128u64)
-    let len = if req_len > 16384u64 { 16384u64 } else { req_len }
+    let len = if req_len > 65536u64 { 65536u64 } else { req_len }
 
-    if !has_len {
+    if !has_len && !has_end {
         if resolve_slot_func_id(st.slots[idx], args) is .Some(fid) {
             let entry_va = st.slots[idx].sess.funcs[fid.to_u64()].entry_va
             let dname = st.slots[idx].sess.display_name_at(entry_va)
@@ -1474,6 +1567,9 @@ pub fn tool_disasm(mut st: McpServerState, args: std.json.Value, mut w: std.json
             w.begin_object()
             w.field_str("name", dname)
             w.field_str("va", format_hex_va(entry_va))
+            if st.slots[idx].sess.fileset_entry_for_va(entry_va) is .Some(kext) {
+                w.field_str("fileset_entry", kext)
+            }
             w.field_u64("count", lines_copy.len())
             w.key("lines")
             w.begin_array()
@@ -1500,11 +1596,23 @@ pub fn tool_disasm(mut st: McpServerState, args: std.json.Value, mut w: std.json
     }
 
     let va = resolve_arg_va_required(st.slots[idx], args, "target")?
+    if end_va_opt is .Some(ev) {
+        if ev <= va { return .Err("end_va must be greater than target VA") }
+        let span = ev - va
+        len = if span > 65536u64 { 65536u64 } else { span }
+    }
     let bytes: Vec<u8> = []
     st.slots[idx].read_bytes_rebased(va, len, mut bytes)
     let lines = session.decode_multiarch_lines(st.slots[idx].sess.arch, st.slots[idx].sess.is_be, va, bytes.view_of())
+    if annotate {
+        st.slots[idx].sess.annotate_disasm_lines(mut lines)
+    }
     w.begin_object()
     w.field_str("va", format_hex_va(va))
+    if has_end { w.field_str("end_va", format_hex_va(va + bytes.len())) }
+    if st.slots[idx].sess.fileset_entry_for_va(va) is .Some(kext) {
+        w.field_str("fileset_entry", kext)
+    }
     w.field_u64("bytes_read", bytes.len())
     w.field_u64("count", lines.len())
     w.key("lines")
@@ -1521,14 +1629,19 @@ pub fn tool_disasm(mut st: McpServerState, args: std.json.Value, mut w: std.json
                 w.field_str("target_sym", tsym)
             }
         }
-        let cmt = if ln.comment.len() > 0u64 {
-            ln.comment.clone()
-        } else if st.slots[idx].sess.comments.get_view(ln.va) is .Some(c) {
+        let user_cmt = if st.slots[idx].sess.comments.get_view(ln.va) is .Some(c) {
             c.to_owned()
         } else if st.slots[idx].sess.repeatable_cmts.get_view(ln.va) is .Some(r) {
             r.to_owned()
         } else {
             ""
+        }
+        let cmt = if user_cmt.len() > 0u64 && ln.comment.len() > 0u64 && !user_cmt.contains(ln.comment) {
+            "${user_cmt} ; ${ln.comment}"
+        } else if user_cmt.len() > 0u64 {
+            user_cmt
+        } else {
+            ln.comment.clone()
         }
         if cmt.len() > 0u64 { w.field_str("comment", cmt) }
         if st.slots[idx].sess.patches.is_patched(ln.va) { w.field_bool("patched", true) }
@@ -1603,36 +1716,166 @@ pub fn tool_read_memory(st: McpServerState, args: std.json.Value, mut w: std.jso
         }
         w.end_array()
     } else if fmt == "u64_array" || fmt == "i64_array" || fmt == "ptr_table" {
+        let decode_chained = opt_bool(args, "decode_chained", s.format_name.contains("Mach-O") || s.arch == session.ARCH_ARM64)
         w.key("values")
         w.begin_array()
         let str_map_pt = if fmt == "ptr_table" { build_string_va_map(s.strings.view_of()) } else { core.U64Map.new() }
         let stride: u64 = if fmt == "ptr_table" && !s.is_64 { 4u64 } else { 8u64 }
         let pos: u64 = 0u64
         while pos + stride <= buf.len() {
-            let v = if stride == 4u64 {
+            let raw_v = if stride == 4u64 {
                 read_u32_e(buf.view_of(), pos, use_be).to_u64()
             } else {
                 read_u64_e(buf.view_of(), pos, use_be)
             }
             if fmt == "ptr_table" {
+                let slot_va = va + pos
+                let eff_v = if decode_chained && stride == 8u64 {
+                    s.decode_chained_ptr_at(slot_va, raw_v) ?? raw_v
+                } else {
+                    raw_v
+                }
                 w.begin_object()
-                w.field_str("slot", format_hex_va(va + pos))
-                w.field_str("target", format_hex_va(v))
-                let nm = s.display_name_at(v)
-                if !nm.starts_with("sub_") || s.va_to_func.get_or_none(v) != core.NONE {
+                w.field_str("slot", format_hex_va(slot_va))
+                w.field_str("target", format_hex_va(eff_v))
+                if eff_v != raw_v {
+                    w.field_str("raw", format_hex_va(raw_v))
+                }
+                let nm = s.display_name_at(eff_v)
+                if !nm.starts_with("sub_") || s.va_to_func.get_or_none(eff_v) != core.NONE {
                     w.field_str("symbol", nm)
                 }
-                let si = str_map_pt.get_or_none(v)
+                let si = str_map_pt.get_or_none(eff_v)
                 if si != core.NONE && si.to_u64() < s.strings.len() {
                     w.field_str("string_preview", utf8_truncate(s.strings[si.to_u64()].text, 96u64))
+                } else if s.read_cstring_preview(eff_v, 96u64) is .Some(sp) {
+                    w.field_str("string_preview", sp)
+                }
+                if s.fileset_entry_for_va(eff_v) is .Some(kext) {
+                    w.field_str("fileset_entry", kext)
                 }
                 w.end_object()
             } else if fmt == "i64_array" {
-                w.i64(std.u64.cast_signed(v))
+                w.i64(std.u64.cast_signed(raw_v))
             } else {
-                w.str(format_hex_va(v))
+                w.str(format_hex_va(raw_v))
             }
             pos += stride
+        }
+        w.end_array()
+    } else if fmt == "struct_table" {
+        let req_stride = opt_u64(args, "stride", 24u64)
+        let rec_stride = if req_stride < 8u64 { 8u64 } else if req_stride > 4096u64 { 4096u64 } else { req_stride }
+        let decode_chained = opt_bool(args, "decode_chained", s.format_name.contains("Mach-O") || s.arch == session.ARCH_ARM64)
+        let str_map_st = build_string_va_map(s.strings.view_of())
+        let field_names: Vec<str> = []
+        let field_offs: Vec<u64> = []
+        let field_kinds: Vec<str> = []
+        if args.get_view("fields") is .Some(farr) {
+            for fi in 0u64..farr.len() {
+                if farr.at_view(fi) is .Some(fv) {
+                    let foff = match fv.get_view("offset") {
+                        .Some(ov) => ov.as_u64() ?? 0u64
+                        .None => 0u64
+                    }
+                    let fk = match fv.get_view("kind") {
+                        .Some(kv) => kv.as_str() ?? "ptr"
+                        .None => "ptr"
+                    }
+                    let fnm = match fv.get_view("name") {
+                        .Some(nv) => nv.as_str() ?? "off_${format_hex_va(foff)}"
+                        .None => "off_${format_hex_va(foff)}"
+                    }
+                    field_names.push(fnm)
+                    field_offs.push(foff)
+                    field_kinds.push(fk)
+                }
+            }
+        }
+        w.field_u64("stride", rec_stride)
+        w.key("records")
+        w.begin_array()
+        let ridx: u64 = 0u64
+        let pos: u64 = 0u64
+        while pos + rec_stride <= buf.len() {
+            let rec_va = va + pos
+            w.begin_object()
+            w.field_u64("index", ridx)
+            w.field_str("va", format_hex_va(rec_va))
+            if field_offs.len() > 0u64 {
+                w.key("fields")
+                w.begin_object()
+                for fi in 0u64..field_offs.len() {
+                    let foff = field_offs[fi]
+                    let fk = field_kinds[fi]
+                    let fnm = field_names[fi]
+                    let fslot = rec_va + foff
+                    if fk == "u8" && pos + foff + 1u64 <= buf.len() {
+                        w.field_u64(fnm, buf[pos + foff].to_u64())
+                    } else if fk == "u16" && pos + foff + 2u64 <= buf.len() {
+                        w.field_u64(fnm, read_u16_e(buf.view_of(), pos + foff, use_be).to_u64())
+                    } else if (fk == "u32" || fk == "i32") && pos + foff + 4u64 <= buf.len() {
+                        let v32 = read_u32_e(buf.view_of(), pos + foff, use_be)
+                        if fk == "i32" { w.field_i64(fnm, std.u32.cast_signed(v32).to_i64()) } else { w.field_u64(fnm, v32.to_u64()) }
+                    } else if pos + foff + 8u64 <= buf.len() {
+                        let raw_q = read_u64_e(buf.view_of(), pos + foff, use_be)
+                        if fk == "u64" {
+                            w.field_str(fnm, format_hex_va(raw_q))
+                        } else if fk == "i64" {
+                            w.field_i64(fnm, std.u64.cast_signed(raw_q))
+                        } else {
+                            let eff = if decode_chained { s.decode_chained_ptr_at(fslot, raw_q) ?? raw_q } else { raw_q }
+                            w.key(fnm)
+                            w.begin_object()
+                            w.field_str("va", format_hex_va(eff))
+                            if eff != raw_q { w.field_str("raw", format_hex_va(raw_q)) }
+                            let nm = s.display_name_at(eff)
+                            if !nm.starts_with("sub_") || s.va_to_func.get_or_none(eff) != core.NONE {
+                                w.field_str("symbol", nm)
+                            }
+                            let si = str_map_st.get_or_none(eff)
+                            if si != core.NONE && si.to_u64() < s.strings.len() {
+                                w.field_str("string", utf8_truncate(s.strings[si.to_u64()].text, 96u64))
+                            } else if s.read_cstring_preview(eff, 96u64) is .Some(sp) {
+                                w.field_str("string", sp)
+                            }
+                            w.end_object()
+                        }
+                    }
+                }
+                w.end_object()
+            } else {
+                w.key("slots")
+                w.begin_array()
+                let foff: u64 = 0u64
+                while foff + 8u64 <= rec_stride {
+                    let raw_q = read_u64_e(buf.view_of(), pos + foff, use_be)
+                    let fslot = rec_va + foff
+                    let decoded_opt: Option<u64> = if decode_chained { s.decode_chained_ptr_at(fslot, raw_q) } else { .None }
+                    w.begin_object()
+                    w.field_str("off", format_hex_va(foff))
+                    w.field_str("raw", format_hex_va(raw_q))
+                    if decoded_opt is .Some(eff) {
+                        w.field_str("ptr", format_hex_va(eff))
+                        let nm = s.display_name_at(eff)
+                        if !nm.starts_with("sub_") || s.va_to_func.get_or_none(eff) != core.NONE {
+                            w.field_str("symbol", nm)
+                        }
+                        let si = str_map_st.get_or_none(eff)
+                        if si != core.NONE && si.to_u64() < s.strings.len() {
+                            w.field_str("string", utf8_truncate(s.strings[si.to_u64()].text, 96u64))
+                        } else if s.read_cstring_preview(eff, 96u64) is .Some(sp) {
+                            w.field_str("string", sp)
+                        }
+                    }
+                    w.end_object()
+                    foff += 8u64
+                }
+                w.end_array()
+            }
+            w.end_object()
+            ridx += 1u64
+            pos += rec_stride
         }
         w.end_array()
     } else if fmt == "f32_array" {

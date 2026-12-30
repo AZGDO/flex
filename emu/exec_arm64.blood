@@ -624,6 +624,34 @@ priv fn step_arm64_extra(mut cpu: EmuCpu, pc: u64, raw: u32) -> Result<bool, Sto
 }
 
 @overflow(wrap)
+priv fn a64_resolve_pac_va(mut cpu: EmuCpu, va: u64) -> u64 {
+    if va == cpu.ret_sentinel { return va }
+    if cpu.mem.find_page_idx(va & PAGE_MASK) is .Some(_) { return va }
+    if (va & (1u64 << 55u64)) != 0u64 {
+        let c48 = va | 0xffff_0000_0000_0000u64
+        if c48 == cpu.ret_sentinel || cpu.mem.find_page_idx(c48 & PAGE_MASK) is .Some(_) { return c48 }
+        let c47 = va | 0xffff_8000_0000_0000u64
+        if c47 == cpu.ret_sentinel || cpu.mem.find_page_idx(c47 & PAGE_MASK) is .Some(_) { return c47 }
+        let c41 = (va & 0x0000_01ff_ffff_ffffu64) | 0xffff_fe00_0000_0000u64
+        if c41 == cpu.ret_sentinel || cpu.mem.find_page_idx(c41 & PAGE_MASK) is .Some(_) { return c41 }
+    } else {
+        let c48 = va & 0x0000_ffff_ffff_ffffu64
+        if c48 == cpu.ret_sentinel || cpu.mem.find_page_idx(c48 & PAGE_MASK) is .Some(_) { return c48 }
+        let c47 = va & 0x0000_7fff_ffff_ffffu64
+        if c47 == cpu.ret_sentinel || cpu.mem.find_page_idx(c47 & PAGE_MASK) is .Some(_) { return c47 }
+    }
+    va
+}
+
+@overflow(wrap)
+priv fn a64_size_mask(sz: u8) -> u64 {
+    if sz == 1u8 { 0xffu64 }
+    else if sz == 2u8 { 0xffffu64 }
+    else if sz == 4u8 { 0xffff_ffffu64 }
+    else { 0xffff_ffff_ffff_ffffu64 }
+}
+
+@overflow(wrap)
 pub fn step_arm64(mut cpu: EmuCpu) -> Option<StopReason> {
     let pc = cpu.pc
     let .Some(raw) = cpu.mem.read_u32(pc) else {
@@ -647,12 +675,128 @@ pub fn step_arm64(mut cpu: EmuCpu) -> Option<StopReason> {
     let cond_taken = false
 
     match ins.op {
-        arm64.OP_NOP | arm64.OP_HINT | arm64.OP_PAC | arm64.OP_PRFM | arm64.OP_BARRIER | arm64.OP_CLREX => {
+        arm64.OP_NOP | arm64.OP_HINT | arm64.OP_PAC | arm64.OP_PRFM | arm64.OP_BARRIER => {
+            cpu.pc = next_pc
+        }
+        arm64.OP_CLREX => {
+            cpu.exclusive_valid = false
+            cpu.pc = next_pc
+        }
+        arm64.OP_GENTER => {
+            let gname = if ins.subop == 1u8 { "gexit" } else { "genter" }
+            cpu.record_sysreg_event(pc, ins.subop.to_u64(), gname, 0u64, true)
+            cpu.pc = next_pc
+        }
+        arm64.OP_MRS => {
+            let enc = ins.imm.cast_unsigned() & 0x7fffu64
+            let val = cpu.get_sysreg(enc)
+            a64_w_zr(mut cpu, ins.rd, val, true)
+            cpu.record_sysreg_event(pc, enc, arm64.format_sysreg_name(enc), val, false)
+            cpu.pc = next_pc
+        }
+        arm64.OP_MSR => {
+            let enc = ins.imm.cast_unsigned() & 0x7fffu64
+            if ins.subop == 1u8 {
+                // MSR PSTATE immediate (e.g. DAIFSet / DAIFClr / PAN / UAO / SPSEL)
+                cpu.record_sysreg_event(pc, enc, "pstate", enc, true)
+            } else {
+                let val = a64_r_zr(cpu, ins.rn, true)
+                cpu.set_sysreg(enc, val)
+                cpu.record_sysreg_event(pc, enc, arm64.format_sysreg_name(enc), val, true)
+            }
+            cpu.pc = next_pc
+        }
+        arm64.OP_SYS => {
+            let enc = ins.imm.cast_unsigned() & 0x3fffu64
+            let op1 = (enc >> 11u64) & 7u64
+            let crn = (enc >> 7u64) & 15u64
+            let crm = (enc >> 3u64) & 15u64
+            let op2 = enc & 7u64
+            let arg_val = a64_r_zr(cpu, ins.rd, true)
+            // DC ZVA: zero 64-byte cache line when mapped
+            if op1 == 3u64 && crn == 7u64 && crm == 4u64 && op2 == 1u64 {
+                let line_va = arg_val & 0xffff_ffff_ffff_ffc0u64
+                if cpu.mem.find_page_idx(line_va & PAGE_MASK) is .Some(_) {
+                    let off: u64 = 0u64
+                    while off < 64u64 {
+                        let _ = cpu.mem.write_u64(line_va + off, 0u64)
+                        off += 8u64
+                    }
+                }
+                cpu.record_sysreg_event(pc, enc, "dc_zva", arg_val, true)
+            } else {
+                let sname = if crn == 8u64 { "tlbi" }
+                    else if crn == 7u64 && crm == 5u64 { "ic" }
+                    else if crn == 7u64 { "dc" }
+                    else { "sys" }
+                cpu.record_sysreg_event(pc, enc, sname, arg_val, true)
+            }
+            cpu.pc = next_pc
+        }
+        arm64.OP_CAS => {
+            is_load = true
+            is_store = true
+            let addr = a64_r_sp(cpu, ins.rn, true)
+            mem_addr = addr
+            let sz = if ins.size > 0u8 { ins.size } else { 8u8 }
+            let mask = a64_size_mask(sz)
+            let old = match a64_load_mem(mut cpu, pc, addr, sz, false, ins.sf) {
+                .Ok(x) => x & mask
+                .Err(sr) => return .Some(sr)
+            }
+            let expected = a64_r_zr(cpu, ins.rm, ins.sf) & mask
+            let desired = a64_r_zr(cpu, ins.rd, ins.sf) & mask
+            if old == expected {
+                if a64_store_mem(mut cpu, pc, addr, sz, desired) is .Some(sr) {
+                    return .Some(sr)
+                }
+                mem_val = desired
+            } else {
+                mem_val = old
+            }
+            // ARM64 CAS Rs, Rt, [Rn] writes original memory value back into Rs (`ins.rm`).
+            a64_w_zr(mut cpu, ins.rm, old, ins.sf)
+            cpu.pc = next_pc
+        }
+        arm64.OP_LDATOMIC => {
+            is_load = true
+            is_store = true
+            let addr = a64_r_sp(cpu, ins.rn, true)
+            mem_addr = addr
+            let sz = if ins.size > 0u8 { ins.size } else { 8u8 }
+            let mask = a64_size_mask(sz)
+            let bits: u64 = sz.to_u64() * 8u64
+            let old = match a64_load_mem(mut cpu, pc, addr, sz, false, ins.sf) {
+                .Ok(x) => x & mask
+                .Err(sr) => return .Some(sr)
+            }
+            let rs = a64_r_zr(cpu, ins.rm, ins.sf) & mask
+            let kind = ins.subop & 0xfu8
+            let new_v: u64 = if kind == 0u8 { (old + rs) & mask }                                     // LDADD
+                else if kind == 1u8 { (old & (rs ^ mask)) & mask }                                    // LDCLR
+                else if kind == 2u8 { (old ^ rs) & mask }                                             // LDEOR
+                else if kind == 3u8 { (old | rs) & mask }                                             // LDSET
+                else if kind == 4u8 {                                                                  // LDSMAX
+                    let so = std.u64.cast_signed(a64_sext(old, bits))
+                    let sr = std.u64.cast_signed(a64_sext(rs, bits))
+                    if so > sr { old } else { rs }
+                } else if kind == 5u8 {                                                                // LDSMIN
+                    let so = std.u64.cast_signed(a64_sext(old, bits))
+                    let sr = std.u64.cast_signed(a64_sext(rs, bits))
+                    if so < sr { old } else { rs }
+                } else if kind == 6u8 { if old > rs { old } else { rs } }                              // LDUMAX
+                else if kind == 7u8 { if old < rs { old } else { rs } }                                // LDUMIN
+                else { rs }                                                                            // SWP (kind==8)
+            if a64_store_mem(mut cpu, pc, addr, sz, new_v) is .Some(sr) {
+                return .Some(sr)
+            }
+            mem_val = new_v
+            a64_w_zr(mut cpu, ins.rd, old, ins.sf)
             cpu.pc = next_pc
         }
         arm64.OP_LDRAA => {
             is_load = true
-            let base = a64_r_sp(cpu, ins.rn, true)
+            let base = a64_resolve_pac_va(mut cpu, a64_r_sp(cpu, ins.rn, true))
             let off = std.i64.cast_unsigned(ins.imm)
             mem_addr = base + off
             let v = match a64_load_mem(mut cpu, pc, mem_addr, 8u8, false, true) {
@@ -673,6 +817,10 @@ pub fn step_arm64(mut cpu: EmuCpu) -> Option<StopReason> {
             }
             mem_val = v
             a64_w_zr(mut cpu, ins.rd, v, ins.sf)
+            if ins.subop >= 2u8 {
+                cpu.exclusive_valid = true
+                cpu.exclusive_addr = mem_addr
+            }
             cpu.pc = next_pc
         }
         arm64.OP_STLR => {
@@ -683,6 +831,43 @@ pub fn step_arm64(mut cpu: EmuCpu) -> Option<StopReason> {
             if a64_store_mem(mut cpu, pc, mem_addr, ins.size, v) is .Some(sr) {
                 return .Some(sr)
             }
+            if ins.subop >= 1u8 {
+                // STXR / STLXR: Rs (`ins.rm`) receives 0 on exclusive store success.
+                a64_w_zr(mut cpu, ins.rm, 0u64, false)
+                cpu.exclusive_valid = false
+            }
+            cpu.pc = next_pc
+        }
+        arm64.OP_LDXP => {
+            is_load = true
+            mem_addr = a64_r_sp(cpu, ins.rn, true)
+            let sz = if ins.sf { 8u8 } else { 4u8 }
+            let v1 = match a64_load_mem(mut cpu, pc, mem_addr, sz, false, ins.sf) {
+                .Ok(x) => x
+                .Err(sr) => return .Some(sr)
+            }
+            let v2 = match a64_load_mem(mut cpu, pc, mem_addr + sz.to_u64(), sz, false, ins.sf) {
+                .Ok(x) => x
+                .Err(sr) => return .Some(sr)
+            }
+            mem_val = v1
+            a64_w_zr(mut cpu, ins.rd, v1, ins.sf)
+            a64_w_zr(mut cpu, ins.rt2, v2, ins.sf)
+            cpu.exclusive_valid = true
+            cpu.exclusive_addr = mem_addr
+            cpu.pc = next_pc
+        }
+        arm64.OP_STXP => {
+            is_store = true
+            mem_addr = a64_r_sp(cpu, ins.rn, true)
+            let sz = if ins.sf { 8u8 } else { 4u8 }
+            let v1 = a64_r_zr(cpu, ins.rd, ins.sf)
+            let v2 = a64_r_zr(cpu, ins.rt2, ins.sf)
+            mem_val = v1
+            if a64_store_mem(mut cpu, pc, mem_addr, sz, v1) is .Some(sr) { return .Some(sr) }
+            if a64_store_mem(mut cpu, pc, mem_addr + sz.to_u64(), sz, v2) is .Some(sr) { return .Some(sr) }
+            a64_w_zr(mut cpu, ins.rm, 0u64, false)
+            cpu.exclusive_valid = false
             cpu.pc = next_pc
         }
         arm64.OP_BRK => {
@@ -697,7 +882,7 @@ pub fn step_arm64(mut cpu: EmuCpu) -> Option<StopReason> {
             }
         }
         arm64.OP_RET => {
-            let target = a64_r_zr(cpu, ins.rn, true)
+            let target = a64_resolve_pac_va(mut cpu, a64_r_zr(cpu, ins.rn, true))
             is_ret = true
             is_indirect = true
             is_branch = true
@@ -722,7 +907,7 @@ pub fn step_arm64(mut cpu: EmuCpu) -> Option<StopReason> {
             cpu.pc = ins.target
         }
         arm64.OP_BR => {
-            let target = a64_r_zr(cpu, ins.rn, true)
+            let target = a64_resolve_pac_va(mut cpu, a64_r_zr(cpu, ins.rn, true))
             is_branch = true
             is_indirect = true
             cond_taken = true
@@ -732,7 +917,7 @@ pub fn step_arm64(mut cpu: EmuCpu) -> Option<StopReason> {
             cpu.pc = target
         }
         arm64.OP_BLR => {
-            let target = a64_r_zr(cpu, ins.rn, true)
+            let target = a64_resolve_pac_va(mut cpu, a64_r_zr(cpu, ins.rn, true))
             is_branch = true
             is_indirect = true
             is_call = true

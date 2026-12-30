@@ -24,8 +24,9 @@ flex functions FILE [--name|--filter SUBSTR] [--wave N] [--status S]
                     [--offset N] [--limit N] [--json] [--symbols PATH]
                     [--pdb PATH] [--base VA] [--db PATH]
 
-flex disasm FILE (--function NAME | --address VA)
-                 [--base VA] [--symbols PATH] [--pdb PATH] [--db PATH] [--json]
+flex disasm FILE (--function NAME | --address VA) [--end VA | --len N]
+                 [--no-annotate] [--base VA] [--symbols PATH] [--pdb PATH]
+                 [--db PATH] [--json]
 
 flex decompile FILE (--function NAME | --address VA)
                     [--lang c|blood] [--fear] [--auto-name] [--no-types]
@@ -81,13 +82,15 @@ flex strings FILE [--filter|--query SUBSTR] [--no-xrefs]
 
 flex problems FILE [--limit N] [--base VA] [--json]
 
-flex search FILE [PATTERN] [--kind bytes|immediate|text|symbols|mnemonic|insn|xref_target]
-                           [--query|--pattern S] [--value N] [--width 1|2|4|8]
-                           [--limit N] [--json]
+flex search FILE [PATTERN] [--kind bytes|immediate|text|symbols|mnemonic|insn|xref_target|data_ptrs|struct_offset]
+                           [--query|--pattern S] [--value N] [--target VA]
+                           [--target-end VA] [--offset OFF] [--access all|read|write|addr]
+                           [--segment SUBSTR] [--include-sp] [--no-data-ptrs]
+                           [--width 1|2|4|8] [--limit N] [--json]
 
 flex read-mem FILE --va VA|SYM [--len N]
-                   [--format hex_ascii|hex|cstring|u32_array|i32_array|u64_array|ptr_table|f32_array|f64_array]
-                   [--base VA] [--json]
+                   [--format hex_ascii|hex|cstring|u32_array|i32_array|u64_array|ptr_table|struct_table|f32_array|f64_array]
+                   [--stride N] [--no-chained] [--base VA] [--json]
 
 flex xrefs FILE --target VA|SYM [--direction both|to|from|add|call_path]
                 [--from VA|SYM] [--to VA|SYM] [--kind K] [--db PATH] [--json]
@@ -149,8 +152,10 @@ flex flirt <stats|scan|load-fsig|save-fsig|add-sig> FILE
            [--path FSIG] [--target VA|SYM] [--name N] [--library L]
            [--min-conf F] [--db PATH] [--json]
 
-flex bindiff FILE_A FILE_B [--db-a PATH] [--db-b PATH] [--port-names]
-                           [--min-similarity 0.85] [--limit 200] [--json]
+flex bindiff FILE_A FILE_B [--only-changed] [--unmatched] [--strings-diff]
+                           [--diff-target VA|SYM] [--include-diff] [--diff-limit N]
+                           [--context N] [--db-a PATH] [--db-b PATH] [--port-names]
+                           [--min-similarity 0.85] [--offset N] [--limit 200] [--json]
 
 flex dbg <backend-info|launch|attach|connect> [FILE]
          [--host H] [--port P] [--backend auto|debugserver|lldb-server|gdbserver]
@@ -159,7 +164,8 @@ flex dbg <backend-info|launch|attach|connect> [FILE]
 
 flex emu <run|step|run-until|regs|read-mem|trace|diff-memory|commit> FILE
          [--entry VA|SYM] [--arg V] [--stop-va VA] [--max-steps N]
-         [--stop-on-self-mod] [--set-reg REG:VAL] [--write-mem VA:HEX]
+         [--stop-on-self-mod] [--set-reg REG:VAL] [--set-sysreg SYSREG:VAL]
+         [--map-mem VA:LEN[:mmio[:DEFAULT]]] [--write-mem VA:HEX]
          [--hook VA[:TAG]] [--stub-import VA:NAME[:RET]]
          [--va VA --len N] [--db PATH] [--out PATCHED_BIN] [--json]
 

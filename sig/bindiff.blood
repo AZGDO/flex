@@ -7,6 +7,20 @@ pub const MATCH_NAME: u8 = 0u8
 pub const MATCH_CFG_HIST: u8 = 1u8
 pub const MATCH_CALLGRAPH: u8 = 2u8
 pub const MATCH_FUZZY: u8 = 3u8
+pub const MATCH_EXACT_BODY: u8 = 4u8
+pub const MATCH_STRING: u8 = 5u8
+
+pub fn match_pass_name(pass: u8) -> str {
+    match pass {
+        0u8 => "name"
+        1u8 => "cfg_hist"
+        2u8 => "callgraph"
+        3u8 => "fuzzy"
+        4u8 => "exact_body"
+        5u8 => "string_anchor"
+        _ => "unknown"
+    }
+}
 
 pub const DIFF_EQUAL: u8 = 0u8
 pub const DIFF_DELETE: u8 = 1u8
@@ -39,12 +53,15 @@ pub struct FuncSummary {
     pub va: u64,
     pub name: str,
     pub code_size: u32,
+    pub insn_count: u32,
     pub block_count: u32,
     pub edge_count: u32,
     pub loop_count: u32,
     pub call_count: u32,
     pub cfg_hash: u64,
     pub prime_hist: u64,
+    pub body_hash: u64,
+    pub string_hashes: Vec<u64>,
     pub callees: Vec<u32>,
     pub callers: Vec<u32>,
 }
@@ -55,12 +72,15 @@ pub fn FuncSummary.empty(id: u32, va: u64, name: str) -> FuncSummary {
         va,
         name: name.clone(),
         code_size: 0u32,
+        insn_count: 0u32,
         block_count: 0u32,
         edge_count: 0u32,
         loop_count: 0u32,
         call_count: 0u32,
         cfg_hash: 0u64,
         prime_hist: 1u64,
+        body_hash: 0u64,
+        string_hashes: Vec.new<u64>(),
         callees: Vec.new<u32>(),
         callers: Vec.new<u32>(),
     }
@@ -71,6 +91,9 @@ pub struct FuncMatch {
     pub func_b: u32,
     pub similarity: f32,
     pub pass: u8,
+    pub changed: bool,
+    pub size_delta: i32,
+    pub insn_delta: i32,
 }
 
 pub struct BinDiffReport {
@@ -115,6 +138,52 @@ priv fn ratio_sim_u32(a: u32, b: u32) -> f32 {
     lo.to_f32() / hi.to_f32()
 }
 
+priv fn funcs_differ(a: FuncSummary, b: FuncSummary) -> bool {
+    if a.code_size != b.code_size { return true }
+    if a.insn_count != 0u32 && b.insn_count != 0u32 && a.insn_count != b.insn_count { return true }
+    if a.body_hash != 0u64 && b.body_hash != 0u64 {
+        return a.body_hash != b.body_hash
+    }
+    a.cfg_hash != b.cfg_hash || a.prime_hist != b.prime_hist
+}
+
+priv fn make_func_match(a: FuncSummary, b: FuncSummary, raw_sim: f32, pass: u8) -> FuncMatch {
+    let chg = funcs_differ(a, b)
+    let sim = if !chg && a.body_hash != 0u64 && b.body_hash != 0u64 {
+        1.0f32
+    } else if chg && raw_sim >= 0.995f32 {
+        0.99f32
+    } else {
+        raw_sim
+    }
+    FuncMatch {
+        func_a: a.id,
+        func_b: b.id,
+        similarity: sim,
+        pass,
+        changed: chg,
+        size_delta: b.code_size.to_i32() - a.code_size.to_i32(),
+        insn_delta: b.insn_count.to_i32() - a.insn_count.to_i32(),
+    }
+}
+
+priv fn count_shared_strings(a: [u64], b: [u64]) -> (u32, f32) {
+    if a.len() == 0u64 || b.len() == 0u64 { return (0u32, 0.0f32) }
+    let shared: u32 = 0u32
+    for ha in a {
+        for hb in b {
+            if ha == hb {
+                shared += 1u32
+                break
+            }
+        }
+    }
+    if shared == 0u32 { return (0u32, 0.0f32) }
+    let uni = a.len().to_u32() + b.len().to_u32() - shared
+    let jacc = if uni > 0u32 { shared.to_f32() / uni.to_f32() } else { 0.0f32 }
+    (shared, jacc)
+}
+
 priv fn structural_sim(a: FuncSummary, b: FuncSummary) -> f32 {
     let s_size = ratio_sim_u32(a.code_size, b.code_size)
     let s_blk = ratio_sim_u32(a.block_count, b.block_count)
@@ -124,7 +193,7 @@ priv fn structural_sim(a: FuncSummary, b: FuncSummary) -> f32 {
     let s_in = ratio_sim_u32(a.callers.len().to_u32(), b.callers.len().to_u32())
     let s_cfg: f32 = if a.cfg_hash != 0u64 && a.cfg_hash == b.cfg_hash { 1.0f32 } else { 0.0f32 }
     let s_hist: f32 = if a.prime_hist != 1u64 && a.prime_hist == b.prime_hist { 1.0f32 } else { 0.0f32 }
-    s_size * 0.18f32
+    let base = s_size * 0.18f32
         + s_blk * 0.22f32
         + s_edge * 0.18f32
         + s_loop * 0.08f32
@@ -132,6 +201,13 @@ priv fn structural_sim(a: FuncSummary, b: FuncSummary) -> f32 {
         + s_in * 0.06f32
         + s_cfg * 0.08f32
         + s_hist * 0.08f32
+    let (sh_str, jacc_str) = count_shared_strings(a.string_hashes.view_of(), b.string_hashes.view_of())
+    if sh_str > 0u32 {
+        let boosted = base * 0.72f32 + jacc_str * 0.28f32
+        if boosted > base { boosted } else { base }
+    } else {
+        base
+    }
 }
 
 priv fn build_call_graph(funcs: [FuncSummary]) -> graph.CsrDiGraph<(), ()> {
@@ -237,14 +313,97 @@ pub fn bindiff_functions(funcs_a: [FuncSummary], funcs_b: [FuncSummary]) -> BinD
                     b_to_a[j] = i.to_u32()
                     let sim = structural_sim(funcs_a[i], funcs_b[j])
                     let score = if sim < 0.85f32 { 0.85f32 + sim * 0.15f32 } else { 0.90f32 + sim * 0.10f32 }
-                    matched.push(FuncMatch {
-                        func_a: funcs_a[i].id,
-                        func_b: funcs_b[j].id,
-                        similarity: score,
-                        pass: MATCH_NAME,
-                    })
+                    matched.push(make_func_match(funcs_a[i], funcs_b[j], score, MATCH_NAME))
                 }
             }
+        }
+    }
+
+    // Pass 1.25: exact unique PC-normalized full-body instruction hash match (unchanged stripped functions).
+    let body_map_b = core.U64Map.with_capacity(nb + 4u64)
+    let body_ambig_b = core.U64Map.with_capacity(nb + 4u64)
+    for j in 0u64..nb {
+        if b_to_a[j] != core.NONE || funcs_b[j].body_hash == 0u64 { continue }
+        let key = core.fx_mix64(core.fx_hash_u32(funcs_b[j].body_hash, funcs_b[j].code_size))
+        if body_map_b.contains(key) {
+            let _ = body_ambig_b.insert(key, 1u32)
+        } else {
+            let _ = body_map_b.insert(key, j.to_u32())
+        }
+    }
+    let body_seen_a = core.U64Map.with_capacity(na + 4u64)
+    let body_ambig_a = core.U64Map.with_capacity(na + 4u64)
+    for i in 0u64..na {
+        if a_to_b[i] != core.NONE || funcs_a[i].body_hash == 0u64 { continue }
+        let key = core.fx_mix64(core.fx_hash_u32(funcs_a[i].body_hash, funcs_a[i].code_size))
+        if body_seen_a.contains(key) {
+            let _ = body_ambig_a.insert(key, 1u32)
+        } else {
+            let _ = body_seen_a.insert(key, i.to_u32())
+        }
+    }
+    for i in 0u64..na {
+        if a_to_b[i] != core.NONE || funcs_a[i].body_hash == 0u64 { continue }
+        let key = core.fx_mix64(core.fx_hash_u32(funcs_a[i].body_hash, funcs_a[i].code_size))
+        if body_ambig_a.contains(key) || body_ambig_b.contains(key) { continue }
+        let j_u32 = body_map_b.get_or_none(key)
+        if j_u32 != core.NONE && b_to_a[j_u32.to_u64()] == core.NONE {
+            let j = j_u32.to_u64()
+            a_to_b[i] = j_u32
+            b_to_a[j] = i.to_u32()
+            matched.push(make_func_match(funcs_a[i], funcs_b[j], 1.0f32, MATCH_EXACT_BODY))
+        }
+    }
+
+    // Pass 1.5: unique string-reference anchors (catches heavily patched stripped functions sharing panic/log strings).
+    let str_map_a = core.U64Map.with_capacity(na * 2u64 + 8u64)
+    let str_ambig_a = core.U64Map.with_capacity(na + 8u64)
+    for i in 0u64..na {
+        if a_to_b[i] != core.NONE { continue }
+        for sh in funcs_a[i].string_hashes {
+            if str_map_a.contains(sh) {
+                let _ = str_ambig_a.insert(sh, 1u32)
+            } else {
+                let _ = str_map_a.insert(sh, i.to_u32())
+            }
+        }
+    }
+    let str_map_b = core.U64Map.with_capacity(nb * 2u64 + 8u64)
+    let str_ambig_b = core.U64Map.with_capacity(nb + 8u64)
+    for j in 0u64..nb {
+        if b_to_a[j] != core.NONE { continue }
+        for sh in funcs_b[j].string_hashes {
+            if str_map_b.contains(sh) {
+                let _ = str_ambig_b.insert(sh, 1u32)
+            } else {
+                let _ = str_map_b.insert(sh, j.to_u32())
+            }
+        }
+    }
+    for i in 0u64..na {
+        if a_to_b[i] != core.NONE || funcs_a[i].string_hashes.len() == 0u64 { continue }
+        let best_j: u64 = 0u64
+        let best_cnt: u32 = 0u32
+        let found_s = false
+        for sh in funcs_a[i].string_hashes {
+            if str_ambig_a.contains(sh) || str_ambig_b.contains(sh) { continue }
+            let j_u32 = str_map_b.get_or_none(sh)
+            if j_u32 == core.NONE { continue }
+            let j = j_u32.to_u64()
+            if b_to_a[j] != core.NONE { continue }
+            let (sh_cnt, _) = count_shared_strings(funcs_a[i].string_hashes.view_of(), funcs_b[j].string_hashes.view_of())
+            if !found_s || sh_cnt > best_cnt {
+                found_s = true
+                best_j = j
+                best_cnt = sh_cnt
+            }
+        }
+        if found_s && b_to_a[best_j] == core.NONE {
+            a_to_b[i] = best_j.to_u32()
+            b_to_a[best_j] = i.to_u32()
+            let sim = structural_sim(funcs_a[i], funcs_b[best_j])
+            let score = if sim < 0.70f32 { 0.70f32 + sim * 0.25f32 } else { sim }
+            matched.push(make_func_match(funcs_a[i], funcs_b[best_j], score, MATCH_STRING))
         }
     }
 
@@ -277,12 +436,7 @@ pub fn bindiff_functions(funcs_a: [FuncSummary], funcs_b: [FuncSummary]) -> BinD
             b_to_a[j] = i.to_u32()
             let sim = structural_sim(funcs_a[i], funcs_b[j])
             let score = if sim < 0.94f32 { 0.94f32 } else { sim }
-            matched.push(FuncMatch {
-                func_a: funcs_a[i].id,
-                func_b: funcs_b[j].id,
-                similarity: score,
-                pass: MATCH_CFG_HIST,
-            })
+            matched.push(make_func_match(funcs_a[i], funcs_b[j], score, MATCH_CFG_HIST))
         }
     }
 
@@ -292,7 +446,7 @@ pub fn bindiff_functions(funcs_a: [FuncSummary], funcs_b: [FuncSummary]) -> BinD
     let rev_a = cg_a.reversed()
     let rev_b = cg_b.reversed()
     let round: u64 = 0u64
-    while round < 6u64 {
+    while round < 32u64 {
         let best_i: u64 = 0u64
         let best_j: u64 = 0u64
         let best_shared: u32 = 0u32
@@ -305,7 +459,8 @@ pub fn bindiff_functions(funcs_a: [FuncSummary], funcs_b: [FuncSummary]) -> BinD
                 let shared = count_shared_matched_neighbors(cg_a, cg_b, rev_a, rev_b, i, j, a_to_b.view_of())
                 if shared == 0u32 { continue }
                 let base_sim = structural_sim(funcs_a[i], funcs_b[j])
-                if base_sim < 0.40f32 { continue }
+                let min_base: f32 = if shared >= 2u32 { 0.25f32 } else { 0.40f32 }
+                if base_sim < min_base { continue }
                 let boost = shared.to_f32() * 0.12f32
                 let score = base_sim + (if boost > 0.30f32 { 0.30f32 } else { boost })
                 if score > 0.98f32 { score = 0.98f32 }
@@ -323,12 +478,7 @@ pub fn bindiff_functions(funcs_a: [FuncSummary], funcs_b: [FuncSummary]) -> BinD
         }
         a_to_b[best_i] = best_j.to_u32()
         b_to_a[best_j] = best_i.to_u32()
-        matched.push(FuncMatch {
-            func_a: funcs_a[best_i].id,
-            func_b: funcs_b[best_j].id,
-            similarity: best_score,
-            pass: MATCH_CALLGRAPH,
-        })
+        matched.push(make_func_match(funcs_a[best_i], funcs_b[best_j], best_score, MATCH_CALLGRAPH))
         round = round + 1u64
     }
 
@@ -356,12 +506,7 @@ pub fn bindiff_functions(funcs_a: [FuncSummary], funcs_b: [FuncSummary]) -> BinD
         }
         a_to_b[best_i] = best_j.to_u32()
         b_to_a[best_j] = best_i.to_u32()
-        matched.push(FuncMatch {
-            func_a: funcs_a[best_i].id,
-            func_b: funcs_b[best_j].id,
-            similarity: best_score,
-            pass: MATCH_FUZZY,
-        })
+        matched.push(make_func_match(funcs_a[best_i], funcs_b[best_j], best_score, MATCH_FUZZY))
     }
 
     let unmatched_a = Vec.new<u32>()
@@ -455,12 +600,15 @@ pub fn func_summaries_from_program(prog: discover.Program) -> Vec<FuncSummary> {
             va,
             name,
             code_size: code_sz,
+            insn_count: 0u32,
             block_count: blk_cnt,
             edge_count: edge_est,
             loop_count: loop_est,
             call_count: call_cnt,
             cfg_hash: cfg_h,
             prime_hist: hist,
+            body_hash: 0u64,
+            string_hashes: Vec.new<u64>(),
             callees,
             callers,
         })

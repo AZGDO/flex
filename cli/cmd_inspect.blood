@@ -528,7 +528,7 @@ pub fn run_search_cmd(argv: [str]) -> i64 needs { std.sys.Clock, std.sys.Fs, std
         .Err(e) => { std.sys.Stdio.eprintln("flex search: ${e}"); return 2i64 },
     }
     if opts.has("help") {
-        wb_write_stdout_str("usage: flex search FILE [PATTERN] [--kind bytes|immediate|text|symbols] [--query/--pattern S] [--value N] [--width 1|2|4|8] [--limit N] [--json]\n")
+        wb_write_stdout_str("usage: flex search FILE [PATTERN] [--kind bytes|immediate|text|symbols|mnemonic|xref_target|data_ptrs|struct_offset] [--query/--pattern S] [--value N] [--target VA] [--target-end VA] [--offset OFF] [--access all|read|write|addr] [--segment S] [--include-sp] [--width 1|2|4|8] [--limit N] [--json]\n")
         return 0i64
     }
     let cs = match wb_open_session(opts.pos_or(0u64, ""), opts) {
@@ -538,7 +538,115 @@ pub fn run_search_cmd(argv: [str]) -> i64 needs { std.sys.Clock, std.sys.Fs, std
     let kind = wb_norm_action(opts.str_or("kind", "bytes"))
     let query = opts.str_any("query", "pattern", opts.pos_or(1u64, ""))
     let limit = opts.u64_or("limit", 64u64)
+    let seg_filter = opts.str_or("segment", "")
     let s = cs.sess
+
+    if kind == "struct_offset" || kind == "offset" {
+        let off_s = opts.str_any("offset", "value", query)
+        let .Some(off_u) = wb_parse_u64(off_s) else {
+            cs.close(); std.sys.Stdio.eprintln("flex search struct_offset: missing --offset/--value"); return 2i64
+        }
+        let acc = wb_to_lower(opts.str_or("access", "all"))
+        let inc_sp = opts.has("include_sp")
+        let hits = s.search_struct_offset(off_u.cast_signed(), acc.clone(), seg_filter, inc_sp, limit)
+        if opts.has("json") {
+            let w = std.json.Writer.with_capacity(1024u64)
+            w.begin_object()
+            w.field_str("kind", "struct_offset"); w.field_str("offset_hex", wb_format_hex_va(off_u))
+            w.field_u64("count", hits.len()); w.key("hits"); w.begin_array()
+            for sh in hits {
+                w.begin_object()
+                w.field_str("va", wb_format_hex_va(sh.va))
+                if sh.func_va != 0u64 { w.field_str("func_va", wb_format_hex_va(sh.func_va)); w.field_str("func_name", sh.func_name) }
+                if s.fileset_entry_for_va(sh.va) is .Some(kx) { w.field_str("fileset_entry", kx) }
+                w.field_str("access", sh.access); w.field_u64("width", sh.width.to_u64()); w.field_str("base_reg", sh.base_reg)
+                w.field_str("disasm", sh.disasm)
+                w.end_object()
+            }
+            w.end_array(); w.end_object(); wb_write_json_out(move w)
+        } else {
+            let out = std.bytes.Bytes.with_capacity(1024u64)
+            for sh in hits {
+                let fnm = if sh.func_name.len() > 0u64 { sh.func_name } else { "-" }
+                let kx = match s.fileset_entry_for_va(sh.va) { .Some(k) => "\t[${k}]", .None => "" }
+                out.push_str("${wb_format_hex_va(sh.va)}\t${sh.access}\t${fnm}${kx}\t${sh.disasm}\n")
+            }
+            wb_write_stdout_str(out.to_str() ?? "")
+        }
+        cs.close(); return 0i64
+    }
+    if kind == "data_ptrs" || kind == "xref_target" {
+        let tgt_s = opts.str_any("target", "value", query)
+        let .Some(tva) = wb_resolve_va(cs, tgt_s) else {
+            cs.close(); std.sys.Stdio.eprintln("flex search ${kind}: missing or unresolved --target"); return 2i64
+        }
+        let tend_s = opts.str_or("target_end", "")
+        let tend = if tend_s.len() > 0u64 {
+            match wb_resolve_va(cs, tend_s) { .Some(ev) => if ev > tva { ev } else { tva + 1u64 }, .None => tva + 1u64 }
+        } else { tva + 1u64 }
+        if kind == "data_ptrs" {
+            let hits = s.search_data_ptrs(tva, tend, seg_filter, limit)
+            if opts.has("json") {
+                let w = std.json.Writer.with_capacity(1024u64)
+                w.begin_object(); w.field_str("kind", "data_ptrs"); w.field_str("target_va", wb_format_hex_va(tva))
+                w.field_u64("count", hits.len()); w.key("hits"); w.begin_array()
+                for dh in hits {
+                    w.begin_object()
+                    w.field_str("slot_va", wb_format_hex_va(dh.slot_va)); w.field_str("raw_val", wb_format_hex_va(dh.raw_val))
+                    w.field_str("target_va", wb_format_hex_va(dh.target_va)); w.field_str("segment", dh.segment)
+                    if s.fileset_entry_for_va(dh.slot_va) is .Some(kx) { w.field_str("fileset_entry", kx) }
+                    w.end_object()
+                }
+                w.end_array(); w.end_object(); wb_write_json_out(move w)
+            } else {
+                let out = std.bytes.Bytes.with_capacity(1024u64)
+                for dh in hits {
+                    let kx = match s.fileset_entry_for_va(dh.slot_va) { .Some(k) => "\t[${k}]", .None => "" }
+                    out.push_str("${wb_format_hex_va(dh.slot_va)}\t${dh.segment}${kx}\traw=${wb_format_hex_va(dh.raw_val)} -> ${wb_format_hex_va(dh.target_va)}\n")
+                }
+                wb_write_stdout_str(out.to_str() ?? "")
+            }
+            cs.close(); return 0i64
+        }
+        let chits = s.search_code_xrefs_range(tva, tend, seg_filter.clone(), limit)
+        let dhits = if !opts.has("no_data_ptrs") && chits.len() < limit {
+            s.search_data_ptrs(tva, tend, seg_filter, limit - chits.len())
+        } else { [] }
+        if opts.has("json") {
+            let w = std.json.Writer.with_capacity(1024u64)
+            w.begin_object(); w.field_str("kind", "xref_target"); w.field_str("target_va", wb_format_hex_va(tva))
+            w.field_u64("count", chits.len() + dhits.len()); w.key("hits"); w.begin_array()
+            for ch in chits {
+                w.begin_object()
+                w.field_str("va", wb_format_hex_va(ch.from_va)); w.field_str("target_va", wb_format_hex_va(ch.target_va))
+                w.field_str("kind", ch.kind)
+                if ch.func_va != 0u64 { w.field_str("func_va", wb_format_hex_va(ch.func_va)); w.field_str("func_name", ch.func_name) }
+                if s.fileset_entry_for_va(ch.from_va) is .Some(kx) { w.field_str("fileset_entry", kx) }
+                w.field_str("disasm", ch.disasm)
+                w.end_object()
+            }
+            for dh in dhits {
+                w.begin_object()
+                w.field_str("va", wb_format_hex_va(dh.slot_va)); w.field_str("target_va", wb_format_hex_va(dh.target_va))
+                w.field_str("kind", "data_ptr"); w.field_str("segment", dh.segment)
+                if s.fileset_entry_for_va(dh.slot_va) is .Some(kx) { w.field_str("fileset_entry", kx) }
+                w.field_str("disasm", "ptr raw=${wb_format_hex_va(dh.raw_val)} -> ${wb_format_hex_va(dh.target_va)}")
+                w.end_object()
+            }
+            w.end_array(); w.end_object(); wb_write_json_out(move w)
+        } else {
+            let out = std.bytes.Bytes.with_capacity(1024u64)
+            for ch in chits {
+                let fnm = if ch.func_name.len() > 0u64 { ch.func_name } else { "-" }
+                out.push_str("${wb_format_hex_va(ch.from_va)}\t${ch.kind}\t${fnm}\t${ch.disasm}\n")
+            }
+            for dh in dhits {
+                out.push_str("${wb_format_hex_va(dh.slot_va)}\tdata_ptr\t${dh.segment}\traw=${wb_format_hex_va(dh.raw_val)} -> ${wb_format_hex_va(dh.target_va)}\n")
+            }
+            wb_write_stdout_str(out.to_str() ?? "")
+        }
+        cs.close(); return 0i64
+    }
 
     if opts.has("json") {
         let w = std.json.Writer.with_capacity(512u64)
@@ -623,7 +731,7 @@ pub fn run_read_mem_cmd(argv: [str]) -> i64 needs { std.sys.Clock, std.sys.Fs, s
         .Err(e) => { std.sys.Stdio.eprintln("flex read-mem: ${e}"); return 2i64 },
     }
     if opts.has("help") {
-        wb_write_stdout_str("usage: flex read-mem FILE --va VA|SYM [--len N] [--format hex_ascii|hex|cstring|u32_array|i32_array|u64_array|ptr_table|f32_array|f64_array] [--base VA] [--json]\n")
+        wb_write_stdout_str("usage: flex read-mem FILE --va VA|SYM [--len N] [--format hex_ascii|hex|cstring|u32_array|i32_array|u64_array|ptr_table|struct_table|f32_array|f64_array] [--stride N] [--no-chained] [--base VA] [--json]\n")
         return 0i64
     }
     let cs = match wb_open_session(opts.pos_or(0u64, ""), opts) {
@@ -666,13 +774,59 @@ pub fn run_read_mem_cmd(argv: [str]) -> i64 needs { std.sys.Clock, std.sys.Fs, s
             }
             w.end_array()
         } else if fmt == "u64_array" || fmt == "ptr_table" {
+            let dec_ch = !opts.has("no_chained") && (cs.sess.format_name.contains("Mach-O") || cs.sess.arch == session.ARCH_ARM64)
             w.key("values")
             w.begin_array()
             let off: u64 = 0u64
             while off + 8u64 <= bs.len() {
                 let u = wb_read_le_u64(bs, off)
-                if fmt == "ptr_table" { w.str(wb_format_hex_va(u)) } else { w.u64(u) }
+                if fmt == "ptr_table" {
+                    let slot = va + off
+                    let eff = if dec_ch { cs.sess.decode_chained_ptr_at(slot, u) ?? u } else { u }
+                    w.begin_object()
+                    w.field_str("slot", wb_format_hex_va(slot))
+                    w.field_str("target", wb_format_hex_va(eff))
+                    if eff != u { w.field_str("raw", wb_format_hex_va(u)) }
+                    let nm = cs.sess.display_name_at(eff)
+                    if !nm.starts_with("sub_") || cs.sess.va_to_func.get_or_none(eff) != core.NONE { w.field_str("symbol", nm) }
+                    if cs.sess.read_cstring_preview(eff, 96u64) is .Some(sp) { w.field_str("string_preview", sp) }
+                    if cs.sess.fileset_entry_for_va(eff) is .Some(kx) { w.field_str("fileset_entry", kx) }
+                    w.end_object()
+                } else { w.u64(u) }
                 off += 8u64
+            }
+            w.end_array()
+        } else if fmt == "struct_table" {
+            let rec_stride = opts.u64_or("stride", 24u64)
+            if rec_stride < 8u64 { rec_stride = 8u64 }
+            let dec_ch = !opts.has("no_chained") && (cs.sess.format_name.contains("Mach-O") || cs.sess.arch == session.ARCH_ARM64)
+            w.field_u64("stride", rec_stride)
+            w.key("records"); w.begin_array()
+            let pos: u64 = 0u64
+            let ridx: u64 = 0u64
+            while pos + rec_stride <= bs.len() {
+                w.begin_object()
+                w.field_u64("index", ridx); w.field_str("va", wb_format_hex_va(va + pos))
+                w.key("slots"); w.begin_array()
+                let foff: u64 = 0u64
+                while foff + 8u64 <= rec_stride {
+                    let raw_q = wb_read_le_u64(bs, pos + foff)
+                    let fslot = va + pos + foff
+                    w.begin_object()
+                    w.field_str("off", wb_format_hex_va(foff)); w.field_str("raw", wb_format_hex_va(raw_q))
+                    if dec_ch {
+                        if cs.sess.decode_chained_ptr_at(fslot, raw_q) is .Some(eff) {
+                            w.field_str("ptr", wb_format_hex_va(eff))
+                            let nm = cs.sess.display_name_at(eff)
+                            if !nm.starts_with("sub_") || cs.sess.va_to_func.get_or_none(eff) != core.NONE { w.field_str("symbol", nm) }
+                            if cs.sess.read_cstring_preview(eff, 96u64) is .Some(sp) { w.field_str("string", sp) }
+                        }
+                    }
+                    w.end_object()
+                    foff += 8u64
+                }
+                w.end_array(); w.end_object()
+                ridx += 1u64; pos += rec_stride
             }
             w.end_array()
         } else if fmt == "f32_array" {
@@ -719,11 +873,51 @@ pub fn run_read_mem_cmd(argv: [str]) -> i64 needs { std.sys.Clock, std.sys.Fs, s
                 off += 4u64
             }
         } else if fmt == "u64_array" || fmt == "ptr_table" {
+            let dec_ch = !opts.has("no_chained") && (cs.sess.format_name.contains("Mach-O") || cs.sess.arch == session.ARCH_ARM64)
             let off: u64 = 0u64
             while off + 8u64 <= bs.len() {
                 let u = wb_read_le_u64(bs, off)
-                if fmt == "ptr_table" { out.push_str("${wb_format_hex_va(u)}\n") } else { out.push_str("${u}\n") }
+                if fmt == "ptr_table" {
+                    let slot = va + off
+                    let eff = if dec_ch { cs.sess.decode_chained_ptr_at(slot, u) ?? u } else { u }
+                    let sym = cs.sess.display_name_at(eff)
+                    let extra = if cs.sess.read_cstring_preview(eff, 72u64) is .Some(sp) { " \"${sp}\"" }
+                        else if !sym.starts_with("sub_") || cs.sess.va_to_func.get_or_none(eff) != core.NONE { " ${sym}" }
+                        else { "" }
+                    if eff != u {
+                        out.push_str("${wb_format_hex_va(slot)}\t${wb_format_hex_va(eff)} (raw=${wb_format_hex_va(u)})${extra}\n")
+                    } else {
+                        out.push_str("${wb_format_hex_va(slot)}\t${wb_format_hex_va(eff)}${extra}\n")
+                    }
+                } else { out.push_str("${u}\n") }
                 off += 8u64
+            }
+        } else if fmt == "struct_table" {
+            let rec_stride = opts.u64_or("stride", 24u64)
+            if rec_stride < 8u64 { rec_stride = 8u64 }
+            let dec_ch = !opts.has("no_chained") && (cs.sess.format_name.contains("Mach-O") || cs.sess.arch == session.ARCH_ARM64)
+            let pos: u64 = 0u64
+            let ridx: u64 = 0u64
+            while pos + rec_stride <= bs.len() {
+                out.push_str("[${ridx}] ${wb_format_hex_va(va + pos)}:")
+                let foff: u64 = 0u64
+                while foff + 8u64 <= rec_stride {
+                    let raw_q = wb_read_le_u64(bs, pos + foff)
+                    let fslot = va + pos + foff
+                    if dec_ch {
+                        if cs.sess.decode_chained_ptr_at(fslot, raw_q) is .Some(eff) {
+                            let sextra = if cs.sess.read_cstring_preview(eff, 48u64) is .Some(sp) { "(\"${sp}\")" } else { "" }
+                            out.push_str("  +${wb_format_hex_va(foff)}=${wb_format_hex_va(eff)}${sextra}")
+                        } else {
+                            out.push_str("  +${wb_format_hex_va(foff)}=${wb_format_hex_va(raw_q)}")
+                        }
+                    } else {
+                        out.push_str("  +${wb_format_hex_va(foff)}=${wb_format_hex_va(raw_q)}")
+                    }
+                    foff += 8u64
+                }
+                out.push_byte('\n')
+                ridx += 1u64; pos += rec_stride
             }
         } else if fmt == "f32_array" {
             let off: u64 = 0u64
@@ -1094,14 +1288,58 @@ pub fn run_inspect_cmd(argv: [str]) -> i64 needs { std.sys.Clock, std.sys.Fs, st
         .Err(e) => { std.sys.Stdio.eprintln("flex inspect: ${e}"); return 2i64 },
     }
     let target = opts.str_any("target", "function", opts.str_any("va", "address", opts.pos_or(1u64, "")))
-    let .Some(fid) = wb_resolve_func_id(cs, target) else {
-        cs.close(); std.sys.Stdio.eprintln("flex inspect: function not found for '${target}'"); return 2i64
-    }
+    let has_range = opts.has("len") || opts.has("end") || opts.has("end_va")
     let inc_c = !opts.has("no_c")
     let inc_fear = opts.has("fear") || opts.has("include_fear")
     let inc_disasm = opts.has("disasm") || opts.has("include_disasm")
     let inc_cfg = opts.has("cfg") || opts.has("include_cfg")
     let inc_ir = opts.has("ir") || opts.has("include_ir")
+
+    if has_range && inc_disasm && !inc_c {
+        let .Some(va) = wb_resolve_va(cs, target) else {
+            cs.close(); std.sys.Stdio.eprintln("flex disasm: missing or unresolved start VA '${target}'"); return 2i64
+        }
+        let span = opts.u64_or("len", 128u64)
+        let end_s = opts.str_any("end_va", "end", "")
+        if end_s.len() > 0u64 {
+            if wb_resolve_va(cs, end_s) is .Some(ev) && ev > va { span = ev - va }
+        }
+        if span > 65536u64 { span = 65536u64 }
+        let bytes: Vec<u8> = []
+        cs.read_bytes_rebased(va, span, mut bytes)
+        let lines = session.decode_multiarch_lines(cs.sess.arch, cs.sess.is_be, va, bytes.view_of())
+        if !opts.has("no_annotate") { cs.sess.annotate_disasm_lines(mut lines) }
+        if opts.has("json") {
+            let w = std.json.Writer.with_capacity(2048u64)
+            w.begin_object()
+            w.field_str("va", wb_format_hex_va(va))
+            w.field_str("end_va", wb_format_hex_va(va + bytes.len()))
+            if cs.sess.fileset_entry_for_va(va) is .Some(kx) { w.field_str("fileset_entry", kx) }
+            w.field_u64("count", lines.len()); w.key("lines"); w.begin_array()
+            for ln in lines {
+                w.begin_object()
+                w.field_str("va", wb_format_hex_va(ln.va))
+                w.field_str("text", wb_strip_leading_va_prefix(ln.text))
+                if ln.has_target { w.field_str("target", wb_format_hex_va(ln.target)) }
+                if ln.comment.len() > 0u64 { w.field_str("comment", ln.comment) }
+                w.end_object()
+            }
+            w.end_array(); w.end_object(); wb_write_json_out(move w)
+        } else {
+            let out = std.bytes.Bytes.with_capacity(lines.len() * 48u64 + 64u64)
+            for ln in lines {
+                let body = wb_strip_leading_va_prefix(ln.text)
+                let cmt = if ln.comment.len() > 0u64 { "  ; ${ln.comment}" } else { "" }
+                out.push_str("${wb_format_hex_va(ln.va)}  ${body}${cmt}\n")
+            }
+            wb_write_stdout_str(out.to_str() ?? "")
+        }
+        cs.close(); return 0i64
+    }
+
+    let .Some(fid) = wb_resolve_func_id(cs, target) else {
+        cs.close(); std.sys.Stdio.eprintln("flex inspect: function not found for '${target}'"); return 2i64
+    }
 
     if opts.has("json") {
         let w = std.json.Writer.with_capacity(2048u64)
@@ -1119,7 +1357,8 @@ pub fn run_inspect_cmd(argv: [str]) -> i64 needs { std.sys.Clock, std.sys.Fs, st
                 for ln in fv.disasm_lines {
                     let pflag = if cs.sess.patches.is_patched(ln.va) { " [PATCHED]" } else { "" }
                     let body = wb_strip_leading_va_prefix(ln.text)
-                    out.push_str("${wb_format_hex_va(ln.va)}  ${body}${pflag}\n")
+                    let cmt = if ln.comment.len() > 0u64 { "  ; ${ln.comment}" } else { "" }
+                    out.push_str("${wb_format_hex_va(ln.va)}  ${body}${cmt}${pflag}\n")
                 }
             }
             if inc_cfg {

@@ -1582,6 +1582,7 @@ pub fn Session.decompile_func(mut s: Session, func_id: u32) -> Option<view FuncV
         let bytes: Vec<u8> = []
         s.read_bytes(f.entry_va, span, mut bytes)
         let lines = decode_multiarch_lines(ARCH_ARM64, s.is_be, f.entry_va, bytes.view_of())
+        s.annotate_disasm_lines(mut lines)
         let (blks, _) = split_lines_to_cfg_arch(ARCH_ARM64, f.entry_va, lines.view_of())
         collect_line_problems(lines.view_of(), func_id, mut fv.problems)
 
@@ -2705,4 +2706,918 @@ pub fn Session.load_flx(mut s: Session, path: str) needs { std.sys.Fs } fails { 
         }
         .Err(e) => { fail e }
     }
+}
+
+// ---- Kernel / Mach-O MH_FILESET / Chained-Fixup / Annotated Disassembly Helpers ----
+
+pub fn Session.fileset_entries(s: Session) -> Vec<image.FilesetEntry> {
+    let out: Vec<image.FilesetEntry> = []
+    if s.img is .Some(ref_img) {
+        for fe in ref_img.fileset_entries() {
+            out.push(image.FilesetEntry { vmaddr: fe.vmaddr, fileoff: fe.fileoff, entry_id: fe.entry_id.clone() })
+        }
+    }
+    out
+}
+
+pub fn Session.fileset_entry_count(s: Session) -> u64 {
+    match s.img {
+        .Some(ref_img) => ref_img.fileset_entry_count()
+        .None => 0u64
+    }
+}
+
+@overflow(wrap)
+pub fn Session.fileset_entry_for_va(s: Session, va: u64) -> Option<str> {
+    let .Some(ref_img) = s.img else { return .None }
+    if ref_img.fileset_entry_count() == 0u64 { return .None }
+    let orig_va = (va.cast_signed() - s.rebase_delta).cast_unsigned()
+    ref_img.fileset_entry_for_va(orig_va)
+}
+
+pub fn Session.va_is_mapped(s: Session, va: u64) -> bool {
+    for seg in s.segments {
+        if va >= seg.start_va && va < seg.end_va {
+            return true
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+pub fn Session.pointer_slot_target(s: Session, slot_va: u64) -> Option<u64> {
+    let .Some(ref_img) = s.img else { return .None }
+    let orig_slot = (slot_va.cast_signed() - s.rebase_delta).cast_unsigned()
+    if ref_img.pointer_slot(orig_slot) is .Some(orig_tgt) {
+        return .Some((orig_tgt.cast_signed() + s.rebase_delta).cast_unsigned())
+    }
+    .None
+}
+
+@overflow(wrap)
+fn strip_arm64_pac_va(va: u64) -> u64 {
+    if (va & (1u64 << 55u64)) != 0u64 {
+        va | 0xffff_0000_0000_0000u64
+    } else {
+        va & 0x0000_ffff_ffff_ffffu64
+    }
+}
+
+/// Decodes a pointer stored at `slot_va` (handling ground-truth relocations/dyld chained fixups,
+/// ARM64e kernelcache/auth chained pointers, PAC-signed kernel pointers, and direct mapped VAs).
+@overflow(wrap)
+pub fn Session.decode_chained_ptr_at(s: Session, slot_va: u64, raw: u64) -> Option<u64> {
+    if s.pointer_slot_target(slot_va) is .Some(gt) {
+        if gt != 0u64 { return .Some(gt) }
+    }
+    if raw == 0u64 { return .None }
+    if s.va_is_mapped(raw) { return .Some(raw) }
+    if s.format_name.contains("Mach-O") && s.image_base > 0u64 {
+        let is_auth = ((raw >> 63u64) & 1u64) != 0u64
+        let is_bind = ((raw >> 62u64) & 1u64) != 0u64
+        if is_auth && !is_bind {
+            let cand32 = s.image_base + (raw & 0xffff_ffffu64)
+            if cand32 != s.image_base && s.va_is_mapped(cand32) {
+                return .Some(cand32)
+            }
+            let cand30 = s.image_base + (raw & 0x3fff_ffffu64)
+            if cand30 != s.image_base && s.va_is_mapped(cand30) {
+                return .Some(cand30)
+            }
+        }
+        if !is_bind {
+            // DYLD_CHAINED_PTR_64_KERNEL_CACHE (30-bit offset from image_base, cache_level == 0)
+            if ((raw >> 30u64) & 3u64) == 0u64 {
+                let off30 = raw & 0x3fff_ffffu64
+                if off30 > 0u64 {
+                    let cand = s.image_base + off30
+                    if s.va_is_mapped(cand) { return .Some(cand) }
+                }
+            }
+            // DYLD_CHAINED_PTR_ARM64E_USERLAND / KERNEL (43-bit offset from image_base)
+            let off43 = raw & 0x0000_07ff_ffff_ffffu64
+            if off43 > 0u64 && off43 < 0x2000_0000u64 {
+                let cand = s.image_base + off43
+                if s.va_is_mapped(cand) { return .Some(cand) }
+            }
+        }
+    }
+    // Generic ARM64e PAC pointer strip fallback
+    if s.arch == ARCH_ARM64 {
+        let stripped = strip_arm64_pac_va(raw)
+        if stripped != raw && s.va_is_mapped(stripped) {
+            return .Some(stripped)
+        }
+    }
+    .None
+}
+
+/// Reads a printable ASCII C-string preview at `va` (checking `s.strings` or raw mapped data).
+pub fn Session.read_cstring_preview(s: Session, va: u64, max_len: u64) -> Option<str> {
+    if va == 0u64 { return .None }
+    let in_code_only = false
+    let mapped = false
+    for seg in s.segments {
+        if va >= seg.start_va && va < seg.end_va {
+            mapped = true
+            // Note: Mach-O __TEXT.__cstring and __TEXT.__const carry r-x segment perm with seg_class == "RODATA",
+            // so only exclude true CODE sections here.
+            if s.mode != MODE_RAW && seg.seg_class == "CODE" {
+                in_code_only = true
+            }
+            break
+        }
+    }
+    if !mapped || in_code_only { return .None }
+    let read_n = if max_len + 1u64 < 128u64 { max_len + 1u64 } else { 128u64 }
+    let buf: Vec<u8> = []
+    s.read_bytes(va, read_n, mut buf)
+    if buf.len() < 2u64 { return .None }
+    let nul_pos: u64 = buf.len()
+    let printable: u64 = 0u64
+    for i in 0u64..buf.len() {
+        let b = buf[i]
+        if b == 0u8 {
+            nul_pos = i
+            break
+        }
+        if (b >= 32u8 && b <= 126u8) || b == 9u8 || b == 10u8 || b == 13u8 {
+            printable += 1u64
+        } else {
+            return .None
+        }
+    }
+    if printable < 2u64 { return .None }
+    if nul_pos == buf.len() && printable < 4u64 { return .None }
+    let take = if nul_pos < max_len { nul_pos } else { max_len }
+    let out = std.bytes.Bytes.with_capacity(take + 8u64)
+    for i in 0u64..take {
+        let b = buf[i]
+        if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b == 34u8 { out.push_str("\\\"") }
+        else { out.push_byte(b) }
+    }
+    if nul_pos > max_len { out.push_str("...") }
+    .Some(out.to_str() ?? "")
+}
+
+/// Resolves an ARM64/ARM64e Mach-O GOT stub (`__stubs` / `__auth_stubs` / cross-kext trampoline):
+/// returns `(got_slot_va, target_va, target_symbol_name)` if `stub_va` is a recognizable stub.
+@overflow(wrap)
+pub fn Session.resolve_arm64_got_stub(s: Session, stub_va: u64) -> Option<(u64, u64, str)> {
+    if s.arch != ARCH_ARM64 { return .None }
+    let buf: Vec<u8> = []
+    s.read_bytes(stub_va, 16u64, mut buf)
+    if buf.len() < 12u64 { return .None }
+    let w0 = std.bytes.load_u32_le(buf.view_of(), 0u64)
+    let w1 = std.bytes.load_u32_le(buf.view_of(), 4u64)
+    let w2 = std.bytes.load_u32_le(buf.view_of(), 8u64)
+    let i0 = arm64.decode_one(stub_va, w0)
+    if i0.op != arm64.OP_ADRP { return .None }
+    let i1 = arm64.decode_one(stub_va + 4u64, w1)
+    let i2 = arm64.decode_one(stub_va + 8u64, w2)
+    let slot_va: u64 = 0u64
+    // 12-byte stub: ADRP x16, page; LDR x16, [x16, #off]; BR x16
+    if i1.op == arm64.OP_LDR_IMM && i1.rn == i0.rd && i2.op == arm64.OP_BR && i2.rn == i1.rd {
+        slot_va = i0.target + i1.imm.cast_unsigned()
+    } else if buf.len() >= 16u64 && i1.op == arm64.OP_ADD_IMM && i1.rn == i0.rd {
+        // 16-byte ARM64e __auth_stubs: ADRP x17, page; ADD x17, x17, #off; LDR x16, [x17]; BRAA/BR x16, x17
+        let w3 = std.bytes.load_u32_le(buf.view_of(), 12u64)
+        let i3 = arm64.decode_one(stub_va + 12u64, w3)
+        if i2.op == arm64.OP_LDR_IMM && i2.rn == i1.rd && i2.imm == 0i64 && i3.op == arm64.OP_BR && i3.rn == i2.rd {
+            slot_va = i0.target + i1.imm.cast_unsigned()
+        }
+    }
+    if slot_va == 0u64 { return .None }
+    let qbuf: Vec<u8> = []
+    s.read_bytes(slot_va, 8u64, mut qbuf)
+    let raw: u64 = if qbuf.len() >= 8u64 { std.bytes.load_u64_le(qbuf.view_of(), 0u64) } else { 0u64 }
+    let tgt = s.decode_chained_ptr_at(slot_va, raw)?
+    let sym = s.display_name_at(tgt)
+    .Some((slot_va, tgt, sym))
+}
+
+fn push_hex_va_0x(mut out: std.bytes.Bytes, va: u64) {
+    out.push_str("0x")
+    out.push_hex(va, 0u64, std.enc.Case.Lower)
+}
+
+fn format_resolved_va_note(s: Session, va: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    push_hex_va_0x(mut out, va)
+    if s.read_cstring_preview(va, 72u64) is .Some(preview) {
+        out.push_str(" \"")
+        out.push_str(preview)
+        out.push_byte('"')
+        return out.to_str() ?? ""
+    }
+    let sym = s.display_name_at(va)
+    if !sym.starts_with("sub_") || s.va_to_func.get_or_none(va) != core.NONE {
+        out.push_byte(' ')
+        out.push_str(sym)
+    }
+    if s.fileset_entry_for_va(va) is .Some(kext) {
+        out.push_str(" [")
+        out.push_str(kext)
+        out.push_byte(']')
+    }
+    out.to_str() ?? ""
+}
+
+fn append_disasm_note(mut ln: DisasmLine, note: str) {
+    if note.len() == 0u64 { return }
+    if ln.comment.len() == 0u64 {
+        ln.comment = note.clone()
+    } else if !ln.comment.contains(note) {
+        ln.comment = "${ln.comment} ; ${note}"
+    }
+}
+
+/// Annotates decoded disassembly lines with inline ARM64 `ADRP+ADD`/`ADRP+LDR`/`ADRP+STR`/`ADR`/`LDR lit`
+/// resolved VAs, C-string previews, symbols, and cross-kext ARM64e GOT stub targets.
+@overflow(wrap)
+pub fn Session.annotate_disasm_lines(s: Session, mut lines: Vec<DisasmLine>) {
+    if s.arch != ARCH_ARM64 || lines.len() == 0u64 { return }
+    let n = lines.len()
+    let adrp_page: [u64; 32] = [0u64; 32]
+    let adrp_valid: [bool; 32] = [false; 32]
+    let ptr_val: [u64; 32] = [0u64; 32]
+    let ptr_valid: [bool; 32] = [false; 32]
+
+    // Batch-read instruction words when lines form a contiguous span.
+    let first_va = lines[0u64].va
+    let last_va = lines[n - 1u64].va
+    let contig = last_va >= first_va && (last_va - first_va) == (n - 1u64) * 4u64
+    let raw_buf: Vec<u8> = []
+    if contig {
+        s.read_bytes(first_va, n * 4u64, mut raw_buf)
+    }
+    let one_buf: Vec<u8> = []
+    let caller_kext = s.fileset_entry_for_va(first_va)
+
+    for i in 0u64..n {
+        let va = lines[i].va
+        if i > 0u64 && va != lines[i - 1u64].va + 4u64 {
+            for r in 0u64..32u64 { adrp_valid[r] = false; ptr_valid[r] = false }
+        }
+        let w: u32 = if contig && i * 4u64 + 4u64 <= raw_buf.len() {
+            std.bytes.load_u32_le(raw_buf.view_of(), i * 4u64)
+        } else {
+            one_buf.clear()
+            s.read_bytes(va, 4u64, mut one_buf)
+            if one_buf.len() >= 4u64 { std.bytes.load_u32_le(one_buf.view_of(), 0u64) } else { 0u32 }
+        }
+        if w == 0u32 { continue }
+        let ins = arm64.decode_one(va, w)
+
+        if ins.op == arm64.OP_ADRP {
+            if ins.rd < 31u8 {
+                adrp_page[ins.rd.to_u64()] = ins.target
+                adrp_valid[ins.rd.to_u64()] = true
+                ptr_valid[ins.rd.to_u64()] = false
+            }
+            continue
+        }
+        if ins.op == arm64.OP_ADR {
+            if ins.rd < 31u8 {
+                adrp_valid[ins.rd.to_u64()] = false
+                ptr_val[ins.rd.to_u64()] = ins.target
+                ptr_valid[ins.rd.to_u64()] = true
+            }
+            lines[i].target = ins.target
+            lines[i].has_target = true
+            append_disasm_note(mut lines[i], format_resolved_va_note(s, ins.target))
+            continue
+        }
+        if ins.op == arm64.OP_ADD_IMM {
+            let rn = ins.rn
+            let rd = ins.rd
+            if rn < 31u8 && adrp_valid[rn.to_u64()] {
+                let eff = adrp_page[rn.to_u64()] + ins.imm.cast_unsigned()
+                if rd < 31u8 {
+                    adrp_valid[rd.to_u64()] = false
+                    ptr_val[rd.to_u64()] = eff
+                    ptr_valid[rd.to_u64()] = true
+                }
+                lines[i].target = eff
+                lines[i].has_target = true
+                append_disasm_note(mut lines[i], format_resolved_va_note(s, eff))
+                continue
+            }
+            if rd < 31u8 { adrp_valid[rd.to_u64()] = false; ptr_valid[rd.to_u64()] = false }
+            continue
+        }
+        if ins.op == arm64.OP_LDR_IMM || ins.op == arm64.OP_STR_IMM || ins.op == arm64.OP_LDRAA {
+            let rn = ins.rn
+            let rd = ins.rd
+            let is_load = ins.op != arm64.OP_STR_IMM
+            let eff_opt: Option<u64> = if rn < 31u8 && adrp_valid[rn.to_u64()] {
+                .Some(adrp_page[rn.to_u64()] + ins.imm.cast_unsigned())
+            } else if rn < 31u8 && ptr_valid[rn.to_u64()] {
+                .Some(ptr_val[rn.to_u64()] + ins.imm.cast_unsigned())
+            } else {
+                .None
+            }
+            if eff_opt is .Some(eff) {
+                lines[i].target = eff
+                lines[i].has_target = true
+                let note = if is_load && ins.size == 8u8 {
+                    let qbuf: Vec<u8> = []
+                    s.read_bytes(eff, 8u64, mut qbuf)
+                    if qbuf.len() >= 8u64 {
+                        let raw_q = std.bytes.load_u64_le(qbuf.view_of(), 0u64)
+                        if s.decode_chained_ptr_at(eff, raw_q) is .Some(decoded) {
+                            let ob = std.bytes.Bytes.with_capacity(96u64)
+                            push_hex_va_0x(mut ob, eff)
+                            ob.push_str(" -> ")
+                            ob.push_str(format_resolved_va_note(s, decoded))
+                            ob.to_str() ?? format_resolved_va_note(s, eff)
+                        } else {
+                            format_resolved_va_note(s, eff)
+                        }
+                    } else {
+                        format_resolved_va_note(s, eff)
+                    }
+                } else {
+                    format_resolved_va_note(s, eff)
+                }
+                append_disasm_note(mut lines[i], note)
+            }
+            if is_load && rd < 31u8 { adrp_valid[rd.to_u64()] = false; ptr_valid[rd.to_u64()] = false }
+            continue
+        }
+        if ins.op == arm64.OP_LDR_LIT {
+            lines[i].target = ins.target
+            lines[i].has_target = true
+            let qbuf: Vec<u8> = []
+            s.read_bytes(ins.target, 8u64, mut qbuf)
+            if ins.size == 8u8 && qbuf.len() >= 8u64 {
+                let raw_q = std.bytes.load_u64_le(qbuf.view_of(), 0u64)
+                if s.decode_chained_ptr_at(ins.target, raw_q) is .Some(decoded) {
+                    let ob = std.bytes.Bytes.with_capacity(96u64)
+                    push_hex_va_0x(mut ob, ins.target)
+                    ob.push_str(" -> ")
+                    ob.push_str(format_resolved_va_note(s, decoded))
+                    append_disasm_note(mut lines[i], ob.to_str() ?? "")
+                } else {
+                    append_disasm_note(mut lines[i], format_resolved_va_note(s, ins.target))
+                }
+            } else {
+                append_disasm_note(mut lines[i], format_resolved_va_note(s, ins.target))
+            }
+            if ins.rd < 31u8 { adrp_valid[ins.rd.to_u64()] = false; ptr_valid[ins.rd.to_u64()] = false }
+            continue
+        }
+        if ins.op == arm64.OP_BL || ins.op == arm64.OP_B {
+            if s.resolve_arm64_got_stub(ins.target) is .Some((_slot, real_va, rsym)) {
+                let ob = std.bytes.Bytes.with_capacity(96u64)
+                ob.push_str("stub -> ")
+                push_hex_va_0x(mut ob, real_va)
+                if rsym.len() > 0u64 {
+                    ob.push_byte(' ')
+                    ob.push_str(rsym)
+                }
+                if s.fileset_entry_for_va(real_va) is .Some(rkext) {
+                    ob.push_str(" [")
+                    ob.push_str(rkext)
+                    ob.push_byte(']')
+                }
+                append_disasm_note(mut lines[i], ob.to_str() ?? "")
+            } else {
+                let sym = s.display_name_at(ins.target)
+                let show_sym = !sym.starts_with("sub_") || s.va_to_func.get_or_none(ins.target) != core.NONE
+                let tkext = s.fileset_entry_for_va(ins.target)
+                let cross_kext = match (caller_kext, tkext) {
+                    (.Some(ck), .Some(tk)) => ck != tk
+                    (.None, .Some(_)) => true
+                    _ => false
+                }
+                if show_sym && cross_kext {
+                    let ob = std.bytes.Bytes.with_capacity(64u64)
+                    ob.push_str(sym)
+                    if tkext is .Some(tk) {
+                        ob.push_str(" [")
+                        ob.push_str(tk)
+                        ob.push_byte(']')
+                    }
+                    append_disasm_note(mut lines[i], ob.to_str() ?? "")
+                }
+            }
+            if ins.op == arm64.OP_BL {
+                // Caller-saved x0..x18 clobbered across call
+                for r in 0u64..19u64 { adrp_valid[r] = false; ptr_valid[r] = false }
+            } else {
+                for r in 0u64..32u64 { adrp_valid[r] = false; ptr_valid[r] = false }
+            }
+            continue
+        }
+        if ins.op == arm64.OP_BLR {
+            for r in 0u64..19u64 { adrp_valid[r] = false; ptr_valid[r] = false }
+            continue
+        }
+        if ins.op == arm64.OP_RET || ins.op == arm64.OP_BR {
+            for r in 0u64..32u64 { adrp_valid[r] = false; ptr_valid[r] = false }
+            continue
+        }
+        // Any other instruction writing a GPR clears ADRP tracking on that register.
+        if ins.rd < 31u8 && ins.op != arm64.OP_B_COND && ins.op != arm64.OP_CBZ && ins.op != arm64.OP_CBNZ
+            && ins.op != arm64.OP_TBZ && ins.op != arm64.OP_TBNZ && ins.op != arm64.OP_STP && ins.op != arm64.OP_STR_REG
+            && ins.op != arm64.OP_STLR && ins.op != arm64.OP_MSR && ins.op != arm64.OP_NOP && ins.op != arm64.OP_HINT {
+            adrp_valid[ins.rd.to_u64()] = false
+            ptr_valid[ins.rd.to_u64()] = false
+        }
+    }
+}
+
+// ---- Kernel / Firmware Search Primitives (Struct-Offset, Data-Pointer & ARM64 ADRP+ADD Xrefs) ----
+
+pub struct StructOffsetHit {
+    pub va: u64,
+    pub func_va: u64,
+    pub func_name: str,
+    pub access: str, // "read", "write", "addr"
+    pub width: u8,
+    pub base_reg: str,
+    pub offset: i64,
+    pub disasm: str,
+}
+
+pub struct DataPtrHit {
+    pub slot_va: u64,
+    pub raw_val: u64,
+    pub target_va: u64,
+    pub segment: str,
+}
+
+pub struct CodeXrefHit {
+    pub from_va: u64,
+    pub target_va: u64,
+    pub kind: str,
+    pub func_va: u64,
+    pub func_name: str,
+    pub disasm: str,
+}
+
+priv fn sess_contains_ci(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    let hb = std.bytes.of_str(hay)
+    let nb = std.bytes.of_str(needle)
+    if nb.len() > hb.len() { return false }
+    let lim = hb.len() - nb.len() + 1u64
+    for i in 0u64..lim {
+        let ok = true
+        for j in 0u64..nb.len() {
+            let a = hb[i + j]
+            let b = nb[j]
+            let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+            let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            if la != lb { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn arm64_base_reg_name(rn: u8) -> str {
+    if rn == 31u8 { "sp" } else { "x${rn}" }
+}
+
+priv fn format_arm64_one_clean(ins: arm64.ArmInsn) -> str {
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    arm64.format_insn_into(ins, mut buf)
+    let s = buf.to_str() ?? ""
+    let bs = std.bytes.of_str(s)
+    let end = if bs.len() > 0u64 && bs[bs.len() - 1u64] == 10u8 { bs.len() - 1u64 } else { bs.len() }
+    if end > 28u64 && bs[16u64] == 58u8 {
+        return s[28u64..end].clone()
+    }
+    s[0u64..end].clone()
+}
+
+/// Scans executable segments for all loads, stores, or address calculations accessing `target_off`
+/// relative to a base register (excluding stack pointer unless `include_sp` is true, and excluding
+/// ARM64 `ADRP+ADD` page-offset pairs).
+@overflow(wrap)
+pub fn Session.search_struct_offset(
+    s: Session,
+    target_off: i64,
+    access_filter: str,
+    seg_filter: str,
+    include_sp: bool,
+    limit: u64,
+) -> Vec<StructOffsetHit> {
+    let hits: Vec<StructOffsetHit> = []
+    if limit == 0u64 { return hits }
+    let has_exec_seg = false
+    for seg in s.segments {
+        if (seg.perm & 4u8) != 0u8 || seg.seg_class == "CODE" { has_exec_seg = true; break }
+    }
+    let want_read = access_filter.len() == 0u64 || access_filter == "all" || access_filter == "read"
+    let want_write = access_filter.len() == 0u64 || access_filter == "all" || access_filter == "write"
+    let want_addr = access_filter.len() == 0u64 || access_filter == "all" || access_filter == "addr"
+    let chunk_sz: u64 = 65536u64
+    let buf: Vec<u8> = []
+
+    for seg in s.segments {
+        if hits.len() >= limit { break }
+        if has_exec_seg && s.mode != MODE_RAW && (seg.perm & 4u8) == 0u8 && seg.seg_class != "CODE" {
+            continue
+        }
+        if seg_filter.len() > 0u64 && !sess_contains_ci(seg.name, seg_filter) {
+            continue
+        }
+        if s.arch == ARCH_ARM64 {
+            let adrp_valid: [bool; 32] = [false; 32]
+            let cur_va = seg.start_va
+            while cur_va < seg.end_va && hits.len() < limit {
+                let rem = seg.end_va - cur_va
+                let want = if rem < chunk_sz { rem } else { chunk_sz }
+                s.read_bytes(cur_va, want, mut buf)
+                if buf.len() < 4u64 { cur_va += want; continue }
+                let nw = buf.len() / 4u64
+                for i in 0u64..nw {
+                    let va = cur_va + i * 4u64
+                    let raw = std.bytes.load_u32_le(buf.view_of(), i * 4u64)
+                    let ins = arm64.decode_one(va, raw)
+                    if ins.op == arm64.OP_ADRP {
+                        if ins.rd < 31u8 { adrp_valid[ins.rd.to_u64()] = true }
+                        continue
+                    }
+                    let matched_acc = ""
+                    let matched_w: u8 = ins.size
+                    let rn = ins.rn
+                    let is_sp = rn == 31u8
+                    if (!is_sp || include_sp) {
+                        if (ins.op == arm64.OP_LDR_IMM || ins.op == arm64.OP_LDR_V || ins.op == arm64.OP_LDRAA) && want_read {
+                            if ins.imm == target_off && (is_sp || !adrp_valid[rn.to_u64()]) {
+                                matched_acc = "read"
+                            }
+                        } else if (ins.op == arm64.OP_STR_IMM || ins.op == arm64.OP_STR_V) && want_write {
+                            if ins.imm == target_off && (is_sp || !adrp_valid[rn.to_u64()]) {
+                                matched_acc = "write"
+                            }
+                        } else if (ins.op == arm64.OP_LDP || ins.op == arm64.OP_LDP_V) && want_read {
+                            if ins.imm == target_off || ins.imm + ins.size.to_i64() == target_off {
+                                matched_acc = "read"
+                            }
+                        } else if (ins.op == arm64.OP_STP || ins.op == arm64.OP_STP_V) && want_write {
+                            if ins.imm == target_off || ins.imm + ins.size.to_i64() == target_off {
+                                matched_acc = "write"
+                            }
+                        } else if ins.op == arm64.OP_ADD_IMM && want_addr && target_off != 0i64 {
+                            if ins.imm == target_off && (is_sp || !adrp_valid[rn.to_u64()]) {
+                                matched_acc = "addr"
+                                matched_w = 0u8
+                            }
+                        }
+                    }
+                    if matched_acc.len() > 0u64 {
+                        let fid = s.find_func_containing(va)
+                        let (fva, fnm) = if fid != core.NONE && fid.to_u64() < s.funcs.len() {
+                            let f = s.funcs[fid.to_u64()]
+                            (f.entry_va, s.display_name_at(f.entry_va))
+                        } else { (0u64, "") }
+                        hits.push(StructOffsetHit {
+                            va,
+                            func_va: fva,
+                            func_name: fnm,
+                            access: matched_acc,
+                            width: matched_w,
+                            base_reg: arm64_base_reg_name(rn),
+                            offset: target_off,
+                            disasm: format_arm64_one_clean(ins),
+                        })
+                        if hits.len() >= limit { break }
+                    }
+                    // Track ADRP clobbers
+                    if ins.op == arm64.OP_BL || ins.op == arm64.OP_BLR {
+                        for r in 0u64..19u64 { adrp_valid[r] = false }
+                    } else if ins.op == arm64.OP_B || ins.op == arm64.OP_BR || ins.op == arm64.OP_RET {
+                        for r in 0u64..32u64 { adrp_valid[r] = false }
+                    } else if ins.rd < 31u8 && ins.op != arm64.OP_STR_IMM && ins.op != arm64.OP_STR_REG && ins.op != arm64.OP_STP
+                        && ins.op != arm64.OP_B_COND && ins.op != arm64.OP_CBZ && ins.op != arm64.OP_CBNZ && ins.op != arm64.OP_TBZ && ins.op != arm64.OP_TBNZ {
+                        adrp_valid[ins.rd.to_u64()] = false
+                    }
+                }
+                cur_va += nw * 4u64
+                if nw == 0u64 { cur_va += want }
+            }
+        } else if s.arch == ARCH_X86_64 {
+            let cur_va = seg.start_va
+            let fmt_b = std.bytes.Bytes.with_capacity(64u64)
+            while cur_va < seg.end_va && hits.len() < limit {
+                let rem = seg.end_va - cur_va
+                let want = if rem < chunk_sz + 16u64 { rem } else { chunk_sz + 16u64 }
+                let stop_at = if rem < chunk_sz { seg.end_va } else { cur_va + chunk_sz }
+                s.read_bytes(cur_va, want, mut buf)
+                if buf.len() == 0u64 { cur_va = stop_at; continue }
+                let insns: Vec<core.Insn> = []
+                x86.decode_stream(buf.view_of(), cur_va, mut insns)
+                let next_va = stop_at
+                for ins in insns {
+                    if ins.va >= stop_at { break }
+                    let step = if ins.len > 0u8 { ins.len.to_u64() } else { 1u64 }
+                    next_va = ins.va + step
+                    if ins.has_flag(core.IF_RIP_REL) { continue }
+                    let mem_hit_idx: u64 = 99u64
+                    let oc = ins.op_count.to_u64()
+                    let cap_o = if oc > 4u64 { 4u64 } else { oc }
+                    for oi in 0u64..cap_o {
+                        let op = ins.ops[oi]
+                        if op.kind == core.OP_MEM && op.base != core.XREG_RIP && op.base != core.XREG_NONE && op.disp == target_off {
+                            mem_hit_idx = oi
+                            break
+                        }
+                    }
+                    if mem_hit_idx >= 4u64 { continue }
+                    let mop = ins.ops[mem_hit_idx]
+                    let is_sp = mop.base == 4u8 || mop.base == 5u8 || mop.base == 20u8 || mop.base == 21u8
+                    if is_sp && !include_sp { continue }
+                    let acc = if ins.op == x86.OP_LEA { "addr" }
+                        else if ins.has_flag(core.IF_MEM_WRITE) || mem_hit_idx == 0u64 && !ins.has_flag(core.IF_MEM_READ) { "write" }
+                        else { "read" }
+                    if (acc == "read" && !want_read) || (acc == "write" && !want_write) || (acc == "addr" && !want_addr) {
+                        continue
+                    }
+                    let fid = s.find_func_containing(ins.va)
+                    let (fva, fnm) = if fid != core.NONE && fid.to_u64() < s.funcs.len() {
+                        let f = s.funcs[fid.to_u64()]
+                        (f.entry_va, s.display_name_at(f.entry_va))
+                    } else { (0u64, "") }
+                    fmt_b.clear()
+                    x86.format_insn(ins, mut fmt_b)
+                    hits.push(StructOffsetHit {
+                        va: ins.va,
+                        func_va: fva,
+                        func_name: fnm,
+                        access: acc,
+                        width: mop.size,
+                        base_reg: "r${mop.base}",
+                        offset: target_off,
+                        disasm: fmt_b.to_str() ?? "",
+                    })
+                    if hits.len() >= limit { break }
+                }
+                cur_va = if next_va > cur_va { next_va } else { stop_at }
+            }
+        }
+    }
+    hits
+}
+
+/// Scans ground-truth relocation/chained-fixup pointer slots AND data/rodata segments for raw,
+/// Mach-O ARM64e chained-fixup, or PAC-signed pointers targeting `[target_start, target_end)`.
+@overflow(wrap)
+pub fn Session.search_data_ptrs(
+    s: Session,
+    target_start: u64,
+    target_end: u64,
+    seg_filter: str,
+    limit: u64,
+) -> Vec<DataPtrHit> {
+    let hits: Vec<DataPtrHit> = []
+    if limit == 0u64 || target_end <= target_start { return hits }
+    let seen = Set.new<u64>()
+
+    // Pass 1: ground-truth Image.pointer_slots (dyld chained fixups, ELF relas, PE relocs).
+    if s.img is .Some(ref_img) {
+        let pslots = ref_img.pointer_slots()
+        let qbuf: Vec<u8> = []
+        for ps in pslots {
+            if hits.len() >= limit { break }
+            let tgt = (ps.target.cast_signed() + s.rebase_delta).cast_unsigned()
+            if tgt >= target_start && tgt < target_end {
+                let slot = (ps.slot.cast_signed() + s.rebase_delta).cast_unsigned()
+                if seen.contains(slot) { continue }
+                let sname = ""
+                for seg in s.segments {
+                    if slot >= seg.start_va && slot < seg.end_va { sname = seg.name.clone(); break }
+                }
+                if seg_filter.len() > 0u64 && !sess_contains_ci(sname, seg_filter) { continue }
+                let _ = seen.insert(slot)
+                qbuf.clear()
+                s.read_bytes(slot, 8u64, mut qbuf)
+                let raw_v = if qbuf.len() >= 8u64 { std.bytes.load_u64_le(qbuf.view_of(), 0u64) } else { tgt }
+                hits.push(DataPtrHit { slot_va: slot, raw_val: raw_v, target_va: tgt, segment: sname })
+            }
+        }
+    }
+
+    // Pass 2: linear scan across non-CODE (or all in MODE_RAW) mapped segments for raw / chained / PAC pointers.
+    let stride: u64 = if s.is_64 { 8u64 } else { 4u64 }
+    let chunk_sz: u64 = 65536u64
+    let buf: Vec<u8> = []
+    let is_macho = s.format_name.contains("Mach-O")
+    let ibase = s.image_base
+
+    for seg in s.segments {
+        if hits.len() >= limit { break }
+        if s.mode != MODE_RAW && (seg.seg_class == "CODE" || seg.seg_class == "BSS") {
+            continue
+        }
+        if seg_filter.len() > 0u64 && !sess_contains_ci(seg.name, seg_filter) {
+            continue
+        }
+        let cur_va = seg.start_va
+        while cur_va + stride <= seg.end_va && hits.len() < limit {
+            let rem = seg.end_va - cur_va
+            let want = if rem < chunk_sz { rem } else { chunk_sz }
+            s.read_bytes(cur_va, want, mut buf)
+            if buf.len() < stride { cur_va += want; continue }
+            let off: u64 = 0u64
+            while off + stride <= buf.len() && hits.len() < limit {
+                let raw_v = if stride == 8u64 {
+                    std.bytes.load_u64_le(buf.view_of(), off)
+                } else {
+                    std.bytes.load_u32_le(buf.view_of(), off).to_u64()
+                }
+                if raw_v != 0u64 {
+                    let slot = cur_va + off
+                    let matched_tgt: Option<u64> = if raw_v >= target_start && raw_v < target_end {
+                        .Some(raw_v)
+                    } else if is_macho && ibase > 0u64 && stride == 8u64 {
+                        let is_bind = ((raw_v >> 62u64) & 1u64) != 0u64
+                        let is_auth = ((raw_v >> 63u64) & 1u64) != 0u64
+                        if !is_bind {
+                            let c1 = if is_auth { ibase + (raw_v & 0xffff_ffffu64) } else { 0u64 }
+                            if c1 >= target_start && c1 < target_end {
+                                .Some(c1)
+                            } else {
+                                let c2 = if ((raw_v >> 30u64) & 3u64) == 0u64 { ibase + (raw_v & 0x3fff_ffffu64) } else { 0u64 }
+                                if c2 >= target_start && c2 < target_end {
+                                    .Some(c2)
+                                } else {
+                                    let c3 = ibase + (raw_v & 0x0000_07ff_ffff_ffffu64)
+                                    if c3 >= target_start && c3 < target_end {
+                                        .Some(c3)
+                                    } else {
+                                        let sp = strip_arm64_pac_va(raw_v)
+                                        if sp >= target_start && sp < target_end { .Some(sp) } else { .None }
+                                    }
+                                }
+                            }
+                        } else { .None }
+                    } else if s.arch == ARCH_ARM64 && stride == 8u64 {
+                        let sp = strip_arm64_pac_va(raw_v)
+                        if sp >= target_start && sp < target_end { .Some(sp) } else { .None }
+                    } else {
+                        .None
+                    }
+                    if matched_tgt is .Some(tgt) && !seen.contains(slot) {
+                        let _ = seen.insert(slot)
+                        hits.push(DataPtrHit { slot_va: slot, raw_val: raw_v, target_va: tgt, segment: seg.name.clone() })
+                    }
+                }
+                off += stride
+            }
+            cur_va += (buf.len() / stride) * stride
+            if buf.len() < stride { cur_va += want }
+        }
+    }
+    hits
+}
+
+/// Scans executable segments for code references to `[target_start, target_end)`, including full
+/// ARM64 `ADRP+ADD` / `ADRP+LDR` / `ADRP+STR` pair resolution, `ADR`, `LDR lit`, and branches/calls.
+@overflow(wrap)
+pub fn Session.search_code_xrefs_range(
+    s: Session,
+    target_start: u64,
+    target_end: u64,
+    seg_filter: str,
+    limit: u64,
+) -> Vec<CodeXrefHit> {
+    let hits: Vec<CodeXrefHit> = []
+    if limit == 0u64 || target_end <= target_start { return hits }
+    let has_exec_seg = false
+    for seg in s.segments {
+        if (seg.perm & 4u8) != 0u8 || seg.seg_class == "CODE" { has_exec_seg = true; break }
+    }
+    let chunk_sz: u64 = 65536u64
+    let buf: Vec<u8> = []
+    let seen = Set.new<u64>()
+
+    for seg in s.segments {
+        if hits.len() >= limit { break }
+        if has_exec_seg && s.mode != MODE_RAW && (seg.perm & 4u8) == 0u8 && seg.seg_class != "CODE" {
+            continue
+        }
+        if seg_filter.len() > 0u64 && !sess_contains_ci(seg.name, seg_filter) {
+            continue
+        }
+        if s.arch == ARCH_ARM64 {
+            let adrp_page: [u64; 32] = [0u64; 32]
+            let adrp_valid: [bool; 32] = [false; 32]
+            let cur_va = seg.start_va
+            while cur_va < seg.end_va && hits.len() < limit {
+                let rem = seg.end_va - cur_va
+                let want = if rem < chunk_sz { rem } else { chunk_sz }
+                s.read_bytes(cur_va, want, mut buf)
+                if buf.len() < 4u64 { cur_va += want; continue }
+                let nw = buf.len() / 4u64
+                for i in 0u64..nw {
+                    let va = cur_va + i * 4u64
+                    let raw = std.bytes.load_u32_le(buf.view_of(), i * 4u64)
+                    let ins = arm64.decode_one(va, raw)
+                    if ins.op == arm64.OP_ADRP {
+                        if ins.rd < 31u8 {
+                            adrp_page[ins.rd.to_u64()] = ins.target
+                            adrp_valid[ins.rd.to_u64()] = true
+                        }
+                        continue
+                    }
+                    let hit_tgt: Option<u64> = .None
+                    let hit_kind = ""
+                    if ins.op == arm64.OP_BL || ins.op == arm64.OP_B || ins.op == arm64.OP_B_COND
+                        || ins.op == arm64.OP_CBZ || ins.op == arm64.OP_CBNZ || ins.op == arm64.OP_TBZ || ins.op == arm64.OP_TBNZ
+                    {
+                        if ins.target >= target_start && ins.target < target_end {
+                            hit_tgt = .Some(ins.target)
+                            hit_kind = if ins.op == arm64.OP_BL { "call" } else { "jump" }
+                        }
+                    } else if ins.op == arm64.OP_ADR || ins.op == arm64.OP_LDR_LIT {
+                        if ins.target >= target_start && ins.target < target_end {
+                            hit_tgt = .Some(ins.target)
+                            hit_kind = if ins.op == arm64.OP_ADR { "adr" } else { "ldr_lit" }
+                        }
+                    } else if (ins.op == arm64.OP_ADD_IMM || ins.op == arm64.OP_LDR_IMM || ins.op == arm64.OP_STR_IMM)
+                        && ins.rn < 31u8 && adrp_valid[ins.rn.to_u64()]
+                    {
+                        let eff = adrp_page[ins.rn.to_u64()] + ins.imm.cast_unsigned()
+                        if eff >= target_start && eff < target_end {
+                            hit_tgt = .Some(eff)
+                            hit_kind = if ins.op == arm64.OP_ADD_IMM { "adrp_add" }
+                                else if ins.op == arm64.OP_LDR_IMM { "adrp_ldr" }
+                                else { "adrp_str" }
+                        }
+                    }
+                    if hit_tgt is .Some(tv) && !seen.contains(va) {
+                        let _ = seen.insert(va)
+                        let fid = s.find_func_containing(va)
+                        let (fva, fnm) = if fid != core.NONE && fid.to_u64() < s.funcs.len() {
+                            let f = s.funcs[fid.to_u64()]
+                            (f.entry_va, s.display_name_at(f.entry_va))
+                        } else { (0u64, "") }
+                        hits.push(CodeXrefHit {
+                            from_va: va,
+                            target_va: tv,
+                            kind: hit_kind,
+                            func_va: fva,
+                            func_name: fnm,
+                            disasm: format_arm64_one_clean(ins),
+                        })
+                        if hits.len() >= limit { break }
+                    }
+                    if ins.op == arm64.OP_BL || ins.op == arm64.OP_BLR {
+                        for r in 0u64..19u64 { adrp_valid[r] = false }
+                    } else if ins.op == arm64.OP_B || ins.op == arm64.OP_BR || ins.op == arm64.OP_RET {
+                        for r in 0u64..32u64 { adrp_valid[r] = false }
+                    } else if ins.rd < 31u8 && ins.op != arm64.OP_STR_IMM && ins.op != arm64.OP_STR_REG && ins.op != arm64.OP_STP
+                        && ins.op != arm64.OP_B_COND && ins.op != arm64.OP_CBZ && ins.op != arm64.OP_CBNZ && ins.op != arm64.OP_TBZ && ins.op != arm64.OP_TBNZ {
+                        adrp_valid[ins.rd.to_u64()] = false
+                    }
+                }
+                cur_va += nw * 4u64
+                if nw == 0u64 { cur_va += want }
+            }
+        } else {
+            let cur_va = seg.start_va
+            while cur_va < seg.end_va && hits.len() < limit {
+                let rem = seg.end_va - cur_va
+                let want = if rem < chunk_sz + 16u64 { rem } else { chunk_sz + 16u64 }
+                let stop_at = if rem < chunk_sz { seg.end_va } else { cur_va + chunk_sz }
+                s.read_bytes(cur_va, want, mut buf)
+                if buf.len() == 0u64 { cur_va = stop_at; continue }
+                let lines = decode_multiarch_lines(s.arch, s.is_be, cur_va, buf.view_of())
+                let next_va = stop_at
+                for ln in lines {
+                    if ln.va >= stop_at { break }
+                    let step = if ln.bytes_len > 0u8 { ln.bytes_len.to_u64() } else { 1u64 }
+                    next_va = ln.va + step
+                    if ln.has_target && ln.target >= target_start && ln.target < target_end && !seen.contains(ln.va) {
+                        let _ = seen.insert(ln.va)
+                        let fid = s.find_func_containing(ln.va)
+                        let (fva, fnm) = if fid != core.NONE && fid.to_u64() < s.funcs.len() {
+                            let f = s.funcs[fid.to_u64()]
+                            (f.entry_va, s.display_name_at(f.entry_va))
+                        } else { (0u64, "") }
+                        let kname = if ln.is_call { "call" } else if ln.is_branch { "jump" } else { "ref" }
+                        hits.push(CodeXrefHit {
+                            from_va: ln.va,
+                            target_va: ln.target,
+                            kind: kname,
+                            func_va: fva,
+                            func_name: fnm,
+                            disasm: ln.text.clone(),
+                        })
+                        if hits.len() >= limit { break }
+                    }
+                }
+                cur_va = if next_va > cur_va { next_va } else { stop_at }
+            }
+        }
+    }
+    hits
 }

@@ -120,7 +120,7 @@ See [`packaging/README.md`](packaging/README.md) for Linux `.desktop` entry, ico
   blood build mcp.main --release --opt 3 -o ./flex-mcp
   claude mcp add flex -- /absolute/path/to/flex-mcp
   ```
-- **Using with REA:** REA handles outer containers/app layers (Electron/ASAR/JS, Android APKs, Apple bundles, JVM/.NET, UEFI/ESP/ext4 firmware, HAR/pcap/Frida runtime observation), while `flex` acts as the companion native engine (`flex_*` MCP tools or `flex` CLI — not `open_binary(provider_id="flex")`) for fast 7-arch disassembly, SCTL typed C, Fear Mode Blood, 7-arch smart patching, micro-emulation, MBA deobfuscation, VM devirtualization, structural BinDiff, and Cross-ISA Dual-EMU verification (`flex_verify_fn`). See [`.agents/skills/flex/references/rea-integration.md`](.agents/skills/flex/references/rea-integration.md).
+- **Using with REA (Flex-first):** The skill instructs agents to **always prefer `flex` (`flex-mcp` or `flex` CLI) first** over Ghidra, IDA, Hopper, Kuna, or ad-hoc `objdump`/`otool`/`strings` for all supported native binaries, while using REA for outer containers/app layers (Electron/ASAR/JS, Android APKs, Apple bundles, JVM/.NET, UEFI/ESP/ext4 firmware, HAR/pcap/Frida runtime observation) and immediately handing extracted native binaries to `flex` (never `open_binary(provider_id="flex")`). See [`.agents/skills/flex/references/rea-integration.md`](.agents/skills/flex/references/rea-integration.md).
 
 ---
 

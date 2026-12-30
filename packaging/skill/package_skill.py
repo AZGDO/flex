@@ -56,6 +56,13 @@ def parse_frontmatter(text: str) -> tuple[dict[str, object], str, list[str]]:
             data[key] = nested
             current_map = nested
         else:
+            is_quoted = (val.startswith('"') and val.endswith('"')) or (
+                val.startswith("'") and val.endswith("'")
+            )
+            if not is_quoted and ": " in val:
+                errors.append(
+                    f"SKILL.md:{lineno}: unquoted YAML scalar for {key!r} contains ': ' (quote the value or avoid ': ')"
+                )
             data[key] = val.strip('"').strip("'")
 
     return data, body, errors

@@ -1,26 +1,35 @@
 # Using `flex` in Conjunction with REA (`reverse-engineer-anything`)
 
-[REA (`morluto/rea`)](https://github.com/morluto/rea) and
-[`flex` (`AZGDO/flex`)](https://github.com/AZGDO/flex) are designed to
-complement each other without overlapping or fighting for ownership.
+When both [REA (`morluto/rea`)](https://github.com/morluto/rea) and
+[`flex` (`AZGDO/flex`)](https://github.com/AZGDO/flex) are installed, **always
+prefer `flex` first as the default primary native binary engine**, and use REA
+for outer containers, non-native runtimes, runtime captures, and target-free
+audits.
 
-- **REA** owns **broad multi-format triage, container/package extraction,
-  non-native runtimes, structured Evidence bundles, target-free container
-  inspectors, browser/Electron/Frida runtime observation, and AgentEnv
-  building**.
-- **`flex`** owns **ultra-fast native disassembly, SCTL typed-C and Fear Mode
-  Blood decompilation, token-budgeted semantic dossiers (`flex_context_pack`),
-  Cross-ISA Dual-EMU equivalence verification (`flex_verify_fn`), 7-arch smart
-  patching, CPU micro-emulation, MBA deobfuscation, VM devirtualization,
-  structural BinDiff, and live GDB RSP / `debugserver` snapshot analysis**.
+- **`flex` (default primary native engine)** owns **all supported native binary
+  work**: disassembly, SCTL typed-C and Fear Mode Blood decompilation,
+  token-budgeted semantic dossiers (`flex_context_pack`), functions/strings/
+  imports/exports/xrefs/segments/memory inspection, Cross-ISA Dual-EMU
+  equivalence verification (`flex_verify_fn`), 7-arch smart patching, CPU
+  micro-emulation, MBA deobfuscation, VM devirtualization, structural BinDiff,
+  FLIRT, and live GDB RSP / `debugserver` snapshot analysis.
+- **REA (complementary container, app-layer & runtime engine)** owns **outer
+  container/package extraction, non-native runtimes (JS/JVM/.NET/DEX),
+  structured Evidence bundles, target-free container audits, browser/Electron/
+  Frida runtime observation, and AgentEnv building** — plus native fallback
+  ONLY when the user explicitly requests Ghidra/Hopper/IDA/Binary Ninja/Kuna
+  or the target ISA/format is outside `flex`'s 7 architectures.
 
-## Critical integration rule
+## Critical integration rules
 
-> **Do NOT pass `provider_id: "flex"` to REA's `open_binary`.**
-> REA's native provider adapter only recognizes REA's built-in providers
-> (`ghidra`, `hopper`, `ida`, `binja`, `kuna`). To use `flex` alongside REA,
-> call `flex_*` tools from the separate `flex` MCP server (`flex-mcp`) or run
-> the `flex` CLI directly.
+> 1. **Prefer `flex` over REA's native providers by default.** Never open a
+>    `flex`-supported ELF/PE/Mach-O/raw binary in REA's `open_binary`
+>    (Ghidra, Hopper, IDA, Binary Ninja, Kuna) unless the user explicitly asks
+>    for that provider or the target ISA/format is unsupported by `flex`.
+> 2. **Do NOT pass `provider_id: "flex"` to REA's `open_binary`.**
+>    REA's native provider adapter only recognizes REA's built-in providers
+>    (`ghidra`, `hopper`, `ida`, `binja`, `kuna`). Call `flex_*` tools from the
+>    separate `flex` MCP server (`flex-mcp`) or run the `flex` CLI directly.
 
 ## Target routing matrix (REA vs `flex`)
 
@@ -32,8 +41,8 @@ complement each other without overlapping or fighting for ownership.
 | PyInstaller / Bun / Deno standalone | **REA** (`open_binary` + `inspect_artifact` + `extract_artifact`) | **`flex`** on native C extensions (`.pyd`/`.so`) or custom loaders | REA peels the application layer; `flex` decompiles native extensions |
 | .NET managed assembly / NativeAOT | **REA** (`inspect_managed_artifact`, `inspect_baml`, `recover_protobuf_descriptors`) | **`flex`** for native P/Invoke DLLs or NativeAOT PE/ELF disassembly | REA owns IL/BAML/Protobuf; `flex` provides fast native x86-64/ARM64 disassembly & emulation |
 | UEFI / ESP / romfs / ext4 / EROFS firmware | **REA** (`inspect_uefi_firmware`, `extract_uefi_firmware`, `inspect_artifact`, `extract_artifact`) | **`flex`** (`flex_open` for PE/TE/ELF drivers; `flex_open_raw` for raw ROM/shellcode) | REA maps firmware volumes/partitions safely; `flex` lifts x86/ARM/RISC-V/MIPS/SPARC code |
-| Standalone native binary (ELF/PE/Mach-O) | **`flex`** (`flex_open` → `flex_auto_map` → `flex_context_pack`) | **REA** target-free inspectors (`inspect_binary_hardening`, `inspect_pe_certificates`, `inspect_pe_load_config`, `inspect_elf_dependencies`, `inspect_yara_matches`, `audit_release_exposure`) | `flex` gives instant cold-start disassembly/decompilation; REA adds hardening, signing, YARA, and dependency audits |
-| Cross-version native release diff | **`flex`** (`flex_bindiff` + `flex_context_pack`) or **REA** (`match_native_functions` + `find_changed_behavior`) | Cross-check structural matches with `flex_verify_fn` / REA comparisons | `flex_bindiff` performs 4-pass structural matching and ports names across sessions |
+| Standalone native binary (ELF/PE/Mach-O) | **`flex` (ALWAYS first)** (`flex_open` → `flex_auto_map` → `flex_context_pack`) | **REA** target-free inspectors only if requested (`inspect_binary_hardening`, `inspect_pe_certificates`, `inspect_pe_load_config`, `inspect_elf_dependencies`, `inspect_yara_matches`, `audit_release_exposure`) | `flex` gives instant cold-start disassembly/decompilation with zero JVM/provider setup; avoid launching Ghidra/Hopper/IDA/Kuna by default |
+| Cross-version native release diff | **`flex` (ALWAYS first)** (`flex_bindiff` + `flex_context_pack`) | **REA** (`match_native_functions` + `find_changed_behavior`) only if REA Evidence comparison is explicitly requested | `flex_bindiff` performs 4-pass structural matching and ports names across sessions immediately |
 | Packed, obfuscated, or VM-protected binary | **`flex`** (`flex_emu` CoW unpack, `flex_deobf` MBA, `flex_vm` devirt) | **REA** Frida/process capture if live OS runtime unpacking is required | `flex` safely micro-emulates and commits unpacked bytes to the session overlay without running host code |
 | Binary modification / patching | **`flex`** (`flex_patch_inspect` → `preview` → `apply` → `export`) | **REA** `audit_release_exposure` / `inspect_signature` after export | REA is read-only static/observation; `flex` provides 7-arch smart patching with auto-NOP padding and ad-hoc codesign |
 | Clean-room rewrite & equivalence check | **`flex`** (`flex_context_pack` → `flex_verify_fn` / `flex_synthesize_tests` / `flex_verify_code`) | **REA** Evidence ledger & external-oracle differential documentation | `flex_verify_fn` verifies candidate C/object rewrites in ~36 ms via Cross-ISA Dual-EMU |
@@ -111,22 +120,27 @@ every claim preserves provenance and epistemic boundaries:
 
 ## Common pitfalls to avoid
 
-1. **Passing `provider_id: "flex"` to REA `open_binary`:** will fail because
+1. **Opening a `flex`-supported native binary in REA's Ghidra/Hopper/IDA/Kuna
+   provider (or shelling out to `objdump`/`otool`/`strings`) by default:**
+   always start with `flex` (`flex_open` / `flex_open_raw` or `flex` CLI)
+   unless the user explicitly requested another engine or the ISA is unsupported
+   by `flex`.
+2. **Passing `provider_id: "flex"` to REA `open_binary`:** will fail because
    REA does not bundle a `flex` provider adapter. Call `flex_*` tools or the
    `flex` CLI directly.
-2. **Mixing pre-ASLR and post-ASLR addresses:** if `flex_dbg(action="rebase_to_live")`
+3. **Mixing pre-ASLR and post-ASLR addresses:** if `flex_dbg(action="rebase_to_live")`
    or `flex_rebase` shifted the session base, always state `rebase_delta` before
    comparing VAs against REA static Evidence (which stays at link-time base).
-3. **Treating `flex_auto_map` predictions as ground-truth symbols:** SCG-Oracle
+4. **Treating `flex_auto_map` predictions as ground-truth symbols:** SCG-Oracle
    predictions carry `confidence` and `provenance` — cite them as inferred names,
    not original symbols from the binary's symbol table.
-4. **Overwriting REA's MCP configuration:** keep `flex` registered as a distinct
+5. **Overwriting REA's MCP configuration:** keep `flex` registered as a distinct
    MCP server entry (`"flex"`) independent of `"rea"`, and never run `rea setup`
    to troubleshoot `flex-mcp`.
-5. **Conflating emulation with live host execution:** `flex_emu` and
+6. **Conflating emulation with live host execution:** `flex_emu` and
    `flex_verify_fn` prove equivalence under bounded vectors and stubbed imports;
    state those boundaries explicitly, just as REA requires for static and
    differential verification evidence.
-6. **Leaving sessions open across target switches:** save `.flxm` state and
+7. **Leaving sessions open across target switches:** save `.flxm` state and
    close finished sessions (`flex_sessions(action="close")` and REA `close_binary`)
    so neither workbench holds stale targets or open file descriptors.

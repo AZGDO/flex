@@ -16,6 +16,8 @@
   &nbsp;·&nbsp;
   <a href="#quick-start">Quick Start</a>
   &nbsp;·&nbsp;
+  <a href="#llm-skill--mcp-server-rea-compatible">LLM Skill &amp; MCP</a>
+  &nbsp;·&nbsp;
   <a href="#fear-mode">Fear Mode</a>
   &nbsp;·&nbsp;
   <a href="#cli-reference">CLI Reference</a>
@@ -96,7 +98,29 @@ blood build cli.main --release --opt 3 --lto full -o ./flex
 ./flex export target_binary --out out_fear --fear --jobs 10 && (cd out_fear && blood check)
 ```
 
-See [`packaging/README.md`](packaging/README.md) for Linux `.desktop` entry and icon installation.
+See [`packaging/README.md`](packaging/README.md) for Linux `.desktop` entry, icon installation, and `.skill` packaging.
+
+---
+
+## LLM Skill & MCP Server (REA-Compatible)
+
+`flex` ships both a standalone **43-tool pure-Blood MCP server (`flex-mcp`)** and a standards-compliant **Agent Skill** ([`.agents/skills/flex/SKILL.md`](.agents/skills/flex/SKILL.md)) designed to work standalone or alongside [**REA (`morluto/rea`)**](https://github.com/morluto/rea):
+
+- **Install the skill directly (Claude Code, Codex, Cursor, Antigravity, Gemini CLI):**
+  ```sh
+  npx skills add AZGDO/flex
+  ```
+- **Or build / upload the `.skill` archive (Claude.ai / Claude Desktop / portable distribution):**
+  ```sh
+  python3 packaging/skill/package_skill.py   # validates & outputs dist/flex.skill
+  ```
+  Prebuilt `flex.skill` archives are also attached to GitHub Releases.
+- **Build & register `flex-mcp` alongside REA:**
+  ```sh
+  blood build mcp.main --release --opt 3 -o ./flex-mcp
+  claude mcp add flex -- /absolute/path/to/flex-mcp
+  ```
+- **Using with REA:** REA handles outer containers/app layers (Electron/ASAR/JS, Android APKs, Apple bundles, JVM/.NET, UEFI/ESP/ext4 firmware, HAR/pcap/Frida runtime observation), while `flex` acts as the companion native engine (`flex_*` MCP tools or `flex` CLI — not `open_binary(provider_id="flex")`) for fast 7-arch disassembly, SCTL typed C, Fear Mode Blood, 7-arch smart patching, micro-emulation, MBA deobfuscation, VM devirtualization, structural BinDiff, and Cross-ISA Dual-EMU verification (`flex_verify_fn`). See [`.agents/skills/flex/references/rea-integration.md`](.agents/skills/flex/references/rea-integration.md).
 
 ---
 

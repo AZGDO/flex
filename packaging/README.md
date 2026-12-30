@@ -37,4 +37,15 @@ Useful flags:
    update-desktop-database ~/.local/share/applications/ 2>/dev/null || true
    ```
 
-Do not commit generated `dist/`, `.app`, `.icns`, or compiled binaries into git.
+Do not commit generated `dist/`, `.app`, `.icns`, `.skill`, or compiled binaries into git.
+
+## LLM Agent Skill (`flex.skill`)
+
+The canonical Agent Skill source lives at [`.agents/skills/flex/`](../.agents/skills/flex/SKILL.md) (compatible with `npx skills add AZGDO/flex`, Claude Code, Codex, Cursor, Gemini CLI, and REA companion workflows).
+
+To validate frontmatter, relative links, and 43-tool `mcp/schemas.blood` parity, and build a deterministic `.skill` archive (`dist/flex.skill`):
+
+```sh
+python3 packaging/skill/package_skill.py            # validates & writes dist/flex.skill
+python3 packaging/skill/package_skill.py --check    # validate only (CI / pre-commit)
+```

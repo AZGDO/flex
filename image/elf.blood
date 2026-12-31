@@ -3,6 +3,8 @@ namespace image
 const ELF_EHDR_SIZE: u64 = 64u64
 const ELF_PHDR_SIZE: u64 = 56u64
 const ELF_SHDR_SIZE: u64 = 64u64
+const ELF_PAGE_SIZE: u64 = 0x1000u64
+const ELF_MAX_OVERLAY_SEGMENTS: u64 = 0x10000u64 / ELF_PHDR_SIZE
 const ELF_SYM_SIZE: u64 = 24u64
 const ELF_REL_SIZE: u64 = 16u64
 const ELF_RELA_SIZE: u64 = 24u64
@@ -262,6 +264,7 @@ struct ElfSegments {
     sce_dynlibdata: Option<Span>
     eh_frame_hdr: Option<VaRange>
     notes: Vec<Span>
+    overlaid: bool
 }
 
 fn elf_machine_name(machine: u16) -> str {
@@ -367,6 +370,91 @@ fn split_relro(move raw: Vec<Mapping>, start: u64, end: u64) -> Vec<Mapping> {
     out
 }
 
+/// What the loader really maps for a segment: mmap works on whole pages, so the file bytes around it come along.
+fn segment_pages(m: Mapping, file_len: u64) -> Mapping {
+    let lead = m.va & (ELF_PAGE_SIZE - 1u64)
+    if m.file_size == 0u64 || m.file_size > m.mem_size || (m.file_off & (ELF_PAGE_SIZE - 1u64)) != lead {
+        return m
+    }
+    let .Some(past) = checked_add(m.end(), ELF_PAGE_SIZE - 1u64) else { return m }
+    let va = m.va - lead
+    let file_off = m.file_off - lead
+    let mem_size = (past & (std.u64.MAX ^ (ELF_PAGE_SIZE - 1u64))) - va
+    let file_size = if m.file_size < m.mem_size {
+        m.file_size + lead
+    } else {
+        min_u64(mem_size, sat_sub(file_len, file_off))
+    }
+    Mapping { va, mem_size, file_off, file_size, perm: m.perm }
+}
+
+/// Resolves overlapping PT_LOADs the way the loader does: segments are mapped in table order with MAP_FIXED,
+/// so a later segment replaces whatever an earlier one put on the same pages.
+fn overlay_segments(mut b: Builder, move raw: Vec<Mapping>, file_len: u64, mut overlaid: bool) -> Vec<Mapping> {
+    // The kernel refuses larger program header tables, and the bound keeps the nested loop cheap.
+    if raw.len() > ELF_MAX_OVERLAY_SEGMENTS {
+        return raw
+    }
+    let out: Vec<Mapping> = Vec.with_capacity(raw.len())
+    let invalid: Vec<Mapping> = []
+    for seg in raw {
+        if seg.mem_size == 0u64 || checked_add(seg.va, seg.mem_size).is_none() {
+            invalid.push(seg)
+            continue
+        }
+        // Neighbours that share a page and sit next to each other in the file show the same bytes either way.
+        let m = seg
+        let pages = segment_pages(seg, file_len)
+        for i in 0u64..out.len() {
+            let old = out[i]
+            let same_bytes = sat_add(old.file_off, seg.va) == sat_add(seg.file_off, old.va)
+            if old.end() > pages.va && old.va < pages.end() && !same_bytes {
+                m = pages
+                break
+            }
+        }
+        let m_end = m.end()
+        let kept: Vec<Mapping> = Vec.with_capacity(out.len() + 2u64)
+        for old in out {
+            let old_end = old.end()
+            if old_end <= m.va || old.va >= m_end {
+                kept.push(old)
+                continue
+            }
+            overlaid = true
+            b.warn(.Mappings, "overlapping segments, the later one wins", seg.va)
+            let file_cap = min_u64(old.file_size, old.mem_size)
+            if old.va < m.va {
+                let sz = m.va - old.va
+                kept.push(Mapping {
+                    va: old.va,
+                    mem_size: sz,
+                    file_off: old.file_off,
+                    file_size: min_u64(file_cap, sz),
+                    perm: old.perm,
+                })
+            }
+            if m_end < old_end {
+                let skip = m_end - old.va
+                let sz = old_end - m_end
+                kept.push(Mapping {
+                    va: m_end,
+                    mem_size: sz,
+                    file_off: sat_add(old.file_off, skip),
+                    file_size: min_u64(sat_sub(file_cap, skip), sz),
+                    perm: old.perm,
+                })
+            }
+        }
+        kept.push(m)
+        out = move kept
+    }
+    for m in invalid {
+        out.push(m)
+    }
+    out
+}
+
 fn elf_load_segments(mut b: Builder, data: [u8], header: [u8]) -> ElfSegments fails { LoadError } {
     let phoff = le64(header, 32u64)
     let phentsize = le16(header, 54u64).to_u64()
@@ -440,13 +528,15 @@ fn elf_load_segments(mut b: Builder, data: [u8], header: [u8]) -> ElfSegments fa
     if raw.len() == 0u64 {
         fail LoadError.Malformed { what: "no PT_LOAD segment", at: phoff }
     }
+    let overlaid = false
+    raw = overlay_segments(mut b, move raw, data.len(), mut overlaid)
     if has_relro {
         let relro_end = sat_add(relro_va, relro_size) & (std.u64.MAX ^ 0xfffu64)
         raw = split_relro(move raw, relro_va, relro_end)
     }
     b.t.image_base = base
     b.set_mappings(move raw)
-    ElfSegments { dynamic, sce_dynlibdata, eh_frame_hdr, notes }
+    ElfSegments { dynamic, sce_dynlibdata, eh_frame_hdr, notes, overlaid }
 }
 
 fn shdr_span(data: [u8], shoff: u64, shentsize: u64, shnum: u64, index: u64) -> Span {
@@ -459,7 +549,25 @@ fn shdr_span(data: [u8], shoff: u64, shentsize: u64, shnum: u64, index: u64) -> 
     Span { off: le64(sh, 24u64), size: le64(sh, 32u64) }
 }
 
-fn elf_load_sections(mut b: Builder, data: [u8], header: [u8]) -> ElfSectionInfo {
+/// False if a loaded section isn't the file content mapped at its address. Once segments replaced each other,
+/// such a table describes code and symbols that are in the file but never run.
+fn sections_match_mappings(b: Builder, table: [u8], count: u64, shentsize: u64) -> bool {
+    for i in 1u64..count {
+        let sh = table[(i * shentsize)..((i + 1u64) * shentsize)]
+        let kind = le32(sh, 4u64)
+        let flags = le64(sh, 8u64)
+        let size = le64(sh, 32u64)
+        if (flags & SHF_ALLOC) == 0u64 || kind == SHT_NOBITS || size == 0u64 {
+            continue
+        }
+        if b.t.map.file_offset(le64(sh, 16u64)) != .Some(le64(sh, 24u64)) {
+            return false
+        }
+    }
+    true
+}
+
+fn elf_load_sections(mut b: Builder, data: [u8], header: [u8], overlaid: bool) -> ElfSectionInfo {
     let info = ElfSectionInfo {
         symtab: .None,
         dynsym_va: 0u64,
@@ -495,6 +603,10 @@ fn elf_load_sections(mut b: Builder, data: [u8], header: [u8]) -> ElfSectionInfo
     let ts = rd_table(data, shoff, shnum, shentsize)
     if ts.clamped {
         b.warn(.Sections, "section header table truncated", shoff)
+    }
+    if overlaid && !sections_match_mappings(b, ts.bytes, ts.count, shentsize) {
+        b.warn(.Sections, "sections don't match the mapped segments, ignoring them", shoff)
+        return info
     }
     let names = shdr_span(data, shoff, shentsize, shnum, shstrndx)
     b.t.sections.reserve(ts.count)
@@ -1549,7 +1661,7 @@ pub fn load_elf(data: [u8]) -> Builder fails { LoadError } {
     let b = Builder.new(data.len(), .Elf, arch, .SysV)
 
     let segments = elf_load_segments(mut b, data, header)?
-    let sections = elf_load_sections(mut b, data, header)
+    let sections = elf_load_sections(mut b, data, header, segments.overlaid)
     let needed: Vec<u64> = []
     let dynamic = elf_parse_dynamic(mut b, data, segments.dynamic, mut needed)
     let dynsym = locate_dynsym(mut b, data, dynamic, segments, sections)

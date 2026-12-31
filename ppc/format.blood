@@ -1,0 +1,938 @@
+namespace ppc
+
+// PowerPC 32/64 idiomatic disassembler with standard simplified mnemonics
+// (li, lis, mr, not, nop, subi, sub, blr, bctr, bctrl, beq/bne/blt/bgt/ble/bge,
+// bdnz/bdz, cmpwi/cmpw/cmplwi/cmplw/cmpdi/cmpd/cmpldi/cmpld, mflr/mtlr/mfctr/mtctr,
+// slwi/srwi/clrlwi/clrrwi/sldi/srdi/clrldi, trap, lwsync, etc.).
+
+fn push_gpr(mut out: std.bytes.Bytes, r: u8) {
+    out.push_byte('r')
+    out.push_u64((r & 31u8).to_u64())
+}
+
+fn push_fpr(mut out: std.bytes.Bytes, f: u8) {
+    out.push_byte('f')
+    out.push_u64((f & 31u8).to_u64())
+}
+
+fn push_vreg(mut out: std.bytes.Bytes, v: u8) {
+    out.push_byte('v')
+    out.push_u64((v & 31u8).to_u64())
+}
+
+fn push_crf(mut out: std.bytes.Bytes, crf: u8) {
+    out.push_str("cr")
+    out.push_u64((crf & 7u8).to_u64())
+}
+
+fn push_hex(mut out: std.bytes.Bytes, v: u64) {
+    out.push_str("0x")
+    out.push_hex(v, 0u64, std.enc.Case.Lower)
+}
+
+fn push_simm(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte('-')
+        let mag = std.i64.cast_unsigned(0i64 - v)
+        if mag >= 16u64 { push_hex(mut out, mag) } else { out.push_u64(mag) }
+    } else {
+        let mag = std.i64.cast_unsigned(v)
+        if mag >= 16u64 { push_hex(mut out, mag) } else { out.push_u64(mag) }
+    }
+}
+
+fn push_simm_dec(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte('-')
+        out.push_u64(std.i64.cast_unsigned(0i64 - v))
+    } else {
+        out.push_u64(std.i64.cast_unsigned(v))
+    }
+}
+
+fn push_d_mem(mut out: std.bytes.Bytes, disp: i64, ra: u8) {
+    push_simm(mut out, disp)
+    out.push_byte('(')
+    if ra == 0u8 {
+        out.push_byte('0')
+    } else {
+        push_gpr(mut out, ra)
+    }
+    out.push_byte(')')
+}
+
+fn push_rc(mut out: std.bytes.Bytes, rc: bool) {
+    if rc { out.push_byte('.') }
+}
+
+fn push_oe_rc(mut out: std.bytes.Bytes, oe: bool, rc: bool) {
+    if oe { out.push_byte('o') }
+    if rc { out.push_byte('.') }
+}
+
+fn push_cond_suffix(mut out: std.bytes.Bytes, bo: u8, bi: u8) -> bool {
+    let cr_bit = bi & 3u8
+    // BO=12..15 (0b011xx): branch if CR[BI] == 1
+    if (bo & 0x1cu8) == 0x0cu8 {
+        match cr_bit {
+            0u8 => out.push_str("lt")
+            1u8 => out.push_str("gt")
+            2u8 => out.push_str("eq")
+            _ => out.push_str("so")
+        }
+        return true
+    }
+    // BO=4..7 (0b001xx): branch if CR[BI] == 0
+    if (bo & 0x1cu8) == 0x04u8 {
+        match cr_bit {
+            0u8 => out.push_str("ge")
+            1u8 => out.push_str("le")
+            2u8 => out.push_str("ne")
+            _ => out.push_str("ns")
+        }
+        return true
+    }
+    false
+}
+
+fn push_branch_cond_mnem(mut out: std.bytes.Bytes, ins: PpcInsn, suffix: str) -> bool {
+    let bo = ins.bo
+    let bi = ins.bi
+    let crf = bi >> 2u8
+    // Unconditional: BO = 20..23 (0b101xx)
+    if (bo & 0x14u8) == 0x14u8 {
+        out.push_byte('b')
+        out.push_str(suffix)
+        if ins.lk { out.push_byte('l') }
+        if ins.aa && suffix == "" { out.push_byte('a') }
+        return false
+    }
+    // Counter-only: BO=16/17 (bdnz) or BO=18/19 (bdz)
+    if (bo & 0x1eu8) == 0x10u8 {
+        out.push_str("bdnz")
+        out.push_str(suffix)
+        if ins.lk { out.push_byte('l') }
+        if ins.aa && suffix == "" { out.push_byte('a') }
+        return false
+    }
+    if (bo & 0x1eu8) == 0x12u8 {
+        out.push_str("bdz")
+        out.push_str(suffix)
+        if ins.lk { out.push_byte('l') }
+        if ins.aa && suffix == "" { out.push_byte('a') }
+        return false
+    }
+    // Simple CR condition: BO=12..15 (true) or BO=4..7 (false)
+    if (bo & 0x1cu8) == 0x0cu8 || (bo & 0x1cu8) == 0x04u8 {
+        out.push_byte('b')
+        let _ = push_cond_suffix(mut out, bo, bi)
+        out.push_str(suffix)
+        if ins.lk { out.push_byte('l') }
+        if ins.aa && suffix == "" { out.push_byte('a') }
+        if crf != 0u8 {
+            out.push_byte(' ')
+            push_crf(mut out, crf)
+            return true
+        }
+        return false
+    }
+    // General form: bc / bclr / bcctr
+    out.push_str("bc")
+    out.push_str(suffix)
+    if ins.lk { out.push_byte('l') }
+    if ins.aa && suffix == "" { out.push_byte('a') }
+    out.push_byte(' ')
+    out.push_u64(bo.to_u64())
+    out.push_str(", ")
+    out.push_u64(bi.to_u64())
+    true
+}
+
+fn push_alu_3r(mut out: std.bytes.Bytes, mnem: str, ins: PpcInsn) {
+    out.push_str(mnem)
+    push_oe_rc(mut out, ins.oe, ins.rc)
+    out.push_byte(' ')
+    push_gpr(mut out, ins.rd)
+    out.push_str(", ")
+    push_gpr(mut out, ins.ra)
+    out.push_str(", ")
+    push_gpr(mut out, ins.rb)
+}
+
+fn push_alu_2r(mut out: std.bytes.Bytes, mnem: str, ins: PpcInsn) {
+    out.push_str(mnem)
+    push_oe_rc(mut out, ins.oe, ins.rc)
+    out.push_byte(' ')
+    push_gpr(mut out, ins.rd)
+    out.push_str(", ")
+    push_gpr(mut out, ins.ra)
+}
+
+fn push_log_3r(mut out: std.bytes.Bytes, mnem: str, ins: PpcInsn) {
+    // PowerPC logicals encode rS in `rd` (bits 6..10), destination in `ra` (bits 11..15), rB in `rb`.
+    out.push_str(mnem)
+    push_rc(mut out, ins.rc)
+    out.push_byte(' ')
+    push_gpr(mut out, ins.ra)
+    out.push_str(", ")
+    push_gpr(mut out, ins.rd)
+    out.push_str(", ")
+    push_gpr(mut out, ins.rb)
+}
+
+fn push_log_2r(mut out: std.bytes.Bytes, mnem: str, ins: PpcInsn) {
+    out.push_str(mnem)
+    push_rc(mut out, ins.rc)
+    out.push_byte(' ')
+    push_gpr(mut out, ins.ra)
+    out.push_str(", ")
+    push_gpr(mut out, ins.rd)
+}
+
+fn push_log_imm(mut out: std.bytes.Bytes, mnem: str, ins: PpcInsn) {
+    out.push_str(mnem)
+    out.push_byte(' ')
+    push_gpr(mut out, ins.ra)
+    out.push_str(", ")
+    push_gpr(mut out, ins.rd)
+    out.push_str(", ")
+    push_hex(mut out, std.i64.cast_unsigned(ins.imm) & 0xffffu64)
+}
+
+fn push_ldst_d(mut out: std.bytes.Bytes, mnem: str, ins: PpcInsn, is_fp: bool) {
+    out.push_str(mnem)
+    out.push_byte(' ')
+    if is_fp { push_fpr(mut out, ins.rd) } else { push_gpr(mut out, ins.rd) }
+    out.push_str(", ")
+    push_d_mem(mut out, ins.imm, ins.ra)
+}
+
+fn push_ldst_x(mut out: std.bytes.Bytes, mnem: str, ins: PpcInsn, reg_kind: u8) {
+    // reg_kind: 0=GPR, 1=FPR, 2=VREG
+    out.push_str(mnem)
+    out.push_byte(' ')
+    if reg_kind == 1u8 { push_fpr(mut out, ins.rd) }
+    else if reg_kind == 2u8 { push_vreg(mut out, ins.rd) }
+    else { push_gpr(mut out, ins.rd) }
+    out.push_str(", ")
+    if ins.ra == 0u8 { out.push_byte('0') } else { push_gpr(mut out, ins.ra) }
+    out.push_str(", ")
+    push_gpr(mut out, ins.rb)
+}
+
+fn push_fp_3r(mut out: std.bytes.Bytes, mnem: str, ins: PpcInsn) {
+    out.push_str(mnem)
+    push_rc(mut out, ins.rc)
+    out.push_byte(' ')
+    push_fpr(mut out, ins.rd)
+    out.push_str(", ")
+    push_fpr(mut out, ins.ra)
+    out.push_str(", ")
+    push_fpr(mut out, ins.rb)
+}
+
+fn push_fp_mul(mut out: std.bytes.Bytes, mnem: str, ins: PpcInsn) {
+    out.push_str(mnem)
+    push_rc(mut out, ins.rc)
+    out.push_byte(' ')
+    push_fpr(mut out, ins.rd)
+    out.push_str(", ")
+    push_fpr(mut out, ins.ra)
+    out.push_str(", ")
+    push_fpr(mut out, ins.rc_reg)
+}
+
+fn push_fp_4r(mut out: std.bytes.Bytes, mnem: str, ins: PpcInsn) {
+    out.push_str(mnem)
+    push_rc(mut out, ins.rc)
+    out.push_byte(' ')
+    push_fpr(mut out, ins.rd)
+    out.push_str(", ")
+    push_fpr(mut out, ins.ra)
+    out.push_str(", ")
+    push_fpr(mut out, ins.rc_reg)
+    out.push_str(", ")
+    push_fpr(mut out, ins.rb)
+}
+
+fn push_fp_2r(mut out: std.bytes.Bytes, mnem: str, ins: PpcInsn) {
+    out.push_str(mnem)
+    push_rc(mut out, ins.rc)
+    out.push_byte(' ')
+    push_fpr(mut out, ins.rd)
+    out.push_str(", ")
+    push_fpr(mut out, ins.rb)
+}
+
+fn push_vec_3r(mut out: std.bytes.Bytes, mnem: str, ins: PpcInsn) {
+    out.push_str(mnem)
+    push_rc(mut out, ins.rc)
+    out.push_byte(' ')
+    push_vreg(mut out, ins.rd)
+    out.push_str(", ")
+    push_vreg(mut out, ins.ra)
+    out.push_str(", ")
+    push_vreg(mut out, ins.rb)
+}
+
+fn push_vec_4r(mut out: std.bytes.Bytes, mnem: str, ins: PpcInsn) {
+    out.push_str(mnem)
+    out.push_byte(' ')
+    push_vreg(mut out, ins.rd)
+    out.push_str(", ")
+    push_vreg(mut out, ins.ra)
+    out.push_str(", ")
+    push_vreg(mut out, ins.rb)
+    out.push_str(", ")
+    push_vreg(mut out, ins.rc_reg)
+}
+
+pub fn format_insn_body(ins: PpcInsn, mut out: std.bytes.Bytes) {
+    match ins.op {
+        OP_NOP => out.push_str("nop")
+
+        // Branches
+        OP_B => {
+            out.push_byte('b')
+            if ins.lk { out.push_byte('l') }
+            if ins.aa { out.push_byte('a') }
+            out.push_byte(' ')
+            push_hex(mut out, ins.target)
+        }
+        OP_BC => {
+            let need_comma = push_branch_cond_mnem(mut out, ins, "")
+            if need_comma { out.push_str(", ") } else { out.push_byte(' ') }
+            push_hex(mut out, ins.target)
+        }
+        OP_BCLR => {
+            let _ = push_branch_cond_mnem(mut out, ins, "lr")
+        }
+        OP_BCCTR => {
+            let _ = push_branch_cond_mnem(mut out, ins, "ctr")
+        }
+        OP_BCTAR => {
+            let _ = push_branch_cond_mnem(mut out, ins, "tar")
+        }
+        OP_SC => {
+            if ins.imm != 0i64 {
+                out.push_str("sc ")
+                out.push_u64(std.i64.cast_unsigned(ins.imm))
+            } else {
+                out.push_str("sc")
+            }
+        }
+        OP_RFI => out.push_str("rfi")
+        OP_RFID => out.push_str("rfid")
+        OP_RFCI => out.push_str("rfci")
+        OP_ISYNC => out.push_str("isync")
+
+        // CR logicals (with simplified crset/crclr/crmove/crnot)
+        OP_MCRF => {
+            out.push_str("mcrf ")
+            push_crf(mut out, ins.crf)
+            out.push_str(", ")
+            push_crf(mut out, ins.ra)
+        }
+        OP_CRXOR => {
+            if ins.rd == ins.ra && ins.ra == ins.rb {
+                out.push_str("crclr ")
+                out.push_u64(ins.rd.to_u64())
+            } else {
+                out.push_str("crxor ")
+                out.push_u64(ins.rd.to_u64()); out.push_str(", ")
+                out.push_u64(ins.ra.to_u64()); out.push_str(", ")
+                out.push_u64(ins.rb.to_u64())
+            }
+        }
+        OP_CREQV => {
+            if ins.rd == ins.ra && ins.ra == ins.rb {
+                out.push_str("crset ")
+                out.push_u64(ins.rd.to_u64())
+            } else {
+                out.push_str("creqv ")
+                out.push_u64(ins.rd.to_u64()); out.push_str(", ")
+                out.push_u64(ins.ra.to_u64()); out.push_str(", ")
+                out.push_u64(ins.rb.to_u64())
+            }
+        }
+        OP_CROR => {
+            if ins.ra == ins.rb {
+                out.push_str("crmove ")
+                out.push_u64(ins.rd.to_u64()); out.push_str(", ")
+                out.push_u64(ins.ra.to_u64())
+            } else {
+                out.push_str("cror ")
+                out.push_u64(ins.rd.to_u64()); out.push_str(", ")
+                out.push_u64(ins.ra.to_u64()); out.push_str(", ")
+                out.push_u64(ins.rb.to_u64())
+            }
+        }
+        OP_CRNOR => {
+            if ins.ra == ins.rb {
+                out.push_str("crnot ")
+                out.push_u64(ins.rd.to_u64()); out.push_str(", ")
+                out.push_u64(ins.ra.to_u64())
+            } else {
+                out.push_str("crnor ")
+                out.push_u64(ins.rd.to_u64()); out.push_str(", ")
+                out.push_u64(ins.ra.to_u64()); out.push_str(", ")
+                out.push_u64(ins.rb.to_u64())
+            }
+        }
+        OP_CRAND => { out.push_str("crand "); out.push_u64(ins.rd.to_u64()); out.push_str(", "); out.push_u64(ins.ra.to_u64()); out.push_str(", "); out.push_u64(ins.rb.to_u64()) }
+        OP_CRANDC => { out.push_str("crandc "); out.push_u64(ins.rd.to_u64()); out.push_str(", "); out.push_u64(ins.ra.to_u64()); out.push_str(", "); out.push_u64(ins.rb.to_u64()) }
+        OP_CRNAND => { out.push_str("crnand "); out.push_u64(ins.rd.to_u64()); out.push_str(", "); out.push_u64(ins.ra.to_u64()); out.push_str(", "); out.push_u64(ins.rb.to_u64()) }
+        OP_CRORC => { out.push_str("crorc "); out.push_u64(ins.rd.to_u64()); out.push_str(", "); out.push_u64(ins.ra.to_u64()); out.push_str(", "); out.push_u64(ins.rb.to_u64()) }
+
+        // Integer Immediate Arithmetic (with li / lis / subi / subis)
+        OP_ADDI => {
+            if ins.ra == 0u8 {
+                out.push_str("li ")
+                push_gpr(mut out, ins.rd)
+                out.push_str(", ")
+                push_simm(mut out, ins.imm)
+            } else {
+                out.push_str("addi ")
+                push_gpr(mut out, ins.rd)
+                out.push_str(", ")
+                push_gpr(mut out, ins.ra)
+                out.push_str(", ")
+                push_simm(mut out, ins.imm)
+            }
+        }
+        OP_ADDIS => {
+            if ins.ra == 0u8 {
+                out.push_str("lis ")
+                push_gpr(mut out, ins.rd)
+                out.push_str(", ")
+                push_simm(mut out, ins.imm)
+            } else {
+                out.push_str("addis ")
+                push_gpr(mut out, ins.rd)
+                out.push_str(", ")
+                push_gpr(mut out, ins.ra)
+                out.push_str(", ")
+                push_simm(mut out, ins.imm)
+            }
+        }
+        OP_ADDIC => { out.push_str("addic "); push_gpr(mut out, ins.rd); out.push_str(", "); push_gpr(mut out, ins.ra); out.push_str(", "); push_simm(mut out, ins.imm) }
+        OP_ADDIC_DOT => { out.push_str("addic. "); push_gpr(mut out, ins.rd); out.push_str(", "); push_gpr(mut out, ins.ra); out.push_str(", "); push_simm(mut out, ins.imm) }
+        OP_SUBFIC => { out.push_str("subfic "); push_gpr(mut out, ins.rd); out.push_str(", "); push_gpr(mut out, ins.ra); out.push_str(", "); push_simm(mut out, ins.imm) }
+        OP_MULLI => { out.push_str("mulli "); push_gpr(mut out, ins.rd); out.push_str(", "); push_gpr(mut out, ins.ra); out.push_str(", "); push_simm(mut out, ins.imm) }
+        OP_ADDPCIS => { out.push_str("addpcis "); push_gpr(mut out, ins.rd); out.push_str(", "); push_simm(mut out, ins.imm >> 16i64) }
+
+        // Integer Register Arithmetic
+        OP_ADD => push_alu_3r(mut out, "add", ins)
+        OP_ADDC => push_alu_3r(mut out, "addc", ins)
+        OP_ADDE => push_alu_3r(mut out, "adde", ins)
+        OP_ADDME => push_alu_2r(mut out, "addme", ins)
+        OP_ADDZE => push_alu_2r(mut out, "addze", ins)
+        OP_SUBF => {
+            // Simplified `sub rD, rB, rA` (computes rB - rA)
+            out.push_str("sub")
+            push_oe_rc(mut out, ins.oe, ins.rc)
+            out.push_byte(' ')
+            push_gpr(mut out, ins.rd)
+            out.push_str(", ")
+            push_gpr(mut out, ins.rb)
+            out.push_str(", ")
+            push_gpr(mut out, ins.ra)
+        }
+        OP_SUBFC => push_alu_3r(mut out, "subfc", ins)
+        OP_SUBFE => push_alu_3r(mut out, "subfe", ins)
+        OP_SUBFME => push_alu_2r(mut out, "subfme", ins)
+        OP_SUBFZE => push_alu_2r(mut out, "subfze", ins)
+        OP_NEG => push_alu_2r(mut out, "neg", ins)
+        OP_MULLW => push_alu_3r(mut out, "mullw", ins)
+        OP_MULHW => push_alu_3r(mut out, "mulhw", ins)
+        OP_MULHWU => push_alu_3r(mut out, "mulhwu", ins)
+        OP_DIVW => push_alu_3r(mut out, "divw", ins)
+        OP_DIVWU => push_alu_3r(mut out, "divwu", ins)
+        OP_MULLD => push_alu_3r(mut out, "mulld", ins)
+        OP_MULHD => push_alu_3r(mut out, "mulhd", ins)
+        OP_MULHDU => push_alu_3r(mut out, "mulhdu", ins)
+        OP_DIVD => push_alu_3r(mut out, "divd", ins)
+        OP_DIVDU => push_alu_3r(mut out, "divdu", ins)
+        OP_MODUW => push_alu_3r(mut out, "moduw", ins)
+        OP_MODSW => push_alu_3r(mut out, "modsw", ins)
+        OP_MODUD => push_alu_3r(mut out, "modud", ins)
+        OP_MODSD => push_alu_3r(mut out, "modsd", ins)
+
+        // Compares (simplified cmpwi/cmpdi/cmplwi/cmpldi/cmpw/cmpd/cmplw/cmpld)
+        OP_CMPI => {
+            out.push_str(if ins.is_64 { "cmpdi " } else { "cmpwi " })
+            if ins.crf != 0u8 { push_crf(mut out, ins.crf); out.push_str(", ") }
+            push_gpr(mut out, ins.ra)
+            out.push_str(", ")
+            push_simm(mut out, ins.imm)
+        }
+        OP_CMPLI => {
+            out.push_str(if ins.is_64 { "cmpldi " } else { "cmplwi " })
+            if ins.crf != 0u8 { push_crf(mut out, ins.crf); out.push_str(", ") }
+            push_gpr(mut out, ins.ra)
+            out.push_str(", ")
+            push_hex(mut out, std.i64.cast_unsigned(ins.imm) & 0xffffu64)
+        }
+        OP_CMP => {
+            out.push_str(if ins.is_64 { "cmpd " } else { "cmpw " })
+            if ins.crf != 0u8 { push_crf(mut out, ins.crf); out.push_str(", ") }
+            push_gpr(mut out, ins.ra)
+            out.push_str(", ")
+            push_gpr(mut out, ins.rb)
+        }
+        OP_CMPL => {
+            out.push_str(if ins.is_64 { "cmpld " } else { "cmplw " })
+            if ins.crf != 0u8 { push_crf(mut out, ins.crf); out.push_str(", ") }
+            push_gpr(mut out, ins.ra)
+            out.push_str(", ")
+            push_gpr(mut out, ins.rb)
+        }
+
+        // Logicals & Bitops (with mr / not)
+        OP_ORI => push_log_imm(mut out, "ori", ins)
+        OP_ORIS => push_log_imm(mut out, "oris", ins)
+        OP_XORI => push_log_imm(mut out, "xori", ins)
+        OP_XORIS => push_log_imm(mut out, "xoris", ins)
+        OP_ANDI_DOT => push_log_imm(mut out, "andi.", ins)
+        OP_ANDIS_DOT => push_log_imm(mut out, "andis.", ins)
+        OP_AND => push_log_3r(mut out, "and", ins)
+        OP_ANDC => push_log_3r(mut out, "andc", ins)
+        OP_OR => {
+            if ins.rd == ins.rb {
+                out.push_str("mr")
+                push_rc(mut out, ins.rc)
+                out.push_byte(' ')
+                push_gpr(mut out, ins.ra)
+                out.push_str(", ")
+                push_gpr(mut out, ins.rd)
+            } else {
+                push_log_3r(mut out, "or", ins)
+            }
+        }
+        OP_ORC => push_log_3r(mut out, "orc", ins)
+        OP_XOR => push_log_3r(mut out, "xor", ins)
+        OP_NAND => push_log_3r(mut out, "nand", ins)
+        OP_NOR => {
+            if ins.rd == ins.rb {
+                out.push_str("not")
+                push_rc(mut out, ins.rc)
+                out.push_byte(' ')
+                push_gpr(mut out, ins.ra)
+                out.push_str(", ")
+                push_gpr(mut out, ins.rd)
+            } else {
+                push_log_3r(mut out, "nor", ins)
+            }
+        }
+        OP_EQV => push_log_3r(mut out, "eqv", ins)
+        OP_EXTSB => push_log_2r(mut out, "extsb", ins)
+        OP_EXTSH => push_log_2r(mut out, "extsh", ins)
+        OP_EXTSW => push_log_2r(mut out, "extsw", ins)
+        OP_CNTLZW => push_log_2r(mut out, "cntlzw", ins)
+        OP_CNTLZD => push_log_2r(mut out, "cntlzd", ins)
+        OP_CNTTZW => push_log_2r(mut out, "cnttzw", ins)
+        OP_CNTTZD => push_log_2r(mut out, "cnttzd", ins)
+        OP_POPCNTB => push_log_2r(mut out, "popcntb", ins)
+        OP_POPCNTW => push_log_2r(mut out, "popcntw", ins)
+        OP_POPCNTD => push_log_2r(mut out, "popcntd", ins)
+        OP_CMPB => push_log_3r(mut out, "cmpb", ins)
+        OP_ISEL => {
+            out.push_str("isel ")
+            push_gpr(mut out, ins.rd); out.push_str(", ")
+            if ins.ra == 0u8 { out.push_byte('0') } else { push_gpr(mut out, ins.ra) }
+            out.push_str(", ")
+            push_gpr(mut out, ins.rb); out.push_str(", ")
+            out.push_u64(ins.bi.to_u64())
+        }
+
+        // Rotates & Shifts (with slwi / srwi / clrlwi / clrrwi / sldi / srdi / clrldi)
+        OP_RLWINM => {
+            let sh = ins.sh
+            let mb = ins.rc_reg
+            let me = ins.me
+            if mb == 0u8 && me == 31u8 - sh && sh > 0u8 {
+                out.push_str("slwi"); push_rc(mut out, ins.rc); out.push_byte(' ')
+                push_gpr(mut out, ins.ra); out.push_str(", "); push_gpr(mut out, ins.rd)
+                out.push_str(", "); out.push_u64(sh.to_u64())
+            } else if me == 31u8 && mb == 32u8 - sh && sh > 0u8 {
+                out.push_str("srwi"); push_rc(mut out, ins.rc); out.push_byte(' ')
+                push_gpr(mut out, ins.ra); out.push_str(", "); push_gpr(mut out, ins.rd)
+                out.push_str(", "); out.push_u64((32u8 - sh).to_u64())
+            } else if sh == 0u8 && me == 31u8 {
+                out.push_str("clrlwi"); push_rc(mut out, ins.rc); out.push_byte(' ')
+                push_gpr(mut out, ins.ra); out.push_str(", "); push_gpr(mut out, ins.rd)
+                out.push_str(", "); out.push_u64(mb.to_u64())
+            } else if sh == 0u8 && mb == 0u8 {
+                out.push_str("clrrwi"); push_rc(mut out, ins.rc); out.push_byte(' ')
+                push_gpr(mut out, ins.ra); out.push_str(", "); push_gpr(mut out, ins.rd)
+                out.push_str(", "); out.push_u64((31u8 - me).to_u64())
+            } else {
+                out.push_str("rlwinm"); push_rc(mut out, ins.rc); out.push_byte(' ')
+                push_gpr(mut out, ins.ra); out.push_str(", "); push_gpr(mut out, ins.rd)
+                out.push_str(", "); out.push_u64(sh.to_u64())
+                out.push_str(", "); out.push_u64(mb.to_u64())
+                out.push_str(", "); out.push_u64(me.to_u64())
+            }
+        }
+        OP_RLWIMI => {
+            out.push_str("rlwimi"); push_rc(mut out, ins.rc); out.push_byte(' ')
+            push_gpr(mut out, ins.ra); out.push_str(", "); push_gpr(mut out, ins.rd)
+            out.push_str(", "); out.push_u64(ins.sh.to_u64())
+            out.push_str(", "); out.push_u64(ins.rc_reg.to_u64())
+            out.push_str(", "); out.push_u64(ins.me.to_u64())
+        }
+        OP_RLWNM => {
+            out.push_str("rlwnm"); push_rc(mut out, ins.rc); out.push_byte(' ')
+            push_gpr(mut out, ins.ra); out.push_str(", "); push_gpr(mut out, ins.rd)
+            out.push_str(", "); push_gpr(mut out, ins.rb)
+            out.push_str(", "); out.push_u64(ins.rc_reg.to_u64())
+            out.push_str(", "); out.push_u64(ins.me.to_u64())
+        }
+        OP_RLDICL => {
+            if ins.sh == 0u8 {
+                out.push_str("clrldi"); push_rc(mut out, ins.rc); out.push_byte(' ')
+                push_gpr(mut out, ins.ra); out.push_str(", "); push_gpr(mut out, ins.rd)
+                out.push_str(", "); out.push_u64(ins.rc_reg.to_u64())
+            } else if ins.rc_reg == 64u8 - ins.sh {
+                out.push_str("srdi"); push_rc(mut out, ins.rc); out.push_byte(' ')
+                push_gpr(mut out, ins.ra); out.push_str(", "); push_gpr(mut out, ins.rd)
+                out.push_str(", "); out.push_u64((64u8 - ins.sh).to_u64())
+            } else {
+                out.push_str("rldicl"); push_rc(mut out, ins.rc); out.push_byte(' ')
+                push_gpr(mut out, ins.ra); out.push_str(", "); push_gpr(mut out, ins.rd)
+                out.push_str(", "); out.push_u64(ins.sh.to_u64())
+                out.push_str(", "); out.push_u64(ins.rc_reg.to_u64())
+            }
+        }
+        OP_RLDICR => {
+            if ins.sh > 0u8 && ins.me == 63u8 - ins.sh {
+                out.push_str("sldi"); push_rc(mut out, ins.rc); out.push_byte(' ')
+                push_gpr(mut out, ins.ra); out.push_str(", "); push_gpr(mut out, ins.rd)
+                out.push_str(", "); out.push_u64(ins.sh.to_u64())
+            } else {
+                out.push_str("rldicr"); push_rc(mut out, ins.rc); out.push_byte(' ')
+                push_gpr(mut out, ins.ra); out.push_str(", "); push_gpr(mut out, ins.rd)
+                out.push_str(", "); out.push_u64(ins.sh.to_u64())
+                out.push_str(", "); out.push_u64(ins.me.to_u64())
+            }
+        }
+        OP_RLDIC => {
+            out.push_str("rldic"); push_rc(mut out, ins.rc); out.push_byte(' ')
+            push_gpr(mut out, ins.ra); out.push_str(", "); push_gpr(mut out, ins.rd)
+            out.push_str(", "); out.push_u64(ins.sh.to_u64())
+            out.push_str(", "); out.push_u64(ins.rc_reg.to_u64())
+        }
+        OP_RLDIMI => {
+            out.push_str("rldimi"); push_rc(mut out, ins.rc); out.push_byte(' ')
+            push_gpr(mut out, ins.ra); out.push_str(", "); push_gpr(mut out, ins.rd)
+            out.push_str(", "); out.push_u64(ins.sh.to_u64())
+            out.push_str(", "); out.push_u64(ins.rc_reg.to_u64())
+        }
+        OP_RLDCL => {
+            out.push_str("rldcl"); push_rc(mut out, ins.rc); out.push_byte(' ')
+            push_gpr(mut out, ins.ra); out.push_str(", "); push_gpr(mut out, ins.rd)
+            out.push_str(", "); push_gpr(mut out, ins.rb)
+            out.push_str(", "); out.push_u64(ins.rc_reg.to_u64())
+        }
+        OP_RLDCR => {
+            out.push_str("rldcr"); push_rc(mut out, ins.rc); out.push_byte(' ')
+            push_gpr(mut out, ins.ra); out.push_str(", "); push_gpr(mut out, ins.rd)
+            out.push_str(", "); push_gpr(mut out, ins.rb)
+            out.push_str(", "); out.push_u64(ins.me.to_u64())
+        }
+        OP_SLW => push_log_3r(mut out, "slw", ins)
+        OP_SRW => push_log_3r(mut out, "srw", ins)
+        OP_SRAW => push_log_3r(mut out, "sraw", ins)
+        OP_SRAWI => {
+            out.push_str("srawi"); push_rc(mut out, ins.rc); out.push_byte(' ')
+            push_gpr(mut out, ins.ra); out.push_str(", "); push_gpr(mut out, ins.rd)
+            out.push_str(", "); out.push_u64(ins.sh.to_u64())
+        }
+        OP_SLD => push_log_3r(mut out, "sld", ins)
+        OP_SRD => push_log_3r(mut out, "srd", ins)
+        OP_SRAD => push_log_3r(mut out, "srad", ins)
+        OP_SRADI => {
+            out.push_str("sradi"); push_rc(mut out, ins.rc); out.push_byte(' ')
+            push_gpr(mut out, ins.ra); out.push_str(", "); push_gpr(mut out, ins.rd)
+            out.push_str(", "); out.push_u64(ins.sh.to_u64())
+        }
+
+        // Integer Loads & Stores
+        OP_LBZ => push_ldst_d(mut out, "lbz", ins, false)
+        OP_LBZU => push_ldst_d(mut out, "lbzu", ins, false)
+        OP_LBZX => push_ldst_x(mut out, "lbzx", ins, 0u8)
+        OP_LBZUX => push_ldst_x(mut out, "lbzux", ins, 0u8)
+        OP_LHZ => push_ldst_d(mut out, "lhz", ins, false)
+        OP_LHZU => push_ldst_d(mut out, "lhzu", ins, false)
+        OP_LHZX => push_ldst_x(mut out, "lhzx", ins, 0u8)
+        OP_LHZUX => push_ldst_x(mut out, "lhzux", ins, 0u8)
+        OP_LHA => push_ldst_d(mut out, "lha", ins, false)
+        OP_LHAU => push_ldst_d(mut out, "lhau", ins, false)
+        OP_LHAX => push_ldst_x(mut out, "lhax", ins, 0u8)
+        OP_LHAUX => push_ldst_x(mut out, "lhaux", ins, 0u8)
+        OP_LHBRX => push_ldst_x(mut out, "lhbrx", ins, 0u8)
+        OP_LWZ => push_ldst_d(mut out, "lwz", ins, false)
+        OP_LWZU => push_ldst_d(mut out, "lwzu", ins, false)
+        OP_LWZX => push_ldst_x(mut out, "lwzx", ins, 0u8)
+        OP_LWZUX => push_ldst_x(mut out, "lwzux", ins, 0u8)
+        OP_LWA => push_ldst_d(mut out, "lwa", ins, false)
+        OP_LWAX => push_ldst_x(mut out, "lwax", ins, 0u8)
+        OP_LWAUX => push_ldst_x(mut out, "lwaux", ins, 0u8)
+        OP_LWBRX => push_ldst_x(mut out, "lwbrx", ins, 0u8)
+        OP_LD => push_ldst_d(mut out, "ld", ins, false)
+        OP_LDU => push_ldst_d(mut out, "ldu", ins, false)
+        OP_LDX => push_ldst_x(mut out, "ldx", ins, 0u8)
+        OP_LDUX => push_ldst_x(mut out, "ldux", ins, 0u8)
+        OP_LDBRX => push_ldst_x(mut out, "ldbrx", ins, 0u8)
+        OP_LMW => push_ldst_d(mut out, "lmw", ins, false)
+        OP_LSWI => { out.push_str("lswi "); push_gpr(mut out, ins.rd); out.push_str(", "); push_gpr(mut out, ins.ra); out.push_str(", "); out.push_u64(ins.rb.to_u64()) }
+        OP_LSWX => push_ldst_x(mut out, "lswx", ins, 0u8)
+        OP_LWARX => push_ldst_x(mut out, "lwarx", ins, 0u8)
+        OP_LDARX => push_ldst_x(mut out, "ldarx", ins, 0u8)
+        OP_LBARX => push_ldst_x(mut out, "lbarx", ins, 0u8)
+        OP_LHARX => push_ldst_x(mut out, "lharx", ins, 0u8)
+
+        OP_STB => push_ldst_d(mut out, "stb", ins, false)
+        OP_STBU => push_ldst_d(mut out, "stbu", ins, false)
+        OP_STBX => push_ldst_x(mut out, "stbx", ins, 0u8)
+        OP_STBUX => push_ldst_x(mut out, "stbux", ins, 0u8)
+        OP_STH => push_ldst_d(mut out, "sth", ins, false)
+        OP_STHU => push_ldst_d(mut out, "sthu", ins, false)
+        OP_STHX => push_ldst_x(mut out, "sthx", ins, 0u8)
+        OP_STHUX => push_ldst_x(mut out, "sthux", ins, 0u8)
+        OP_STHBRX => push_ldst_x(mut out, "sthbrx", ins, 0u8)
+        OP_STW => push_ldst_d(mut out, "stw", ins, false)
+        OP_STWU => push_ldst_d(mut out, "stwu", ins, false)
+        OP_STWX => push_ldst_x(mut out, "stwx", ins, 0u8)
+        OP_STWUX => push_ldst_x(mut out, "stwux", ins, 0u8)
+        OP_STWBRX => push_ldst_x(mut out, "stwbrx", ins, 0u8)
+        OP_STD => push_ldst_d(mut out, "std", ins, false)
+        OP_STDU => push_ldst_d(mut out, "stdu", ins, false)
+        OP_STDX => push_ldst_x(mut out, "stdx", ins, 0u8)
+        OP_STDUX => push_ldst_x(mut out, "stdux", ins, 0u8)
+        OP_STDBRX => push_ldst_x(mut out, "stdbrx", ins, 0u8)
+        OP_STMW => push_ldst_d(mut out, "stmw", ins, false)
+        OP_STSWI => { out.push_str("stswi "); push_gpr(mut out, ins.rd); out.push_str(", "); push_gpr(mut out, ins.ra); out.push_str(", "); out.push_u64(ins.rb.to_u64()) }
+        OP_STSWX => push_ldst_x(mut out, "stswx", ins, 0u8)
+        OP_STWCX => push_ldst_x(mut out, "stwcx.", ins, 0u8)
+        OP_STDCX => push_ldst_x(mut out, "stdcx.", ins, 0u8)
+        OP_STBCX => push_ldst_x(mut out, "stbcx.", ins, 0u8)
+        OP_STHCX => push_ldst_x(mut out, "sthcx.", ins, 0u8)
+
+        // SPR / CR / MSR / Traps / Cache
+        OP_MFSPR => {
+            match ins.spr {
+                SPR_LR => { out.push_str("mflr "); push_gpr(mut out, ins.rd) }
+                SPR_CTR => { out.push_str("mfctr "); push_gpr(mut out, ins.rd) }
+                SPR_XER => { out.push_str("mfxer "); push_gpr(mut out, ins.rd) }
+                SPR_VRSAVE => { out.push_str("mfvrsave "); push_gpr(mut out, ins.rd) }
+                SPR_TBL => { out.push_str("mftbl "); push_gpr(mut out, ins.rd) }
+                SPR_TBU => { out.push_str("mftbu "); push_gpr(mut out, ins.rd) }
+                SPR_PVR => { out.push_str("mfpvr "); push_gpr(mut out, ins.rd) }
+                _ => {
+                    out.push_str("mfspr ")
+                    push_gpr(mut out, ins.rd)
+                    out.push_str(", ")
+                    out.push_u64(ins.spr.to_u64())
+                }
+            }
+        }
+        OP_MTSPR => {
+            match ins.spr {
+                SPR_LR => { out.push_str("mtlr "); push_gpr(mut out, ins.rd) }
+                SPR_CTR => { out.push_str("mtctr "); push_gpr(mut out, ins.rd) }
+                SPR_XER => { out.push_str("mtxer "); push_gpr(mut out, ins.rd) }
+                SPR_VRSAVE => { out.push_str("mtvrsave "); push_gpr(mut out, ins.rd) }
+                _ => {
+                    out.push_str("mtspr ")
+                    out.push_u64(ins.spr.to_u64())
+                    out.push_str(", ")
+                    push_gpr(mut out, ins.rd)
+                }
+            }
+        }
+        OP_MFTB => {
+            if ins.spr == SPR_TBL { out.push_str("mftb "); push_gpr(mut out, ins.rd) }
+            else if ins.spr == SPR_TBU { out.push_str("mftbu "); push_gpr(mut out, ins.rd) }
+            else { out.push_str("mftb "); push_gpr(mut out, ins.rd); out.push_str(", "); out.push_u64(ins.spr.to_u64()) }
+        }
+        OP_MFCR => { out.push_str("mfcr "); push_gpr(mut out, ins.rd) }
+        OP_MTCRF => {
+            if ins.crm == 0xffu8 {
+                out.push_str("mtcr "); push_gpr(mut out, ins.rd)
+            } else {
+                out.push_str("mtcrf "); push_hex(mut out, ins.crm.to_u64()); out.push_str(", "); push_gpr(mut out, ins.rd)
+            }
+        }
+        OP_MFOCRF => { out.push_str("mfocrf "); push_gpr(mut out, ins.rd); out.push_str(", "); push_hex(mut out, ins.crm.to_u64()) }
+        OP_MTOCRF => { out.push_str("mtocrf "); push_hex(mut out, ins.crm.to_u64()); out.push_str(", "); push_gpr(mut out, ins.rd) }
+        OP_MFMSR => { out.push_str("mfmsr "); push_gpr(mut out, ins.rd) }
+        OP_MTMSR => { out.push_str("mtmsr "); push_gpr(mut out, ins.rd) }
+        OP_MTMSRD => { out.push_str("mtmsrd "); push_gpr(mut out, ins.rd) }
+        OP_MCRXR => { out.push_str("mcrxr "); push_crf(mut out, ins.crf) }
+        OP_TW => {
+            if ins.rd == 31u8 && ins.ra == 0u8 && ins.rb == 0u8 {
+                out.push_str("trap")
+            } else {
+                out.push_str("tw "); out.push_u64(ins.rd.to_u64()); out.push_str(", ")
+                push_gpr(mut out, ins.ra); out.push_str(", "); push_gpr(mut out, ins.rb)
+            }
+        }
+        OP_TWI => { out.push_str("twi "); out.push_u64(ins.rd.to_u64()); out.push_str(", "); push_gpr(mut out, ins.ra); out.push_str(", "); push_simm(mut out, ins.imm) }
+        OP_TD => { out.push_str("td "); out.push_u64(ins.rd.to_u64()); out.push_str(", "); push_gpr(mut out, ins.ra); out.push_str(", "); push_gpr(mut out, ins.rb) }
+        OP_TDI => { out.push_str("tdi "); out.push_u64(ins.rd.to_u64()); out.push_str(", "); push_gpr(mut out, ins.ra); out.push_str(", "); push_simm(mut out, ins.imm) }
+        OP_SYNC => {
+            if ins.imm == 1i64 { out.push_str("lwsync") }
+            else if ins.imm == 2i64 { out.push_str("ptesync") }
+            else { out.push_str("sync") }
+        }
+        OP_EIEIO => out.push_str("eieio")
+        OP_DCBZ => { out.push_str("dcbz "); if ins.ra == 0u8 { out.push_byte('0') } else { push_gpr(mut out, ins.ra) }; out.push_str(", "); push_gpr(mut out, ins.rb) }
+        OP_DCBF => { out.push_str("dcbf "); if ins.ra == 0u8 { out.push_byte('0') } else { push_gpr(mut out, ins.ra) }; out.push_str(", "); push_gpr(mut out, ins.rb) }
+        OP_DCBST => { out.push_str("dcbst "); if ins.ra == 0u8 { out.push_byte('0') } else { push_gpr(mut out, ins.ra) }; out.push_str(", "); push_gpr(mut out, ins.rb) }
+        OP_DCBT => { out.push_str("dcbt "); if ins.ra == 0u8 { out.push_byte('0') } else { push_gpr(mut out, ins.ra) }; out.push_str(", "); push_gpr(mut out, ins.rb) }
+        OP_DCBTST => { out.push_str("dcbtst "); if ins.ra == 0u8 { out.push_byte('0') } else { push_gpr(mut out, ins.ra) }; out.push_str(", "); push_gpr(mut out, ins.rb) }
+        OP_ICBI => { out.push_str("icbi "); if ins.ra == 0u8 { out.push_byte('0') } else { push_gpr(mut out, ins.ra) }; out.push_str(", "); push_gpr(mut out, ins.rb) }
+
+        // FP Loads & Stores
+        OP_LFS => push_ldst_d(mut out, "lfs", ins, true)
+        OP_LFSU => push_ldst_d(mut out, "lfsu", ins, true)
+        OP_LFSX => push_ldst_x(mut out, "lfsx", ins, 1u8)
+        OP_LFSUX => push_ldst_x(mut out, "lfsux", ins, 1u8)
+        OP_LFD => push_ldst_d(mut out, "lfd", ins, true)
+        OP_LFDU => push_ldst_d(mut out, "lfdu", ins, true)
+        OP_LFDX => push_ldst_x(mut out, "lfdx", ins, 1u8)
+        OP_LFDUX => push_ldst_x(mut out, "lfdux", ins, 1u8)
+        OP_LFIWAX => push_ldst_x(mut out, "lfiwax", ins, 1u8)
+        OP_LFIWZX => push_ldst_x(mut out, "lfiwzx", ins, 1u8)
+        OP_STFS => push_ldst_d(mut out, "stfs", ins, true)
+        OP_STFSU => push_ldst_d(mut out, "stfsu", ins, true)
+        OP_STFSX => push_ldst_x(mut out, "stfsx", ins, 1u8)
+        OP_STFSUX => push_ldst_x(mut out, "stfsux", ins, 1u8)
+        OP_STFD => push_ldst_d(mut out, "stfd", ins, true)
+        OP_STFDU => push_ldst_d(mut out, "stfdu", ins, true)
+        OP_STFDX => push_ldst_x(mut out, "stfdx", ins, 1u8)
+        OP_STFDUX => push_ldst_x(mut out, "stfdux", ins, 1u8)
+        OP_STFIWX => push_ldst_x(mut out, "stfiwx", ins, 1u8)
+
+        // FP ALU & Conversions
+        OP_FADD => push_fp_3r(mut out, "fadd", ins)
+        OP_FADDS => push_fp_3r(mut out, "fadds", ins)
+        OP_FSUB => push_fp_3r(mut out, "fsub", ins)
+        OP_FSUBS => push_fp_3r(mut out, "fsubs", ins)
+        OP_FMUL => push_fp_mul(mut out, "fmul", ins)
+        OP_FMULS => push_fp_mul(mut out, "fmuls", ins)
+        OP_FDIV => push_fp_3r(mut out, "fdiv", ins)
+        OP_FDIVS => push_fp_3r(mut out, "fdivs", ins)
+        OP_FSQRT => push_fp_2r(mut out, "fsqrt", ins)
+        OP_FSQRTS => push_fp_2r(mut out, "fsqrts", ins)
+        OP_FMADD => push_fp_4r(mut out, "fmadd", ins)
+        OP_FMADDS => push_fp_4r(mut out, "fmadds", ins)
+        OP_FMSUB => push_fp_4r(mut out, "fmsub", ins)
+        OP_FMSUBS => push_fp_4r(mut out, "fmsubs", ins)
+        OP_FNMADD => push_fp_4r(mut out, "fnmadd", ins)
+        OP_FNMADDS => push_fp_4r(mut out, "fnmadds", ins)
+        OP_FNMSUB => push_fp_4r(mut out, "fnmsub", ins)
+        OP_FNMSUBS => push_fp_4r(mut out, "fnmsubs", ins)
+        OP_FSEL => push_fp_4r(mut out, "fsel", ins)
+        OP_FRSP => push_fp_2r(mut out, "frsp", ins)
+        OP_FCTIW => push_fp_2r(mut out, "fctiw", ins)
+        OP_FCTIWZ => push_fp_2r(mut out, "fctiwz", ins)
+        OP_FCTID => push_fp_2r(mut out, "fctid", ins)
+        OP_FCTIDZ => push_fp_2r(mut out, "fctidz", ins)
+        OP_FCFID => push_fp_2r(mut out, "fcfid", ins)
+        OP_FCFIDS => push_fp_2r(mut out, "fcfids", ins)
+        OP_FCFIDU => push_fp_2r(mut out, "fcfidu", ins)
+        OP_FCFIDUS => push_fp_2r(mut out, "fcfidus", ins)
+        OP_FMR => push_fp_2r(mut out, "fmr", ins)
+        OP_FNEG => push_fp_2r(mut out, "fneg", ins)
+        OP_FABS => push_fp_2r(mut out, "fabs", ins)
+        OP_FNABS => push_fp_2r(mut out, "fnabs", ins)
+        OP_FCPSGN => push_fp_3r(mut out, "fcpsgn", ins)
+        OP_FCMPU => { out.push_str("fcmpu "); push_crf(mut out, ins.crf); out.push_str(", "); push_fpr(mut out, ins.ra); out.push_str(", "); push_fpr(mut out, ins.rb) }
+        OP_FCMPO => { out.push_str("fcmpo "); push_crf(mut out, ins.crf); out.push_str(", "); push_fpr(mut out, ins.ra); out.push_str(", "); push_fpr(mut out, ins.rb) }
+        OP_MFFS => { out.push_str("mffs"); push_rc(mut out, ins.rc); out.push_byte(' '); push_fpr(mut out, ins.rd) }
+        OP_MTFSF => { out.push_str("mtfsf"); push_rc(mut out, ins.rc); out.push_byte(' '); push_hex(mut out, ins.crm.to_u64()); out.push_str(", "); push_fpr(mut out, ins.rb) }
+        OP_MTFSB0 => { out.push_str("mtfsb0 "); out.push_u64(ins.rd.to_u64()) }
+        OP_MTFSB1 => { out.push_str("mtfsb1 "); out.push_u64(ins.rd.to_u64()) }
+        OP_MCRFS => { out.push_str("mcrfs "); push_crf(mut out, ins.crf); out.push_str(", "); push_crf(mut out, ins.ra) }
+        OP_FRES => push_fp_2r(mut out, "fres", ins)
+        OP_FRSQRTE => push_fp_2r(mut out, "frsqrte", ins)
+
+        // AltiVec / VMX & Paired-Singles
+        OP_LVX => push_ldst_x(mut out, "lvx", ins, 2u8)
+        OP_LVXL => push_ldst_x(mut out, "lvxl", ins, 2u8)
+        OP_STVX => push_ldst_x(mut out, "stvx", ins, 2u8)
+        OP_STVXL => push_ldst_x(mut out, "stvxl", ins, 2u8)
+        OP_LVEBX => push_ldst_x(mut out, "lvebx", ins, 2u8)
+        OP_LVEHX => push_ldst_x(mut out, "lvehx", ins, 2u8)
+        OP_LVEWX => push_ldst_x(mut out, "lvewx", ins, 2u8)
+        OP_STVEBX => push_ldst_x(mut out, "stvebx", ins, 2u8)
+        OP_STVEHX => push_ldst_x(mut out, "stvehx", ins, 2u8)
+        OP_STVEWX => push_ldst_x(mut out, "stvewx", ins, 2u8)
+        OP_LVSL => push_ldst_x(mut out, "lvsl", ins, 2u8)
+        OP_LVSR => push_ldst_x(mut out, "lvsr", ins, 2u8)
+        OP_VADDUBM => push_vec_3r(mut out, "vaddubm", ins)
+        OP_VADDUHM => push_vec_3r(mut out, "vadduhm", ins)
+        OP_VADDUWM => push_vec_3r(mut out, "vadduwm", ins)
+        OP_VSUBUBM => push_vec_3r(mut out, "vsububm", ins)
+        OP_VSUBUHM => push_vec_3r(mut out, "vsubuhm", ins)
+        OP_VSUBUWM => push_vec_3r(mut out, "vsubuwm", ins)
+        OP_VAND => push_vec_3r(mut out, "vand", ins)
+        OP_VANDC => push_vec_3r(mut out, "vandc", ins)
+        OP_VOR => push_vec_3r(mut out, "vor", ins)
+        OP_VNOR => push_vec_3r(mut out, "vnor", ins)
+        OP_VXOR => push_vec_3r(mut out, "vxor", ins)
+        OP_VPERM => push_vec_4r(mut out, "vperm", ins)
+        OP_VSEL => push_vec_4r(mut out, "vsel", ins)
+        OP_VSPLTB => { out.push_str("vspltb "); push_vreg(mut out, ins.rd); out.push_str(", "); push_vreg(mut out, ins.rb); out.push_str(", "); out.push_u64(std.i64.cast_unsigned(ins.imm)) }
+        OP_VSPLTH => { out.push_str("vsplth "); push_vreg(mut out, ins.rd); out.push_str(", "); push_vreg(mut out, ins.rb); out.push_str(", "); out.push_u64(std.i64.cast_unsigned(ins.imm)) }
+        OP_VSPLTW => { out.push_str("vspltw "); push_vreg(mut out, ins.rd); out.push_str(", "); push_vreg(mut out, ins.rb); out.push_str(", "); out.push_u64(std.i64.cast_unsigned(ins.imm)) }
+        OP_VSPLTISB => { out.push_str("vspltisb "); push_vreg(mut out, ins.rd); out.push_str(", "); push_simm_dec(mut out, ins.imm) }
+        OP_VSPLTISH => { out.push_str("vspltish "); push_vreg(mut out, ins.rd); out.push_str(", "); push_simm_dec(mut out, ins.imm) }
+        OP_VSPLTISW => { out.push_str("vspltisw "); push_vreg(mut out, ins.rd); out.push_str(", "); push_simm_dec(mut out, ins.imm) }
+        OP_VSLW => push_vec_3r(mut out, "vslw", ins)
+        OP_VSRW => push_vec_3r(mut out, "vsrw", ins)
+        OP_VSRAW => push_vec_3r(mut out, "vsraw", ins)
+        OP_VADDFP => push_vec_3r(mut out, "vaddfp", ins)
+        OP_VSUBFP => push_vec_3r(mut out, "vsubfp", ins)
+        OP_VMADDFP => push_vec_4r(mut out, "vmaddfp", ins)
+        OP_VNMSUBFP => push_vec_4r(mut out, "vnmsubfp", ins)
+        OP_VCMPEQUW => push_vec_3r(mut out, "vcmpequw", ins)
+        OP_VCMPGTUW => push_vec_3r(mut out, "vcmpgtuw", ins)
+        OP_VCMPGTSW => push_vec_3r(mut out, "vcmpgtsw", ins)
+        OP_VCMPEQFP => push_vec_3r(mut out, "vcmpeqfp", ins)
+        OP_VCMPGTFP => push_vec_3r(mut out, "vcmpgtfp", ins)
+        OP_VCMPGEFP => push_vec_3r(mut out, "vcmpgefp", ins)
+        OP_VMRGHW => push_vec_3r(mut out, "vmrghw", ins)
+        OP_VMRGLW => push_vec_3r(mut out, "vmrglw", ins)
+        OP_PSQ_L | OP_PSQ_LU | OP_PSQ_ST | OP_PSQ_STU => {
+            let mn = match ins.op {
+                OP_PSQ_L => "psq_l"
+                OP_PSQ_LU => "psq_lu"
+                OP_PSQ_ST => "psq_st"
+                _ => "psq_stu"
+            }
+            out.push_str(mn); out.push_byte(' ')
+            push_fpr(mut out, ins.rd); out.push_str(", ")
+            push_d_mem(mut out, ins.imm, ins.ra)
+            out.push_str(", ")
+            out.push_u64(((ins.me >> 3u8) & 1u8).to_u64())
+            out.push_str(", ")
+            out.push_u64((ins.me & 7u8).to_u64())
+        }
+
+        _ => {
+            out.push_str(".long ")
+            push_hex(mut out, ins.raw.to_u64())
+        }
+    }
+}
+
+pub fn format_insn_into(ins: PpcInsn, mut out: std.bytes.Bytes) {
+    out.push_str("0x")
+    out.push_hex(ins.va, 0u64, std.enc.Case.Lower)
+    out.push_str("  ")
+    format_insn_body(ins, mut out)
+    out.push_byte('\n')
+}

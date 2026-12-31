@@ -10,7 +10,36 @@ priv fn sext_bits(val: u64, bits: u64) -> u64 {
     std.i64.cast_unsigned(std.u64.cast_signed(val << sh) >> sh.to_i64())
 }
 
-// ---- RISC-V 64 ----
+@overflow(wrap)
+priv fn rv_mulhi_u64(a: u64, b: u64) -> u64 {
+    let a_lo = a & 0xffff_ffffu64
+    let a_hi = a >> 32u64
+    let b_lo = b & 0xffff_ffffu64
+    let b_hi = b >> 32u64
+    let p0 = a_lo * b_lo
+    let p1 = a_lo * b_hi
+    let p2 = a_hi * b_lo
+    let p3 = a_hi * b_hi
+    let mid = (p0 >> 32u64) + (p1 & 0xffff_ffffu64) + (p2 & 0xffff_ffffu64)
+    p3 + (p1 >> 32u64) + (p2 >> 32u64) + (mid >> 32u64)
+}
+
+@overflow(wrap)
+priv fn rv_mulhi_i64(a: u64, b: u64) -> u64 {
+    let hi = rv_mulhi_u64(a, b)
+    let t1 = if (a & 0x8000_0000_0000_0000u64) != 0u64 { b } else { 0u64 }
+    let t2 = if (b & 0x8000_0000_0000_0000u64) != 0u64 { a } else { 0u64 }
+    hi - t1 - t2
+}
+
+@overflow(wrap)
+priv fn rv_mulhi_su64(a: u64, b: u64) -> u64 {
+    let hi = rv_mulhi_u64(a, b)
+    let t1 = if (a & 0x8000_0000_0000_0000u64) != 0u64 { b } else { 0u64 }
+    hi - t1
+}
+
+// ---- RISC-V 32 / 64 (RV32/64IM + RVC) ----
 
 @overflow(wrap)
 pub fn step_riscv64(mut cpu: EmuCpu) -> Option<StopReason> {
@@ -25,75 +54,207 @@ pub fn step_riscv64(mut cpu: EmuCpu) -> Option<StopReason> {
     if avail < 2u64 {
         return .Some(.UnmappedMem { va: pc, pc, is_write: false })
     }
-    let ins = riscv64.decode_one(pc, buf[0..avail])
+    let is_32 = cpu.arch == session.ARCH_RISCV32
+    let ins = riscv64.decode_one_arch(pc, buf[0..avail], is_32)
     let next_pc = pc + ins.len.to_u64()
-    let rs1 = if ins.rs1 == 0u8 { 0u64 } else { cpu.xregs[ins.rs1.to_u64()] }
-    let rs2 = if ins.rs2 == 0u8 { 0u64 } else { cpu.xregs[ins.rs2.to_u64()] }
+    let rs1_raw = if ins.rs1 == 0u8 { 0u64 } else { cpu.xregs[ins.rs1.to_u64()] }
+    let rs2_raw = if ins.rs2 == 0u8 { 0u64 } else { cpu.xregs[ins.rs2.to_u64()] }
+    let rs1 = if is_32 { rs1_raw & 0xffff_ffffu64 } else { rs1_raw }
+    let rs2 = if is_32 { rs2_raw & 0xffff_ffffu64 } else { rs2_raw }
+    let rs1_s = if is_32 { std.u64.cast_signed(sext_bits(rs1, 32u64)) } else { std.u64.cast_signed(rs1) }
+    let rs2_s = if is_32 { std.u64.cast_signed(sext_bits(rs2, 32u64)) } else { std.u64.cast_signed(rs2) }
+    let sh_mask = if is_32 { 31u64 } else { 63u64 }
     let imm = std.i64.cast_unsigned(ins.imm)
     let rd = ins.rd.to_u64()
 
     match ins.op {
-        riscv64.OP_LUI => { if rd != 0u64 { cpu.xregs[rd] = imm }; cpu.pc = next_pc }
+        riscv64.OP_C_NOP => { cpu.pc = next_pc }
+        riscv64.OP_EBREAK | riscv64.OP_C_EBREAK => return .Some(.Breakpoint { va: pc })
+        riscv64.OP_ECALL => return handle_syscall_or_stop(mut cpu, cpu.xregs[17], pc)
+        riscv64.OP_LUI | riscv64.OP_C_LUI => { if rd != 0u64 { cpu.xregs[rd] = imm }; cpu.pc = next_pc }
+        riscv64.OP_C_LI => { if rd != 0u64 { cpu.xregs[rd] = imm }; cpu.pc = next_pc }
+        riscv64.OP_C_MV => { if rd != 0u64 { cpu.xregs[rd] = rs2 }; cpu.pc = next_pc }
         riscv64.OP_AUIPC => { if rd != 0u64 { cpu.xregs[rd] = pc + imm }; cpu.pc = next_pc }
-        riscv64.OP_JAL => {
+        riscv64.OP_JAL | riscv64.OP_C_JAL => {
             if rd != 0u64 { cpu.xregs[rd] = next_pc }
             cpu.pc = ins.target
         }
+        riscv64.OP_C_J => { cpu.pc = ins.target }
         riscv64.OP_JALR => {
             let target = (rs1 + imm) & 0xffff_ffff_ffff_fffeu64
             if rd != 0u64 { cpu.xregs[rd] = next_pc }
             cpu.trace.record_edge(pc, target, true, rd != 0u64)
             cpu.pc = target
         }
+        riscv64.OP_C_JR => {
+            let target = rs1 & 0xffff_ffff_ffff_fffeu64
+            cpu.trace.record_edge(pc, target, true, false)
+            cpu.pc = target
+        }
+        riscv64.OP_C_JALR => {
+            let target = rs1 & 0xffff_ffff_ffff_fffeu64
+            cpu.xregs[1] = next_pc
+            cpu.trace.record_edge(pc, target, true, true)
+            cpu.pc = target
+        }
         riscv64.OP_BEQ => { cpu.pc = if rs1 == rs2 { ins.target } else { next_pc } }
         riscv64.OP_BNE => { cpu.pc = if rs1 != rs2 { ins.target } else { next_pc } }
-        riscv64.OP_BLT => { cpu.pc = if std.u64.cast_signed(rs1) < std.u64.cast_signed(rs2) { ins.target } else { next_pc } }
-        riscv64.OP_BGE => { cpu.pc = if std.u64.cast_signed(rs1) >= std.u64.cast_signed(rs2) { ins.target } else { next_pc } }
+        riscv64.OP_C_BEQZ => { cpu.pc = if rs1 == 0u64 { ins.target } else { next_pc } }
+        riscv64.OP_C_BNEZ => { cpu.pc = if rs1 != 0u64 { ins.target } else { next_pc } }
+        riscv64.OP_BLT => { cpu.pc = if rs1_s < rs2_s { ins.target } else { next_pc } }
+        riscv64.OP_BGE => { cpu.pc = if rs1_s >= rs2_s { ins.target } else { next_pc } }
         riscv64.OP_BLTU => { cpu.pc = if rs1 < rs2 { ins.target } else { next_pc } }
         riscv64.OP_BGEU => { cpu.pc = if rs1 >= rs2 { ins.target } else { next_pc } }
-        riscv64.OP_ADDI => { if rd != 0u64 { cpu.xregs[rd] = rs1 + imm }; cpu.pc = next_pc }
-        riscv64.OP_ADDIW => { if rd != 0u64 { cpu.xregs[rd] = sext_bits((rs1 + imm) & 0xffff_ffffu64, 32u64) }; cpu.pc = next_pc }
+        riscv64.OP_ADDI | riscv64.OP_C_ADDI | riscv64.OP_C_ADDI16SP | riscv64.OP_C_ADDI4SPN => {
+            if rd != 0u64 { cpu.xregs[rd] = rs1 + imm }
+            cpu.pc = next_pc
+        }
+        riscv64.OP_ADDIW | riscv64.OP_C_ADDIW => {
+            if rd != 0u64 { cpu.xregs[rd] = sext_bits((rs1 + imm) & 0xffff_ffffu64, 32u64) }
+            cpu.pc = next_pc
+        }
         riscv64.OP_XORI => { if rd != 0u64 { cpu.xregs[rd] = rs1 ^ imm }; cpu.pc = next_pc }
         riscv64.OP_ORI => { if rd != 0u64 { cpu.xregs[rd] = rs1 | imm }; cpu.pc = next_pc }
-        riscv64.OP_ANDI => { if rd != 0u64 { cpu.xregs[rd] = rs1 & imm }; cpu.pc = next_pc }
-        riscv64.OP_SLLI => { if rd != 0u64 { cpu.xregs[rd] = rs1 << (imm & 63u64) }; cpu.pc = next_pc }
-        riscv64.OP_SRLI => { if rd != 0u64 { cpu.xregs[rd] = rs1 >> (imm & 63u64) }; cpu.pc = next_pc }
-        riscv64.OP_SRAI => { if rd != 0u64 { cpu.xregs[rd] = std.i64.cast_unsigned(std.u64.cast_signed(rs1) >> (imm & 63u64).to_i64()) }; cpu.pc = next_pc }
-        riscv64.OP_SLTI => { if rd != 0u64 { cpu.xregs[rd] = if std.u64.cast_signed(rs1) < ins.imm { 1u64 } else { 0u64 } }; cpu.pc = next_pc }
-        riscv64.OP_SLTIU => { if rd != 0u64 { cpu.xregs[rd] = if rs1 < imm { 1u64 } else { 0u64 } }; cpu.pc = next_pc }
-        riscv64.OP_ADD => { if rd != 0u64 { cpu.xregs[rd] = rs1 + rs2 }; cpu.pc = next_pc }
-        riscv64.OP_SUB => { if rd != 0u64 { cpu.xregs[rd] = rs1 - rs2 }; cpu.pc = next_pc }
-        riscv64.OP_XOR => { if rd != 0u64 { cpu.xregs[rd] = rs1 ^ rs2 }; cpu.pc = next_pc }
-        riscv64.OP_OR => { if rd != 0u64 { cpu.xregs[rd] = rs1 | rs2 }; cpu.pc = next_pc }
-        riscv64.OP_AND => { if rd != 0u64 { cpu.xregs[rd] = rs1 & rs2 }; cpu.pc = next_pc }
-        riscv64.OP_SLL => { if rd != 0u64 { cpu.xregs[rd] = rs1 << (rs2 & 63u64) }; cpu.pc = next_pc }
-        riscv64.OP_SRL => { if rd != 0u64 { cpu.xregs[rd] = rs1 >> (rs2 & 63u64) }; cpu.pc = next_pc }
-        riscv64.OP_SRA => { if rd != 0u64 { cpu.xregs[rd] = std.i64.cast_unsigned(std.u64.cast_signed(rs1) >> (rs2 & 63u64).to_i64()) }; cpu.pc = next_pc }
-        riscv64.OP_SLT => { if rd != 0u64 { cpu.xregs[rd] = if std.u64.cast_signed(rs1) < std.u64.cast_signed(rs2) { 1u64 } else { 0u64 } }; cpu.pc = next_pc }
+        riscv64.OP_ANDI | riscv64.OP_C_ANDI => { if rd != 0u64 { cpu.xregs[rd] = rs1 & imm }; cpu.pc = next_pc }
+        riscv64.OP_SLLI | riscv64.OP_C_SLLI => { if rd != 0u64 { cpu.xregs[rd] = rs1 << (imm & sh_mask) }; cpu.pc = next_pc }
+        riscv64.OP_SRLI | riscv64.OP_C_SRLI => { if rd != 0u64 { cpu.xregs[rd] = rs1 >> (imm & sh_mask) }; cpu.pc = next_pc }
+        riscv64.OP_SRAI | riscv64.OP_C_SRAI => { if rd != 0u64 { cpu.xregs[rd] = std.i64.cast_unsigned(rs1_s >> (imm & sh_mask).to_i64()) }; cpu.pc = next_pc }
+        riscv64.OP_SLLIW => { if rd != 0u64 { cpu.xregs[rd] = sext_bits(((rs1 & 0xffff_ffffu64) << (imm & 31u64)) & 0xffff_ffffu64, 32u64) }; cpu.pc = next_pc }
+        riscv64.OP_SRLIW => { if rd != 0u64 { cpu.xregs[rd] = sext_bits((rs1 & 0xffff_ffffu64) >> (imm & 31u64), 32u64) }; cpu.pc = next_pc }
+        riscv64.OP_SRAIW => { if rd != 0u64 { cpu.xregs[rd] = std.i64.cast_unsigned(std.u64.cast_signed(sext_bits(rs1 & 0xffff_ffffu64, 32u64)) >> (imm & 31u64).to_i64()) }; cpu.pc = next_pc }
+        riscv64.OP_SLTI => { if rd != 0u64 { cpu.xregs[rd] = if rs1_s < ins.imm { 1u64 } else { 0u64 } }; cpu.pc = next_pc }
+        riscv64.OP_SLTIU => {
+            let cmp_imm = if is_32 { imm & 0xffff_ffffu64 } else { imm }
+            if rd != 0u64 { cpu.xregs[rd] = if rs1 < cmp_imm { 1u64 } else { 0u64 } }
+            cpu.pc = next_pc
+        }
+        riscv64.OP_ADD | riscv64.OP_C_ADD => { if rd != 0u64 { cpu.xregs[rd] = rs1 + rs2 }; cpu.pc = next_pc }
+        riscv64.OP_SUB | riscv64.OP_C_SUB => { if rd != 0u64 { cpu.xregs[rd] = rs1 - rs2 }; cpu.pc = next_pc }
+        riscv64.OP_ADDW | riscv64.OP_C_ADDW => { if rd != 0u64 { cpu.xregs[rd] = sext_bits((rs1 + rs2) & 0xffff_ffffu64, 32u64) }; cpu.pc = next_pc }
+        riscv64.OP_SUBW | riscv64.OP_C_SUBW => { if rd != 0u64 { cpu.xregs[rd] = sext_bits((rs1 - rs2) & 0xffff_ffffu64, 32u64) }; cpu.pc = next_pc }
+        riscv64.OP_XOR | riscv64.OP_C_XOR => { if rd != 0u64 { cpu.xregs[rd] = rs1 ^ rs2 }; cpu.pc = next_pc }
+        riscv64.OP_OR | riscv64.OP_C_OR => { if rd != 0u64 { cpu.xregs[rd] = rs1 | rs2 }; cpu.pc = next_pc }
+        riscv64.OP_AND | riscv64.OP_C_AND => { if rd != 0u64 { cpu.xregs[rd] = rs1 & rs2 }; cpu.pc = next_pc }
+        riscv64.OP_SLL => { if rd != 0u64 { cpu.xregs[rd] = rs1 << (rs2 & sh_mask) }; cpu.pc = next_pc }
+        riscv64.OP_SRL => { if rd != 0u64 { cpu.xregs[rd] = rs1 >> (rs2 & sh_mask) }; cpu.pc = next_pc }
+        riscv64.OP_SRA => { if rd != 0u64 { cpu.xregs[rd] = std.i64.cast_unsigned(rs1_s >> (rs2 & sh_mask).to_i64()) }; cpu.pc = next_pc }
+        riscv64.OP_SLLW => { if rd != 0u64 { cpu.xregs[rd] = sext_bits(((rs1 & 0xffff_ffffu64) << (rs2 & 31u64)) & 0xffff_ffffu64, 32u64) }; cpu.pc = next_pc }
+        riscv64.OP_SRLW => { if rd != 0u64 { cpu.xregs[rd] = sext_bits((rs1 & 0xffff_ffffu64) >> (rs2 & 31u64), 32u64) }; cpu.pc = next_pc }
+        riscv64.OP_SRAW => { if rd != 0u64 { cpu.xregs[rd] = std.i64.cast_unsigned(std.u64.cast_signed(sext_bits(rs1 & 0xffff_ffffu64, 32u64)) >> (rs2 & 31u64).to_i64()) }; cpu.pc = next_pc }
+        riscv64.OP_SLT => { if rd != 0u64 { cpu.xregs[rd] = if rs1_s < rs2_s { 1u64 } else { 0u64 } }; cpu.pc = next_pc }
         riscv64.OP_SLTU => { if rd != 0u64 { cpu.xregs[rd] = if rs1 < rs2 { 1u64 } else { 0u64 } }; cpu.pc = next_pc }
-        riscv64.OP_LB | riscv64.OP_LBU | riscv64.OP_LH | riscv64.OP_LHU | riscv64.OP_LW | riscv64.OP_LWU | riscv64.OP_LD => {
+        riscv64.OP_MUL => { if rd != 0u64 { cpu.xregs[rd] = rs1 * rs2 }; cpu.pc = next_pc }
+        riscv64.OP_MULW => { if rd != 0u64 { cpu.xregs[rd] = sext_bits((rs1 * rs2) & 0xffff_ffffu64, 32u64) }; cpu.pc = next_pc }
+        riscv64.OP_MULHU => {
+            let res = if is_32 { (rs1 * rs2) >> 32u64 } else { rv_mulhi_u64(rs1, rs2) }
+            if rd != 0u64 { cpu.xregs[rd] = res }
+            cpu.pc = next_pc
+        }
+        riscv64.OP_MULH => {
+            let res = if is_32 {
+                std.i64.cast_unsigned(rs1_s * rs2_s) >> 32u64
+            } else {
+                rv_mulhi_i64(rs1, rs2)
+            }
+            if rd != 0u64 { cpu.xregs[rd] = res }
+            cpu.pc = next_pc
+        }
+        riscv64.OP_MULHSU => {
+            let res = if is_32 {
+                std.i64.cast_unsigned(rs1_s * std.u64.cast_signed(rs2)) >> 32u64
+            } else {
+                rv_mulhi_su64(rs1, rs2)
+            }
+            if rd != 0u64 { cpu.xregs[rd] = res }
+            cpu.pc = next_pc
+        }
+        riscv64.OP_DIV => {
+            let res: u64 = if rs2_s == 0i64 { 0xffff_ffff_ffff_ffffu64 }
+                else if !is_32 && rs1 == 0x8000_0000_0000_0000u64 && rs2_s == -1i64 { rs1 }
+                else if is_32 && rs1 == 0x8000_0000u64 && rs2_s == -1i64 { 0x8000_0000u64 }
+                else { std.i64.cast_unsigned(rs1_s / rs2_s) }
+            if rd != 0u64 { cpu.xregs[rd] = res }
+            cpu.pc = next_pc
+        }
+        riscv64.OP_DIVU => {
+            let res: u64 = if rs2 == 0u64 { 0xffff_ffff_ffff_ffffu64 } else { rs1 / rs2 }
+            if rd != 0u64 { cpu.xregs[rd] = res }
+            cpu.pc = next_pc
+        }
+        riscv64.OP_REM => {
+            let res: u64 = if rs2_s == 0i64 { rs1 }
+                else if !is_32 && rs1 == 0x8000_0000_0000_0000u64 && rs2_s == -1i64 { 0u64 }
+                else if is_32 && rs1 == 0x8000_0000u64 && rs2_s == -1i64 { 0u64 }
+                else { std.i64.cast_unsigned(rs1_s % rs2_s) }
+            if rd != 0u64 { cpu.xregs[rd] = res }
+            cpu.pc = next_pc
+        }
+        riscv64.OP_REMU => {
+            let res: u64 = if rs2 == 0u64 { rs1 } else { rs1 % rs2 }
+            if rd != 0u64 { cpu.xregs[rd] = res }
+            cpu.pc = next_pc
+        }
+        riscv64.OP_DIVW => {
+            let a = std.u64.cast_signed(sext_bits(rs1 & 0xffff_ffffu64, 32u64))
+            let b = std.u64.cast_signed(sext_bits(rs2 & 0xffff_ffffu64, 32u64))
+            let res = if b == 0i64 { 0xffff_ffff_ffff_ffffu64 }
+                else if (rs1 & 0xffff_ffffu64) == 0x8000_0000u64 && b == -1i64 { sext_bits(0x8000_0000u64, 32u64) }
+                else { sext_bits(std.i64.cast_unsigned(a / b) & 0xffff_ffffu64, 32u64) }
+            if rd != 0u64 { cpu.xregs[rd] = res }
+            cpu.pc = next_pc
+        }
+        riscv64.OP_DIVUW => {
+            let a = rs1 & 0xffff_ffffu64
+            let b = rs2 & 0xffff_ffffu64
+            let res = if b == 0u64 { 0xffff_ffff_ffff_ffffu64 } else { sext_bits((a / b) & 0xffff_ffffu64, 32u64) }
+            if rd != 0u64 { cpu.xregs[rd] = res }
+            cpu.pc = next_pc
+        }
+        riscv64.OP_REMW => {
+            let a = std.u64.cast_signed(sext_bits(rs1 & 0xffff_ffffu64, 32u64))
+            let b = std.u64.cast_signed(sext_bits(rs2 & 0xffff_ffffu64, 32u64))
+            let res = if b == 0i64 { sext_bits(rs1 & 0xffff_ffffu64, 32u64) }
+                else if (rs1 & 0xffff_ffffu64) == 0x8000_0000u64 && b == -1i64 { 0u64 }
+                else { sext_bits(std.i64.cast_unsigned(a % b) & 0xffff_ffffu64, 32u64) }
+            if rd != 0u64 { cpu.xregs[rd] = res }
+            cpu.pc = next_pc
+        }
+        riscv64.OP_REMUW => {
+            let a = rs1 & 0xffff_ffffu64
+            let b = rs2 & 0xffff_ffffu64
+            let res = if b == 0u64 { sext_bits(a, 32u64) } else { sext_bits((a % b) & 0xffff_ffffu64, 32u64) }
+            if rd != 0u64 { cpu.xregs[rd] = res }
+            cpu.pc = next_pc
+        }
+        riscv64.OP_LB | riscv64.OP_LBU | riscv64.OP_LH | riscv64.OP_LHU | riscv64.OP_LW | riscv64.OP_LWU | riscv64.OP_LD
+            | riscv64.OP_C_LW | riscv64.OP_C_LWSP | riscv64.OP_C_LD | riscv64.OP_C_LDSP => {
             let sz: u8 = if ins.op == riscv64.OP_LB || ins.op == riscv64.OP_LBU { 1u8 }
                 else if ins.op == riscv64.OP_LH || ins.op == riscv64.OP_LHU { 2u8 }
-                else if ins.op == riscv64.OP_LW || ins.op == riscv64.OP_LWU { 4u8 }
+                else if ins.op == riscv64.OP_LW || ins.op == riscv64.OP_LWU || ins.op == riscv64.OP_C_LW || ins.op == riscv64.OP_C_LWSP { 4u8 }
                 else { 8u8 }
-            let signed = ins.op == riscv64.OP_LB || ins.op == riscv64.OP_LH || ins.op == riscv64.OP_LW
-            let addr = rs1 + imm
+            let signed = ins.op == riscv64.OP_LB || ins.op == riscv64.OP_LH || ins.op == riscv64.OP_LW || ins.op == riscv64.OP_C_LW || ins.op == riscv64.OP_C_LWSP
+            let addr = if is_32 { (rs1 + imm) & 0xffff_ffffu64 } else { rs1 + imm }
             let .Some(v) = cpu.mem.read_sized(addr, sz) else { return .Some(.UnmappedMem { va: addr, pc, is_write: false }) }
             if rd != 0u64 { cpu.xregs[rd] = if signed { sext_bits(v, sz.to_u64() * 8u64) } else { v } }
             cpu.pc = next_pc
         }
-        riscv64.OP_SB | riscv64.OP_SH | riscv64.OP_SW | riscv64.OP_SD => {
+        riscv64.OP_SB | riscv64.OP_SH | riscv64.OP_SW | riscv64.OP_SD
+            | riscv64.OP_C_SW | riscv64.OP_C_SWSP | riscv64.OP_C_SD | riscv64.OP_C_SDSP => {
             let sz: u8 = if ins.op == riscv64.OP_SB { 1u8 }
                 else if ins.op == riscv64.OP_SH { 2u8 }
-                else if ins.op == riscv64.OP_SW { 4u8 }
+                else if ins.op == riscv64.OP_SW || ins.op == riscv64.OP_C_SW || ins.op == riscv64.OP_C_SWSP { 4u8 }
                 else { 8u8 }
-            let addr = rs1 + imm
+            let addr = if is_32 { (rs1 + imm) & 0xffff_ffffu64 } else { rs1 + imm }
             if !cpu.mem.write_sized(addr, sz, rs2) { return .Some(.UnmappedMem { va: addr, pc, is_write: true }) }
             cpu.pc = next_pc
         }
         _ => return .Some(.UnknownInsn { va: pc, raw: ins.raw.to_u64() })
     }
     cpu.xregs[0] = 0u64
+    if is_32 {
+        if rd != 0u64 { cpu.xregs[rd] = cpu.xregs[rd] & 0xffff_ffffu64 }
+        cpu.pc = cpu.pc & 0xffff_ffffu64
+    }
     .None
 }
 
@@ -276,6 +437,10 @@ pub fn step_mips(mut cpu: EmuCpu) -> Option<StopReason> {
         _ => return .Some(.UnknownInsn { va: pc, raw: raw.to_u64() })
     }
     cpu.xregs[0] = 0u64
+    if is_32 {
+        if rd != 0u64 { cpu.xregs[rd] = cpu.xregs[rd] & 0xffff_ffffu64 }
+        cpu.pc = cpu.pc & 0xffff_ffffu64
+    }
     .None
 }
 

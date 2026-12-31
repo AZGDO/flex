@@ -14,6 +14,9 @@ pub const MULTI_ARCH_MIPS64: u8 = 6u8
 pub const MULTI_ARCH_SPARC32: u8 = 7u8
 pub const MULTI_ARCH_SPARC64: u8 = 8u8
 pub const MULTI_ARCH_RISCV32: u8 = 9u8
+pub const MULTI_ARCH_PPC32: u8 = 10u8
+pub const MULTI_ARCH_PPC64: u8 = 11u8
+pub const MULTI_ARCH_X86_16: u8 = 12u8
 
 pub fn multi_arch_name(a: u8) -> str {
     match a {
@@ -26,6 +29,9 @@ pub fn multi_arch_name(a: u8) -> str {
         7u8 => "sparc32"
         8u8 => "sparc64"
         9u8 => "riscv32"
+        10u8 => "ppc32"
+        11u8 => "ppc64"
+        12u8 => "x86-16"
         _ => "unknown"
     }
 }
@@ -174,6 +180,8 @@ fn multi_elf_arch(machine: u16, is_64: bool) -> u8 {
         3u16 => MULTI_ARCH_X86_32
         8u16 => if is_64 { MULTI_ARCH_MIPS64 } else { MULTI_ARCH_MIPS32 }
         18u16 => if is_64 { MULTI_ARCH_SPARC64 } else { MULTI_ARCH_SPARC32 }
+        20u16 => MULTI_ARCH_PPC32
+        21u16 => MULTI_ARCH_PPC64
         40u16 => MULTI_ARCH_ARM32
         43u16 => if is_64 { MULTI_ARCH_SPARC64 } else { MULTI_ARCH_SPARC32 }
         183u16 => MULTI_ARCH_ARM64
@@ -487,6 +495,47 @@ fn multi_parse_elf(data: [u8]) -> MultiImage {
         multi_elf_load_phdrs(data, is_64, is_be, mut sections)
     }
 
+    // PowerPC 64-bit BE ELF ABI v1: resolve `.opd` function descriptors to actual `.text` VAs.
+    if arch == MULTI_ARCH_PPC64 && is_be {
+        let opd_va: u64 = 0u64
+        let opd_size: u64 = 0u64
+        let opd_off: u64 = 0u64
+        for sec in sections {
+            if sec.name == ".opd" && sec.size >= 8u64 {
+                opd_va = sec.va
+                opd_size = sec.size
+                opd_off = sec.file_off
+                break
+            }
+        }
+        if opd_size >= 8u64 {
+            if img.entry >= opd_va && (img.entry - opd_va) + 8u64 <= opd_size {
+                if multi_u64(data, sat_add(opd_off, img.entry - opd_va), true) is .Some(code_va) {
+                    for sec in sections {
+                        if sec.is_exec && code_va >= sec.va && (code_va - sec.va) < sec.size {
+                            img.entry = code_va
+                            break
+                        }
+                    }
+                }
+            }
+            for si in 0u64..symbols.len() {
+                if !symbols[si].is_func { continue }
+                let sva = symbols[si].va
+                if sva >= opd_va && (sva - opd_va) + 8u64 <= opd_size {
+                    if multi_u64(data, sat_add(opd_off, sva - opd_va), true) is .Some(code_va) {
+                        for sec in sections {
+                            if sec.is_exec && code_va >= sec.va && (code_va - sec.va) < sec.size {
+                                symbols[si].va = code_va
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Synthesize an entry function symbol for stripped linked ELFs with no function symbols.
     let has_func = false
     for s in symbols {
@@ -519,6 +568,8 @@ fn multi_pe_machine_arch(machine: u16) -> u8 {
         0x01c0u16 => MULTI_ARCH_ARM32
         0x01c2u16 => MULTI_ARCH_ARM32
         0x01c4u16 => MULTI_ARCH_ARM32
+        0x01f0u16 => MULTI_ARCH_PPC32
+        0x01f1u16 => MULTI_ARCH_PPC32
         0xaa64u16 => MULTI_ARCH_ARM64
         _ => MULTI_ARCH_UNKNOWN
     }
@@ -727,6 +778,543 @@ fn num_dd_ok(data: [u8], opt: u64, size_opt: u64, dd_cnt_off: u64, dd0_off: u64)
     le32(data, opt + dd_cnt_off) >= 1u32
 }
 
+// ---- Mach-O 32/64 (LE & BE, incl. PowerPC, PowerPC64, i386, ARM32, Fat Universal) ----
+
+const MULTI_CPU_I386: u32 = 7u32
+const MULTI_CPU_ARM: u32 = 12u32
+const MULTI_CPU_PPC: u32 = 18u32
+const MULTI_CPU_PPC64: u32 = 0x0100_0012u32
+const MULTI_CPU_ARM64: u32 = 0x0100_000cu32
+
+fn multi_macho_cpu_arch(cputype: u32) -> (u8, bool) {
+    match cputype {
+        MULTI_CPU_I386 => (MULTI_ARCH_X86_32, false)
+        MULTI_CPU_ARM => (MULTI_ARCH_ARM32, false)
+        MULTI_CPU_PPC => (MULTI_ARCH_PPC32, false)
+        MULTI_CPU_PPC64 => (MULTI_ARCH_PPC64, true)
+        MULTI_CPU_ARM64 => (MULTI_ARCH_ARM64, true)
+        _ => (MULTI_ARCH_UNKNOWN, false)
+    }
+}
+
+fn multi_parse_macho_slice(data: [u8], base_off: u64, slice_len: u64) -> MultiImage {
+    let img = multi_empty()
+    if sat_add(base_off, 28u64) > data.len() || slice_len < 28u64 { return img }
+    let sl = data[base_off..(base_off + min_u64(slice_len, data.len() - base_off))]
+    let magic_be = std.bytes.load_u32_be(sl, 0u64)
+    let (is_64, is_be): (bool, bool) = match magic_be {
+        0xfeed_faceu32 => (false, true)  // MH_MAGIC big-endian (PPC32!)
+        0xcefa_edfeu32 => (false, false) // MH_MAGIC little-endian (i386 / ARM32)
+        0xfeed_facfu32 => (true, true)   // MH_MAGIC_64 big-endian (PPC64!)
+        0xcffa_edfeu32 => (true, false)  // MH_MAGIC_64 little-endian
+        _ => return img
+    }
+    let hdr_sz: u64 = if is_64 { 32u64 } else { 28u64 }
+    if sl.len() < hdr_sz { return img }
+    let cputype = multi_u32(sl, 4u64, is_be) ?? 0u32
+    let (arch, _) = multi_macho_cpu_arch(cputype)
+    if arch == MULTI_ARCH_UNKNOWN { return img }
+    // Avoid stealing 64-bit LE ARM64 thin Mach-O (handled by native macho.blood).
+    if is_64 && !is_be && arch == MULTI_ARCH_ARM64 { return img }
+
+    img.format = if is_64 { "macho64" } else { "macho32" }
+    img.arch = arch
+    img.is_64 = is_64
+    img.is_be = is_be
+    img.valid = true
+
+    let ncmds = (multi_u32(sl, 16u64, is_be) ?? 0u32).to_u64()
+    let sizeofcmds = (multi_u32(sl, 20u64, is_be) ?? 0u32).to_u64()
+    let cmd_end = min_u64(sat_add(hdr_sz, sizeofcmds), sl.len())
+    let pos = hdr_sz
+
+    let sections: Vec<MultiSection> = []
+    let symbols: Vec<MultiSymbol> = []
+    let text_vmaddr: u64 = 0u64
+    let symoff: u64 = 0u64
+    let nsyms: u64 = 0u64
+    let stroff: u64 = 0u64
+    let strsize: u64 = 0u64
+    let fn_starts_off: u64 = 0u64
+    let fn_starts_sz: u64 = 0u64
+
+    let ci: u64 = 0u64
+    while ci < ncmds && pos + 8u64 <= cmd_end {
+        let cmd = multi_u32(sl, pos, is_be) ?? 0u32
+        let cmdsize = (multi_u32(sl, pos + 4u64, is_be) ?? 0u32).to_u64()
+        if cmdsize < 8u64 || sat_add(pos, cmdsize) > cmd_end { break }
+
+        if cmd == 0x01u32 && cmdsize >= 56u64 { // LC_SEGMENT (32-bit)
+            let segname = multi_trim_fixed(sl[(pos + 8u64)..(pos + 24u64)])
+            let vmaddr = (multi_u32(sl, pos + 24u64, is_be) ?? 0u32).to_u64()
+            let vmsize = (multi_u32(sl, pos + 28u64, is_be) ?? 0u32).to_u64()
+            let fileoff = (multi_u32(sl, pos + 32u64, is_be) ?? 0u32).to_u64()
+            let filesize = (multi_u32(sl, pos + 36u64, is_be) ?? 0u32).to_u64()
+            let initprot = multi_u32(sl, pos + 44u64, is_be) ?? 0u32
+            let nsects = (multi_u32(sl, pos + 48u64, is_be) ?? 0u32).to_u64()
+            if segname == "__TEXT" && text_vmaddr == 0u64 { text_vmaddr = vmaddr }
+            if nsects == 0u64 && filesize > 0u64 && segname != "__PAGEZERO" {
+                sections.push(MultiSection {
+                    name: segname,
+                    va: vmaddr,
+                    size: min_u64(vmsize, filesize),
+                    file_off: sat_add(base_off, fileoff),
+                    is_exec: (initprot & 4u32) != 0u32,
+                })
+            }
+            let sp = pos + 56u64
+            for _ in 0u64..nsects {
+                if sp + 68u64 > pos + cmdsize { break }
+                let sname = multi_trim_fixed(sl[sp..(sp + 16u64)])
+                let saddr = (multi_u32(sl, sp + 32u64, is_be) ?? 0u32).to_u64()
+                let ssize = (multi_u32(sl, sp + 36u64, is_be) ?? 0u32).to_u64()
+                let soff = (multi_u32(sl, sp + 40u64, is_be) ?? 0u32).to_u64()
+                let sflags = multi_u32(sl, sp + 56u64, is_be) ?? 0u32
+                let stype = sflags & 0xffu32
+                if ssize > 0u64 && stype != 1u32 {
+                    let is_ex = (initprot & 4u32) != 0u32 && (
+                        (sflags & 0x8000_0400u32) != 0u32 || sname == "__text" || sname == "__stubs" || sname == "__symbol_stub"
+                    )
+                    sections.push(MultiSection {
+                        name: sname,
+                        va: saddr,
+                        size: ssize,
+                        file_off: sat_add(base_off, soff),
+                        is_exec: is_ex,
+                    })
+                }
+                sp += 68u64
+            }
+        } else if cmd == 0x19u32 && cmdsize >= 72u64 { // LC_SEGMENT_64
+            let segname = multi_trim_fixed(sl[(pos + 8u64)..(pos + 24u64)])
+            let vmaddr = multi_u64(sl, pos + 24u64, is_be) ?? 0u64
+            let vmsize = multi_u64(sl, pos + 32u64, is_be) ?? 0u64
+            let fileoff = multi_u64(sl, pos + 40u64, is_be) ?? 0u64
+            let filesize = multi_u64(sl, pos + 48u64, is_be) ?? 0u64
+            let initprot = multi_u32(sl, pos + 60u64, is_be) ?? 0u32
+            let nsects = (multi_u32(sl, pos + 64u64, is_be) ?? 0u32).to_u64()
+            if segname == "__TEXT" && text_vmaddr == 0u64 { text_vmaddr = vmaddr }
+            if nsects == 0u64 && filesize > 0u64 && segname != "__PAGEZERO" {
+                sections.push(MultiSection {
+                    name: segname,
+                    va: vmaddr,
+                    size: min_u64(vmsize, filesize),
+                    file_off: sat_add(base_off, fileoff),
+                    is_exec: (initprot & 4u32) != 0u32,
+                })
+            }
+            let sp = pos + 72u64
+            for _ in 0u64..nsects {
+                if sp + 80u64 > pos + cmdsize { break }
+                let sname = multi_trim_fixed(sl[sp..(sp + 16u64)])
+                let saddr = multi_u64(sl, sp + 32u64, is_be) ?? 0u64
+                let ssize = multi_u64(sl, sp + 40u64, is_be) ?? 0u64
+                let soff = (multi_u32(sl, sp + 48u64, is_be) ?? 0u32).to_u64()
+                let sflags = multi_u32(sl, sp + 64u64, is_be) ?? 0u32
+                let stype = sflags & 0xffu32
+                if ssize > 0u64 && stype != 1u32 {
+                    let is_ex = (initprot & 4u32) != 0u32 && (
+                        (sflags & 0x8000_0400u32) != 0u32 || sname == "__text" || sname == "__stubs"
+                    )
+                    sections.push(MultiSection {
+                        name: sname,
+                        va: saddr,
+                        size: ssize,
+                        file_off: sat_add(base_off, soff),
+                        is_exec: is_ex,
+                    })
+                }
+                sp += 80u64
+            }
+        } else if cmd == 0x02u32 && cmdsize >= 24u64 { // LC_SYMTAB
+            symoff = (multi_u32(sl, pos + 8u64, is_be) ?? 0u32).to_u64()
+            nsyms = (multi_u32(sl, pos + 12u64, is_be) ?? 0u32).to_u64()
+            stroff = (multi_u32(sl, pos + 16u64, is_be) ?? 0u32).to_u64()
+            strsize = (multi_u32(sl, pos + 20u64, is_be) ?? 0u32).to_u64()
+        } else if cmd == 0x05u32 && cmdsize >= 20u64 { // LC_UNIXTHREAD
+            // Thread state starts at pos + 16 (after cmd, cmdsize, flavor, count)
+            let st_off = pos + 16u64
+            if arch == MULTI_ARCH_PPC32 && st_off + 4u64 <= pos + cmdsize {
+                img.entry = (multi_u32(sl, st_off, is_be) ?? 0u32).to_u64() // ppc_thread_state.srr0
+            } else if arch == MULTI_ARCH_PPC64 && st_off + 8u64 <= pos + cmdsize {
+                img.entry = multi_u64(sl, st_off, is_be) ?? 0u64 // ppc_thread_state64.srr0
+            } else if arch == MULTI_ARCH_X86_32 && st_off + 44u64 <= pos + cmdsize {
+                img.entry = (multi_u32(sl, st_off + 40u64, is_be) ?? 0u32).to_u64() // i386_thread_state.eip
+            } else if arch == MULTI_ARCH_ARM32 && st_off + 64u64 <= pos + cmdsize {
+                img.entry = (multi_u32(sl, st_off + 60u64, is_be) ?? 0u32).to_u64() // arm_thread_state.pc
+            }
+        } else if cmd == 0x8000_0028u32 && cmdsize >= 16u64 { // LC_MAIN
+            let entryoff = multi_u64(sl, pos + 8u64, is_be) ?? 0u64
+            img.entry = sat_add(text_vmaddr, entryoff)
+        } else if cmd == 0x26u32 && cmdsize >= 16u64 { // LC_FUNCTION_STARTS
+            fn_starts_off = (multi_u32(sl, pos + 8u64, is_be) ?? 0u32).to_u64()
+            fn_starts_sz = (multi_u32(sl, pos + 12u64, is_be) ?? 0u32).to_u64()
+        }
+
+        pos = sat_add(pos, cmdsize)
+        ci += 1u64
+    }
+
+    // Parse LC_SYMTAB nlist / nlist_64 records
+    let ent_sz: u64 = if is_64 { 16u64 } else { 12u64 }
+    if symoff > 0u64 && nsyms > 0u64 && sat_add(symoff, ent_sz) <= sl.len() {
+        let lim = min_u64(nsyms, (sl.len() - symoff) / ent_sz)
+        for i in 0u64..lim {
+            let rec = sl[(symoff + i * ent_sz)..(symoff + (i + 1u64) * ent_sz)]
+            let strx = (multi_u32(rec, 0u64, is_be) ?? 0u32).to_u64()
+            let ntype = rec[4u64]
+            if (ntype & 0xe0u8) != 0u8 || (ntype & 0x0eu8) != 0x0eu8 { continue } // skip STAB & non-N_SECT
+            let val: u64 = if is_64 {
+                multi_u64(rec, 8u64, is_be) ?? 0u64
+            } else {
+                (multi_u32(rec, 8u64, is_be) ?? 0u32).to_u64()
+            }
+            if val == 0u64 { continue }
+            let nm = multi_cstr_at(sl, sat_add(stroff, strx), sat_add(stroff, strsize))
+            if nm == "" { continue }
+            let in_exec = false
+            for sec in sections {
+                if sec.is_exec && val >= sec.va && (val - sec.va) < sec.size {
+                    in_exec = true
+                    break
+                }
+            }
+            symbols.push(MultiSymbol { name: nm, va: val, size: 0u64, is_func: in_exec })
+        }
+    }
+
+    // Parse LC_FUNCTION_STARTS ULEB128 deltas if no function symbols were found
+    let has_fn = false
+    for s in symbols { if s.is_func { has_fn = true; break } }
+    if !has_fn && fn_starts_off > 0u64 && fn_starts_sz > 0u64 && sat_add(fn_starts_off, fn_starts_sz) <= sl.len() {
+        let fp = fn_starts_off
+        let fend = fn_starts_off + fn_starts_sz
+        let cur = text_vmaddr
+        while fp < fend {
+            let delta: u64 = 0u64
+            let sh: u64 = 0u64
+            while fp < fend {
+                let b = sl[fp]
+                fp += 1u64
+                if sh < 64u64 { delta = delta | ((b & 0x7fu8).to_u64() << sh) }
+                sh += 7u64
+                if (b & 0x80u8) == 0u8 { break }
+            }
+            if delta == 0u64 { break }
+            cur = sat_add(cur, delta)
+            let hb = std.bytes.Bytes.with_capacity(24u64)
+            hb.push_str("sub_")
+            hb.push_hex(cur, 0u64, std.enc.Case.Lower)
+            symbols.push(MultiSymbol { name: hb.to_str() ?? "sub", va: cur, size: 0u64, is_func: true })
+            has_fn = true
+        }
+    }
+    if !has_fn && img.entry != 0u64 {
+        symbols.push(MultiSymbol { name: "entry", va: img.entry, size: 0u64, is_func: true })
+    }
+    img.sections = sections
+    img.symbols = symbols
+    img
+}
+
+fn multi_parse_macho_fat(data: [u8]) -> MultiImage {
+    if data.len() < 8u64 { return multi_empty() }
+    let magic = std.bytes.load_u32_be(data, 0u64)
+    let is_64 = magic == 0xcafe_babfu32
+    let narch = std.bytes.load_u32_be(data, 4u64).to_u64()
+    if narch == 0u64 || narch > 64u64 { return multi_empty() }
+    let ent_sz: u64 = if is_64 { 32u64 } else { 20u64 }
+    let best_off: u64 = 0u64
+    let best_sz: u64 = 0u64
+    let best_prio: u32 = 0u32
+    for i in 0u64..narch {
+        let off = 8u64 + i * ent_sz
+        if off + ent_sz > data.len() { break }
+        let cputype = std.bytes.load_u32_be(data, off)
+        let soff: u64 = if is_64 { std.bytes.load_u64_be(data, off + 8u64) } else { std.bytes.load_u32_be(data, off + 8u64).to_u64() }
+        let ssz: u64 = if is_64 { std.bytes.load_u64_be(data, off + 16u64) } else { std.bytes.load_u32_be(data, off + 12u64).to_u64() }
+        if soff >= data.len() || ssz == 0u64 || sat_add(soff, ssz) > data.len() { continue }
+        let prio: u32 = match cputype {
+            MULTI_CPU_PPC64 => 5u32
+            MULTI_CPU_PPC => 4u32
+            MULTI_CPU_I386 => 3u32
+            MULTI_CPU_ARM => 2u32
+            _ => 0u32
+        }
+        if prio > best_prio {
+            best_prio = prio
+            best_off = soff
+            best_sz = ssz
+        }
+    }
+    if best_prio == 0u32 { return multi_empty() }
+    multi_parse_macho_slice(data, best_off, best_sz)
+}
+
+// ---- Nintendo GameCube / Wii DOL PowerPC executable ----
+
+fn multi_parse_dol(data: [u8]) -> MultiImage {
+    let img = multi_empty()
+    if data.len() < 256u64 { return img }
+    // DOL header bytes 0xe4..0x100 must be zero padding.
+    for i in 0xe4u64..0x100u64 {
+        if data[i] != 0u8 { return img }
+    }
+    let entry = std.bytes.load_u32_be(data, 0xe0u64).to_u64()
+    if entry == 0u64 || (entry & 3u64) != 0u64 { return img }
+
+    let sections: Vec<MultiSection> = []
+    let entry_in_text = false
+    for idx in 0u64..18u64 {
+        let off = std.bytes.load_u32_be(data, idx * 4u64).to_u64()
+        let va = std.bytes.load_u32_be(data, 0x48u64 + idx * 4u64).to_u64()
+        let sz = std.bytes.load_u32_be(data, 0x90u64 + idx * 4u64).to_u64()
+        if sz == 0u64 { continue }
+        if off < 256u64 || sat_add(off, sz) > data.len() || va == 0u64 { return img }
+        let is_text = idx < 7u64
+        if is_text && entry >= va && (entry - va) < sz { entry_in_text = true }
+        let nb = std.bytes.Bytes.with_capacity(16u64)
+        nb.push_str(if is_text { ".text" } else { ".data" })
+        nb.push_u64(if is_text { idx } else { idx - 7u64 })
+        sections.push(MultiSection {
+            name: nb.to_str() ?? ".text",
+            va,
+            size: sz,
+            file_off: off,
+            is_exec: is_text,
+        })
+    }
+    if !entry_in_text || sections.len() == 0u64 { return img }
+
+    img.valid = true
+    img.format = "dol"
+    img.arch = MULTI_ARCH_PPC32
+    img.is_64 = false
+    img.is_be = true
+    img.entry = entry
+    img.sections = sections
+    img.symbols = [MultiSymbol { name: "entry", va: entry, size: 0u64, is_func: true }]
+    img
+}
+
+// ---- AIX XCOFF32 (0x01df) / XCOFF64 (0x01f7) PowerPC executable ----
+
+fn multi_parse_xcoff(data: [u8]) -> MultiImage {
+    let img = multi_empty()
+    if data.len() < 20u64 { return img }
+    let magic = std.bytes.load_u16_be(data, 0u64)
+    let is_64 = magic == 0x01f7u16
+    if magic != 0x01dfu16 && !is_64 { return img }
+    let hdr_sz: u64 = if is_64 { 24u64 } else { 20u64 }
+    if data.len() < hdr_sz { return img }
+    let nscns = std.bytes.load_u16_be(data, 2u64).to_u64()
+    let opthdr = std.bytes.load_u16_be(data, 16u64).to_u64()
+    if nscns == 0u64 || nscns > 256u64 { return img }
+    let scnhdr_off = sat_add(hdr_sz, opthdr)
+    let scnhdr_sz: u64 = if is_64 { 72u64 } else { 40u64 }
+    if sat_add(scnhdr_off, nscns * scnhdr_sz) > data.len() { return img }
+
+    let entry: u64 = 0u64
+    if !is_64 && opthdr >= 28u64 && sat_add(hdr_sz, 20u64) <= data.len() {
+        entry = std.bytes.load_u32_be(data, hdr_sz + 16u64).to_u64()
+    } else if is_64 && opthdr >= 40u64 && sat_add(hdr_sz, 32u64) <= data.len() {
+        entry = std.bytes.load_u64_be(data, hdr_sz + 24u64)
+    }
+
+    let sections: Vec<MultiSection> = []
+    for i in 0u64..nscns {
+        let off = scnhdr_off + i * scnhdr_sz
+        let name = multi_trim_fixed(data[off..(off + 8u64)])
+        let va: u64 = if is_64 { std.bytes.load_u64_be(data, off + 16u64) } else { std.bytes.load_u32_be(data, off + 12u64).to_u64() }
+        let sz: u64 = if is_64 { std.bytes.load_u64_be(data, off + 24u64) } else { std.bytes.load_u32_be(data, off + 16u64).to_u64() }
+        let foff: u64 = if is_64 { std.bytes.load_u64_be(data, off + 32u64) } else { std.bytes.load_u32_be(data, off + 20u64).to_u64() }
+        let flags: u32 = if is_64 { std.bytes.load_u32_be(data, off + 64u64) } else { std.bytes.load_u32_be(data, off + 36u64) }
+        if sz == 0u64 || foff == 0u64 || sat_add(foff, sz) > data.len() { continue }
+        let is_exec = (flags & 0x20u32) != 0u32 || name == ".text"
+        sections.push(MultiSection { name, va, size: sz, file_off: foff, is_exec })
+    }
+    if sections.len() == 0u64 { return img }
+    if entry == 0u64 {
+        for sec in sections { if sec.is_exec { entry = sec.va; break } }
+    }
+    img.valid = true
+    img.format = if is_64 { "xcoff64" } else { "xcoff32" }
+    img.arch = if is_64 { MULTI_ARCH_PPC64 } else { MULTI_ARCH_PPC32 }
+    img.is_64 = is_64
+    img.is_be = true
+    img.entry = entry
+    img.sections = sections
+    let syms: Vec<MultiSymbol> = []
+    if entry != 0u64 { syms.push(MultiSymbol { name: "entry", va: entry, size: 0u64, is_func: true }) }
+    img.symbols = syms
+    img
+}
+
+// ---- MetaPC Legacy Containers: NE (16-bit Win/OS2), LE/LX (32-bit DOS4GW/OS2), DOS MZ, x86 MBR ----
+
+fn multi_parse_ne(data: [u8], ne_off: u64) -> MultiImage {
+    let img = multi_empty()
+    if sat_add(ne_off, 64u64) > data.len() { return img }
+    let entry_ip = le16(data, ne_off + 20u64).to_u64()
+    let entry_cs = le16(data, ne_off + 22u64).to_u64()
+    let seg_count = le16(data, ne_off + 28u64).to_u64()
+    let seg_tbl_off = sat_add(ne_off, le16(data, ne_off + 34u64).to_u64())
+    let align_shift = le16(data, ne_off + 50u64).to_u64()
+    let shift: u64 = if align_shift == 0u64 { 9u64 } else if align_shift > 16u64 { 9u64 } else { align_shift }
+
+    let sections: Vec<MultiSection> = []
+    let entry_va: u64 = 0u64
+    for i in 0u64..seg_count {
+        let rec = sat_add(seg_tbl_off, i * 8u64)
+        if sat_add(rec, 8u64) > data.len() { break }
+        let sec_raw = le16(data, rec).to_u64()
+        let fsize_raw = le16(data, rec + 2u64).to_u64()
+        let flags = le16(data, rec + 4u64)
+        if sec_raw == 0u64 { continue }
+        let foff = sec_raw << shift
+        let fsize = if fsize_raw == 0u64 { 0x10000u64 } else { fsize_raw }
+        if foff >= data.len() { continue }
+        let clamped = min_u64(fsize, data.len() - foff)
+        let seg_va = (i + 1u64) * 0x10000u64
+        let is_code = (flags & 1u16) == 0u16
+        let nb = std.bytes.Bytes.with_capacity(16u64)
+        nb.push_str(if is_code { "seg_code_" } else { "seg_data_" })
+        nb.push_u64(i + 1u64)
+        sections.push(MultiSection {
+            name: nb.to_str() ?? "seg",
+            va: seg_va,
+            size: clamped,
+            file_off: foff,
+            is_exec: is_code,
+        })
+        if i + 1u64 == entry_cs {
+            entry_va = seg_va + entry_ip
+        }
+    }
+    if sections.len() == 0u64 { return img }
+    if entry_va == 0u64 { entry_va = sections[0u64].va }
+    img.valid = true
+    img.format = "ne"
+    img.arch = MULTI_ARCH_X86_16
+    img.is_64 = false
+    img.is_be = false
+    img.entry = entry_va
+    img.sections = sections
+    img.symbols = [MultiSymbol { name: "entry", va: entry_va, size: 0u64, is_func: true }]
+    img
+}
+
+fn multi_parse_le(data: [u8], le_off: u64, is_lx: bool) -> MultiImage {
+    let img = multi_empty()
+    if sat_add(le_off, 0xc4u64) > data.len() { return img }
+    let eip_obj = le32(data, le_off + 24u64).to_u64()
+    let eip_off = le32(data, le_off + 28u64).to_u64()
+    let obj_tbl_off = sat_add(le_off, le32(data, le_off + 0x40u64).to_u64())
+    let obj_cnt = le32(data, le_off + 0x44u64).to_u64()
+    let data_pages_off = le32(data, le_off + 0x80u64).to_u64()
+    let page_size = le32(data, le_off + 0x28u64).to_u64()
+    let psz = if page_size == 0u64 { 4096u64 } else { page_size }
+
+    let sections: Vec<MultiSection> = []
+    let entry_va: u64 = 0u64
+    let lim = min_u64(obj_cnt, 64u64)
+    for i in 0u64..lim {
+        let rec = sat_add(obj_tbl_off, i * 24u64)
+        if sat_add(rec, 24u64) > data.len() { break }
+        let vsize = le32(data, rec).to_u64()
+        let base = le32(data, rec + 4u64).to_u64()
+        let flags = le32(data, rec + 8u64)
+        let pmap_idx = le32(data, rec + 12u64).to_u64()
+        if vsize == 0u64 { continue }
+        let foff = sat_add(data_pages_off, (if pmap_idx > 0u64 { pmap_idx - 1u64 } else { 0u64 }) * psz)
+        if foff >= data.len() { continue }
+        let clamped = min_u64(vsize, data.len() - foff)
+        let is_exec = (flags & 4u32) != 0u32
+        let nb = std.bytes.Bytes.with_capacity(16u64)
+        nb.push_str(if is_exec { "obj_code_" } else { "obj_data_" })
+        nb.push_u64(i + 1u64)
+        sections.push(MultiSection {
+            name: nb.to_str() ?? "obj",
+            va: base,
+            size: clamped,
+            file_off: foff,
+            is_exec,
+        })
+        if i + 1u64 == eip_obj { entry_va = sat_add(base, eip_off) }
+    }
+    if sections.len() == 0u64 { return img }
+    if entry_va == 0u64 { entry_va = sections[0u64].va }
+    img.valid = true
+    img.format = if is_lx { "lx" } else { "le" }
+    img.arch = MULTI_ARCH_X86_32
+    img.is_64 = false
+    img.is_be = false
+    img.entry = entry_va
+    img.sections = sections
+    img.symbols = [MultiSymbol { name: "entry", va: entry_va, size: 0u64, is_func: true }]
+    img
+}
+
+fn multi_parse_mz(data: [u8]) -> MultiImage {
+    let img = multi_empty()
+    img.format = "pe"
+    if data.len() < 28u64 { return img }
+    let e_cblp = le16(data, 2u64).to_u64()
+    let e_cp = le16(data, 4u64).to_u64()
+    let e_cparhdr = le16(data, 8u64).to_u64()
+    let e_ip = le16(data, 20u64).to_u64()
+    let e_cs = le16(data, 22u64).to_u64()
+    if e_cparhdr < 2u64 { return img }
+    let hdr_sz = e_cparhdr * 16u64
+    if hdr_sz >= data.len() { return img }
+    let img_end = if e_cp == 0u64 {
+        data.len()
+    } else {
+        let total = e_cp * 512u64
+        let adj = if e_cblp > 0u64 && e_cblp < 512u64 && total >= 512u64 { total - (512u64 - e_cblp) } else { total }
+        min_u64(adj, data.len())
+    }
+    if img_end <= hdr_sz { return img }
+    let mod_sz = img_end - hdr_sz
+    let base_va: u64 = 0x10000u64
+    let entry_va = sat_add(base_va, ((e_cs & 0xffffu64) << 4u64) + (e_ip & 0xffffu64))
+    let clamped_entry = if entry_va >= base_va && (entry_va - base_va) < mod_sz { entry_va } else { base_va }
+
+    img.valid = true
+    img.format = "mz"
+    img.arch = MULTI_ARCH_X86_16
+    img.is_64 = false
+    img.is_be = false
+    img.entry = clamped_entry
+    img.sections = [MultiSection {
+        name: ".code",
+        va: base_va,
+        size: mod_sz,
+        file_off: hdr_sz,
+        is_exec: true,
+    }]
+    img.symbols = [MultiSymbol { name: "entry", va: clamped_entry, size: 0u64, is_func: true }]
+    img
+}
+
+fn multi_parse_mbr(data: [u8]) -> MultiImage {
+    let img = multi_empty()
+    if data.len() != 512u64 || data[510u64] != 0x55u8 || data[511u64] != 0xaau8 { return img }
+    let b0 = data[0u64]
+    let looks_boot = b0 == 0xebu8 || b0 == 0xe9u8 || b0 == 0xfau8 || b0 == 0x31u8
+        || b0 == 0x33u8 || b0 == 0xb8u8 || b0 == 0xeau8 || b0 == 0x90u8 || b0 == 0xfcu8
+    if !looks_boot { return img }
+    img.valid = true
+    img.format = "mbr"
+    img.arch = MULTI_ARCH_X86_16
+    img.is_64 = false
+    img.is_be = false
+    img.entry = 0x7c00u64
+    img.sections = [MultiSection { name: ".boot", va: 0x7c00u64, size: 512u64, file_off: 0u64, is_exec: true }]
+    img.symbols = [MultiSymbol { name: "boot_entry", va: 0x7c00u64, size: 510u64, is_func: true }]
+    img
+}
+
 // ---- public entry points ----
 
 pub fn parse_multi_image(data: [u8]) -> MultiImage {
@@ -734,8 +1322,43 @@ pub fn parse_multi_image(data: [u8]) -> MultiImage {
         data[2u64] == 'L' && data[3u64] == 'F' {
         return multi_parse_elf(data)
     }
-    if data.len() >= 2u64 && data[0u64] == 'M' && data[1u64] == 'Z' {
-        return multi_parse_pe(data)
+    if data.len() >= 2u64 && ((data[0u64] == 'M' && data[1u64] == 'Z') || (data[0u64] == 'Z' && data[1u64] == 'M')) {
+        if data.len() >= 0x40u64 {
+            let lfanew = (rd_u32(data, 0x3cu64) ?? 0u32).to_u64()
+            if lfanew >= 0x40u64 && sat_add(lfanew, 4u64) <= data.len() {
+                if data[lfanew] == 'P' && data[lfanew + 1u64] == 'E' && data[lfanew + 2u64] == 0u8 && data[lfanew + 3u64] == 0u8 {
+                    return multi_parse_pe(data)
+                }
+                if data[lfanew] == 'N' && data[lfanew + 1u64] == 'E' {
+                    return multi_parse_ne(data, lfanew)
+                }
+                if data[lfanew] == 'L' && (data[lfanew + 1u64] == 'E' || data[lfanew + 1u64] == 'X') {
+                    return multi_parse_le(data, lfanew, data[lfanew + 1u64] == 'X')
+                }
+            }
+        }
+        return multi_parse_mz(data)
+    }
+    if data.len() >= 4u64 {
+        let m_be = std.bytes.load_u32_be(data, 0u64)
+        if m_be == 0xfeed_faceu32 || m_be == 0xcefa_edfeu32 || m_be == 0xfeed_facfu32 || m_be == 0xcffa_edfeu32 {
+            return multi_parse_macho_slice(data, 0u64, data.len())
+        }
+        if m_be == 0xcafe_babeu32 || m_be == 0xcafe_babfu32 {
+            return multi_parse_macho_fat(data)
+        }
+        let m16_be = std.bytes.load_u16_be(data, 0u64)
+        if m16_be == 0x01dfu16 || m16_be == 0x01f7u16 {
+            return multi_parse_xcoff(data)
+        }
+    }
+    if data.len() == 512u64 {
+        let mbr = multi_parse_mbr(data)
+        if mbr.valid { return mbr }
+    }
+    if data.len() >= 256u64 {
+        let dol = multi_parse_dol(data)
+        if dol.valid { return dol }
     }
     multi_empty()
 }

@@ -1,0 +1,1051 @@
+namespace emu
+
+// Pure-Blood hardware micro-emulation engines for:
+// 1. PowerPC 32-bit & 64-bit (BE & LE): r0..r31, LR, CTR, CR0..CR7, XER, FPRs f0..f31,
+//    update/indexed/byte-reversed/multiple/atomic loads & stores, rotates/masks, BO/BI branches, FPU.
+// 2. MetaPC / x86-16 (16-bit Real Mode + 0x66/0x67): AX..DI / EAX..EDI, ES/CS/SS/DS/FS/GS
+//    segment:offset linear addressing, ALU, flags, shifts, push/pop, call/ret/retf/jcc/loop/int,
+//    string ops (rep movsb/w, stosb/w, lodsb/w, scasb/w).
+
+@overflow(wrap)
+priv fn ppc_mem_read(mut mem: EmuMem, addr: u64, sz: u8, is_be: bool) -> Option<u64> {
+    let v = mem.read_sized(addr, sz)?
+    if !is_be || sz == 1u8 { return .Some(v) }
+    if sz == 2u8 { return .Some(((v & 0xffu64) << 8u64) | ((v >> 8u64) & 0xffu64)) }
+    if sz == 4u8 { return .Some((v.to_u32()).swap_bytes().to_u64()) }
+    .Some(v.swap_bytes())
+}
+
+@overflow(wrap)
+priv fn ppc_mem_write(mut mem: EmuMem, addr: u64, sz: u8, val: u64, is_be: bool) -> bool {
+    let w = if !is_be || sz == 1u8 {
+        val
+    } else if sz == 2u8 {
+        ((val & 0xffu64) << 8u64) | ((val >> 8u64) & 0xffu64)
+    } else if sz == 4u8 {
+        (val.to_u32()).swap_bytes().to_u64()
+    } else {
+        val.swap_bytes()
+    }
+    mem.write_sized(addr, sz, w)
+}
+
+@overflow(wrap)
+priv fn ppc_sext(val: u64, bits: u64) -> u64 {
+    if bits >= 64u64 { return val }
+    let sh = 64u64 - bits
+    std.i64.cast_unsigned(std.u64.cast_signed(val << sh) >> sh.to_i64())
+}
+
+priv fn ppc_set_crf(mut cpu: EmuCpu, crf: u8, a: u64, b: u64, is_unsigned: bool, cmp_64: bool) {
+    let lt = if cmp_64 {
+        if is_unsigned { a < b } else { std.u64.cast_signed(a) < std.u64.cast_signed(b) }
+    } else if is_unsigned {
+        (a & 0xffff_ffffu64) < (b & 0xffff_ffffu64)
+    } else {
+        std.u64.cast_signed(ppc_sext(a & 0xffff_ffffu64, 32u64)) < std.u64.cast_signed(ppc_sext(b & 0xffff_ffffu64, 32u64))
+    }
+    let gt = if cmp_64 {
+        if is_unsigned { a > b } else { std.u64.cast_signed(a) > std.u64.cast_signed(b) }
+    } else if is_unsigned {
+        (a & 0xffff_ffffu64) > (b & 0xffff_ffffu64)
+    } else {
+        std.u64.cast_signed(ppc_sext(a & 0xffff_ffffu64, 32u64)) > std.u64.cast_signed(ppc_sext(b & 0xffff_ffffu64, 32u64))
+    }
+    let eq = !lt && !gt
+    let so = ((cpu.ppc_xer >> 31u64) & 1u64) != 0u64
+    let nib: u32 = (if lt { 8u32 } else { 0u32 })
+        | (if gt { 4u32 } else { 0u32 })
+        | (if eq { 2u32 } else { 0u32 })
+        | (if so { 1u32 } else { 0u32 })
+    let shift = (7u32 - (crf & 7u8).to_u32()) * 4u32
+    cpu.ppc_cr = (cpu.ppc_cr & (0xffff_ffffu32 ^ (0xfu32 << shift))) | (nib << shift)
+}
+
+priv fn ppc_set_cr0(mut cpu: EmuCpu, val: u64, is_64: bool) {
+    ppc_set_crf(mut cpu, 0u8, val, 0u64, false, is_64)
+}
+
+priv fn ppc_set_ca(mut cpu: EmuCpu, ca: bool) {
+    if ca { cpu.ppc_xer = cpu.ppc_xer | (1u64 << 29u64) }
+    else { cpu.ppc_xer = cpu.ppc_xer & (0xffff_ffff_ffff_ffffu64 ^ (1u64 << 29u64)) }
+}
+
+@overflow(wrap)
+priv fn ppc_eval_bo_bi(mut cpu: EmuCpu, bo: u8, bi: u8, mask: u64) -> bool {
+    let dec_ctr = (bo & 0x04u8) == 0u8
+    let test_cr = (bo & 0x10u8) == 0u8
+    let ctr_ok = true
+    if dec_ctr {
+        cpu.ppc_ctr = (cpu.ppc_ctr - 1u64) & mask
+        let want_zero = (bo & 0x02u8) != 0u8
+        ctr_ok = if want_zero { cpu.ppc_ctr == 0u64 } else { cpu.ppc_ctr != 0u64 }
+    }
+    let cr_ok = true
+    if test_cr {
+        let bit_pos = 31u32 - (bi & 31u8).to_u32()
+        let bit_val = ((cpu.ppc_cr >> bit_pos) & 1u32) != 0u32
+        let want_one = (bo & 0x08u8) != 0u8
+        cr_ok = bit_val == want_one
+    }
+    ctr_ok && cr_ok
+}
+
+@overflow(wrap)
+pub fn step_ppc(mut cpu: EmuCpu) -> Option<StopReason> {
+    let is_64 = cpu.arch == session.ARCH_PPC64
+    let mask: u64 = if is_64 { 0xffff_ffff_ffff_ffffu64 } else { 0xffff_ffffu64 }
+    let pc = cpu.pc & mask
+    let .Some(raw_le) = cpu.mem.read_u32(pc) else {
+        return .Some(.UnmappedMem { va: pc, pc, is_write: false })
+    }
+    let raw = if cpu.is_be { raw_le.swap_bytes() } else { raw_le }
+    let ins = ppc.decode_one(pc, raw)
+    let next_pc = (pc + 4u64) & mask
+
+    let rd = ins.rd.to_u64()
+    let ra = ins.ra.to_u64()
+    let rb = ins.rb.to_u64()
+    let va_r = cpu.xregs[ra] & mask
+    let va_0 = if ins.ra == 0u8 { 0u64 } else { va_r }
+    let vb_r = cpu.xregs[rb] & mask
+    let vs_r = cpu.xregs[rd] & mask
+    let imm_u = std.i64.cast_unsigned(ins.imm) & mask
+
+    match ins.op {
+        ppc.OP_NOP | ppc.OP_SYNC | ppc.OP_ISYNC | ppc.OP_EIEIO
+        | ppc.OP_DCBF | ppc.OP_DCBST | ppc.OP_DCBT | ppc.OP_DCBTST | ppc.OP_ICBI => {
+            cpu.pc = next_pc
+        }
+        ppc.OP_DCBZ => {
+            let ea = ((va_0 + vb_r) & mask) & 0xffff_ffff_ffff_ffe0u64
+            for k in 0u64..32u64 {
+                if !cpu.mem.write_u8(ea + k, 0u8) { return .Some(.UnmappedMem { va: ea + k, pc, is_write: true }) }
+            }
+            cpu.pc = next_pc
+        }
+
+        // ---- Branches ----
+        ppc.OP_B => {
+            let tgt = ins.target & mask
+            if ins.lk {
+                cpu.ppc_lr = next_pc
+                cpu.last_call_site = pc
+            }
+            cpu.trace.record_edge(pc, tgt, false, ins.lk)
+            cpu.pc = tgt
+        }
+        ppc.OP_BC => {
+            let take = ppc_eval_bo_bi(mut cpu, ins.bo, ins.bi, mask)
+            if ins.lk {
+                cpu.ppc_lr = next_pc
+                cpu.last_call_site = pc
+            }
+            let tgt = if take { ins.target & mask } else { next_pc }
+            if take { cpu.trace.record_edge(pc, tgt, false, ins.lk) }
+            cpu.pc = tgt
+        }
+        ppc.OP_BCLR => {
+            let take = ppc_eval_bo_bi(mut cpu, ins.bo, ins.bi, mask)
+            let tgt = cpu.ppc_lr & mask & 0xffff_ffff_ffff_fffcu64
+            if ins.lk {
+                cpu.ppc_lr = next_pc
+                cpu.last_call_site = pc
+            }
+            if take {
+                cpu.trace.record_edge(pc, tgt, true, ins.lk)
+                cpu.pc = tgt
+            } else {
+                cpu.pc = next_pc
+            }
+        }
+        ppc.OP_BCCTR => {
+            let take = ppc_eval_bo_bi(mut cpu, ins.bo, ins.bi, mask)
+            let tgt = cpu.ppc_ctr & mask & 0xffff_ffff_ffff_fffcu64
+            if ins.lk {
+                cpu.ppc_lr = next_pc
+                cpu.last_call_site = pc
+            }
+            if take {
+                cpu.trace.record_edge(pc, tgt, true, ins.lk)
+                cpu.pc = tgt
+            } else {
+                cpu.pc = next_pc
+            }
+        }
+        ppc.OP_SC => {
+            cpu.pc = next_pc
+            return handle_syscall_or_stop(mut cpu, cpu.xregs[0], pc)
+        }
+        ppc.OP_TW | ppc.OP_TWI | ppc.OP_TD | ppc.OP_TDI => {
+            if ins.rd == 31u8 { return .Some(.Breakpoint { va: pc }) }
+            cpu.pc = next_pc
+        }
+
+        // ---- CR Logicals ----
+        ppc.OP_MCRF => {
+            let s_sh = (7u32 - (ins.ra & 7u8).to_u32()) * 4u32
+            let d_sh = (7u32 - (ins.crf & 7u8).to_u32()) * 4u32
+            let nib = (cpu.ppc_cr >> s_sh) & 0xfu32
+            cpu.ppc_cr = (cpu.ppc_cr & (0xffff_ffffu32 ^ (0xfu32 << d_sh))) | (nib << d_sh)
+            cpu.pc = next_pc
+        }
+        ppc.OP_CRAND | ppc.OP_CRANDC | ppc.OP_CROR | ppc.OP_CRORC
+        | ppc.OP_CRXOR | ppc.OP_CRNAND | ppc.OP_CRNOR | ppc.OP_CREQV => {
+            let ba = (cpu.ppc_cr >> (31u32 - (ins.ra & 31u8).to_u32())) & 1u32
+            let bb = (cpu.ppc_cr >> (31u32 - (ins.rb & 31u8).to_u32())) & 1u32
+            let res: u32 = match ins.op {
+                ppc.OP_CRAND => ba & bb
+                ppc.OP_CRANDC => ba & (bb ^ 1u32)
+                ppc.OP_CROR => ba | bb
+                ppc.OP_CRORC => ba | (bb ^ 1u32)
+                ppc.OP_CRXOR => ba ^ bb
+                ppc.OP_CRNAND => (ba & bb) ^ 1u32
+                ppc.OP_CRNOR => (ba | bb) ^ 1u32
+                _ => (ba ^ bb) ^ 1u32
+            }
+            let d_sh = 31u32 - (ins.rd & 31u8).to_u32()
+            cpu.ppc_cr = (cpu.ppc_cr & (0xffff_ffffu32 ^ (1u32 << d_sh))) | (res << d_sh)
+            cpu.pc = next_pc
+        }
+
+        // ---- Immediate Arithmetic ----
+        ppc.OP_ADDI => { cpu.xregs[rd] = (va_0 + imm_u) & mask; cpu.pc = next_pc }
+        ppc.OP_ADDIS => { cpu.xregs[rd] = (va_0 + (std.i64.cast_unsigned(ins.imm << 16i64) & mask)) & mask; cpu.pc = next_pc }
+        ppc.OP_ADDIC | ppc.OP_ADDIC_DOT => {
+            let res = (va_r + imm_u) & mask
+            ppc_set_ca(mut cpu, res < va_r)
+            cpu.xregs[rd] = res
+            if ins.op == ppc.OP_ADDIC_DOT { ppc_set_cr0(mut cpu, res, is_64) }
+            cpu.pc = next_pc
+        }
+        ppc.OP_SUBFIC => {
+            let res = (imm_u - va_r) & mask
+            ppc_set_ca(mut cpu, imm_u >= va_r)
+            cpu.xregs[rd] = res
+            cpu.pc = next_pc
+        }
+        ppc.OP_MULLI => { cpu.xregs[rd] = (va_r * imm_u) & mask; cpu.pc = next_pc }
+        ppc.OP_ADDPCIS => { cpu.xregs[rd] = (next_pc + std.i64.cast_unsigned(ins.imm)) & mask; cpu.pc = next_pc }
+
+        // ---- Register Arithmetic ----
+        ppc.OP_ADD | ppc.OP_ADDC => {
+            let res = (va_r + vb_r) & mask
+            if ins.op == ppc.OP_ADDC { ppc_set_ca(mut cpu, res < va_r) }
+            cpu.xregs[rd] = res
+            if ins.rc { ppc_set_cr0(mut cpu, res, is_64) }
+            cpu.pc = next_pc
+        }
+        ppc.OP_ADDE | ppc.OP_ADDZE | ppc.OP_ADDME => {
+            let ca = (cpu.ppc_xer >> 29u64) & 1u64
+            let b_val = if ins.op == ppc.OP_ADDE { vb_r } else if ins.op == ppc.OP_ADDZE { 0u64 } else { mask }
+            let s1 = (va_r + b_val) & mask
+            let s2 = (s1 + ca) & mask
+            ppc_set_ca(mut cpu, s1 < va_r || s2 < s1)
+            cpu.xregs[rd] = s2
+            if ins.rc { ppc_set_cr0(mut cpu, s2, is_64) }
+            cpu.pc = next_pc
+        }
+        ppc.OP_SUBF | ppc.OP_SUBFC => {
+            let res = (vb_r - va_r) & mask
+            if ins.op == ppc.OP_SUBFC { ppc_set_ca(mut cpu, vb_r >= va_r) }
+            cpu.xregs[rd] = res
+            if ins.rc { ppc_set_cr0(mut cpu, res, is_64) }
+            cpu.pc = next_pc
+        }
+        ppc.OP_SUBFE | ppc.OP_SUBFZE | ppc.OP_SUBFME => {
+            let ca = (cpu.ppc_xer >> 29u64) & 1u64
+            let na = (va_r ^ mask) & mask
+            let b_val = if ins.op == ppc.OP_SUBFE { vb_r } else if ins.op == ppc.OP_SUBFZE { 0u64 } else { mask }
+            let s1 = (na + b_val) & mask
+            let s2 = (s1 + ca) & mask
+            ppc_set_ca(mut cpu, s1 < na || s2 < s1)
+            cpu.xregs[rd] = s2
+            if ins.rc { ppc_set_cr0(mut cpu, s2, is_64) }
+            cpu.pc = next_pc
+        }
+        ppc.OP_NEG => {
+            let res = (0u64 - va_r) & mask
+            cpu.xregs[rd] = res
+            if ins.rc { ppc_set_cr0(mut cpu, res, is_64) }
+            cpu.pc = next_pc
+        }
+        ppc.OP_MULLW => {
+            let sa = std.u64.cast_signed(ppc_sext(va_r & 0xffff_ffffu64, 32u64))
+            let sb = std.u64.cast_signed(ppc_sext(vb_r & 0xffff_ffffu64, 32u64))
+            let res = std.i64.cast_unsigned(sa * sb) & mask
+            cpu.xregs[rd] = res
+            if ins.rc { ppc_set_cr0(mut cpu, res, is_64) }
+            cpu.pc = next_pc
+        }
+        ppc.OP_MULHW | ppc.OP_MULHWU => {
+            let prod = if ins.op == ppc.OP_MULHW {
+                let sa = std.u64.cast_signed(ppc_sext(va_r & 0xffff_ffffu64, 32u64))
+                let sb = std.u64.cast_signed(ppc_sext(vb_r & 0xffff_ffffu64, 32u64))
+                std.i64.cast_unsigned((sa * sb) >> 32i64)
+            } else {
+                ((va_r & 0xffff_ffffu64) * (vb_r & 0xffff_ffffu64)) >> 32u64
+            }
+            let res = prod & 0xffff_ffffu64
+            cpu.xregs[rd] = res
+            if ins.rc { ppc_set_cr0(mut cpu, res, is_64) }
+            cpu.pc = next_pc
+        }
+        ppc.OP_DIVW | ppc.OP_DIVWU => {
+            let res: u64 = if (vb_r & 0xffff_ffffu64) == 0u64 {
+                0u64
+            } else if ins.op == ppc.OP_DIVW {
+                let sa = std.u64.cast_signed(ppc_sext(va_r & 0xffff_ffffu64, 32u64))
+                let sb = std.u64.cast_signed(ppc_sext(vb_r & 0xffff_ffffu64, 32u64))
+                std.i64.cast_unsigned(sa / sb) & 0xffff_ffffu64
+            } else {
+                ((va_r & 0xffff_ffffu64) / (vb_r & 0xffff_ffffu64)) & 0xffff_ffffu64
+            }
+            cpu.xregs[rd] = res
+            if ins.rc { ppc_set_cr0(mut cpu, res, is_64) }
+            cpu.pc = next_pc
+        }
+        ppc.OP_MULLD => {
+            let res = va_r * vb_r
+            cpu.xregs[rd] = res
+            if ins.rc { ppc_set_cr0(mut cpu, res, true) }
+            cpu.pc = next_pc
+        }
+        ppc.OP_DIVD | ppc.OP_DIVDU => {
+            let res: u64 = if vb_r == 0u64 { 0u64 }
+                else if ins.op == ppc.OP_DIVD { std.i64.cast_unsigned(std.u64.cast_signed(va_r) / std.u64.cast_signed(vb_r)) }
+                else { va_r / vb_r }
+            cpu.xregs[rd] = res
+            if ins.rc { ppc_set_cr0(mut cpu, res, true) }
+            cpu.pc = next_pc
+        }
+        ppc.OP_MODSW | ppc.OP_MODUW | ppc.OP_MODSD | ppc.OP_MODUD => {
+            let res: u64 = if ins.op == ppc.OP_MODSD || ins.op == ppc.OP_MODUD {
+                if vb_r == 0u64 { 0u64 }
+                else if ins.op == ppc.OP_MODSD { std.i64.cast_unsigned(std.u64.cast_signed(va_r) % std.u64.cast_signed(vb_r)) }
+                else { va_r % vb_r }
+            } else {
+                if (vb_r & 0xffff_ffffu64) == 0u64 { 0u64 }
+                else if ins.op == ppc.OP_MODSW {
+                    let sa = std.u64.cast_signed(ppc_sext(va_r & 0xffff_ffffu64, 32u64))
+                    let sb = std.u64.cast_signed(ppc_sext(vb_r & 0xffff_ffffu64, 32u64))
+                    std.i64.cast_unsigned(sa % sb) & 0xffff_ffffu64
+                } else {
+                    (va_r & 0xffff_ffffu64) % (vb_r & 0xffff_ffffu64)
+                }
+            }
+            cpu.xregs[rd] = res & mask
+            cpu.pc = next_pc
+        }
+
+        // ---- Compares ----
+        ppc.OP_CMPI | ppc.OP_CMPLI => {
+            let rhs = if ins.op == ppc.OP_CMPLI { std.i64.cast_unsigned(ins.imm) & 0xffffu64 } else { std.i64.cast_unsigned(ins.imm) }
+            ppc_set_crf(mut cpu, ins.crf, va_r, rhs, ins.op == ppc.OP_CMPLI, ins.is_64)
+            cpu.pc = next_pc
+        }
+        ppc.OP_CMP | ppc.OP_CMPL => {
+            ppc_set_crf(mut cpu, ins.crf, va_r, vb_r, ins.op == ppc.OP_CMPL, ins.is_64)
+            cpu.pc = next_pc
+        }
+
+        // ---- Logicals & Bitops ----
+        ppc.OP_ORI | ppc.OP_ORIS | ppc.OP_XORI | ppc.OP_XORIS | ppc.OP_ANDI_DOT | ppc.OP_ANDIS_DOT => {
+            let sh_imm = if ins.op == ppc.OP_ORIS || ins.op == ppc.OP_XORIS || ins.op == ppc.OP_ANDIS_DOT {
+                (std.i64.cast_unsigned(ins.imm) & 0xffffu64) << 16u64
+            } else {
+                std.i64.cast_unsigned(ins.imm) & 0xffffu64
+            }
+            let res = if ins.op == ppc.OP_ORI || ins.op == ppc.OP_ORIS { vs_r | sh_imm }
+                else if ins.op == ppc.OP_XORI || ins.op == ppc.OP_XORIS { vs_r ^ sh_imm }
+                else { vs_r & sh_imm }
+            cpu.xregs[ra] = res & mask
+            if ins.op == ppc.OP_ANDI_DOT || ins.op == ppc.OP_ANDIS_DOT { ppc_set_cr0(mut cpu, res & mask, is_64) }
+            cpu.pc = next_pc
+        }
+        ppc.OP_AND | ppc.OP_ANDC | ppc.OP_OR | ppc.OP_ORC | ppc.OP_XOR | ppc.OP_NAND | ppc.OP_NOR | ppc.OP_EQV => {
+            let res = match ins.op {
+                ppc.OP_AND => vs_r & vb_r
+                ppc.OP_ANDC => vs_r & (vb_r ^ mask)
+                ppc.OP_OR => vs_r | vb_r
+                ppc.OP_ORC => vs_r | (vb_r ^ mask)
+                ppc.OP_XOR => vs_r ^ vb_r
+                ppc.OP_NAND => (vs_r & vb_r) ^ mask
+                ppc.OP_NOR => (vs_r | vb_r) ^ mask
+                _ => (vs_r ^ vb_r) ^ mask
+            } & mask
+            cpu.xregs[ra] = res
+            if ins.rc { ppc_set_cr0(mut cpu, res, is_64) }
+            cpu.pc = next_pc
+        }
+        ppc.OP_EXTSB | ppc.OP_EXTSH | ppc.OP_EXTSW => {
+            let bits = if ins.op == ppc.OP_EXTSB { 8u64 } else if ins.op == ppc.OP_EXTSH { 16u64 } else { 32u64 }
+            let res = ppc_sext(vs_r, bits) & mask
+            cpu.xregs[ra] = res
+            if ins.rc { ppc_set_cr0(mut cpu, res, is_64) }
+            cpu.pc = next_pc
+        }
+        ppc.OP_CNTLZW | ppc.OP_CNTLZD => {
+            let res: u64 = if ins.op == ppc.OP_CNTLZW {
+                let w = (vs_r & 0xffff_ffffu64).to_u32()
+                if w == 0u32 { 32u64 } else { w.leading_zeros().to_u64() }
+            } else {
+                if vs_r == 0u64 { 64u64 } else { vs_r.leading_zeros() }
+            }
+            cpu.xregs[ra] = res
+            if ins.rc { ppc_set_cr0(mut cpu, res, is_64) }
+            cpu.pc = next_pc
+        }
+        ppc.OP_ISEL => {
+            let bit_pos = 31u32 - (ins.bi & 31u8).to_u32()
+            let bit = ((cpu.ppc_cr >> bit_pos) & 1u32) != 0u32
+            cpu.xregs[rd] = if bit { va_0 } else { vb_r }
+            cpu.pc = next_pc
+        }
+
+        // ---- Rotates & Shifts ----
+        ppc.OP_RLWINM | ppc.OP_RLWIMI | ppc.OP_RLWNM => {
+            let sh = if ins.op == ppc.OP_RLWNM { (vb_r & 31u64).to_u32() } else { (ins.sh & 31u8).to_u32() }
+            let w = (vs_r & 0xffff_ffffu64).to_u32()
+            let rot = w.rotate_left(sh).to_u64()
+            let m = ppc.ppc_mask32(ins.rc_reg, ins.me)
+            let res = if ins.op == ppc.OP_RLWIMI {
+                ((rot & m) | (va_r & (mask ^ m))) & mask
+            } else {
+                rot & m
+            }
+            cpu.xregs[ra] = res
+            if ins.rc { ppc_set_cr0(mut cpu, res, is_64) }
+            cpu.pc = next_pc
+        }
+        ppc.OP_RLDICL | ppc.OP_RLDICR | ppc.OP_RLDIC | ppc.OP_RLDIMI | ppc.OP_RLDCL | ppc.OP_RLDCR => {
+            let sh = if ins.op == ppc.OP_RLDCL || ins.op == ppc.OP_RLDCR { vb_r & 63u64 } else { (ins.sh & 63u8).to_u64() }
+            let rot = vs_r.rotate_left(sh)
+            let m = if ins.op == ppc.OP_RLDICL || ins.op == ppc.OP_RLDCL {
+                ppc.ppc_mask64(ins.rc_reg, 63u8)
+            } else if ins.op == ppc.OP_RLDICR || ins.op == ppc.OP_RLDCR {
+                ppc.ppc_mask64(0u8, ins.me)
+            } else {
+                ppc.ppc_mask64(ins.rc_reg, 63u8 - (ins.sh & 63u8))
+            }
+            let res = if ins.op == ppc.OP_RLDIMI { (rot & m) | (va_r & (0xffff_ffff_ffff_ffffu64 ^ m)) } else { rot & m }
+            cpu.xregs[ra] = res
+            if ins.rc { ppc_set_cr0(mut cpu, res, true) }
+            cpu.pc = next_pc
+        }
+        ppc.OP_SLW | ppc.OP_SRW => {
+            let sh = vb_r & 0x3fu64
+            let res = if sh >= 32u64 { 0u64 }
+                else if ins.op == ppc.OP_SLW { ((vs_r & 0xffff_ffffu64) << sh) & 0xffff_ffffu64 }
+                else { (vs_r & 0xffff_ffffu64) >> sh }
+            cpu.xregs[ra] = res
+            if ins.rc { ppc_set_cr0(mut cpu, res, is_64) }
+            cpu.pc = next_pc
+        }
+        ppc.OP_SRAW | ppc.OP_SRAWI => {
+            let sh = if ins.op == ppc.OP_SRAWI { ins.sh.to_u64() } else { vb_r & 0x3fu64 }
+            let sw = std.u64.cast_signed(ppc_sext(vs_r & 0xffff_ffffu64, 32u64))
+            let cl = if sh > 31u64 { 31u64 } else { sh }
+            let res = std.i64.cast_unsigned(sw >> cl.to_i64()) & mask
+            cpu.xregs[ra] = res
+            if ins.rc { ppc_set_cr0(mut cpu, res, is_64) }
+            cpu.pc = next_pc
+        }
+        ppc.OP_SLD | ppc.OP_SRD => {
+            let sh = vb_r & 0x7fu64
+            let res = if sh >= 64u64 { 0u64 } else if ins.op == ppc.OP_SLD { vs_r << sh } else { vs_r >> sh }
+            cpu.xregs[ra] = res
+            if ins.rc { ppc_set_cr0(mut cpu, res, true) }
+            cpu.pc = next_pc
+        }
+        ppc.OP_SRAD | ppc.OP_SRADI => {
+            let sh = if ins.op == ppc.OP_SRADI { ins.sh.to_u64() } else { vb_r & 0x7fu64 }
+            let cl = if sh > 63u64 { 63u64 } else { sh }
+            let res = std.i64.cast_unsigned(std.u64.cast_signed(vs_r) >> cl.to_i64())
+            cpu.xregs[ra] = res
+            if ins.rc { ppc_set_cr0(mut cpu, res, true) }
+            cpu.pc = next_pc
+        }
+
+        // ---- Loads (D / DS / X / Update / Byte-Reversed / Atomic) ----
+        ppc.OP_LBZ | ppc.OP_LBZU | ppc.OP_LBZX | ppc.OP_LBZUX
+        | ppc.OP_LHZ | ppc.OP_LHZU | ppc.OP_LHZX | ppc.OP_LHZUX
+        | ppc.OP_LHA | ppc.OP_LHAU | ppc.OP_LHAX | ppc.OP_LHAUX | ppc.OP_LHBRX
+        | ppc.OP_LWZ | ppc.OP_LWZU | ppc.OP_LWZX | ppc.OP_LWZUX
+        | ppc.OP_LWA | ppc.OP_LWAX | ppc.OP_LWAUX | ppc.OP_LWBRX
+        | ppc.OP_LD | ppc.OP_LDU | ppc.OP_LDX | ppc.OP_LDUX | ppc.OP_LDBRX
+        | ppc.OP_LWARX | ppc.OP_LDARX | ppc.OP_LBARX | ppc.OP_LHARX => {
+            let indexed = ins.op == ppc.OP_LBZX || ins.op == ppc.OP_LBZUX
+                || ins.op == ppc.OP_LHZX || ins.op == ppc.OP_LHZUX
+                || ins.op == ppc.OP_LHAX || ins.op == ppc.OP_LHAUX || ins.op == ppc.OP_LHBRX
+                || ins.op == ppc.OP_LWZX || ins.op == ppc.OP_LWZUX
+                || ins.op == ppc.OP_LWAX || ins.op == ppc.OP_LWAUX || ins.op == ppc.OP_LWBRX
+                || ins.op == ppc.OP_LDX || ins.op == ppc.OP_LDUX || ins.op == ppc.OP_LDBRX
+                || ins.op == ppc.OP_LWARX || ins.op == ppc.OP_LDARX || ins.op == ppc.OP_LBARX || ins.op == ppc.OP_LHARX
+            let update = ins.op == ppc.OP_LBZU || ins.op == ppc.OP_LBZUX
+                || ins.op == ppc.OP_LHZU || ins.op == ppc.OP_LHZUX
+                || ins.op == ppc.OP_LHAU || ins.op == ppc.OP_LHAUX
+                || ins.op == ppc.OP_LWZU || ins.op == ppc.OP_LWZUX
+                || ins.op == ppc.OP_LWAUX || ins.op == ppc.OP_LDU || ins.op == ppc.OP_LDUX
+            let byte_rev = ins.op == ppc.OP_LHBRX || ins.op == ppc.OP_LWBRX || ins.op == ppc.OP_LDBRX
+            let sign_ext = ins.op == ppc.OP_LHA || ins.op == ppc.OP_LHAU || ins.op == ppc.OP_LHAX || ins.op == ppc.OP_LHAUX
+                || ins.op == ppc.OP_LWA || ins.op == ppc.OP_LWAX || ins.op == ppc.OP_LWAUX
+            let ea = (if indexed { va_0 + vb_r } else { va_0 + imm_u }) & mask
+            let use_be = if byte_rev { !cpu.is_be } else { cpu.is_be }
+            let .Some(v) = ppc_mem_read(mut cpu.mem, ea, ins.size, use_be) else {
+                return .Some(.UnmappedMem { va: ea, pc, is_write: false })
+            }
+            let out_v = if sign_ext { ppc_sext(v, ins.size.to_u64() * 8u64) & mask } else { v & mask }
+            cpu.check_watch(pc, ea, ins.size, out_v, false)
+            cpu.xregs[rd] = out_v
+            if update && ins.ra != 0u8 && ins.ra != ins.rd { cpu.xregs[ra] = ea }
+            if ins.op == ppc.OP_LWARX || ins.op == ppc.OP_LDARX || ins.op == ppc.OP_LBARX || ins.op == ppc.OP_LHARX {
+                cpu.exclusive_valid = true
+                cpu.exclusive_addr = ea
+            }
+            cpu.pc = next_pc
+        }
+        ppc.OP_LMW => {
+            let ea = (va_0 + imm_u) & mask
+            let r = rd
+            let off: u64 = 0u64
+            while r < 32u64 {
+                let .Some(v) = ppc_mem_read(mut cpu.mem, (ea + off) & mask, 4u8, cpu.is_be) else {
+                    return .Some(.UnmappedMem { va: (ea + off) & mask, pc, is_write: false })
+                }
+                cpu.xregs[r] = v & mask
+                r += 1u64; off += 4u64
+            }
+            cpu.pc = next_pc
+        }
+
+        // ---- Stores (D / DS / X / Update / Byte-Reversed / Atomic) ----
+        ppc.OP_STB | ppc.OP_STBU | ppc.OP_STBX | ppc.OP_STBUX
+        | ppc.OP_STH | ppc.OP_STHU | ppc.OP_STHX | ppc.OP_STHUX | ppc.OP_STHBRX
+        | ppc.OP_STW | ppc.OP_STWU | ppc.OP_STWX | ppc.OP_STWUX | ppc.OP_STWBRX
+        | ppc.OP_STD | ppc.OP_STDU | ppc.OP_STDX | ppc.OP_STDUX | ppc.OP_STDBRX
+        | ppc.OP_STWCX | ppc.OP_STDCX | ppc.OP_STBCX | ppc.OP_STHCX => {
+            let indexed = ins.op == ppc.OP_STBX || ins.op == ppc.OP_STBUX
+                || ins.op == ppc.OP_STHX || ins.op == ppc.OP_STHUX || ins.op == ppc.OP_STHBRX
+                || ins.op == ppc.OP_STWX || ins.op == ppc.OP_STWUX || ins.op == ppc.OP_STWBRX
+                || ins.op == ppc.OP_STDX || ins.op == ppc.OP_STDUX || ins.op == ppc.OP_STDBRX
+                || ins.op == ppc.OP_STWCX || ins.op == ppc.OP_STDCX || ins.op == ppc.OP_STBCX || ins.op == ppc.OP_STHCX
+            let update = ins.op == ppc.OP_STBU || ins.op == ppc.OP_STBUX
+                || ins.op == ppc.OP_STHU || ins.op == ppc.OP_STHUX
+                || ins.op == ppc.OP_STWU || ins.op == ppc.OP_STWUX
+                || ins.op == ppc.OP_STDU || ins.op == ppc.OP_STDUX
+            let byte_rev = ins.op == ppc.OP_STHBRX || ins.op == ppc.OP_STWBRX || ins.op == ppc.OP_STDBRX
+            let is_cx = ins.op == ppc.OP_STWCX || ins.op == ppc.OP_STDCX || ins.op == ppc.OP_STBCX || ins.op == ppc.OP_STHCX
+            let ea = (if indexed { va_0 + vb_r } else { va_0 + imm_u }) & mask
+            let use_be = if byte_rev { !cpu.is_be } else { cpu.is_be }
+            if !ppc_mem_write(mut cpu.mem, ea, ins.size, vs_r, use_be) {
+                return .Some(.UnmappedMem { va: ea, pc, is_write: true })
+            }
+            cpu.check_watch(pc, ea, ins.size, vs_r, true)
+            if update && ins.ra != 0u8 { cpu.xregs[ra] = ea }
+            if is_cx {
+                cpu.exclusive_valid = false
+                cpu.ppc_cr = (cpu.ppc_cr & 0x0fff_ffffu32) | 0x2000_0000u32
+            }
+            cpu.pc = next_pc
+        }
+        ppc.OP_STMW => {
+            let ea = (va_0 + imm_u) & mask
+            let r = rd
+            let off: u64 = 0u64
+            while r < 32u64 {
+                if !ppc_mem_write(mut cpu.mem, (ea + off) & mask, 4u8, cpu.xregs[r] & 0xffff_ffffu64, cpu.is_be) {
+                    return .Some(.UnmappedMem { va: (ea + off) & mask, pc, is_write: true })
+                }
+                r += 1u64; off += 4u64
+            }
+            cpu.pc = next_pc
+        }
+
+        // ---- SPR & CR ----
+        ppc.OP_MFSPR => {
+            let v: u64 = match ins.spr {
+                ppc.SPR_LR => cpu.ppc_lr
+                ppc.SPR_CTR => cpu.ppc_ctr
+                ppc.SPR_XER => cpu.ppc_xer
+                ppc.SPR_TBL => { cpu.rdtsc_counter += 1u64; cpu.rdtsc_counter & 0xffff_ffffu64 }
+                ppc.SPR_TBU => cpu.rdtsc_counter >> 32u64
+                _ => 0u64
+            }
+            cpu.xregs[rd] = v & mask
+            cpu.pc = next_pc
+        }
+        ppc.OP_MTSPR => {
+            match ins.spr {
+                ppc.SPR_LR => cpu.ppc_lr = vs_r
+                ppc.SPR_CTR => cpu.ppc_ctr = vs_r
+                ppc.SPR_XER => cpu.ppc_xer = vs_r
+                _ => {}
+            }
+            cpu.pc = next_pc
+        }
+        ppc.OP_MFTB => {
+            cpu.rdtsc_counter += 1u64
+            cpu.xregs[rd] = (if ins.spr == ppc.SPR_TBU { cpu.rdtsc_counter >> 32u64 } else { cpu.rdtsc_counter }) & mask
+            cpu.pc = next_pc
+        }
+        ppc.OP_MFCR | ppc.OP_MFOCRF => { cpu.xregs[rd] = cpu.ppc_cr.to_u64(); cpu.pc = next_pc }
+        ppc.OP_MTCRF | ppc.OP_MTOCRF => {
+            let cmask: u32 = 0u32
+            for f in 0u32..8u32 {
+                if ((ins.crm.to_u32() >> (7u32 - f)) & 1u32) != 0u32 {
+                    cmask = cmask | (0xfu32 << ((7u32 - f) * 4u32))
+                }
+            }
+            cpu.ppc_cr = (cpu.ppc_cr & (0xffff_ffffu32 ^ cmask)) | ((vs_r & 0xffff_ffffu64).to_u32() & cmask)
+            cpu.pc = next_pc
+        }
+
+        // ---- Floating-Point Loads/Stores/ALU ----
+        ppc.OP_LFD | ppc.OP_LFDU | ppc.OP_LFDX | ppc.OP_LFDUX | ppc.OP_LFS | ppc.OP_LFSU | ppc.OP_LFSX | ppc.OP_LFSUX => {
+            let indexed = ins.op == ppc.OP_LFDX || ins.op == ppc.OP_LFDUX || ins.op == ppc.OP_LFSX || ins.op == ppc.OP_LFSUX
+            let update = ins.op == ppc.OP_LFDU || ins.op == ppc.OP_LFDUX || ins.op == ppc.OP_LFSU || ins.op == ppc.OP_LFSUX
+            let is_s = ins.op == ppc.OP_LFS || ins.op == ppc.OP_LFSU || ins.op == ppc.OP_LFSX || ins.op == ppc.OP_LFSUX
+            let ea = (if indexed { va_0 + vb_r } else { va_0 + imm_u }) & mask
+            let .Some(v) = ppc_mem_read(mut cpu.mem, ea, if is_s { 4u8 } else { 8u8 }, cpu.is_be) else {
+                return .Some(.UnmappedMem { va: ea, pc, is_write: false })
+            }
+            cpu.vregs_lo[rd] = if is_s { (std.f32.from_bits(v.to_u32()).to_f64()).to_bits() } else { v }
+            if update && ins.ra != 0u8 { cpu.xregs[ra] = ea }
+            cpu.pc = next_pc
+        }
+        ppc.OP_STFD | ppc.OP_STFDU | ppc.OP_STFDX | ppc.OP_STFDUX | ppc.OP_STFS | ppc.OP_STFSU | ppc.OP_STFSX | ppc.OP_STFSUX => {
+            let indexed = ins.op == ppc.OP_STFDX || ins.op == ppc.OP_STFDUX || ins.op == ppc.OP_STFSX || ins.op == ppc.OP_STFSUX
+            let update = ins.op == ppc.OP_STFDU || ins.op == ppc.OP_STFDUX || ins.op == ppc.OP_STFSU || ins.op == ppc.OP_STFSUX
+            let is_s = ins.op == ppc.OP_STFS || ins.op == ppc.OP_STFSU || ins.op == ppc.OP_STFSX || ins.op == ppc.OP_STFSUX
+            let ea = (if indexed { va_0 + vb_r } else { va_0 + imm_u }) & mask
+            let wv = if is_s { (std.f64.from_bits(cpu.vregs_lo[rd]).to_f32()).to_bits().to_u64() } else { cpu.vregs_lo[rd] }
+            if !ppc_mem_write(mut cpu.mem, ea, if is_s { 4u8 } else { 8u8 }, wv, cpu.is_be) {
+                return .Some(.UnmappedMem { va: ea, pc, is_write: true })
+            }
+            if update && ins.ra != 0u8 { cpu.xregs[ra] = ea }
+            cpu.pc = next_pc
+        }
+        ppc.OP_FADD | ppc.OP_FADDS | ppc.OP_FSUB | ppc.OP_FSUBS | ppc.OP_FMUL | ppc.OP_FMULS | ppc.OP_FDIV | ppc.OP_FDIVS => {
+            let fa = std.f64.from_bits(cpu.vregs_lo[ra])
+            let fb = std.f64.from_bits(cpu.vregs_lo[if ins.op == ppc.OP_FMUL || ins.op == ppc.OP_FMULS { ins.rc_reg.to_u64() } else { rb }])
+            let r = if ins.op == ppc.OP_FADD || ins.op == ppc.OP_FADDS { fa + fb }
+                else if ins.op == ppc.OP_FSUB || ins.op == ppc.OP_FSUBS { fa - fb }
+                else if ins.op == ppc.OP_FMUL || ins.op == ppc.OP_FMULS { fa * fb }
+                else { fa / fb }
+            cpu.vregs_lo[rd] = r.to_bits()
+            cpu.pc = next_pc
+        }
+        ppc.OP_FMR => { cpu.vregs_lo[rd] = cpu.vregs_lo[rb]; cpu.pc = next_pc }
+        ppc.OP_FNEG => { cpu.vregs_lo[rd] = cpu.vregs_lo[rb] ^ 0x8000_0000_0000_0000u64; cpu.pc = next_pc }
+        ppc.OP_FABS => { cpu.vregs_lo[rd] = cpu.vregs_lo[rb] & 0x7fff_ffff_ffff_ffffu64; cpu.pc = next_pc }
+        ppc.OP_FCMPU | ppc.OP_FCMPO => {
+            let fa = std.f64.from_bits(cpu.vregs_lo[ra])
+            let fb = std.f64.from_bits(cpu.vregs_lo[rb])
+            let nib: u32 = if fa != fa || fb != fb { 1u32 }
+                else if fa < fb { 8u32 }
+                else if fa > fb { 4u32 }
+                else { 2u32 }
+            let shift = (7u32 - (ins.crf & 7u8).to_u32()) * 4u32
+            cpu.ppc_cr = (cpu.ppc_cr & (0xffff_ffffu32 ^ (0xfu32 << shift))) | (nib << shift)
+            cpu.pc = next_pc
+        }
+
+        _ => return .Some(.UnknownInsn { va: pc, raw: raw.to_u64() })
+    }
+    .None
+}
+
+// =========================================================================
+// MetaPC / x86-16 Real Mode Micro-Emulator
+// =========================================================================
+
+priv fn x16_get_reg(cpu: EmuCpu, r: u8, sz: u8) -> u64 {
+    let idx = (r & 7u8).to_u64()
+    if sz == 1u8 {
+        if idx < 4u64 { cpu.xregs[idx] & 0xffu64 }
+        else { (cpu.xregs[idx - 4u64] >> 8u64) & 0xffu64 }
+    } else if sz == 2u8 {
+        cpu.xregs[idx] & 0xffffu64
+    } else {
+        cpu.xregs[idx] & 0xffff_ffffu64
+    }
+}
+
+priv fn x16_set_reg(mut cpu: EmuCpu, r: u8, sz: u8, val: u64) {
+    let idx = (r & 7u8).to_u64()
+    if sz == 1u8 {
+        if idx < 4u64 {
+            cpu.xregs[idx] = (cpu.xregs[idx] & 0xffff_ff00u64) | (val & 0xffu64)
+        } else {
+            let b = idx - 4u64
+            cpu.xregs[b] = (cpu.xregs[b] & 0xffff_00ffu64) | ((val & 0xffu64) << 8u64)
+        }
+    } else if sz == 2u8 {
+        cpu.xregs[idx] = (cpu.xregs[idx] & 0xffff_0000u64) | (val & 0xffffu64)
+    } else {
+        cpu.xregs[idx] = val & 0xffff_ffffu64
+    }
+}
+
+@overflow(wrap)
+priv fn x16_ea(cpu: EmuCpu, ins: x86_16.X86_16Insn) -> (u64, u64) {
+    let asz: u8 = if ins.addr_32 { 4u8 } else { 2u8 }
+    let amask: u64 = if ins.addr_32 { 0xffff_ffffu64 } else { 0xffffu64 }
+    let off: u64 = 0u64
+    if ins.base != x86_16.REG_NONE { off = off + x16_get_reg(cpu, ins.base, asz) }
+    if ins.index != x86_16.REG_NONE { off = off + x16_get_reg(cpu, ins.index, asz) * ins.scale.to_u64() }
+    off = (off + std.i64.cast_unsigned(ins.disp.to_i64())) & amask
+    let sidx: u64 = if ins.seg != x86_16.SEG_NONE {
+        (ins.seg - 1u8).to_u64()
+    } else if ins.base == 5u8 || ins.base == 4u8 {
+        2u64 // SS
+    } else {
+        3u64 // DS
+    }
+    let lin = (cpu.seg_regs[sidx].to_u64() << 4u64) + off
+    (off, lin)
+}
+
+priv fn x16_update_flags_zsf(mut cpu: EmuCpu, res: u64, sz: u8) {
+    let bits = sz.to_u64() * 8u64
+    let mask = if bits == 32u64 { 0xffff_ffffu64 } else { (1u64 << bits) - 1u64 }
+    let r = res & mask
+    let sign = 1u64 << (bits - 1u64)
+    cpu.flags = cpu.flags & (0xffff_ffff_ffff_ffffu64 ^ (XF_ZF | XF_SF))
+    if r == 0u64 { cpu.flags = cpu.flags | XF_ZF }
+    if (r & sign) != 0u64 { cpu.flags = cpu.flags | XF_SF }
+}
+
+priv fn x16_eval_cc(flags: u64, cc: u8) -> bool {
+    let cf = (flags & XF_CF) != 0u64
+    let zf = (flags & XF_ZF) != 0u64
+    let sf = (flags & XF_SF) != 0u64
+    let of = (flags & XF_OF) != 0u64
+    match cc & 15u8 {
+        0u8 => of, 1u8 => !of, 2u8 => cf, 3u8 => !cf,
+        4u8 => zf, 5u8 => !zf, 6u8 => cf || zf, 7u8 => !cf && !zf,
+        8u8 => sf, 9u8 => !sf, 12u8 => sf != of, 13u8 => sf == of,
+        14u8 => zf || (sf != of), 15u8 => !zf && (sf == of),
+        _ => false,
+    }
+}
+
+@overflow(wrap)
+priv fn x16_push(mut cpu: EmuCpu, sz: u8, val: u64) -> bool {
+    let step: u64 = if sz == 4u8 { 4u64 } else { 2u64 }
+    let sp = (cpu.xregs[4] - step) & 0xffffu64
+    cpu.xregs[4] = (cpu.xregs[4] & 0xffff_0000u64) | sp
+    let lin = (cpu.seg_regs[2].to_u64() << 4u64) + sp
+    cpu.mem.write_sized(lin, step.to_u8(), val)
+}
+
+@overflow(wrap)
+priv fn x16_pop(mut cpu: EmuCpu, sz: u8) -> Option<u64> {
+    let step: u64 = if sz == 4u8 { 4u64 } else { 2u64 }
+    let sp = cpu.xregs[4] & 0xffffu64
+    let lin = (cpu.seg_regs[2].to_u64() << 4u64) + sp
+    let v = cpu.mem.read_sized(lin, step.to_u8())?
+    cpu.xregs[4] = (cpu.xregs[4] & 0xffff_0000u64) | ((sp + step) & 0xffffu64)
+    .Some(v)
+}
+
+@overflow(wrap)
+pub fn step_x86_16(mut cpu: EmuCpu) -> Option<StopReason> {
+    let pc = cpu.pc
+    let buf: [u8; 16] = [0u8; 16]
+    let avail: u64 = 0u64
+    for i in 0u64..15u64 {
+        let .Some(b) = cpu.mem.read_u8(pc + i) else { break }
+        buf[i] = b
+        avail = i + 1u64
+    }
+    if avail == 0u64 {
+        return .Some(.UnmappedMem { va: pc, pc, is_write: false })
+    }
+    let ins = x86_16.decode_one(pc, buf[0u64..avail])
+    if ins.op == x86_16.OP_UNKNOWN {
+        return .Some(.UnknownInsn { va: pc, raw: buf[0u64].to_u64() })
+    }
+    let next_pc = pc + ins.len.to_u64()
+    let sz = ins.size
+    let bits = sz.to_u64() * 8u64
+    let mask = if bits == 32u64 { 0xffff_ffffu64 } else { (1u64 << bits) - 1u64 }
+
+    // ALU group (ADD/OR/ADC/SBB/AND/SUB/XOR/CMP)
+    if ins.op >= x86_16.OP_ADD && ins.op <= x86_16.OP_CMP_ACC {
+        let idx = ins.op - x86_16.OP_ADD
+        let grp = idx / 4u16
+        let form = idx % 4u16
+        let (_, ea) = if ins.has_mem { x16_ea(cpu, ins) } else { (0u64, 0u64) }
+        let a: u64 = if form == 1u16 {
+            x16_get_reg(cpu, ins.reg, sz)
+        } else if form == 3u16 {
+            x16_get_reg(cpu, 0u8, sz)
+        } else if ins.has_mem {
+            let .Some(v) = cpu.mem.read_sized(ea, sz) else { return .Some(.UnmappedMem { va: ea, pc, is_write: false }) }
+            v
+        } else {
+            x16_get_reg(cpu, ins.rm, sz)
+        }
+        let b: u64 = if form == 0u16 {
+            x16_get_reg(cpu, ins.reg, sz)
+        } else if form == 1u16 {
+            if ins.has_mem {
+                let .Some(v) = cpu.mem.read_sized(ea, sz) else { return .Some(.UnmappedMem { va: ea, pc, is_write: false }) }
+                v
+            } else {
+                x16_get_reg(cpu, ins.rm, sz)
+            }
+        } else {
+            std.i64.cast_unsigned(ins.imm.to_i64()) & mask
+        }
+        let cin: u64 = if (cpu.flags & XF_CF) != 0u64 { 1u64 } else { 0u64 }
+        let sign = 1u64 << (bits - 1u64)
+        let res: u64 = 0u64
+        let cf = false
+        let of = false
+        match grp {
+            0u16 => { res = (a + b) & mask; cf = res < a; of = ((a ^ res) & (b ^ res) & sign) != 0u64 }
+            1u16 => { res = (a | b) & mask }
+            2u16 => { let s1 = (a + b) & mask; res = (s1 + cin) & mask; cf = s1 < a || res < s1; of = ((a ^ res) & (b ^ res) & sign) != 0u64 }
+            3u16 => { res = (a - b - cin) & mask; cf = a < b || (a == b && cin != 0u64); of = ((a ^ b) & (a ^ res) & sign) != 0u64 }
+            4u16 => { res = (a & b) & mask }
+            5u16 | 7u16 => { res = (a - b) & mask; cf = a < b; of = ((a ^ b) & (a ^ res) & sign) != 0u64 }
+            _ => { res = (a ^ b) & mask }
+        }
+        cpu.flags = cpu.flags & (0xffff_ffff_ffff_ffffu64 ^ (XF_CF | XF_OF))
+        if cf { cpu.flags = cpu.flags | XF_CF }
+        if of { cpu.flags = cpu.flags | XF_OF }
+        x16_update_flags_zsf(mut cpu, res, sz)
+        if grp != 7u16 {
+            if form == 0u16 || form == 2u16 {
+                if ins.has_mem {
+                    if !cpu.mem.write_sized(ea, sz, res) { return .Some(.UnmappedMem { va: ea, pc, is_write: true }) }
+                } else {
+                    x16_set_reg(mut cpu, ins.rm, sz, res)
+                }
+            } else if form == 1u16 {
+                x16_set_reg(mut cpu, ins.reg, sz, res)
+            } else {
+                x16_set_reg(mut cpu, 0u8, sz, res)
+            }
+        }
+        cpu.pc = next_pc
+        return .None
+    }
+
+    match ins.op {
+        x86_16.OP_NOP | x86_16.OP_WAIT | x86_16.OP_CLI | x86_16.OP_STI => cpu.pc = next_pc
+        x86_16.OP_CLC => { cpu.flags = cpu.flags & (0xffff_ffff_ffff_ffffu64 ^ XF_CF); cpu.pc = next_pc }
+        x86_16.OP_STC => { cpu.flags = cpu.flags | XF_CF; cpu.pc = next_pc }
+        x86_16.OP_CMC => { cpu.flags = cpu.flags ^ XF_CF; cpu.pc = next_pc }
+        x86_16.OP_CLD => { cpu.flags = cpu.flags & (0xffff_ffff_ffff_ffffu64 ^ XF_DF); cpu.pc = next_pc }
+        x86_16.OP_STD => { cpu.flags = cpu.flags | XF_DF; cpu.pc = next_pc }
+        x86_16.OP_INT3 | x86_16.OP_HLT => return .Some(.Breakpoint { va: pc })
+        x86_16.OP_INT => {
+            cpu.pc = next_pc
+            return handle_syscall_or_stop(mut cpu, ins.imm.to_u64() & 0xffu64, pc)
+        }
+        x86_16.OP_MOV_R_IMM | x86_16.OP_MOV_R8_IMM => {
+            x16_set_reg(mut cpu, ins.reg, sz, std.i64.cast_unsigned(ins.imm.to_i64()) & mask)
+            cpu.pc = next_pc
+        }
+        x86_16.OP_MOV_RM_R | x86_16.OP_MOV_RM8_R8 => {
+            let v = x16_get_reg(cpu, ins.reg, sz)
+            if ins.has_mem {
+                let (_, ea) = x16_ea(cpu, ins)
+                if !cpu.mem.write_sized(ea, sz, v) { return .Some(.UnmappedMem { va: ea, pc, is_write: true }) }
+            } else {
+                x16_set_reg(mut cpu, ins.rm, sz, v)
+            }
+            cpu.pc = next_pc
+        }
+        x86_16.OP_MOV_R_RM | x86_16.OP_MOV_R8_RM8 => {
+            let v = if ins.has_mem {
+                let (_, ea) = x16_ea(cpu, ins)
+                let .Some(lv) = cpu.mem.read_sized(ea, sz) else { return .Some(.UnmappedMem { va: ea, pc, is_write: false }) }
+                lv
+            } else {
+                x16_get_reg(cpu, ins.rm, sz)
+            }
+            x16_set_reg(mut cpu, ins.reg, sz, v)
+            cpu.pc = next_pc
+        }
+        x86_16.OP_MOV_RM_IMM | x86_16.OP_MOV_RM8_IMM => {
+            let v = std.i64.cast_unsigned(ins.imm.to_i64()) & mask
+            if ins.has_mem {
+                let (_, ea) = x16_ea(cpu, ins)
+                if !cpu.mem.write_sized(ea, sz, v) { return .Some(.UnmappedMem { va: ea, pc, is_write: true }) }
+            } else {
+                x16_set_reg(mut cpu, ins.rm, sz, v)
+            }
+            cpu.pc = next_pc
+        }
+        x86_16.OP_MOV_SREG_RM => {
+            let v = if ins.has_mem {
+                let (_, ea) = x16_ea(cpu, ins)
+                let .Some(lv) = cpu.mem.read_sized(ea, 2u8) else { return .Some(.UnmappedMem { va: ea, pc, is_write: false }) }
+                lv
+            } else {
+                x16_get_reg(cpu, ins.rm, 2u8)
+            }
+            if ins.reg < 6u8 { cpu.seg_regs[ins.reg.to_u64()] = (v & 0xffffu64).to_u16() }
+            cpu.pc = next_pc
+        }
+        x86_16.OP_MOV_RM_SREG => {
+            let sv = if ins.reg < 6u8 { cpu.seg_regs[ins.reg.to_u64()].to_u64() } else { 0u64 }
+            if ins.has_mem {
+                let (_, ea) = x16_ea(cpu, ins)
+                if !cpu.mem.write_sized(ea, 2u8, sv) { return .Some(.UnmappedMem { va: ea, pc, is_write: true }) }
+            } else {
+                x16_set_reg(mut cpu, ins.rm, 2u8, sv)
+            }
+            cpu.pc = next_pc
+        }
+        x86_16.OP_LEA => {
+            let (off, _) = x16_ea(cpu, ins)
+            x16_set_reg(mut cpu, ins.reg, sz, off)
+            cpu.pc = next_pc
+        }
+        x86_16.OP_XCHG_AX_R => {
+            let t = x16_get_reg(cpu, 0u8, sz)
+            x16_set_reg(mut cpu, 0u8, sz, x16_get_reg(cpu, ins.reg, sz))
+            x16_set_reg(mut cpu, ins.reg, sz, t)
+            cpu.pc = next_pc
+        }
+        x86_16.OP_INC_R | x86_16.OP_DEC_R => {
+            let v = x16_get_reg(cpu, ins.reg, sz)
+            let res = (if ins.op == x86_16.OP_INC_R { v + 1u64 } else { v - 1u64 }) & mask
+            x16_set_reg(mut cpu, ins.reg, sz, res)
+            x16_update_flags_zsf(mut cpu, res, sz)
+            cpu.pc = next_pc
+        }
+        x86_16.OP_PUSH_R => {
+            let _ = x16_push(mut cpu, sz, x16_get_reg(cpu, ins.reg, sz))
+            cpu.pc = next_pc
+        }
+        x86_16.OP_POP_R => {
+            let .Some(v) = x16_pop(mut cpu, sz) else { return .Some(.UnmappedMem { va: cpu.xregs[4], pc, is_write: false }) }
+            x16_set_reg(mut cpu, ins.reg, sz, v)
+            cpu.pc = next_pc
+        }
+        x86_16.OP_PUSH_SREG => {
+            let sv = if ins.reg < 6u8 { cpu.seg_regs[ins.reg.to_u64()].to_u64() } else { 0u64 }
+            let _ = x16_push(mut cpu, 2u8, sv)
+            cpu.pc = next_pc
+        }
+        x86_16.OP_POP_SREG => {
+            let .Some(v) = x16_pop(mut cpu, 2u8) else { return .Some(.UnmappedMem { va: cpu.xregs[4], pc, is_write: false }) }
+            if ins.reg < 6u8 { cpu.seg_regs[ins.reg.to_u64()] = (v & 0xffffu64).to_u16() }
+            cpu.pc = next_pc
+        }
+        x86_16.OP_PUSH_IMM => {
+            let _ = x16_push(mut cpu, sz, std.i64.cast_unsigned(ins.imm.to_i64()) & mask)
+            cpu.pc = next_pc
+        }
+        x86_16.OP_TEST_RM_R | x86_16.OP_TEST_RM_IMM | x86_16.OP_TEST_ACC_IMM => {
+            let a = if ins.op == x86_16.OP_TEST_ACC_IMM { x16_get_reg(cpu, 0u8, sz) }
+                else if ins.has_mem {
+                    let (_, ea) = x16_ea(cpu, ins)
+                    let .Some(v) = cpu.mem.read_sized(ea, sz) else { return .Some(.UnmappedMem { va: ea, pc, is_write: false }) }
+                    v
+                } else { x16_get_reg(cpu, ins.rm, sz) }
+            let b = if ins.op == x86_16.OP_TEST_RM_R { x16_get_reg(cpu, ins.reg, sz) } else { std.i64.cast_unsigned(ins.imm.to_i64()) & mask }
+            cpu.flags = cpu.flags & (0xffff_ffff_ffff_ffffu64 ^ (XF_CF | XF_OF))
+            x16_update_flags_zsf(mut cpu, a & b, sz)
+            cpu.pc = next_pc
+        }
+        x86_16.OP_SHL | x86_16.OP_SHR | x86_16.OP_SAR => {
+            let cnt = (if ins.shift_by_cl { cpu.xregs[1] } else { ins.imm.to_u64() }) & 0x1fu64
+            let a = x16_get_reg(cpu, ins.rm, sz)
+            let res = if ins.op == x86_16.OP_SHL { (a << cnt) & mask }
+                else if ins.op == x86_16.OP_SHR { (a & mask) >> cnt }
+                else { std.i64.cast_unsigned(std.u64.cast_signed(ppc_sext(a, bits)) >> cnt.to_i64()) & mask }
+            x16_set_reg(mut cpu, ins.rm, sz, res)
+            x16_update_flags_zsf(mut cpu, res, sz)
+            cpu.pc = next_pc
+        }
+        x86_16.OP_JMP_REL8 | x86_16.OP_JMP_REL => { cpu.pc = ins.target }
+        x86_16.OP_JMP_FAR => {
+            cpu.seg_regs[1] = ins.far_seg
+            cpu.pc = ins.target
+        }
+        x86_16.OP_JCC_REL8 | x86_16.OP_JCC_REL => {
+            cpu.pc = if x16_eval_cc(cpu.flags, ins.cc) { ins.target } else { next_pc }
+        }
+        x86_16.OP_LOOP | x86_16.OP_LOOPE | x86_16.OP_LOOPNE => {
+            let cx = (cpu.xregs[1] - 1u64) & 0xffffu64
+            x16_set_reg(mut cpu, 1u8, 2u8, cx)
+            let zf = (cpu.flags & XF_ZF) != 0u64
+            let take = cx != 0u64 && (ins.op == x86_16.OP_LOOP || (ins.op == x86_16.OP_LOOPE && zf) || (ins.op == x86_16.OP_LOOPNE && !zf))
+            cpu.pc = if take { ins.target } else { next_pc }
+        }
+        x86_16.OP_JCXZ => {
+            cpu.pc = if (cpu.xregs[1] & 0xffffu64) == 0u64 { ins.target } else { next_pc }
+        }
+        x86_16.OP_CALL_REL => {
+            let _ = x16_push(mut cpu, 2u8, next_pc & 0xffffu64)
+            cpu.last_call_site = pc
+            cpu.pc = ins.target
+        }
+        x86_16.OP_CALL_FAR => {
+            let _ = x16_push(mut cpu, 2u8, cpu.seg_regs[1].to_u64())
+            let _ = x16_push(mut cpu, 2u8, next_pc & 0xffffu64)
+            cpu.seg_regs[1] = ins.far_seg
+            cpu.last_call_site = pc
+            cpu.pc = ins.target
+        }
+        x86_16.OP_RET => {
+            let .Some(ip) = x16_pop(mut cpu, 2u8) else { return .Some(.UnmappedMem { va: cpu.xregs[4], pc, is_write: false }) }
+            if ins.has_imm {
+                let sp = (cpu.xregs[4] + (ins.imm.to_u64() & 0xffffu64)) & 0xffffu64
+                cpu.xregs[4] = (cpu.xregs[4] & 0xffff_0000u64) | sp
+            }
+            cpu.pc = (cpu.seg_regs[1].to_u64() << 4u64) + (ip & 0xffffu64)
+        }
+        x86_16.OP_RETF => {
+            let .Some(ip) = x16_pop(mut cpu, 2u8) else { return .Some(.UnmappedMem { va: cpu.xregs[4], pc, is_write: false }) }
+            let .Some(cs) = x16_pop(mut cpu, 2u8) else { return .Some(.UnmappedMem { va: cpu.xregs[4], pc, is_write: false }) }
+            cpu.seg_regs[1] = (cs & 0xffffu64).to_u16()
+            if ins.has_imm {
+                let sp = (cpu.xregs[4] + (ins.imm.to_u64() & 0xffffu64)) & 0xffffu64
+                cpu.xregs[4] = (cpu.xregs[4] & 0xffff_0000u64) | sp
+            }
+            cpu.pc = ((cs & 0xffffu64) << 4u64) + (ip & 0xffffu64)
+        }
+        x86_16.OP_MOVS | x86_16.OP_STOS | x86_16.OP_LODS => {
+            let rep = (ins.prefixes & x86_16.PFX_F3) != 0u8
+            let count = if rep { cpu.xregs[1] & 0xffffu64 } else { 1u64 }
+            let dir_neg = (cpu.flags & XF_DF) != 0u64
+            let step = sz.to_u64()
+            let done: u64 = 0u64
+            while done < count && done < 65536u64 {
+                let si = cpu.xregs[6] & 0xffffu64
+                let di = cpu.xregs[7] & 0xffffu64
+                let src_seg = if ins.seg != x86_16.SEG_NONE { (ins.seg - 1u8).to_u64() } else { 3u64 }
+                let src_ea = (cpu.seg_regs[src_seg].to_u64() << 4u64) + si
+                let dst_ea = (cpu.seg_regs[0].to_u64() << 4u64) + di
+                if ins.op == x86_16.OP_MOVS {
+                    let .Some(v) = cpu.mem.read_sized(src_ea, sz) else { return .Some(.UnmappedMem { va: src_ea, pc, is_write: false }) }
+                    if !cpu.mem.write_sized(dst_ea, sz, v) { return .Some(.UnmappedMem { va: dst_ea, pc, is_write: true }) }
+                    x16_set_reg(mut cpu, 6u8, 2u8, if dir_neg { si - step } else { si + step })
+                    x16_set_reg(mut cpu, 7u8, 2u8, if dir_neg { di - step } else { di + step })
+                } else if ins.op == x86_16.OP_STOS {
+                    let v = x16_get_reg(cpu, 0u8, sz)
+                    if !cpu.mem.write_sized(dst_ea, sz, v) { return .Some(.UnmappedMem { va: dst_ea, pc, is_write: true }) }
+                    x16_set_reg(mut cpu, 7u8, 2u8, if dir_neg { di - step } else { di + step })
+                } else {
+                    let .Some(v) = cpu.mem.read_sized(src_ea, sz) else { return .Some(.UnmappedMem { va: src_ea, pc, is_write: false }) }
+                    x16_set_reg(mut cpu, 0u8, sz, v)
+                    x16_set_reg(mut cpu, 6u8, 2u8, if dir_neg { si - step } else { si + step })
+                }
+                done += 1u64
+            }
+            if rep { x16_set_reg(mut cpu, 1u8, 2u8, (cpu.xregs[1] - done) & 0xffffu64) }
+            cpu.pc = next_pc
+        }
+        _ => return .Some(.UnknownInsn { va: pc, raw: buf[0u64].to_u64() })
+    }
+    .None
+}
